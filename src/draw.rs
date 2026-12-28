@@ -1,0 +1,472 @@
+#![allow(deprecated)] // gradient_shader
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{ensure, Context, Result};
+use skia_safe::canvas::SaveLayerRec;
+use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
+use skia_safe::textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider};
+use skia_safe::{
+    gradient_shader, image_filters, surfaces, svg, Canvas, ClipOp, Color, Data, FilterMode, FontArguments, FontMgr, FourByteTag, IRect,
+    Image, Matrix, MipmapMode, Paint, Path as SkPath, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode, Typeface,
+};
+
+use crate::model::{Fill, Font, Node, Shadow, Shape, Span, State};
+
+/// The longest side of a picture, a film or a surface drawn ahead.
+pub const LARGEST: f32 = 16384.0;
+
+/// Pictures and painted plates that all chunks of a render share, each made once.
+#[derive(Default)]
+pub struct Shared {
+    images: Once<Image>,
+    scaled: Once<Option<(Image, Point)>>,
+    pub plates: Once<Vec<u8>>,
+}
+
+pub struct Once<T>(Mutex<HashMap<String, Arc<OnceLock<Arc<T>>>>>);
+
+impl<T> Default for Once<T> {
+    fn default() -> Self {
+        Once(Default::default())
+    }
+}
+
+impl<T> Once<T> {
+    pub fn get(&self, key: String, make: impl FnOnce() -> T) -> Arc<T> {
+        // The map is unlocked while `make` runs, so chunks wait only for the entry they need.
+        let slot = self.0.lock().unwrap().entry(key).or_default().clone();
+        slot.get_or_init(|| Arc::new(make())).clone()
+    }
+}
+
+pub struct Assets<'s> {
+    pub shared: &'s Shared,
+    base: PathBuf,
+    fonts: FontCollection,
+    paragraphs: RefCell<HashMap<String, std::rc::Rc<Paragraph>>>,
+    /// Shadows of rectangles, which never change shape.
+    shadows: RefCell<HashMap<String, Option<(Image, Rect)>>>,
+}
+
+/// For colours that `render::validate` has already accepted.
+fn color(hex: &str) -> Color {
+    crate::color::parse(hex).expect("checked colour")
+}
+
+fn read(base: &Path, src: &str) -> Result<Data> {
+    let bytes = std::fs::read(base.join(src)).with_context(|| src.to_string())?;
+    Ok(Data::new_copy(&bytes))
+}
+
+pub fn load_face(base: &Path, font: &Font) -> Result<Typeface> {
+    let file = font.src();
+    let face = FontMgr::default().new_from_data(read(base, file)?, None).with_context(|| format!("{file}: not a font"))?;
+    let Font::Weight { wght, .. } = font else { return Ok(face) };
+    let tag = FourByteTag::from_chars('w', 'g', 'h', 't');
+    let axes = face.variation_design_parameters().unwrap_or_default();
+    let axis = axes.iter().find(|a| a.tag == tag).with_context(|| format!("{file}: has no weight axis, so it cannot take `wght`"))?;
+    ensure!((axis.min..=axis.max).contains(wght), "{file}: wght {wght} is outside the font's {} to {}", axis.min, axis.max);
+    let coordinates = [Coordinate { axis: tag, value: *wght }];
+    let arguments = FontArguments::new().set_variation_design_position(VariationPosition { coordinates: &coordinates });
+    face.clone_with_arguments(&arguments).with_context(|| format!("{file}: cannot be set to wght {wght}"))
+}
+
+pub fn load_image(base: &Path, src: &str) -> Result<Image> {
+    let decoded = Image::from_encoded(read(base, src)?).and_then(|i| i.make_raster_image(None, None)?.with_default_mipmaps());
+    decoded.with_context(|| format!("{src}: not an image"))
+}
+
+/// An SVG and its own size.
+pub fn load_svg(base: &Path, src: &str) -> Result<(svg::Dom, skia_safe::Size)> {
+    let dom = svg::Dom::from_bytes(&read(base, src)?, FontMgr::default()).ok().with_context(|| format!("{src}: not an SVG"))?;
+    let own = dom.root().intrinsic_size();
+    anyhow::ensure!(own.width > 0.0 && own.height > 0.0, "{src}: the SVG has no size of its own; give it width and height");
+    Ok((dom, own))
+}
+
+fn solid(hex: &str) -> Paint {
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true).set_color(color(hex));
+    paint
+}
+
+/// Whether nothing behind `fill` shows through it.
+fn opaque(fill: &Fill) -> bool {
+    match fill {
+        Fill::Solid(hex) => color(hex).a() == 255,
+        Fill::Linear { linear } => linear.stops.iter().all(|(_, c)| color(c).a() == 255),
+    }
+}
+
+/// The paint of `fill` on the box `area`.
+fn filled(fill: &Fill, area: Rect) -> Paint {
+    let linear = match fill {
+        Fill::Solid(hex) => return solid(hex),
+        Fill::Linear { linear } => linear,
+    };
+    // As in CSS, the gradient line is long enough for the first and last stop to reach the corners.
+    let (sin, cos) = linear.angle.to_radians().sin_cos();
+    let half = ((area.width() * sin).abs() + (area.height() * cos).abs()) / 2.0;
+    let (middle, reach) = (area.center(), Point::new(sin * half, -cos * half));
+    let colors: Vec<Color> = linear.stops.iter().map(|(_, c)| color(c)).collect();
+    let stops: Vec<f32> = linear.stops.iter().map(|(p, _)| *p).collect();
+    let shader = gradient_shader::linear(
+        (middle - reach, middle + reach),
+        colors.as_slice(),
+        stops.as_slice(),
+        TileMode::Clamp,
+        gradient_shader::Flags::INTERPOLATE_COLORS_IN_PREMUL,
+        None,
+    );
+    let mut paint = Paint::default();
+    paint.set_anti_alias(true).set_dither(true).set_shader(shader);
+    paint
+}
+
+impl<'s> Assets<'s> {
+    pub fn new(base: &Path, fonts: &BTreeMap<String, Font>, shared: &'s Shared) -> Result<Self> {
+        let mut provider = TypefaceFontProvider::new();
+        for (alias, font) in fonts {
+            provider.register_typeface(load_face(base, font)?, Some(alias.as_str()));
+        }
+        let mut collection = FontCollection::new();
+        collection.set_asset_font_manager(Some(provider.into()));
+        Ok(Assets { shared, base: base.into(), fonts: collection, paragraphs: Default::default(), shadows: Default::default() })
+    }
+
+    /// `area` is the node's box, which a gradient spans.
+    fn paragraph(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect) -> std::rc::Rc<Paragraph> {
+        let key = format!("{font}|{size}|{ls}|{area:?}|{}", serde_json::to_string(spans).unwrap());
+        let build = || std::rc::Rc::new(self.build(font, size, ls, spans, area));
+        self.paragraphs.borrow_mut().entry(key).or_insert_with(build).clone()
+    }
+
+    fn build(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect) -> Paragraph {
+        let mut builder = ParagraphBuilder::new(&ParagraphStyle::new(), self.fonts.clone());
+        for span in spans {
+            let mut style = TextStyle::new();
+            style.set_font_families(&[font]).set_font_size(size).set_letter_spacing(ls);
+            match &span.color {
+                Fill::Solid(hex) => style.set_color(color(hex)),
+                gradient => style.set_foreground_paint(&filled(gradient, area)),
+            };
+            builder.push_style(&style).add_text(&span.text);
+        }
+        let mut paragraph = builder.build();
+        paragraph.layout(f32::INFINITY);
+        paragraph
+    }
+
+    /// The letters of `text` that the font cannot draw, each once.
+    pub fn missing_letters(&self, font: &str, text: &str) -> String {
+        let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
+        let missing = self.build(font, 16.0, 0.0, &[span], Rect::new_empty()).unresolved_codepoints();
+        // Skia draws a box for a control character without counting it.
+        let is_missing = |c: &char| c.is_control() || missing.contains(&(*c as i32));
+        let mut letters = String::new();
+        for c in text.chars().filter(is_missing) {
+            if !letters.contains(c) {
+                letters.push(c);
+            }
+        }
+        letters
+    }
+
+    pub fn text_width(&self, font: &str, size: f32, ls: f32, text: &str) -> f32 {
+        let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
+        self.paragraph(font, size, ls, &[span], Rect::new_empty()).max_intrinsic_width()
+    }
+
+    fn image(&self, src: &str) -> Arc<Image> {
+        let load = || load_image(&self.base, src).expect("checked image");
+        self.shared.images.get(src.into(), load)
+    }
+}
+
+fn transform(node: &Node, s: &State) -> Matrix {
+    let mut m = Matrix::translate((s.x + node.origin.0, s.y + node.origin.1));
+    m.pre_rotate(s.rotation, None);
+    m.pre_scale((s.scale * s.scale_x, s.scale), None);
+    m.pre_translate((-node.origin.0, -node.origin.1));
+    m
+}
+
+fn clip_rect(node: &Node, s: &State) -> Rect {
+    Rect::from_xywh(node.x, node.y, node.w - s.clip_right, node.h - s.clip_bottom)
+}
+
+/// Whether the node cuts its content: a declared clip, or an animated inset.
+fn clips(node: &Node, s: &State) -> bool {
+    node.clip.is_some() || s.clip_right != 0.0 || s.clip_bottom != 0.0
+}
+
+fn grow_for_shadow(r: &mut Rect, shadow: &Shadow) {
+    let halo = shadow.blur * 1.5;
+    let mut cast = r.with_offset((0.0, shadow.dy));
+    cast.outset((halo, halo));
+    r.join(cast);
+}
+
+/// Device-space box that holds every pixel the node can touch at `t`.
+pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
+    let s = node.at(t);
+    if s.opacity <= 0.0 {
+        return Rect::new_empty();
+    }
+    let mut r = match &node.shape {
+        Shape::Group { children } => children.iter().fold(Rect::new_empty(), |mut acc, c| {
+            acc.join(bounds(c, t, &Matrix::default()));
+            acc
+        }),
+        _ => Rect::from_xywh(node.x, node.y, node.w, node.h),
+    };
+    match &node.shape {
+        Shape::Rect { shadow: Some(shadow), .. } => grow_for_shadow(&mut r, shadow),
+        // Glyphs overshoot their line box.
+        Shape::Text { size, .. } => r.outset((size * 0.25, size * 0.35)),
+        _ => {}
+    }
+    if clips(node, &s) && !r.intersect(clip_rect(node, &s)) {
+        return Rect::new_empty();
+    }
+    r.outset((s.blur * 3.0, s.blur * 3.0));
+    if let Some(shadow) = &node.drop {
+        grow_for_shadow(&mut r, shadow);
+    }
+    Matrix::concat(ctm, &transform(node, &s)).map_rect(r).0
+}
+
+/// Boxes that differ between two times.
+pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Vec<IRect>) {
+    for node in nodes.iter().filter(|n| !n.is_static()) {
+        let (a, b) = (node.at(before), node.at(now));
+        if a.opacity <= 0.0 && b.opacity <= 0.0 {
+            continue;
+        }
+        let filtered = b.blur > 0.0 || node.drop.is_some();
+        match &node.shape {
+            Shape::Group { children } if a == b && !filtered => {
+                damage(children, before, now, &Matrix::concat(ctm, &transform(node, &b)), into);
+            }
+            _ => {
+                let mut inner = Vec::new();
+                if let Shape::Group { children } = &node.shape {
+                    damage(children, before, now, &Matrix::default(), &mut inner);
+                }
+                if a != b || !inner.is_empty() {
+                    let mut r = bounds(node, before, ctm);
+                    r.join(bounds(node, now, ctm));
+                    let r: IRect = r.round_out();
+                    into.push(r.with_outset((1, 1)));
+                }
+            }
+        }
+    }
+}
+
+/// The scale of the film, without the animated scale: a shadow keeps one resolution while its node grows.
+fn device_scale(canvas: &Canvas) -> f32 {
+    let m = canvas.local_to_device_as_3x3();
+    m.scale_x().hypot(m.skew_y()).round().max(1.0)
+}
+
+/// The shadow alone, as an image and the box it covers. A blur of many pixels holds no detail, so it is drawn small.
+/// Nothing for an empty box.
+fn cast(shadow: &Shadow, content: Rect, device: f32, paint: impl Fn(&Canvas)) -> Option<(Image, Rect)> {
+    const SIGMA: f32 = 5.0;
+    let sigma = shadow.blur / 2.0;
+    let mut area = content.with_offset((0.0, shadow.dy));
+    area.outset((sigma * 3.0, sigma * 3.0));
+    // A very large shadow is drawn smaller still, so that its surface can be allocated.
+    let scale = device.min(SIGMA / sigma).min(LARGEST / area.width().max(area.height()));
+    let size = ((area.width() * scale).ceil() as i32, (area.height() * scale).ceil() as i32);
+    let area = Rect::from_xywh(area.left, area.top, size.0 as f32 / scale, size.1 as f32 / scale);
+    let mut surface = surfaces::raster_n32_premul(size)?;
+    let canvas = surface.canvas();
+    canvas.scale((scale, scale)).translate((-area.left, -area.top));
+    let mut layer = Paint::default();
+    layer.set_image_filter(image_filters::drop_shadow_only((0.0, shadow.dy), (sigma, sigma), color(&shadow.color), None, None, None));
+    canvas.save_layer(&SaveLayerRec::default().paint(&layer));
+    paint(canvas);
+    canvas.restore();
+    Some((surface.image_snapshot(), area))
+}
+
+fn put(canvas: &Canvas, image: &Image, area: Rect) {
+    let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+    canvas.draw_image_rect_with_sampling_options(image, None, area, sampling, &Paint::default());
+}
+
+pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
+    let s = node.at(t);
+    if s.opacity <= 0.0 {
+        return;
+    }
+    let depth = canvas.save();
+    canvas.concat(&transform(node, &s));
+    let layered = s.opacity < 1.0 || s.blur > 0.0;
+    if layered {
+        let mut paint = Paint::default();
+        paint.set_alpha_f(s.opacity);
+        if s.blur > 0.0 {
+            paint.set_image_filter(image_filters::blur((s.blur, s.blur), TileMode::Decal, None, None));
+        }
+        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+    }
+    if let (Some(d), Shape::Group { children }) = (&node.drop, &node.shape) {
+        let content = children.iter().fold(Rect::new_empty(), |mut acc, c| {
+            acc.join(bounds(c, t, &Matrix::default()));
+            acc
+        });
+        if !content.is_empty() {
+            if let Some((image, area)) = cast(d, content, device_scale(canvas), |c| children.iter().for_each(|n| draw(c, assets, n, t))) {
+                put(canvas, &image, area);
+            }
+        }
+    }
+    if clips(node, &s) {
+        let r = clip_rect(node, &s);
+        let radius = node.clip.unwrap_or(0.0);
+        canvas.clip_rrect(RRect::new_rect_xy(r, radius, radius), ClipOp::Intersect, true);
+    }
+    shape(canvas, assets, node, t);
+    canvas.restore_to_count(depth);
+}
+
+fn picture(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect) {
+    let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
+    resting(canvas, assets, src, r, shown, |c| {
+        c.draw_image_rect_with_sampling_options(&*assets.image(src), None, r, sampling, &Paint::default());
+    });
+}
+
+/// Draws the picture `src` into `r`, of which only `shown` can be seen. While it is not scaled or turned, its pixels
+/// are made once for its resting place and then moved by whole pixels.
+fn resting(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect, paint: impl Fn(&Canvas)) {
+    let m = canvas.local_to_device_as_3x3();
+    let scale = m.scale_x();
+    let upright = m.is_scale_translate() && scale == m.scale_y() && scale >= 1.0 && scale.fract() == 0.0;
+    let direct = || {
+        canvas.save();
+        paint(canvas);
+        canvas.restore();
+    };
+    if !upright {
+        return direct();
+    }
+    let mut seen = r;
+    if !seen.intersect(shown) {
+        return;
+    }
+    let ready = assets.shared.scaled.get(format!("{src} {r:?} {shown:?} {scale}"), || {
+        let px: IRect = Matrix::scale((scale, scale)).map_rect(seen).0.round_out();
+        let mut surface = surfaces::raster_n32_premul((px.width(), px.height()))?;
+        let c = surface.canvas();
+        c.translate((-px.left as f32, -px.top as f32)).scale((scale, scale));
+        paint(c);
+        Some((surface.image_snapshot(), Point::new(px.left as f32, px.top as f32)))
+    });
+    // Enlarged too far to be kept as pixels, the picture is painted where it is.
+    let Some((image, at)) = &*ready else { return direct() };
+    canvas.save();
+    canvas.reset_matrix();
+    canvas.draw_image(image, (at.x + m.translate_x().round(), at.y + m.translate_y().round()), None);
+    canvas.restore();
+}
+
+fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
+    let r = Rect::from_xywh(node.x, node.y, node.w, node.h);
+    match &node.shape {
+        Shape::Group { children } => {
+            for c in children {
+                match &c.shape {
+                    Shape::Image { src } if node.clip.is_some() && c.is_static() && c.base == State::default() => {
+                        picture(canvas, assets, src, Rect::from_xywh(c.x, c.y, c.w, c.h), r)
+                    }
+                    _ => draw(canvas, assets, c, t),
+                }
+            }
+        }
+        Shape::Rect { fill, radius, stroke, shadow } => {
+            let body = RRect::new_rect_xy(r, *radius, *radius);
+            if let Some(sh) = shadow {
+                let own = RRect::new_rect_xy(Rect::from_wh(node.w, node.h), *radius, *radius);
+                let scale = device_scale(canvas);
+                let key = format!("{} {} {radius} {} {} {} {scale}", node.w, node.h, sh.dy, sh.blur, sh.color);
+                let ready = assets
+                    .shadows
+                    .borrow_mut()
+                    .entry(key)
+                    .or_insert_with(|| {
+                        cast(sh, *own.rect(), scale, |c| {
+                            c.draw_rrect(own, &solid("#000000"));
+                        })
+                    })
+                    .clone();
+                canvas.save();
+                if opaque(fill) {
+                    // Only the rim shows; painting under the body is most of the work for a large window.
+                    let hidden = r.with_inset((*radius + 1.0, *radius + 1.0));
+                    if !hidden.is_empty() {
+                        canvas.clip_rect(hidden, ClipOp::Difference, false);
+                    }
+                } else {
+                    // As CSS `box-shadow`, which never shows inside the box.
+                    canvas.clip_rrect(body, ClipOp::Difference, true);
+                }
+                if let Some((image, area)) = ready {
+                    put(canvas, &image, area.with_offset((node.x, node.y)));
+                }
+                canvas.restore();
+            }
+            canvas.draw_rrect(body, &filled(fill, r));
+            if let Some(stroke) = stroke.as_ref().filter(|s| s.width > 0.0) {
+                let outer = radius.min(node.w.min(node.h) / 2.0);
+                let inner = (outer - stroke.width).max(0.0);
+                let hole = RRect::new_rect_xy(r.with_inset((stroke.width, stroke.width)), inner, inner);
+                canvas.draw_drrect(body, hole, &solid(&stroke.color));
+            }
+        }
+        Shape::Radials { fill: ground, layers } => {
+            canvas.draw_rect(r, &solid(ground));
+            for l in layers {
+                let colors: Vec<Color> = l.stops.iter().map(|(_, c)| color(c)).collect();
+                let stops: Vec<f32> = l.stops.iter().map(|(p, _)| *p).collect();
+                let mut m = Matrix::translate((l.cx, l.cy));
+                m.pre_scale((l.rx, l.ry), None);
+                let shader =
+                    gradient_shader::radial(Point::new(0.0, 0.0), 1.0, colors.as_slice(), stops.as_slice(), TileMode::Clamp, None, &m);
+                let mut paint = Paint::default();
+                paint.set_shader(shader).set_dither(true);
+                canvas.draw_rect(r, &paint);
+            }
+        }
+        Shape::Path { d, fill } => {
+            canvas.translate((node.x, node.y));
+            canvas.draw_path(&SkPath::from_svg(d).expect("path data"), &filled(fill, Rect::from_wh(node.w, node.h)));
+        }
+        Shape::Text { font, size, ls, spans } => {
+            // The baseline as Chrome rounds it; Skia puts half of the letter spacing before the first glyph, CSS none.
+            let p = assets.paragraph(font, *size, *ls, spans, r);
+            let line = &p.get_line_metrics()[0];
+            let (ascent, descent) = (line.ascent.round() as f32, line.descent.round() as f32);
+            let baseline = node.y + ((node.h - ascent - descent) / 2.0).floor() + ascent;
+            p.paint(canvas, (node.x - ls / 2.0, baseline - p.alphabetic_baseline()));
+        }
+        Shape::Image { src } => {
+            picture(canvas, assets, src, r, r);
+        }
+        Shape::Svg { src } => {
+            resting(canvas, assets, src, r, r, |c| {
+                let (dom, own) = load_svg(&assets.base, src).expect("checked SVG");
+                c.translate((node.x, node.y));
+                c.scale((node.w / own.width, node.h / own.height));
+                dom.render(c);
+            });
+        }
+    }
+}

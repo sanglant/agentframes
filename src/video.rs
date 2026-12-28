@@ -1,0 +1,403 @@
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+use anyhow::{bail, ensure, Context, Result};
+use multiversion::multiversion;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use skia_safe::IRect;
+
+use crate::model::{Film, VideoLayer};
+use crate::tiles::Tiles;
+
+pub(crate) fn ffmpeg() -> Command {
+    let mut c = Command::new("ffmpeg");
+    c.args(["-y", "-nostats", "-loglevel", "error"]);
+    c
+}
+
+/// An output path that ffmpeg takes as a file name even if it looks like `protocol:something`.
+pub(crate) fn literal(path: &Path) -> OsString {
+    let mut name = OsString::from("file:");
+    name.push(path);
+    name
+}
+
+fn run(mut c: Command, what: &str) -> Result<()> {
+    ensure!(c.stdin(Stdio::null()).status().context("ffmpeg")?.success(), "{what} failed");
+    Ok(())
+}
+
+/// How a recording's YUV values stand for colours.
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Matrix {
+    /// Also what an untagged file is taken to be.
+    #[default]
+    Bt601,
+    Bt709,
+}
+
+/// What ffprobe says about a file. A file without a picture has `w == 0`.
+#[derive(Debug, Clone)]
+pub struct Media {
+    /// Size as decoded, so after rotation.
+    pub w: usize,
+    pub h: usize,
+    pub fps: f64,
+    pub constant_fps: bool,
+    pub frames: usize,
+    pub seconds: f64,
+    pub matrix: Matrix,
+    /// The matrix the file is tagged with, as ffprobe names it; empty when untagged.
+    pub color_space: String,
+    pub primaries: String,
+    pub transfer: String,
+    pub full_range: bool,
+    pub pix_fmt: String,
+    /// Width of a pixel over its height, as decoded.
+    pub sar: f64,
+    /// Seconds from the start of the file to the first picture, and how long the pictures last; 0 if not told.
+    pub video_start: f64,
+    pub video_seconds: f64,
+    /// The container, as ffprobe names it.
+    pub format: String,
+    /// Of the first sound track; 0 without one.
+    pub channels: u32,
+    pub alpha: bool,
+    pub rotation: i32,
+}
+
+pub fn probe(path: &Path) -> Result<Media> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-count_packets", "-show_streams", "-show_format", "-of", "json"])
+        .arg(path)
+        .output()
+        .context("ffprobe")?;
+    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+    let json: Value = serde_json::from_slice(&out.stdout)?;
+    let streams = json["streams"].as_array().context("no streams")?;
+    let of = |kind: &'static str| streams.iter().filter(move |s| s["codec_type"] == kind);
+    let number = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+    let rate = |v: &Value| {
+        let parts = v.as_str().and_then(|s| s.split_once('/'));
+        let (n, d) = parts.map_or((0.0, 0.0), |(n, d)| (n.parse().unwrap_or(0.0), d.parse().unwrap_or(0.0)));
+        if d > 0.0 {
+            n / d
+        } else {
+            0.0
+        }
+    };
+    let mut media = Media {
+        w: 0,
+        h: 0,
+        fps: 0.0,
+        constant_fps: false,
+        frames: 0,
+        seconds: number(&json["format"]["duration"]),
+        matrix: Matrix::Bt601,
+        color_space: String::new(),
+        primaries: String::new(),
+        transfer: String::new(),
+        full_range: false,
+        pix_fmt: String::new(),
+        sar: 1.0,
+        video_start: 0.0,
+        video_seconds: 0.0,
+        format: json["format"]["format_name"].as_str().unwrap_or("").into(),
+        channels: of("audio").next().and_then(|s| s["channels"].as_u64()).unwrap_or(0) as u32,
+        alpha: false,
+        rotation: 0,
+    };
+    // Cover art in a sound file is listed as a video stream.
+    if let Some(s) = of("video").find(|s| s["disposition"]["attached_pic"] != 1) {
+        let turned = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["rotation"].as_i64());
+        media.rotation = turned.unwrap_or_else(|| number(&s["tags"]["rotate"]) as i64) as i32;
+        media.w = s["width"].as_u64().unwrap_or(0) as usize;
+        media.h = s["height"].as_u64().unwrap_or(0) as usize;
+        if media.rotation.rem_euclid(180) == 90 {
+            std::mem::swap(&mut media.w, &mut media.h);
+        }
+        media.fps = rate(&s["avg_frame_rate"]);
+        media.constant_fps = media.fps > 0.0 && (rate(&s["r_frame_rate"]) - media.fps).abs() <= media.fps * 5e-4;
+        media.frames = number(&s["nb_read_packets"]) as usize;
+        let tag = |name: &str| s[name].as_str().filter(|c| *c != "unknown").unwrap_or("").to_string();
+        media.color_space = tag("color_space");
+        media.primaries = tag("color_primaries");
+        media.transfer = tag("color_transfer");
+        if media.color_space == "bt709" {
+            media.matrix = Matrix::Bt709;
+        }
+        let format = s["pix_fmt"].as_str().unwrap_or("");
+        media.pix_fmt = format.into();
+        media.full_range = s["color_range"] == "pc" || format.starts_with("yuvj");
+        let sides = s["sample_aspect_ratio"].as_str().and_then(|r| r.split_once(':'));
+        let (wide, high) = sides.map_or((0.0, 0.0), |(w, h)| (w.parse().unwrap_or(0.0), h.parse().unwrap_or(0.0)));
+        if wide > 0.0 && high > 0.0 {
+            media.sar = if media.rotation.rem_euclid(180) == 90 { high / wide } else { wide / high };
+        }
+        media.video_start = number(&s["start_time"]) - number(&json["format"]["start_time"]);
+        media.video_seconds = number(&s["duration"]);
+        let with_alpha = ["yuva", "ya8", "ya16", "rgba", "bgra", "argb", "abgr", "gbrap"];
+        media.alpha = with_alpha.iter().any(|p| format.starts_with(p)) || s["tags"]["alpha_mode"] == "1";
+    }
+    Ok(media)
+}
+
+pub struct Decoder {
+    child: Child,
+    pipe: ChildStdout,
+    raw: Vec<u8>,
+    before: Vec<u8>,
+    /// The current frame converted from BT.601.
+    frame: Vec<u8>,
+    w: usize,
+    fresh: bool,
+    matrix: Matrix,
+}
+
+impl Decoder {
+    pub fn open(src: &Path, first: usize, frames: usize, fps: f64, layer: &VideoLayer) -> Result<Self> {
+        let (w, h) = (layer.w, layer.h);
+        let mut c = ffmpeg();
+        if first > 0 {
+            // A quarter frame early, so rounding never skips the wanted frame.
+            c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
+        }
+        // One thread: many decoders run side by side.
+        c.args(["-threads", "1"]).arg("-i").arg(src).args(["-frames:v", &frames.to_string()]);
+        c.args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]);
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
+        let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
+        widen(&pipe);
+        let blank = vec![0; w * h * 3 / 2];
+        Ok(Decoder { child, pipe, raw: blank.clone(), before: blank.clone(), frame: blank, w, fresh: true, matrix: layer.matrix })
+    }
+
+    /// Reads one frame and marks the squares that differ from the one before.
+    pub fn next(&mut self, changed: &mut Tiles) -> Result<()> {
+        std::mem::swap(&mut self.raw, &mut self.before);
+        self.pipe.read_exact(&mut self.raw).context("the recording ended before the scene")?;
+        if std::mem::take(&mut self.fresh) {
+            changed.mark(IRect::from_wh(i32::MAX, i32::MAX));
+        } else {
+            changed.mark_changes(&self.raw, &self.before);
+        }
+        if self.matrix == Matrix::Bt601 {
+            for r in changed.runs() {
+                to_bt709(&self.raw, &mut self.frame, self.w, r);
+            }
+        }
+        Ok(())
+    }
+
+    /// The current frame in BT.709.
+    pub fn frame(&self) -> &[u8] {
+        match self.matrix {
+            Matrix::Bt601 => &self.frame,
+            Matrix::Bt709 => &self.raw,
+        }
+    }
+}
+
+/// A frame is megabytes; the default pipe holds 64 KB and would switch processes for each piece.
+pub(crate) fn widen(pipe: &impl AsRawFd) {
+    // SAFETY: plain fcntl on a descriptor we own. A refusal only leaves the pipe small.
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
+}
+
+/// x11grab recordings are untagged BT.601 and the film is BT.709: a 3x3 matrix on YUV, in 16.16 fixed point.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn to_bt709(src: &[u8], dst: &mut [u8], w: usize, r: IRect) {
+    let luma = src.len() * 2 / 3;
+    let (l, right) = (r.left as usize, r.right as usize);
+    let mut shift = vec![0i32; right - l];
+    for y in (r.top as usize..r.bottom as usize).step_by(2) {
+        for (x, d) in (l / 2..right / 2).zip(shift.chunks_exact_mut(2)) {
+            let (u, v) = (luma + y / 2 * (w / 2) + x, luma * 5 / 4 + y / 2 * (w / 2) + x);
+            let (cu, cv) = (src[u] as i32 - 128, src[v] as i32 - 128);
+            d.fill((-7573 * cu - 13628 * cv + 32768) >> 16);
+            dst[u] = (((66758 * cu + 7512 * cv + 32768) >> 16) + 128).clamp(0, 255) as u8;
+            dst[v] = (((4918 * cu + 67196 * cv + 32768) >> 16) + 128).clamp(0, 255) as u8;
+        }
+        for y in [y, y + 1] {
+            let row = y * w + l..y * w + right;
+            for ((o, i), d) in dst[row.clone()].iter_mut().zip(&src[row]).zip(&shift) {
+                *o = (*i as i32 + d).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub enum Encoder {
+    /// With the preset's name.
+    X264(String),
+    /// `ultrafast` plus the cheap tools that matter for mostly still pictures: the quality of `veryfast` for a
+    /// third less CPU, in a larger file.
+    Quick,
+    Vaapi,
+    /// The drawn frames without loss, to judge the other encoders.
+    Lossless,
+    /// Throws the frames away, to time the drawing alone.
+    Null,
+}
+
+pub struct Sink {
+    child: Child,
+    pipe: Option<ChildStdin>,
+    discard: bool,
+    sent: bool,
+}
+
+impl Encoder {
+    pub fn parse(name: &str) -> Result<Self> {
+        Ok(match name {
+            "x264" => Encoder::X264("medium".into()),
+            "x264-quick" => Encoder::Quick,
+            "vaapi" => Encoder::Vaapi,
+            "lossless" => Encoder::Lossless,
+            "null" => Encoder::Null,
+            _ => match name.strip_prefix("x264-") {
+                Some(preset) => Encoder::X264(preset.into()),
+                None => bail!("unknown encoder {name}"),
+            },
+        })
+    }
+
+    pub fn id(&self) -> String {
+        self.args().join(" ")
+    }
+
+    /// x264 settings are the ones HyperFrames 0.9.65 writes into its files at the default quality.
+    fn args(&self) -> Vec<&str> {
+        match self {
+            Encoder::X264(preset) => {
+                vec![
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    preset,
+                    "-crf",
+                    "16",
+                    "-bf",
+                    "0",
+                    "-x264-params",
+                    "aq-mode=3:aq-strength=0.8",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
+            }
+            Encoder::Quick => {
+                let more = "aq-mode=3:aq-strength=0.8:mbtree=1:rc-lookahead=10:cabac=1:no-deblock=0:deblock=0,0";
+                vec!["-c:v", "libx264", "-preset", "ultrafast", "-crf", "15", "-bf", "0", "-x264-params", more, "-pix_fmt", "yuv420p"]
+            }
+            Encoder::Vaapi => vec!["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "16", "-bf", "0"],
+            Encoder::Lossless => vec!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"],
+            Encoder::Null => vec!["-c:v", "libx264", "-preset", "ultrafast", "-crf", "51"],
+        }
+    }
+
+    pub fn open(&self, out: &Path, w: usize, h: usize, fps: f64, threads: usize) -> Result<Sink> {
+        let mut c = ffmpeg();
+        if let Encoder::Vaapi = self {
+            c.args(["-vaapi_device", "/dev/dri/renderD128"]);
+        }
+        c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
+        c.args(["-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
+        c.args(self.args()).args(["-threads", &threads.to_string()]);
+        c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]).arg(out);
+        // Keep the 12 MB frame buffers instead of returning them to the kernel after each frame.
+        c.env("MALLOC_MMAP_THRESHOLD_", "1000000000").env("MALLOC_TRIM_THRESHOLD_", "1000000000");
+        let mut child = c.stdin(Stdio::piped()).spawn().context("ffmpeg")?;
+        let pipe = child.stdin.take();
+        pipe.iter().for_each(widen);
+        Ok(Sink { pipe, child, discard: matches!(self, Encoder::Null), sent: false })
+    }
+}
+
+impl Sink {
+    pub fn write(&mut self, frame: &[u8]) -> Result<()> {
+        if self.discard && self.sent {
+            return Ok(());
+        }
+        self.sent = true;
+        self.pipe.as_mut().context("the encoder is closed")?.write_all(frame).context("the encoder stopped")
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        drop(self.pipe.take());
+        ensure!(self.child.wait()?.success(), "encoding failed");
+        Ok(())
+    }
+}
+
+/// An abandoned render must not leave its encoder writing.
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub fn mix_audio(film: &Film, base: &Path, out: &Path) -> Result<()> {
+    let seconds = film.scenes.iter().map(|s| s.frames).sum::<usize>() as f64 / film.fps;
+    let mut c = ffmpeg();
+    let mut graph = String::new();
+    for (i, clip) in film.audio.iter().enumerate() {
+        let src = base.join(&clip.src);
+        let channels = probe(&src).with_context(|| clip.src.clone())?.channels;
+        // Narration is mono; `pan` copies it to both sides, where a plain stereo conversion lowers it by 3 dB.
+        let stereo = if channels == 1 { "pan=stereo|c0=c0|c1=c0" } else { "aformat=channel_layouts=stereo" };
+        c.arg("-i").arg(src);
+        graph += &format!("[{i}]aresample=48000,{stereo},adelay={}:all=1[a{i}];", (clip.at * 1000.0).round());
+    }
+    if film.audio.is_empty() {
+        graph += &format!("anullsrc=r=48000:cl=stereo,atrim=end={seconds}");
+    } else {
+        let inputs: String = (0..film.audio.len()).map(|i| format!("[a{i}]")).collect();
+        graph += &format!("{inputs}amix=inputs={}:normalize=0,apad,atrim=end={seconds}", film.audio.len());
+    }
+    let part = out.with_extension("part.m4a");
+    c.args(["-filter_complex", &graph, "-c:a", "aac", "-b:a", "192k"]).arg(&part);
+    run(c, "audio mix").inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    std::fs::rename(part, out)?;
+    Ok(())
+}
+
+pub fn concat(segments: &[PathBuf], audio: &Path, out: &Path) -> Result<()> {
+    let list = segments.first().context("no segments to join")?.with_extension(format!("{}.txt", std::process::id()));
+    let mut lines = String::new();
+    for segment in segments {
+        // Inside the list's quotes, an apostrophe has to close them, stand escaped and open them again.
+        lines += &format!("file '{}'\n", segment.canonicalize()?.to_string_lossy().replace('\'', r"'\''"));
+    }
+    std::fs::write(&list, lines)?;
+    let mut c = ffmpeg();
+    c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list).arg("-i").arg(audio);
+    c.args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart"]).arg(literal(out));
+    let joined = run(c, "concat");
+    std::fs::remove_file(list)?;
+    joined
+}
+
+/// Saves a BT.709 4:2:0 frame as a picture.
+pub fn write_png(pixels: &[u8], png: &Path, w: usize, h: usize) -> Result<()> {
+    let mut c = ffmpeg();
+    c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-i", "-"]);
+    // `-update` keeps a `%` in the name from being read as a frame number.
+    c.args(["-vf", "scale=in_color_matrix=bt709:in_range=tv", "-frames:v", "1", "-update", "1"]).arg(literal(png));
+    let mut child = c.stdin(Stdio::piped()).spawn().context("ffmpeg")?;
+    let sent = child.stdin.take().context("no pipe to ffmpeg")?.write_all(pixels);
+    ensure!(child.wait()?.success(), "writing {} failed", png.display());
+    sent.context("ffmpeg stopped reading")
+}

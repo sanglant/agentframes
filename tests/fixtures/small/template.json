@@ -1,0 +1,166 @@
+{
+  "tokens": {
+    "colors": {
+      "paper": "#f8f9fa",
+      "ink": "#1b1f2a",
+      "accent": "#6968fb"
+    },
+    "fonts": {
+      "bold": {
+        "src": "../fonts/Jost-VariableFont_wght.ttf",
+        "wght": 700
+      }
+    },
+    "text": {
+      "heading": {
+        "font": "bold",
+        "size": 96,
+        "line_height": 1.1,
+        "color": "ink"
+      },
+      "label": {
+        "font": "bold",
+        "size": 56,
+        "color": "ink"
+      }
+    }
+  },
+  "presets": {
+    "rise": {
+      "params": {
+        "from": 48,
+        "time": 0.45
+      },
+      "tracks": {
+        "y": [
+          [
+            0,
+            "$from"
+          ],
+          [
+            "$time",
+            0,
+            "power3Out"
+          ]
+        ],
+        "opacity": [
+          [
+            0,
+            0
+          ],
+          [
+            "$time",
+            1
+          ]
+        ]
+      }
+    }
+  },
+  "layouts": {
+    "title": {
+      "formats": [
+        "wide",
+        "tall"
+      ],
+      "elements": [
+        {
+          "id": "background",
+          "kind": "rect",
+          "x": 0,
+          "y": 0,
+          "w": {
+            "wide": 1920,
+            "tall": 1080
+          },
+          "h": {
+            "wide": 1080,
+            "tall": 1920
+          },
+          "fill": "paper"
+        },
+        {
+          "id": "heading",
+          "kind": "text",
+          "x": 90,
+          "y": {
+            "wide": 400,
+            "tall": 800
+          },
+          "w": 900,
+          "h": 240,
+          "field": "title",
+          "style": "heading",
+          "motion": [
+            {
+              "id": "m1",
+              "at": 0.2,
+              "preset": "rise",
+              "with": {
+                "from": 64
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "card": {
+      "formats": [
+        "wide",
+        "tall"
+      ],
+      "elements": [
+        {
+          "id": "background",
+          "kind": "rect",
+          "x": 0,
+          "y": 0,
+          "w": {
+            "wide": 1920,
+            "tall": 1080
+          },
+          "h": {
+            "wide": 1080,
+            "tall": 1920
+          },
+          "fill": "paper"
+        },
+        {
+          "id": "card",
+          "kind": "group",
+          "x": {
+            "wide": 510,
+            "tall": 90
+          },
+          "y": {
+            "wide": 400,
+            "tall": 800
+          },
+          "w": 900,
+          "h": 280,
+          "children": [
+            {
+              "id": "rule",
+              "kind": "rect",
+              "x": 0,
+              "y": 0,
+              "w": 120,
+              "h": 8,
+              "fill": "accent",
+              "radius": 4
+            },
+            {
+              "id": "label",
+              "kind": "text",
+              "x": 0,
+              "y": 40,
+              "w": 900,
+              "h": 140,
+              "field": "label",
+              "style": "label"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

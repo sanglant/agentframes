@@ -1,0 +1,421 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::video::Matrix;
+
+#[derive(Deserialize, Serialize)]
+pub struct Film {
+    pub width: usize,
+    pub height: usize,
+    pub fps: f64,
+    pub fonts: BTreeMap<String, Font>,
+    pub scenes: Vec<Scene>,
+    pub audio: Vec<AudioClip>,
+}
+
+/// A font file, or a variable font at one weight.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum Font {
+    File(String),
+    Weight { src: String, wght: f32 },
+}
+
+impl Font {
+    pub fn src(&self) -> &str {
+        match self {
+            Font::File(src) | Font::Weight { src, .. } => src,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct AudioClip {
+    pub src: String,
+    pub at: f64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Scene {
+    pub id: String,
+    pub first: usize,
+    pub frames: usize,
+    /// Scene time of the first frame: scenes start between frames.
+    pub phase: f64,
+    /// Layers below the video, bottom first.
+    pub under: Vec<Node>,
+    #[serde(default)]
+    pub video: Option<VideoLayer>,
+    /// Layers above the video.
+    pub over: Vec<Node>,
+}
+
+/// Opaque, unscaled and at an even position, so its YUV pixels are copied without a colour conversion.
+#[derive(Deserialize, Serialize)]
+pub struct VideoLayer {
+    pub src: String,
+    pub first: usize,
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    #[serde(default)]
+    pub matrix: Matrix,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct Shadow {
+    pub dy: f32,
+    pub blur: f32,
+    pub color: String,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct Radial {
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub stops: Vec<(f32, String)>,
+}
+
+/// A colour, or a gradient across the node's box.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(untagged)]
+pub enum Fill {
+    Solid(String),
+    Linear { linear: Linear },
+}
+
+/// Angle and stops as in CSS `linear-gradient`: 180 runs from top to bottom.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct Linear {
+    pub angle: f32,
+    pub stops: Vec<(f32, String)>,
+}
+
+/// A border inside the box edge, as in CSS.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+pub struct Stroke {
+    pub width: f32,
+    pub color: String,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Span {
+    pub text: String,
+    pub color: Fill,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Shape {
+    Group {
+        children: Vec<Node>,
+    },
+    Rect {
+        fill: Fill,
+        #[serde(default)]
+        radius: f32,
+        #[serde(default)]
+        stroke: Option<Stroke>,
+        #[serde(default)]
+        shadow: Option<Shadow>,
+    },
+    Radials {
+        fill: String,
+        layers: Vec<Radial>,
+    },
+    Path {
+        d: String,
+        fill: Fill,
+    },
+    Text {
+        font: String,
+        size: f32,
+        #[serde(default)]
+        ls: f32,
+        spans: Vec<Span>,
+    },
+    Image {
+        src: String,
+    },
+    Svg {
+        src: String,
+    },
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Tween {
+    pub prop: Prop,
+    pub from: f32,
+    pub to: f32,
+    pub at: f64,
+    pub dur: f64,
+    pub ease: Ease,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub enum Prop {
+    Opacity,
+    X,
+    Y,
+    Scale,
+    ScaleX,
+    Rotation,
+    Blur,
+    ClipRight,
+    ClipBottom,
+}
+
+/// Written as its GSAP name, such as `power2Out` or `backOut(1.7)`.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
+#[serde(try_from = "String", into = "String")]
+pub enum Ease {
+    None,
+    Power1In,
+    Power1Out,
+    Power1InOut,
+    Power2In,
+    Power2Out,
+    Power2InOut,
+    Power3In,
+    Power3Out,
+    Power3InOut,
+    ExpoIn,
+    ExpoOut,
+    SineIn,
+    SineOut,
+    SineInOut,
+    BackIn(f32),
+    BackOut(f32),
+    Back2Out,
+}
+
+/// Every ease without a number.
+const EASES: [(&str, Ease); 16] = [
+    ("none", Ease::None),
+    ("power1In", Ease::Power1In),
+    ("power1Out", Ease::Power1Out),
+    ("power1InOut", Ease::Power1InOut),
+    ("power2In", Ease::Power2In),
+    ("power2Out", Ease::Power2Out),
+    ("power2InOut", Ease::Power2InOut),
+    ("power3In", Ease::Power3In),
+    ("power3Out", Ease::Power3Out),
+    ("power3InOut", Ease::Power3InOut),
+    ("expoIn", Ease::ExpoIn),
+    ("expoOut", Ease::ExpoOut),
+    ("sineIn", Ease::SineIn),
+    ("sineOut", Ease::SineOut),
+    ("sineInOut", Ease::SineInOut),
+    ("back2Out", Ease::Back2Out),
+];
+
+impl TryFrom<String> for Ease {
+    type Error = String;
+
+    fn try_from(name: String) -> std::result::Result<Self, String> {
+        // A huge overshoot would leave the range of numbers that can be drawn.
+        let number = |of: &str| {
+            let inside = name.strip_prefix(of)?.strip_prefix('(')?.strip_suffix(')')?;
+            inside.parse::<f32>().ok().filter(|n| (0.0..=100.0).contains(n))
+        };
+        let named = EASES.iter().find(|(known, _)| *known == name).map(|(_, ease)| *ease);
+        named.or_else(|| number("backIn").map(Ease::BackIn)).or_else(|| number("backOut").map(Ease::BackOut)).ok_or_else(|| {
+            let known: Vec<&str> = EASES.iter().map(|(known, _)| *known).collect();
+            format!("unknown ease \"{name}\"; known: {}, backIn(n), backOut(n) with n from 0 to 100", known.join(", "))
+        })
+    }
+}
+
+impl From<Ease> for String {
+    fn from(ease: Ease) -> String {
+        match ease {
+            Ease::BackIn(n) => format!("backIn({n})"),
+            Ease::BackOut(n) => format!("backOut({n})"),
+            _ => {
+                let same = |(_, other): &&(&str, Ease)| std::mem::discriminant(other) == std::mem::discriminant(&ease);
+                EASES.iter().find(same).expect("every plain ease is listed").0.into()
+            }
+        }
+    }
+}
+
+impl Ease {
+    /// Same curves as GSAP 3.
+    pub fn apply(self, p: f32) -> f32 {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let q = 1.0 - p;
+        // An in-out curve is the in curve on the first half and its mirror image on the second.
+        let in_out = |power: i32| if p < 0.5 { (p * 2.0).powi(power) / 2.0 } else { 1.0 - (q * 2.0).powi(power) / 2.0 };
+        let expo = |p: f32| 2f32.powf(10.0 * (p - 1.0)) * p + p.powi(6) * (1.0 - p);
+        let back = |p: f32, over: f32| p * p * ((over + 1.0) * p - over);
+        match self {
+            Ease::None => p,
+            Ease::Power1In => p * p,
+            Ease::Power1Out => 1.0 - q * q,
+            Ease::Power1InOut => in_out(2),
+            Ease::Power2In => p.powi(3),
+            Ease::Power2Out => 1.0 - q.powi(3),
+            Ease::Power2InOut => in_out(3),
+            Ease::Power3In => p.powi(4),
+            Ease::Power3Out => 1.0 - q.powi(4),
+            Ease::Power3InOut => in_out(4),
+            Ease::ExpoIn => expo(p),
+            Ease::ExpoOut => 1.0 - expo(q),
+            Ease::SineIn => 1.0 - (p * FRAC_PI_2).cos(),
+            Ease::SineOut => (p * FRAC_PI_2).sin(),
+            Ease::SineInOut => (1.0 - (p * PI).cos()) / 2.0,
+            Ease::BackIn(over) => back(p, over),
+            Ease::BackOut(over) => (p - 1.0) * (p - 1.0) * ((over + 1.0) * (p - 1.0) + over) + 1.0,
+            Ease::Back2Out => Ease::BackOut(2.0).apply(p),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct State {
+    pub opacity: f32,
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub scale_x: f32,
+    pub rotation: f32,
+    pub blur: f32,
+    pub clip_right: f32,
+    pub clip_bottom: f32,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State { opacity: 1.0, x: 0.0, y: 0.0, scale: 1.0, scale_x: 1.0, rotation: 0.0, blur: 0.0, clip_right: 0.0, clip_bottom: 0.0 }
+    }
+}
+
+impl State {
+    pub fn of(&mut self, prop: Prop) -> &mut f32 {
+        match prop {
+            Prop::Opacity => &mut self.opacity,
+            Prop::X => &mut self.x,
+            Prop::Y => &mut self.y,
+            Prop::Scale => &mut self.scale,
+            Prop::ScaleX => &mut self.scale_x,
+            Prop::Rotation => &mut self.rotation,
+            Prop::Blur => &mut self.blur,
+            Prop::ClipRight => &mut self.clip_right,
+            Prop::ClipBottom => &mut self.clip_bottom,
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Node {
+    #[serde(flatten)]
+    pub shape: Shape,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
+    /// Transform origin in the parent's coordinates.
+    #[serde(default)]
+    pub origin: (f32, f32),
+    /// Clip the content to x, y, w, h with this corner radius.
+    #[serde(default)]
+    pub clip: Option<f32>,
+    #[serde(default)]
+    pub drop: Option<Shadow>,
+    #[serde(default)]
+    pub base: State,
+    #[serde(default)]
+    pub tweens: Vec<Tween>,
+}
+
+impl Node {
+    pub fn at(&self, t: f64) -> State {
+        let mut s = self.base;
+        for tween in self.tweens.iter().filter(|k| t >= k.at) {
+            let p = ((t - tween.at) / tween.dur).min(1.0) as f32;
+            let v = if p >= 1.0 { tween.to } else { tween.from + (tween.to - tween.from) * tween.ease.apply(p) };
+            *s.of(tween.prop) = v;
+        }
+        s
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.tweens.is_empty()
+            && match &self.shape {
+                Shape::Group { children } => children.iter().all(Node::is_static),
+                _ => true,
+            }
+    }
+
+    fn sources<'a>(&'a self, into: &mut Vec<&'a str>) {
+        match &self.shape {
+            Shape::Group { children } => children.iter().for_each(|c| c.sources(into)),
+            Shape::Image { src } | Shape::Svg { src } => into.push(src),
+            _ => {}
+        }
+    }
+}
+
+type Digests = BTreeMap<String, String>;
+
+/// Every file the film reads, each once.
+pub fn sources(film: &Film) -> Vec<&str> {
+    let mut sources: Vec<&str> = film.fonts.values().map(Font::src).collect();
+    sources.extend(film.audio.iter().map(|a| a.src.as_str()));
+    for scene in &film.scenes {
+        scene.under.iter().chain(&scene.over).for_each(|n| n.sources(&mut sources));
+        sources.extend(scene.video.iter().map(|v| v.src.as_str()));
+    }
+    sources.sort();
+    sources.dedup();
+    sources
+}
+
+pub fn asset_digests(film: &Film, base: &Path) -> Result<Digests> {
+    let digest = |s: &&str| {
+        let bytes = std::fs::read(base.join(s)).with_context(|| s.to_string())?;
+        Ok((s.to_string(), blake3::hash(&bytes).to_hex().to_string()))
+    };
+    sources(film).iter().map(digest).collect()
+}
+
+fn key(parts: &[&str]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    // A rebuilt engine may draw differently, so its own binary is part of the key.
+    hasher.update(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().to_hex()[..24].to_string()
+}
+
+pub fn scene_key(film: &Film, scene: &Scene, digests: &Digests, encoder: &str) -> String {
+    let mut sources: Vec<&str> = film.fonts.values().map(Font::src).collect();
+    scene.under.iter().chain(&scene.over).for_each(|n| n.sources(&mut sources));
+    sources.extend(scene.video.iter().map(|v| v.src.as_str()));
+    let assets: String = sources.iter().map(|s| digests[*s].as_str()).collect();
+    // `first` is left out: a scene that only moved in the film keeps its pixels.
+    let body = serde_json::to_string(&(&scene.under, &scene.video, &scene.over, scene.phase, scene.frames)).unwrap();
+    let fonts = serde_json::to_string(&film.fonts).unwrap();
+    let canvas = format!("{}x{}@{}", film.width, film.height, film.fps);
+    key(&[&canvas, encoder, &assets, &fonts, &body])
+}
+
+pub fn audio_key(film: &Film, digests: &Digests) -> String {
+    let assets: String = film.audio.iter().map(|a| format!("{}@{}", digests[&a.src], a.at)).collect();
+    let frames: usize = film.scenes.iter().map(|s| s.frames).sum();
+    key(&[&assets, &format!("{frames}@{}", film.fps)])
+}

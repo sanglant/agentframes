@@ -1,0 +1,117 @@
+//! A film as people and agents write it: `script.json` and `template.json`.
+
+mod accept;
+pub mod check;
+pub mod compile;
+mod content;
+mod diff;
+pub mod format;
+pub mod history;
+mod journal;
+pub mod layout;
+mod lines;
+pub mod media;
+mod motion;
+mod nodes;
+pub mod ops;
+mod path;
+mod read;
+mod refs;
+mod text;
+pub mod variant;
+pub mod voice;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+
+use check::Finding;
+use format::{Script, Template};
+use read::{Source, Spot};
+use variant::{Choices, Level, Names, Output};
+
+#[derive(Clone, Debug)]
+pub struct Project {
+    pub dir: PathBuf,
+    pub script: Value,
+    pub template: Value,
+}
+
+impl Project {
+    /// Reads both files as they are. While others write, or after a crash, `history::Store::project` is the safe way to read.
+    pub fn open(dir: &Path) -> Result<Project> {
+        let read = |name: &str| {
+            let path = dir.join(name);
+            std::fs::read_to_string(&path).with_context(|| path.display().to_string())
+        };
+        Project::parse(dir, &read("script.json")?, &read("template.json")?)
+    }
+
+    fn parse(dir: &Path, script: &str, template: &str) -> Result<Project> {
+        let read = |name: &str, text: &str| -> Result<Value> {
+            let path = dir.join(name);
+            let _: read::NoKeyTwice = serde_json::from_str(text).with_context(|| path.display().to_string())?;
+            let value: Value = serde_json::from_str(text).with_context(|| path.display().to_string())?;
+            ensure!(value.is_object(), "{}: the file must hold one JSON object", path.display());
+            Ok(value)
+        };
+        Ok(Project { dir: dir.into(), script: read("script.json", script)?, template: read("template.json", template)? })
+    }
+
+    /// Follows the content of both files, not their white space.
+    pub fn revision(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for text in [&self.script, &self.template].map(|value| format!("{value:#}\n")) {
+            hasher.update(&(text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        hasher.finalize().to_hex()[..12].to_string()
+    }
+
+    /// The film as one output sees it: one value per choice, and only the scenes that output has.
+    pub fn typed(&self, output: &Output) -> Result<(Script, Template), Vec<Finding>> {
+        let source = Source::new(&output.name);
+        let (script_at, template_at) = (Spot::root(&source, "script"), Spot::root(&source, "template"));
+        let names = Names::of(&self.script).map_err(|e| vec![script_at.error("invalid-variant", e.to_string(), None)])?;
+
+        // With the ids in place, the other errors of the same items are found too.
+        let missing = path::missing_ids(self, &names, None);
+        let mut named = self.clone();
+        missing.iter().for_each(|item| path::give_id(path::value_mut(&mut named, &item.steps), &names, &item.id));
+
+        let mut choices = Choices { output, names: &names, found: Vec::new() };
+        let script = choices.resolve(&named.script, Level::Script, &script_at);
+        let left_out = |scene: &&Value| !scene["only"].as_array().is_none_or(|only| output.includes(only.iter().filter_map(Value::as_str)));
+        let left_out: Vec<&str> = script["scenes"].as_array().into_iter().flatten().filter(left_out).filter_map(read::id_of).collect();
+        choices.found.retain(|f| !f.scene.as_deref().is_some_and(|scene| left_out.contains(&scene)));
+        let template = choices.resolve(&named.template, Level::Template, &template_at);
+        let mut found = choices.found;
+        found.extend(missing.iter().map(|item| item.finding(&output.name)));
+
+        let script: Option<Script> = read::read(&script, &script_at, &mut found);
+        let template: Option<Template> = read::read(&template, &template_at, &mut found);
+        if let Some(template) = &template {
+            format::check_template(template, &template_at, &mut found);
+        }
+        if let Some(script) = &script {
+            format::check_script(script, template.as_ref(), &names, &script_at, &mut found);
+        }
+        match (script, template) {
+            (Some(mut script), Some(template)) if found.is_empty() => {
+                script.scenes.retain(|s| output.includes(s.only.iter().map(String::as_str)));
+                Ok((script, template))
+            }
+            _ => Err(found),
+        }
+    }
+}
+
+/// Whether two values are written alike: the same keys in the same order, and the same numbers.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().zip(b).all(|((k, a), (l, b))| k == l && same(a, b)),
+        _ => a == b,
+    }
+}

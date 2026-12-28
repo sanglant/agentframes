@@ -1,0 +1,508 @@
+//! Turns each clip into what the engine takes: the box's size, the film's rate and BT.709, made once and kept.
+
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::thread::JoinHandle;
+
+use anyhow::{ensure, Context, Result};
+use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, ImageInfo, SamplingOptions};
+
+use super::check::{rounded, Finding, Severity};
+use super::compile::{ClipJob, Compiled};
+use crate::model::{Tween, VideoLayer};
+use crate::video::{self, Matrix, Media};
+
+const CLIPS: &str = ".agentframes/cache/clips";
+/// Goes into every key: raise it when the same job would give other pixels.
+const RECIPE: u32 = 2;
+const AT_ONCE: usize = 4;
+/// From this zoom on, a source finer than its box is worth a working copy of twice the size.
+const CLOSE: f32 = 1.25;
+/// Formats that name no place for a time: ffmpeg's seek can land frames after the wanted one.
+const WITHOUT_INDEX: [&str; 5] = ["mpegts", "mpeg", "mpegvideo", "h264", "hevc"];
+/// What ffmpeg says when a seek lands inside an open group of frames, although the pictures shown are right.
+const HARMLESS: [&str; 3] = ["mmco: unref short failure", "co located POCs unavailable", "Last message repeated"];
+const SCALER: &str = "flags=lanczos+accurate_rnd+full_chroma_int";
+const ENCODING: [&str; 19] = [
+    "-an",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "12",
+    "-g",
+    "30",
+    "-pix_fmt",
+    "yuv420p",
+    "-color_range",
+    "tv",
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+];
+
+/// Why a clip cannot be prepared, as a finding tells it.
+#[derive(Debug)]
+struct Fault {
+    code: &'static str,
+    message: String,
+    fix: String,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Fault {}
+
+fn fault(code: &'static str, message: String, fix: &str) -> anyhow::Error {
+    Fault { code, message, fix: fix.into() }.into()
+}
+
+fn too_short(job: &ClipJob, missing: f64) -> anyhow::Error {
+    let (frames, from) = (job.frames, rounded(job.from));
+    let message = format!("\"{}\" is too short for {frames} frames from {from} s: {} s are missing", job.src, rounded(missing));
+    fault("clip-too-short", message, "start earlier with `in`, make the scene shorter, or use a longer file")
+}
+
+/// What a job gave: the layer, and what a finding may have to tell about its source.
+struct Made {
+    layer: VideoLayer,
+    /// Sound channels of the source.
+    channels: u32,
+    /// What ffmpeg complained about while it made the layer all the same.
+    trouble: Option<String>,
+}
+
+/// A layer the engine accepts that shows the job's part of the clip. Paths start at the project folder `dir`.
+pub fn prepare(dir: &Path, job: &ClipJob, fps: f64) -> Result<VideoLayer> {
+    Ok(one(dir, job, fps)?.layer)
+}
+
+/// The layers in the order of the jobs, or the first error.
+pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLayer>> {
+    each(dir, jobs, fps).into_iter().map(|made| Ok(made?.layer)).collect()
+}
+
+/// Puts every clip into its engine scene. A clip that cannot be shown gives a finding, which names no output.
+pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
+    let made = each(dir, &compiled.clips, fps);
+    let mut found = Vec::new();
+    for (job, made) in compiled.clips.iter().zip(made) {
+        let place = format!("script/scenes/{}/clips/{}", job.scene, job.clip);
+        let mut note = |code, message: String, fix: &str| {
+            let finding = Finding::error(code, &place, format!("{place}: {message}"), Some(fix.into()));
+            found.push(Finding { scene: Some(job.scene.clone()), element: Some(job.element.clone()), ..finding });
+        };
+        match made {
+            Ok(Made { layer, channels, trouble }) => {
+                compiled.film.scenes[job.index].video = Some(layer);
+                if job.sound.is_some() && channels == 0 {
+                    let message = format!("`sound` is set, but \"{}\" has no sound", job.src);
+                    note("clip-without-sound", message, "remove `sound`, or use a file with sound");
+                }
+                if let Some(trouble) = trouble {
+                    let message = format!("\"{}\" may be damaged, and some frames may look broken: {trouble}", job.src);
+                    note("clip-damaged", message, "look at the clip in the film, and use an intact copy of the file if it looks broken");
+                    found.last_mut().expect("just added").severity = Severity::Warning;
+                }
+            }
+            Err(e) => match e.downcast_ref::<Fault>() {
+                Some(fault) => note(fault.code, fault.message.clone(), &fault.fix),
+                None => note("unsupported", format!("{e:#}"), "check that ffmpeg can read the file, or convert it to H.264 in MP4"),
+            },
+        }
+    }
+    found
+}
+
+/// What every job gave, a few jobs at a time.
+fn each(dir: &Path, jobs: &[ClipJob], fps: f64) -> Vec<Result<Made>> {
+    let next = AtomicUsize::new(0);
+    let made: Vec<OnceLock<Result<Made>>> = jobs.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..AT_ONCE.min(jobs.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let _ = made[i].set(one(dir, job, fps));
+            });
+        }
+    });
+    made.into_iter().map(|made| made.into_inner().expect("every job ran")).collect()
+}
+
+fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
+    let path = dir.join(&job.src);
+    let src = &job.src;
+    if !path.is_file() {
+        let fix = "correct the path, which starts at the project folder";
+        return Err(fault("missing-file", format!("there is no file \"{src}\""), fix));
+    }
+    let media = video::probe(&path).with_context(|| format!("\"{src}\" cannot be read"))?;
+    let refused = |why: &str, fix: &str| Err(fault("unsupported", format!("\"{src}\" {why}"), fix));
+    if media.w == 0 || media.h == 0 {
+        return refused("has no picture", "use a video file");
+    }
+    if media.format == "image2" || media.format.ends_with("_pipe") || media.frames <= 1 {
+        return refused("is a picture, and a clip cannot be one yet", "show it with an image element, or make a video of it");
+    }
+    if media.alpha {
+        return refused("has transparency, which a clip cannot have yet", "put it on a background and save it without transparency");
+    }
+    if WITHOUT_INDEX.contains(&media.format.as_str()) {
+        return refused(&format!("is in the format {}, where frames cannot be found exactly", media.format), "convert it to MP4");
+    }
+    if job.from.is_nan() || job.from < 0.0 {
+        return Err(fault("out-of-range", format!("\"{src}\" cannot start at {} s", job.from), "set `in` to 0 or later"));
+    }
+    // The end of the clip is rounded up to a whole frame, so less than one may be missing.
+    let missing = job.from + job.frames as f64 / fps - end_of(&media);
+    if missing > 1.0 / fps - 1e-6 {
+        return Err(too_short(job, missing));
+    }
+    let scales: Vec<f32> = (0..job.frames).map(|n| scale_at(&job.scale, n as f64 / fps)).collect();
+    if let Some(scale) = scales.iter().find(|&&scale| scale.is_nan() || scale < 1.0 - 1e-4) {
+        let message = format!("the scale of the clip goes down to {scale}, which would leave an empty border");
+        return Err(fault("out-of-range", message, "keep the scale at 1 or above"));
+    }
+    let zoomed = scales.iter().any(|&scale| scale > 1.0 + 1e-4);
+    let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
+    if !zoomed && is_ready(&media, job, fps) {
+        let layer = layer(src.clone(), (job.from * fps).round() as usize, media.matrix);
+        return Ok(Made { layer, channels: media.channels, trouble: None });
+    }
+    let (made, trouble) = convert(dir, &path, &media, job, fps, zoomed.then_some(&scales))?;
+    Ok(Made { layer: layer(made, 0, Matrix::Bt709), channels: media.channels, trouble })
+}
+
+fn end_of(media: &Media) -> f64 {
+    let length = match media.constant_fps {
+        true => media.frames as f64 / media.fps,
+        false if media.video_seconds > 0.0 => media.video_seconds,
+        false => media.seconds - media.video_start,
+    };
+    media.video_start + length
+}
+
+fn is_hdr(media: &Media) -> bool {
+    matches!(media.transfer.as_str(), "smpte2084" | "arib-std-b67")
+}
+
+/// Whether the engine can read the job's frames straight from the source.
+fn is_ready(media: &Media, job: &ClipJob, fps: f64) -> bool {
+    let first = job.from * fps;
+    (media.w, media.h) == (job.w, job.h)
+        && media.constant_fps
+        && (media.fps - fps).abs() <= fps * 1e-4
+        && media.pix_fmt == "yuv420p"
+        && !media.full_range
+        && media.rotation == 0
+        && media.sar == 1.0
+        && matches!(media.color_space.as_str(), "" | "bt709" | "smpte170m" | "bt470bg")
+        && media.primaries != "bt2020"
+        && !is_hdr(media)
+        && media.video_start.abs() * fps < 0.5
+        && (first - first.round()).abs() <= 1e-6
+        && first.round() as usize + job.frames <= media.frames
+}
+
+/// The scale at `t`, read as `model::Node::at` reads it.
+fn scale_at(tweens: &[Tween], t: f64) -> f32 {
+    tweens.iter().filter(|tween| t >= tween.at).fold(1.0, |_, tween| {
+        let p = ((t - tween.at) / tween.dur).min(1.0) as f32;
+        if p >= 1.0 {
+            tween.to
+        } else {
+            tween.from + (tween.to - tween.from) * tween.ease.apply(p)
+        }
+    })
+}
+
+/// A part file of its own for every writer, so several processes can make the same result.
+fn part_of(file: &Path, extension: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    file.with_extension(format!("{}.{}.part{extension}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Writes a text so that another process never reads half of it.
+fn save(file: &Path, text: &str) -> Result<()> {
+    let part = part_of(file, "");
+    std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)).with_context(|| file.display().to_string())
+}
+
+/// The hash of the file's content, read again only when its size or time of change differ.
+fn content_hash(clips: &Path, path: &Path) -> Result<String> {
+    let metadata = std::fs::metadata(path)?;
+    let stamp = format!("{} {} {}\n", metadata.len(), metadata.mtime(), metadata.mtime_nsec());
+    let folder = clips.join("hashes");
+    let memo = folder.join(blake3::hash(path.as_os_str().as_bytes()).to_hex().as_str());
+    let known = std::fs::read_to_string(&memo).ok();
+    if let Some(hash) = known.as_deref().and_then(|text| text.strip_prefix(&stamp)) {
+        return Ok(hash.into());
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    let hash = hasher.finalize().to_hex().to_string();
+    std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
+    save(&memo, &format!("{stamp}{hash}"))?;
+    Ok(hash)
+}
+
+/// The path of the prepared file, made now unless it is there, and what ffmpeg complained about.
+fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scales: Option<&Vec<f32>>) -> Result<(String, Option<String>)> {
+    let clips = dir.join(CLIPS);
+    let close = scales.is_some_and(|scales| scales.iter().any(|&scale| scale >= CLOSE));
+    // A whole number, so that a zoom at rest puts every pixel where the clip without a zoom has it.
+    let times = if close && cover(media, (job.w, job.h)) < 1.0 { 2 } else { 1 };
+    let filters = filters(media, (job.w, job.h), times, job.focus, fps)?;
+    let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
+    let what = format!("{RECIPE} {hash} {} {} {}x{} {scales:?} {filters}", job.from, job.frames, job.w, job.h);
+    let name = format!("{}.mp4", &blake3::hash(what.as_bytes()).to_hex()[..32]);
+    let file = clips.join(&name);
+    let frames_in = |file: &Path| {
+        let made = video::probe(file).ok().filter(|made| (made.w, made.h) == (job.w, job.h) && made.constant_fps);
+        made.map_or(0, |made| made.frames)
+    };
+    let log = file.with_extension("log");
+    if frames_in(&file) != job.frames {
+        std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
+        let part = part_of(&file, ".mp4");
+        let mut input = video::ffmpeg();
+        input.args(["-noaccurate_seek", "-ss", &format!("{:.6}", job.from), "-i"]).arg(video::literal(path));
+        input.args(["-map", "0:V:0", "-frames:v", &job.frames.to_string(), "-vf"]);
+        let made = match scales {
+            None => {
+                input.arg(filters).args(ENCODING).arg(video::literal(&part));
+                run(input)
+            }
+            Some(scales) => {
+                let to_rgb = "scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgra";
+                input.arg(format!("{filters},{to_rgb}")).args(["-f", "rawvideo", "-"]);
+                zoom(input, &part, times, (job.w, job.h), fps, scales)
+            }
+        };
+        let kept = made.with_context(|| format!("preparing \"{}\"", job.src)).and_then(|said| {
+            let frames = frames_in(&part);
+            // The file can hold less than it says.
+            if frames < job.frames {
+                return Err(too_short(job, (job.frames - frames) as f64 / fps));
+            }
+            // Before the clip, so whoever finds the clip finds its log too.
+            match said.is_empty() {
+                true => drop(std::fs::remove_file(&log)),
+                false => save(&log, &said)?,
+            }
+            std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
+        });
+        kept.inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    }
+    Ok((format!("{CLIPS}/{name}"), trouble(&std::fs::read_to_string(&log).unwrap_or_default())))
+}
+
+/// ffmpeg's messages about a clip that it could still convert, without the harmless ones.
+fn trouble(said: &str) -> Option<String> {
+    let mut lines = said.lines().filter(|line| !HARMLESS.iter().any(|harmless| line.contains(harmless)));
+    let first = lines.next()?;
+    Some(format!("ffmpeg gave {} messages, the first is \"{}\"", lines.count() + 1, first.trim()))
+}
+
+/// How much the source is enlarged to cover the box.
+fn cover(media: &Media, (w, h): (usize, usize)) -> f64 {
+    (w as f64 / (media.w as f64 * media.sar)).max(h as f64 / media.h as f64)
+}
+
+/// The ffmpeg filters from the source to a `w` x `h` box, both sides `times` as large, of limited-range BT.709 in the film's rate.
+fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32), fps: f64) -> Result<String> {
+    // Each frame of the result holds the source frame that a player would show then; the last may be repeated once.
+    // The 1000 us are for files that round their times to milliseconds, such as MKV and WebM.
+    let mut chain = vec![format!("settb=AVTB,setpts=PTS-1000,fps=fps={fps}:start_time=0:round=up,tpad=stop=1:stop_mode=clone")];
+    let range = if media.full_range { "pc" } else { "tv" };
+    let rgb = ["rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr", "pal8", "x2rgb"].iter().any(|p| media.pix_fmt.starts_with(p));
+    let hdr = is_hdr(media);
+    let wide = media.color_space.starts_with("bt2020") || media.primaries == "bt2020";
+    if hdr {
+        chain.push(tone_map(&media.transfer, media.full_range, can_tone_map())?);
+    }
+
+    let shown = media.w as f64 * media.sar;
+    let cover = cover(media, (w, h));
+    let scaled = (((shown * cover).round() as usize).max(w), ((media.h as f64 * cover).round() as usize).max(h));
+    let at = |focus: f32, scaled: usize, boxed: usize| {
+        let start = (f64::from(focus) * scaled as f64 - boxed as f64 / 2.0).round();
+        (start.max(0.0) as usize).min(scaled - boxed)
+    };
+    let (x, y) = (at(focus.0, scaled.0, w), at(focus.1, scaled.1, h));
+    let convert = match () {
+        _ if rgb => ":out_color_matrix=bt709:out_range=tv".into(),
+        _ if hdr => String::new(),
+        _ => format!(":in_range={range}:out_range=tv"),
+    };
+    let depth = if wide && !hdr { "yuv444p10le" } else { "yuv444p" };
+    let [wide_to, high_to, w, h, x, y] = [scaled.0, scaled.1, w, h, x, y].map(|n| n * times);
+    chain.push(format!("scale={wide_to}:{high_to}:{SCALER}{convert},format={depth},crop={w}:{h}:{x}:{y}:exact=1"));
+
+    // A matrix of `None` is BT.709 already.
+    let matrix = match media.color_space.as_str() {
+        _ if rgb || hdr => None,
+        "" if wide => Some("bt2020nc"),
+        "bt2020nc" => Some("bt2020nc"),
+        "" | "smpte170m" | "bt470bg" | "gbr" => Some("bt470bg"),
+        "smpte240m" => Some("smpte240m"),
+        "fcc" => Some("fcc"),
+        "bt709" => None,
+        other => {
+            let message = format!("the colour matrix {other} is not supported");
+            return Err(fault("unsupported", message, "convert the clip to bt709"));
+        }
+    };
+    let (primaries, transfer) = if wide && !hdr { ("bt2020", "bt2020-10") } else { ("bt709", "bt709") };
+    chain.push(match matrix.or((wide && !hdr).then_some("bt709")) {
+        None => "format=yuv420p".into(),
+        Some(matrix) => format!(
+            "colorspace=ispace={matrix}:iprimaries={primaries}:itrc={transfer}:irange=tv:space=bt709:primaries=bt709:trc=bt709:range=tv:format=yuv420p"
+        ),
+    });
+    chain.push("setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709".into());
+    Ok(chain.join(","))
+}
+
+fn can_tone_map() -> bool {
+    static CAN: OnceLock<bool> = OnceLock::new();
+    *CAN.get_or_init(|| {
+        let listed = Command::new("ffmpeg").args(["-hide_banner", "-filters"]).output().map(|out| out.stdout).unwrap_or_default();
+        let listed = String::from_utf8_lossy(&listed);
+        let has = |name| listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
+        has("zscale") && has("tonemap")
+    })
+}
+
+/// HDR to BT.709 in limited range, if this ffmpeg can.
+fn tone_map(transfer: &str, full_range: bool, possible: bool) -> Result<String> {
+    if !possible {
+        let message = format!("the clip is HDR ({transfer}), and this ffmpeg cannot tone-map it: it lacks zscale or tonemap");
+        return Err(fault("unsupported", message, "convert the clip to SDR BT.709, or install an ffmpeg with zscale (libzimg)"));
+    }
+    let range = if full_range { "full" } else { "limited" };
+    Ok(format!(
+        "zscale=tin={transfer}:min=2020_ncl:pin=2020:rin={range}:t=linear:npl=100,format=gbrpf32le,zscale=p=709,\
+         tonemap=tonemap=hable:desat=0,zscale=t=709:m=709:r=limited,format=yuv444p"
+    ))
+}
+
+/// What ffmpeg said, if it succeeded. A killed one says nothing, so the error tells its status too.
+fn said(status: ExitStatus, messages: String) -> Result<String> {
+    ensure!(status.success(), "ffmpeg failed ({status}): {messages}");
+    Ok(messages)
+}
+
+fn run(mut command: Command) -> Result<String> {
+    let out = command.stdin(Stdio::null()).output().context("ffmpeg")?;
+    said(out.status, String::from_utf8_lossy(&out.stderr).trim().into())
+}
+
+/// An ffmpeg at the end of a pipe. Its messages are read all along, so it never waits for someone to take them.
+struct Piped {
+    child: Child,
+    errors: Option<JoinHandle<String>>,
+}
+
+impl Piped {
+    fn start(mut command: Command) -> Result<Self> {
+        let mut child = command.stderr(Stdio::piped()).spawn().context("ffmpeg")?;
+        let stderr = child.stderr.take();
+        let errors = std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stderr.map(|mut stderr| stderr.read_to_end(&mut text));
+            String::from_utf8_lossy(&text).trim().to_string()
+        });
+        Ok(Piped { child, errors: Some(errors) })
+    }
+
+    fn finish(mut self) -> Result<String> {
+        let status = self.child.wait()?;
+        let errors = self.errors.take().and_then(|errors| errors.join().ok()).unwrap_or_default();
+        said(status, errors)
+    }
+}
+
+impl Drop for Piped {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// ffmpeg has no form for every ease, so Skia draws each frame enlarged around the middle of the box.
+/// The frames of `input` are `times` as large as the box.
+fn zoom(mut input: Command, out: &Path, times: usize, to: (usize, usize), fps: f64, scales: &[f32]) -> Result<String> {
+    let from = (to.0 * times, to.1 * times);
+    let mut encode = video::ffmpeg();
+    encode.args(["-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{}", to.0, to.1), "-r", &fps.to_string(), "-i", "-", "-vf"]);
+    encode.arg("scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p");
+    encode.args(ENCODING).arg(video::literal(out));
+
+    input.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut decoder = Piped::start(input)?;
+    encode.stdin(Stdio::piped());
+    let mut encoder = Piped::start(encode)?;
+    let mut source = decoder.child.stdout.take().context("no pipe from ffmpeg")?;
+    let mut sink = encoder.child.stdin.take().context("no pipe to ffmpeg")?;
+    video::widen(&source);
+    video::widen(&sink);
+
+    let info = |(w, h): (usize, usize)| ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Opaque, None);
+    let mut frame = vec![0; from.0 * from.1 * 4];
+    let mut pixels = vec![0; to.0 * to.1 * 4];
+    let mut sent = Ok(());
+    for &scale in scales {
+        // A short or failed decoder is judged by its status and by the number of frames in the result.
+        if source.read_exact(&mut frame).is_err() {
+            break;
+        }
+        let image = images::raster_from_data(&info(from), Data::new_copy(&frame), from.0 * 4).context("the frame cannot be drawn")?;
+        let mut surface = surfaces::wrap_pixels(&info(to), &mut pixels, to.0 * 4, None).context("the frame cannot be drawn")?;
+        let canvas = surface.canvas();
+        canvas.translate((to.0 as f32 / 2.0, to.1 as f32 / 2.0));
+        canvas.scale((scale / times as f32, scale / times as f32));
+        canvas.translate((from.0 as f32 / -2.0, from.1 as f32 / -2.0));
+        canvas.draw_image_with_sampling_options(&image, (0, 0), SamplingOptions::from(CubicResampler::catmull_rom()), None);
+        drop(surface);
+        sent = sink.write_all(&pixels);
+        if sent.is_err() {
+            break;
+        }
+    }
+    drop((source, sink));
+    if sent.is_err() {
+        return encoder.finish().and(sent.map(|()| String::new()).context("ffmpeg stopped reading"));
+    }
+    let messages = [decoder.finish()?, encoder.finish()?];
+    Ok(messages.join("\n").trim().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hdr_needs_the_filters() {
+        let chain = tone_map("arib-std-b67", false, true).unwrap();
+        assert!(chain.contains("tin=arib-std-b67") && chain.contains("tonemap=tonemap="), "{chain}");
+        let error = tone_map("smpte2084", false, false).unwrap_err();
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.code, "unsupported");
+        assert!(fault.message.contains("HDR") && !fault.fix.is_empty(), "{fault:?}");
+    }
+}

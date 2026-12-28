@@ -1,0 +1,341 @@
+//! Turns one output of a project into the engine's film, the clips to prepare for it, and the times of its speech.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::check::{rounded, Finding, Site};
+use super::format::{Clip, Kind, Length, Pads, Scene, Script, Template, TransitionKind};
+use super::layout;
+use super::motion::Moments;
+use super::nodes::{Files, Painter, Shown, Sides};
+use super::read::words_of;
+use super::variant::Output;
+use super::voice::{self, Spoken};
+use super::Project;
+use crate::draw::{load_face, Assets, Shared, LARGEST};
+use crate::model::{self, Ease, Film, Font, Prop, Tween};
+use crate::validate::is_side;
+
+/// Seconds that stand in for a voice that cannot be read.
+const GUESS: f64 = 3.0;
+
+pub struct Compiled {
+    /// Without clips and sound: `clips` and `talk` say what to add. Its paths start at the project folder.
+    pub film: Film,
+    pub clips: Vec<ClipJob>,
+    pub scenes: Vec<SceneTime>,
+    /// When someone speaks, in seconds of the film, with the scene's id.
+    pub talk: Vec<(f64, f64, String)>,
+}
+
+/// The part of a clip that one engine scene shows.
+#[derive(Clone)]
+pub struct ClipJob {
+    /// Position of the engine scene in `film.scenes`.
+    pub index: usize,
+    /// Ids of the project's scene, its clip and the clip element.
+    pub scene: String,
+    pub clip: String,
+    pub element: String,
+    pub src: String,
+    /// Seconds of the source at the first frame.
+    pub from: f64,
+    pub frames: usize,
+    /// The box in the film, all even.
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub focus: (f32, f32),
+    /// Times count from the first of these frames. It is 1 before the first tween, and empty if it is always 1.
+    pub scale: Vec<Tween>,
+    /// Volume of the clip's own sound in dB; without it the clip is silent.
+    pub sound: Option<f64>,
+}
+
+/// A scene of the project in frames of the film.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneTime {
+    pub id: String,
+    pub first: usize,
+    pub frames: usize,
+}
+
+/// A clip in its slot.
+struct Part<'a> {
+    clip: &'a Clip,
+    /// Seconds of the scene, and the frames `first..end` that show it.
+    start: f64,
+    stop: f64,
+    first: usize,
+    end: usize,
+}
+
+/// The first frame at or after this time.
+fn frame_at(seconds: f64, fps: f64) -> usize {
+    (seconds * fps - 1e-6).ceil() as usize
+}
+
+/// A film is there also with findings, unless the files cannot be read or nothing is left to show.
+pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
+    let (script, template) = match p.typed(o) {
+        Ok(typed) => typed,
+        Err(found) => return (None, found),
+    };
+    let format = script.formats.iter().find(|format| format.name == o.format).expect("outputs name formats of the script");
+    let found = film_faults(&p.dir, &script, &template, o, (format.w, format.h));
+    if !found.is_empty() {
+        return (None, found);
+    }
+    let shared = Shared::default();
+    let assets = Assets::new(&p.dir, &template.tokens.fonts, &shared).expect("every font was loaded before");
+    let (spoken, found) = voices(&p.dir, &script.scenes, o);
+    let context =
+        layout::Context { script: &script, template: &template, output: o, assets: &assets, spoken: &spoken, format: (format.w, format.h) };
+
+    let fonts = template.tokens.fonts.clone();
+    let film = Film { width: format.w, height: format.h, fps: script.fps, fonts, scenes: Vec::new(), audio: Vec::new() };
+    let compiled = Compiled { film, clips: Vec::new(), scenes: Vec::new(), talk: Vec::new() };
+    let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found };
+    script.scenes.iter().for_each(|scene| compiler.scene(scene));
+    (Some(compiler.compiled), compiler.found)
+}
+
+/// What stops the whole film.
+fn film_faults(dir: &Path, script: &Script, template: &Template, o: &Output, (w, h): (usize, usize)) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let mut note = |code, path: String, message: String, fix: String| {
+        let message = format!("{path}: {message}");
+        found.push(Finding { outputs: vec![o.name.clone()], ..Finding::error(code, &path, message, Some(fix)) });
+    };
+    if script.scenes.is_empty() {
+        let fix = format!("add a scene, let one's `only` include {}, or remove the output", o.name);
+        note("film-empty", "script/scenes".into(), format!("no scene is left for {}", o.name), fix);
+    }
+    if !is_side(w) || !is_side(h) {
+        let message = format!("the film is {w}x{h}, but both sides must be even and from 2 to {LARGEST}");
+        note("invalid-value", format!("script/formats/{}", o.format), message, "change `w` or `h`".into());
+    }
+    for (name, font) in &template.tokens.fonts {
+        let Err(e) = load_face(dir, font) else { continue };
+        let path = format!("template/tokens/fonts/{name}");
+        if !dir.join(font.src()).is_file() {
+            let fix = "correct the path, which starts at the project folder";
+            note("missing-file", path, format!("there is no file \"{}\"", font.src()), fix.into());
+        } else if load_face(dir, &Font::File(font.src().into())).is_err() {
+            note("not-a-font", path, format!("{e:#}"), "use a TTF or OTF file".into());
+        } else {
+            note("invalid-value", path, format!("{e:#}"), "change `wght`, or use another font".into());
+        }
+    }
+    found
+}
+
+/// The voices by scene id, all read at the same time.
+fn voices(dir: &Path, scenes: &[Scene], o: &Output) -> (BTreeMap<String, Spoken>, Vec<Finding>) {
+    let voiced = scenes.iter().filter_map(|scene| Some((&scene.id, scene.voice.as_ref()?)));
+    let read: Vec<_> = std::thread::scope(|scope| {
+        let running: Vec<_> = voiced.map(|(id, voice)| (id, voice, scope.spawn(move || voice::load(dir, voice)))).collect();
+        running.into_iter().map(|(id, voice, reading)| (id, voice, reading.join().expect("reading a voice"))).collect()
+    });
+    let (mut spoken, mut found) = (BTreeMap::new(), Vec::new());
+    for (id, voice, read) in read {
+        let e = match read {
+            Ok(read) => {
+                spoken.insert(id.clone(), read);
+                continue;
+            }
+            Err(e) => e,
+        };
+        let missing = [Some(&voice.src), voice.timings.as_ref()].into_iter().flatten().find(|file| !dir.join(file).is_file());
+        let (code, message, fix) = match missing {
+            Some(file) => ("missing-file", format!("there is no file \"{file}\""), "correct the path, which starts at the project folder"),
+            None => ("invalid-value", format!("{e:#}"), "use an ElevenLabs file with timestamps, or a sound file with `timings`"),
+        };
+        found.push(Site { output: &o.name, scene: id }.error(code, "voice", None, message, fix.into()));
+    }
+    (spoken, found)
+}
+
+struct Compiler<'a> {
+    dir: &'a Path,
+    cx: &'a layout::Context<'a>,
+    files: Files,
+    compiled: Compiled,
+    found: Vec<Finding>,
+}
+
+impl<'a> Compiler<'a> {
+    fn scene(&mut self, scene: &'a Scene) {
+        let cx = self.cx;
+        let (fps, spoken) = (cx.script.fps, cx.spoken.get(&scene.id));
+        let site = Site { output: &cx.output.name, scene: &scene.id };
+        if let Some(transition) = scene.transition.as_ref().filter(|transition| transition.kind != TransitionKind::Cut) {
+            let kind = words_of::<TransitionKind>()[transition.kind as usize];
+            let message = format!("the transition \"{kind}\" does not exist yet");
+            self.found.push(site.error("unsupported", "transition", None, message, "use \"cut\", or remove `transition`".into()));
+        }
+        let pads = scene.voice.as_ref().map_or(cx.script.voice, |voice| Pads {
+            lead: voice.lead.unwrap_or(cx.script.voice.lead),
+            tail: voice.tail.unwrap_or(cx.script.voice.tail),
+        });
+        let frames = self.frames(scene, site, pads);
+        let end = frames as f64 / fps;
+        let slots = self.slots(scene, site, frames);
+
+        let clips = slots.values().flatten().map(|part| (part.clip.id.as_str(), part.first as f64 / fps)).collect();
+        let moments = Moments { site, language: &cx.output.language, scene, spoken, lead: pads.lead, end, fps, clips };
+        let (placed, found) = layout::place(cx, scene);
+        self.found.extend(found);
+        self.check_slots(scene, site);
+        let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, &mut self.files);
+        let sides = painter.paint(&placed);
+        let (shown, found) = (painter.shown, painter.found);
+        self.found.extend(found);
+
+        let first = self.compiled.scenes.last().map_or(0, |before| before.first.saturating_add(before.frames));
+        if let Some(spoken) = spoken {
+            let start = first as f64 / fps + pads.lead;
+            let (from, to) = speech(spoken);
+            self.compiled.talk.push((start + from, start + to, scene.id.clone()));
+        }
+        let time = SceneTime { id: scene.id.clone(), first, frames };
+        self.compiled.scenes.push(time.clone());
+        let parts = shown.as_ref().and_then(|shown| slots.get(shown.slot.as_str())).map(Vec::as_slice).unwrap_or_default();
+        self.engine_scenes(scene, site, time, sides, shown.as_ref(), parts);
+    }
+
+    /// The length of the scene in frames, at least one.
+    fn frames(&mut self, scene: &Scene, site: Site, pads: Pads) -> usize {
+        let seconds = match scene.length {
+            Length::Seconds(seconds) => seconds,
+            Length::Voice => {
+                if scene.voice.is_none() {
+                    let message = "the length is \"voice\", but the scene has no voice";
+                    let fix = "add a `voice`, or give the length in seconds";
+                    self.found.push(site.error("invalid-value", "length", None, message.into(), fix.into()));
+                }
+                pads.lead + self.cx.spoken.get(&scene.id).map_or(GUESS, |spoken| spoken.seconds) + pads.tail
+            }
+        };
+        let frames = frame_at(seconds, self.cx.script.fps);
+        if frames == 0 {
+            let message = format!("the scene lasts {seconds} s, which is no frame at all");
+            self.found.push(site.error("scene-too-short", "length", None, message, "make it longer".into()));
+        }
+        frames.max(1)
+    }
+
+    /// The clips of each slot, one after the other. Each boundary is rounded once, so the parts add up to the scene.
+    fn slots(&mut self, scene: &'a Scene, site: Site, frames: usize) -> BTreeMap<&'a str, Vec<Part<'a>>> {
+        let fps = self.cx.script.fps;
+        let length = frames as f64 / fps;
+        let mut ends: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut slots: BTreeMap<&str, Vec<Part>> = BTreeMap::new();
+        for (i, clip) in scene.clips.iter().enumerate() {
+            let start = ends.get(clip.slot.as_str()).copied().unwrap_or_default();
+            let stop = clip.out.map_or(length.max(start), |out| start + (out - clip.r#in).max(0.0));
+            if clip.out.is_none() && scene.clips[i + 1..].iter().any(|later| later.slot == clip.slot) {
+                let message = format!("the clip \"{}\" has no `out`, so it leaves no time for the next one in its slot", clip.id);
+                let place = format!("clips/{}", clip.id);
+                self.found.push(site.error("invalid-value", &place, Some(&clip.slot), message, "add `out`, or put this clip last".into()));
+            }
+            ends.insert(&clip.slot, stop);
+            let [first, end] = [start, stop].map(|seconds| frame_at(seconds, fps).min(frames));
+            slots.entry(&clip.slot).or_default().push(Part { clip, start, stop, first, end });
+        }
+        slots
+    }
+
+    /// Finds clips for a slot that the scene does not have. A hidden one is there, but shows nothing.
+    fn check_slots(&mut self, scene: &Scene, site: Site) {
+        let Some(layout) = self.cx.template.layouts.get(&scene.layout) else { return };
+        let mut known = Vec::new();
+        for element in layout.elements.iter().chain(scene.elements.iter().map(|extra| &extra.element)) {
+            element.walk(&mut |e| known.extend((e.kind == Kind::Clip).then_some(e.id.as_str())));
+        }
+        for clip in scene.clips.iter().filter(|clip| !known.contains(&clip.slot.as_str())) {
+            self.found.push(site.unknown(&format!("clips/{}", clip.id), None, "clip element", &clip.slot, known.clone()));
+        }
+    }
+
+    /// One engine scene per clip, or one for all if there is none. The time runs on from one to the next.
+    fn engine_scenes(&mut self, scene: &Scene, site: Site, time: SceneTime, [under, over]: Sides, shown: Option<&Shown>, parts: &[Part]) {
+        let fps = self.cx.script.fps;
+        let mut pieces: Vec<(usize, usize, Option<&Part>)> = Vec::new();
+        pieces.extend(parts.iter().filter(|part| part.end > part.first).map(|part| (part.first, part.end, Some(part))));
+        let filled = pieces.last().map_or(0, |(_, end, _)| *end);
+        if let (Some(shown), Some(last), true) = (shown, parts.last(), filled < time.frames) {
+            let short = time.frames as f64 / fps - last.stop;
+            let message = format!("after the clip \"{}\" the last {} s of the scene have no picture", last.clip.id, rounded(short));
+            let fix = "give a clip a later `out`, leave it out on the last clip, or make the scene shorter";
+            let finding = site.error("clip-too-short", &format!("clips/{}", last.clip.id), Some(&shown.element), message, fix.into());
+            self.found.push(Finding { time: Some(rounded(last.stop)), ..finding });
+        }
+        if filled < time.frames {
+            pieces.push((filled, time.frames, None));
+        }
+
+        let taken: BTreeSet<&str> = self.cx.script.scenes.iter().map(|scene| scene.id.as_str()).collect();
+        let numbered = (2..).map(|n| format!("{}-{n}", scene.id)).filter(|id| !taken.contains(id.as_str()));
+        let mut ids = std::iter::once(scene.id.clone()).chain(numbered);
+        for (from, to, part) in pieces {
+            let phase = from as f64 / fps;
+            if let (Some(part), Some(shown)) = (part, shown) {
+                let Clip { id, src, r#in, focus, sound, .. } = part.clip;
+                self.compiled.clips.push(ClipJob {
+                    index: self.compiled.film.scenes.len(),
+                    scene: scene.id.clone(),
+                    clip: id.clone(),
+                    element: shown.element.clone(),
+                    src: src.clone(),
+                    from: r#in + (phase - part.start).max(0.0),
+                    frames: to - from,
+                    x: shown.x,
+                    y: shown.y,
+                    w: shown.w,
+                    h: shown.h,
+                    focus: *focus,
+                    scale: scale_between(shown, phase, (to - 1) as f64 / fps),
+                    sound: *sound,
+                });
+            }
+            self.compiled.film.scenes.push(model::Scene {
+                id: ids.next().expect("there is always a next number"),
+                first: time.first.saturating_add(from),
+                frames: to - from,
+                phase,
+                under: under.clone(),
+                video: None,
+                over: over.clone(),
+            });
+        }
+    }
+}
+
+/// From the first to the last spoken character. A voice without word times is all speech.
+fn speech(spoken: &Spoken) -> (f64, f64) {
+    let is_said = |c: char| !c.is_whitespace();
+    let said = || spoken.text.chars().enumerate().filter(|(_, c)| is_said(*c)).map(|(i, _)| i);
+    match (said().next(), said().last()) {
+        (Some(first), Some(last)) => (spoken.starts[first], spoken.ends[last]),
+        _ => (0.0, spoken.seconds),
+    }
+}
+
+/// The scale from the frame at `start` to the one at `last`, with times that count from `start`.
+fn scale_between(shown: &Shown, start: f64, last: f64) -> Vec<Tween> {
+    let mut before = shown.scale;
+    let mut tweens = Vec::new();
+    for tween in shown.tweens.iter().filter(|tween| tween.prop == Prop::Scale && tween.at <= last) {
+        if tween.at + tween.dur <= start {
+            before = tween.to;
+        } else {
+            tweens.push(Tween { at: tween.at - start, ..tween.clone() });
+        }
+    }
+    if before != 1.0 && tweens.first().is_none_or(|tween| tween.at > 0.0) {
+        tweens.insert(0, Tween { prop: Prop::Scale, from: before, to: before, at: 0.0, dur: 0.0, ease: Ease::None });
+    }
+    tweens
+}
