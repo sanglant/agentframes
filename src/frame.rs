@@ -1,14 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use multiversion::multiversion;
 use skia_safe::{surfaces, AlphaType, Color, ColorType, IRect, ImageInfo, Matrix, Rect, RoundOut};
 
-use crate::draw::{bounds, damage, draw, Assets, Shared};
-use crate::model::{Film, Node, Scene, VideoLayer};
+use crate::draw::{bounds, damage, draw, reel_key, Assets, Shared};
+use crate::model::{Film, Node, Reel, Scene, VideoLayer};
 use crate::tiles::Tiles;
-use crate::video::Decoder;
+use crate::video::{Decoder, Player};
 
 /// BGRA pixels that are repainted only where the layers changed.
 struct Plate<'a> {
@@ -86,6 +86,32 @@ fn merge(rects: Vec<IRect>, screen: IRect) -> Vec<IRect> {
 
 const TILE: usize = 32;
 
+/// A moving picture among the layers. Its file is opened when it is first seen.
+struct Playing<'a> {
+    reel: &'a Reel,
+    file: PathBuf,
+    player: Option<Player>,
+}
+
+impl Playing<'_> {
+    /// Puts the frame of this moment where `draw` finds it.
+    fn advance(&mut self, t: f64, fps: f64, assets: &Assets) -> Result<()> {
+        let key = reel_key(self.reel);
+        if !self.reel.shows(t) {
+            self.player = None;
+            assets.reels.borrow_mut().remove(&key);
+            return Ok(());
+        }
+        let player = match &mut self.player {
+            Some(player) => player,
+            none => none.insert(Player::open(&self.file, self.reel.size, self.reel.frame(t, fps), fps)?),
+        };
+        let image = player.next().with_context(|| self.reel.src.clone())?;
+        assets.reels.borrow_mut().insert(key, image);
+        Ok(())
+    }
+}
+
 pub struct SceneRenderer<'a> {
     scene: &'a Scene,
     fps: f64,
@@ -102,6 +128,7 @@ pub struct SceneRenderer<'a> {
     out: Vec<u8>,
     changed: Tiles,
     video: Option<(Decoder, Tiles, Upscaler)>,
+    reels: Vec<Playing<'a>>,
     before: Option<f64>,
     pub painted_px: u64,
 }
@@ -124,6 +151,15 @@ impl<'a> SceneRenderer<'a> {
             anyhow::Ok((decoder, Tiles::new(v.w, v.h, TILE), Upscaler::new(scale)))
         };
         let video = scene.video.as_ref().map(open).transpose()?;
+        let mut reels: Vec<Playing> = Vec::new();
+        for node in scene.under.iter().chain(&scene.over) {
+            node.reels(&mut |reel| {
+                // The same picture twice at one time is read once.
+                if !reels.iter().any(|playing| playing.reel == reel) {
+                    reels.push(Playing { reel, file: base.join(&reel.src), player: None });
+                }
+            });
+        }
         Ok(SceneRenderer {
             scene,
             fps: film.fps,
@@ -138,6 +174,7 @@ impl<'a> SceneRenderer<'a> {
             out: vec![0; w * h * 3 / 2],
             changed: Tiles::new(w, h, TILE),
             video,
+            reels,
             before: None,
             painted_px: 0,
         })
@@ -150,6 +187,9 @@ impl<'a> SceneRenderer<'a> {
     pub fn advance(&mut self, i: usize) -> Result<()> {
         let t = self.scene.phase + i as f64 / self.fps;
         let (w, h) = (self.w, self.h);
+        for playing in &mut self.reels {
+            playing.advance(t, self.fps, &self.assets)?;
+        }
         let under = self.under.update(self.before, t, &self.assets);
         let over = self.over.update(self.before, t, &self.assets);
         self.painted_px += under.iter().chain(&over).map(|r| (r.width() * r.height()) as u64).sum::<u64>();

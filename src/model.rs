@@ -146,6 +146,33 @@ pub enum Shape {
     Svg {
         src: String,
     },
+    Video(Reel),
+}
+
+/// A moving picture that is drawn like any other shape, so it can be turned, faded and covered. Its file starts with the
+/// first frame shown, runs at the film's rate and is BT.709. The scene's own `video` is faster, but only stands still.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Reel {
+    pub src: String,
+    /// Seconds of the scene from which it shows, and for how long.
+    pub at: f64,
+    pub seconds: f64,
+    /// Width and height of the file.
+    pub size: (usize, usize),
+}
+
+impl Reel {
+    pub fn shows(&self, t: f64) -> bool {
+        t >= self.at - 1e-6 && t < self.at + self.seconds - 1e-6
+    }
+
+    pub fn frame(&self, t: f64, fps: f64) -> usize {
+        ((t - self.at) * fps).round().max(0.0) as usize
+    }
+
+    pub fn frames(&self, fps: f64) -> usize {
+        (self.seconds * fps).round() as usize
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone)]
@@ -355,14 +382,24 @@ impl Node {
         self.tweens.is_empty()
             && match &self.shape {
                 Shape::Group { children } => children.iter().all(Node::is_static),
+                Shape::Video(_) => false,
                 _ => true,
             }
+    }
+
+    /// Calls `f` with every moving picture in here.
+    pub fn reels<'a>(&'a self, f: &mut dyn FnMut(&'a Reel)) {
+        match &self.shape {
+            Shape::Group { children } => children.iter().for_each(|child| child.reels(f)),
+            Shape::Video(reel) => f(reel),
+            _ => {}
+        }
     }
 
     fn sources<'a>(&'a self, into: &mut Vec<&'a str>) {
         match &self.shape {
             Shape::Group { children } => children.iter().for_each(|c| c.sources(into)),
-            Shape::Image { src } | Shape::Svg { src } => into.push(src),
+            Shape::Image { src } | Shape::Svg { src } | Shape::Video(Reel { src, .. }) => into.push(src),
             _ => {}
         }
     }

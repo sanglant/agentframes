@@ -8,7 +8,7 @@ use skia_safe::Path as SkPath;
 
 use crate::color;
 use crate::draw::{load_face, load_image, load_svg, LARGEST};
-use crate::model::{Fill, Film, Font, Node, Scene, Shadow, Shape};
+use crate::model::{Fill, Film, Font, Node, Reel, Scene, Shadow, Shape};
 use crate::video::{self, Matrix, Media};
 
 struct Check<'a> {
@@ -17,6 +17,8 @@ struct Check<'a> {
     found: Vec<String>,
     /// Sources already loaded, each as the kind it is used as.
     seen: BTreeSet<(&'static str, &'a str)>,
+    reels: BTreeMap<&'a str, Result<Media, String>>,
+    fps: f64,
 }
 
 impl<'a> Check<'a> {
@@ -70,7 +72,25 @@ impl<'a> Check<'a> {
             Shape::Group { children } => children.iter().for_each(|c| self.node(at, c)),
             Shape::Image { src } => self.source(at, "image", src, |base, src| load_image(base, src).map(drop)),
             Shape::Svg { src } => self.source(at, "svg", src, |base, src| load_svg(base, src).map(drop)),
+            Shape::Video(reel) => self.reel(at, reel),
             _ => {}
+        }
+    }
+
+    fn reel(&mut self, at: &str, reel: &'a Reel) {
+        let media =
+            match self.reels.entry(&reel.src).or_insert_with(|| video::probe(&self.base.join(&reel.src)).map_err(|e| format!("{e:#}"))) {
+                Ok(media) => media,
+                Err(e) => return self.found.push(format!("{at}: video `{}`: {e}", reel.src)),
+            };
+        let frames = reel.frames(self.fps);
+        if (media.w, media.h) != reel.size || media.w == 0 {
+            self.found
+                .push(format!("{at}: video `{}` is {}x{}, the film declares {}x{}", reel.src, media.w, media.h, reel.size.0, reel.size.1));
+        } else if !media.constant_fps || (media.fps - self.fps).abs() > self.fps * 1e-3 {
+            self.found.push(format!("{at}: video `{}` runs at {:.3} fps, the film at {} fps", reel.src, media.fps, self.fps));
+        } else if media.frames < frames {
+            self.found.push(format!("{at}: video `{}` has {} frames, but {frames} are shown", reel.src, media.frames));
         }
     }
 
@@ -91,6 +111,11 @@ impl<'a> Check<'a> {
         }
         match &node.shape {
             Shape::Group { .. } | Shape::Image { .. } | Shape::Svg { .. } => {}
+            Shape::Video(reel) => {
+                if !(reel.at.is_finite() && reel.seconds > 0.0 && reel.seconds.is_finite()) {
+                    self.found.push(format!("{at}: a video needs a time and a length above 0 (at {}, {} s)", reel.at, reel.seconds));
+                }
+            }
             Shape::Rect { fill, stroke, shadow, .. } => {
                 self.fill(at, fill, node);
                 if let Some(stroke) = stroke {
@@ -204,7 +229,7 @@ fn probe_all<'a>(base: &Path, sources: BTreeSet<&'a str>) -> BTreeMap<&'a str, R
 
 /// What is wrong with a node and everything in it, apart from the files they show. Every message starts with `at`.
 pub(crate) fn faults(at: &str, node: &Node, fonts: &BTreeMap<String, Font>) -> Vec<String> {
-    let mut check = Check { fonts, base: Path::new(""), found: Vec::new(), seen: BTreeSet::new() };
+    let mut check = Check { fonts, base: Path::new(""), found: Vec::new(), seen: BTreeSet::new(), reels: BTreeMap::new(), fps: 0.0 };
     check.alone(at, node);
     let mut found = check.found;
     if let Shape::Group { children } = &node.shape {
@@ -220,7 +245,7 @@ pub(crate) fn is_side(n: usize) -> bool {
 
 /// Every problem that would stop a render or make it draw wrongly.
 pub fn validate(film: &Film, base: &Path) -> Vec<String> {
-    let mut check = Check { fonts: &film.fonts, base, found: Vec::new(), seen: BTreeSet::new() };
+    let mut check = Check { fonts: &film.fonts, base, found: Vec::new(), seen: BTreeSet::new(), reels: BTreeMap::new(), fps: film.fps };
     if !is_side(film.width) || !is_side(film.height) {
         check.found.push(format!("the film is {}x{}: both sides must be even, up to {LARGEST}", film.width, film.height));
     }

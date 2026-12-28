@@ -8,7 +8,7 @@ use anyhow::{bail, ensure, Context, Result};
 use multiversion::multiversion;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use skia_safe::IRect;
+use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
 use crate::model::{Film, VideoLayer};
 use crate::tiles::Tiles;
@@ -200,6 +200,43 @@ impl Decoder {
             Matrix::Bt601 => &self.frame,
             Matrix::Bt709 => &self.raw,
         }
+    }
+}
+
+/// The frames of a `Reel` as pictures.
+pub struct Player {
+    child: Child,
+    pipe: ChildStdout,
+    size: (usize, usize),
+}
+
+impl Player {
+    pub fn open(src: &Path, size: (usize, usize), first: usize, fps: f64) -> Result<Self> {
+        let mut c = ffmpeg();
+        if first > 0 {
+            c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
+        }
+        c.args(["-threads", "1"]).arg("-i").arg(src);
+        c.args(["-vf", "scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=bgra", "-f", "rawvideo", "-"]);
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
+        let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
+        widen(&pipe);
+        Ok(Player { child, pipe, size })
+    }
+
+    pub fn next(&mut self) -> Result<Image> {
+        let (w, h) = self.size;
+        let mut pixels = vec![0; w * h * 4];
+        self.pipe.read_exact(&mut pixels).context("a video ended before the scene")?;
+        let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Unpremul, None);
+        images::raster_from_data(&info, Data::new_copy(&pixels), w * 4).context("a frame cannot be drawn")
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 

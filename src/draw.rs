@@ -10,11 +10,12 @@ use skia_safe::canvas::SaveLayerRec;
 use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
 use skia_safe::textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider};
 use skia_safe::{
-    gradient_shader, image_filters, surfaces, svg, Canvas, ClipOp, Color, Data, FilterMode, FontArguments, FontMgr, FourByteTag, IRect,
-    Image, Matrix, MipmapMode, Paint, Path as SkPath, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode, Typeface,
+    gradient_shader, image_filters, surfaces, svg, Canvas, ClipOp, Color, CubicResampler, Data, FilterMode, FontArguments, FontMgr,
+    FourByteTag, IRect, Image, Matrix, MipmapMode, Paint, Path as SkPath, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode,
+    Typeface,
 };
 
-use crate::model::{Fill, Font, Node, Shadow, Shape, Span, State};
+use crate::model::{Fill, Font, Node, Reel, Shadow, Shape, Span, State};
 
 /// The longest side of a picture, a film or a surface drawn ahead.
 pub const LARGEST: f32 = 16384.0;
@@ -48,6 +49,8 @@ pub struct Assets<'s> {
     base: PathBuf,
     fonts: FontCollection,
     paragraphs: RefCell<HashMap<String, std::rc::Rc<Paragraph>>>,
+    /// The frame of the moment of every moving picture that shows, by `reel_key`.
+    pub reels: RefCell<HashMap<String, Image>>,
     /// Shadows of rectangles, which never change shape.
     shadows: RefCell<HashMap<String, Option<(Image, Rect)>>>,
 }
@@ -127,6 +130,10 @@ fn filled(fill: &Fill, area: Rect) -> Paint {
     paint
 }
 
+pub fn reel_key(reel: &Reel) -> String {
+    format!("{}@{}", reel.src, reel.at)
+}
+
 impl<'s> Assets<'s> {
     pub fn new(base: &Path, fonts: &BTreeMap<String, Font>, shared: &'s Shared) -> Result<Self> {
         let mut provider = TypefaceFontProvider::new();
@@ -135,7 +142,14 @@ impl<'s> Assets<'s> {
         }
         let mut collection = FontCollection::new();
         collection.set_asset_font_manager(Some(provider.into()));
-        Ok(Assets { shared, base: base.into(), fonts: collection, paragraphs: Default::default(), shadows: Default::default() })
+        Ok(Assets {
+            shared,
+            base: base.into(),
+            fonts: collection,
+            paragraphs: Default::default(),
+            reels: Default::default(),
+            shadows: Default::default(),
+        })
     }
 
     /// `area` is the node's box, which a gradient spans.
@@ -222,6 +236,7 @@ pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
             acc.join(bounds(c, t, &Matrix::default()));
             acc
         }),
+        Shape::Video(reel) if !reel.shows(t) => return Rect::new_empty(),
         _ => Rect::from_xywh(node.x, node.y, node.w, node.h),
     };
     match &node.shape {
@@ -257,7 +272,8 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
                 if let Shape::Group { children } = &node.shape {
                     damage(children, before, now, &Matrix::default(), &mut inner);
                 }
-                if a != b || !inner.is_empty() {
+                let plays = matches!(&node.shape, Shape::Video(reel) if reel.shows(before) || reel.shows(now));
+                if a != b || plays || !inner.is_empty() {
                     let mut r = bounds(node, before, ctm);
                     r.join(bounds(node, now, ctm));
                     let r: IRect = r.round_out();
@@ -459,6 +475,18 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
         }
         Shape::Image { src } => {
             picture(canvas, assets, src, r, r);
+        }
+        Shape::Video(reel) => {
+            let reels = assets.reels.borrow();
+            let Some(image) = reels.get(&reel_key(reel)).filter(|_| reel.shows(t)) else { return };
+            let m = canvas.local_to_device_as_3x3();
+            let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < image.width() as f32 * 0.99;
+            let sampling = if shrinks {
+                SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
+            } else {
+                SamplingOptions::from(CubicResampler::catmull_rom())
+            };
+            canvas.draw_image_rect_with_sampling_options(image, None, r, sampling, &Paint::default());
         }
         Shape::Svg { src } => {
             resting(canvas, assets, src, r, r, |c| {
