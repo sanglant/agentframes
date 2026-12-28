@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{ensure, Context, Result};
-use skia_safe::canvas::SaveLayerRec;
+use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
 use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
 use skia_safe::textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider};
 use skia_safe::{
@@ -131,7 +131,7 @@ fn filled(fill: &Fill, area: Rect) -> Paint {
 }
 
 pub fn reel_key(reel: &Reel) -> String {
-    format!("{}@{}", reel.src, reel.at)
+    format!("{} {}@{}", reel.src, reel.first, reel.at)
 }
 
 impl<'s> Assets<'s> {
@@ -480,13 +480,15 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             let reels = assets.reels.borrow();
             let Some(image) = reels.get(&reel_key(reel)).filter(|_| reel.shows(t)) else { return };
             let m = canvas.local_to_device_as_3x3();
-            let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < image.width() as f32 * 0.99;
+            let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
+            let part = Rect::from_xywh(x, y, w, h);
+            let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < w * 0.99;
             let sampling = if shrinks {
                 SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
             } else {
                 SamplingOptions::from(CubicResampler::catmull_rom())
             };
-            canvas.draw_image_rect_with_sampling_options(image, None, r, sampling, &Paint::default());
+            canvas.draw_image_rect_with_sampling_options(image, Some((&part, SrcRectConstraint::Strict)), r, sampling, &Paint::default());
         }
         Shape::Svg { src } => {
             resting(canvas, assets, src, r, r, |c| {

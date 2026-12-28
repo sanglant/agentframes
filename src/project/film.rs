@@ -82,7 +82,16 @@ pub fn frame(p: &Project, output: &Output, seconds: f64, png: &Path) -> Result<(
     let scene = compiled.film.scenes.swap_remove(i);
     let at = (n - scene.first as f64) / fps;
     compiled.film.scenes = vec![crate::model::Scene { first: 0, ..scene }];
-    compiled.clips.retain(|job| job.index == i);
+    // Its videos among the elements belong to the first engine scene of their scene.
+    let mut keys = std::collections::HashSet::new();
+    let scene = &compiled.film.scenes[0];
+    let t = scene.phase + at;
+    scene.under.iter().chain(&scene.over).for_each(|node| {
+        node.reels(&mut |reel| {
+            keys.extend(reel.shows(t).then(|| reel.src.clone()));
+        })
+    });
+    compiled.clips.retain(|job| job.node.as_ref().map_or(job.index == i, |node| keys.contains(node)));
     compiled.clips.iter_mut().for_each(|job| job.index = 0);
     media::fill(&p.dir, &mut compiled, fps);
     render::still(&compiled.film, &p.dir, at, png)

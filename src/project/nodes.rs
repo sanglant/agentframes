@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::check::Finding;
+use super::compile::Part;
 use super::format::{Kind, Template};
 use super::layout::{Placed, Rect};
 use super::motion::{self, Moments};
 use crate::draw::{load_image, load_svg};
-use crate::model::{Ease, Fill, Node, Prop, Radial, Shadow, Shape, State, Tween};
+use crate::model::{Ease, Fill, Node, Prop, Radial, Reel, Shadow, Shape, State, Tween};
 use crate::validate;
+use crate::video::Matrix;
 
 /// Under and over the clip.
 pub type Sides = [Vec<Node>; 2];
@@ -28,10 +30,41 @@ pub struct Shown {
     pub tweens: Vec<Tween>,
 }
 
+/// A video that has to be prepared for a `Shape::Video`.
+pub struct Wanted {
+    /// Stands in for the file in the node.
+    pub key: String,
+    /// Id of the element, and of the clip if it shows one of the scene's.
+    pub element: String,
+    pub clip: Option<String>,
+    pub src: String,
+    /// Seconds of the file at the first frame, and of the scene.
+    pub from: f64,
+    pub at: f64,
+    pub frames: usize,
+    pub size: (usize, usize),
+    pub focus: (f32, f32),
+    pub sound: Option<f64>,
+    /// It may end earlier, because nobody said how long it shows.
+    pub is_loose: bool,
+    /// Whether it starts and ends in this scene, or goes on in the ones before and after.
+    pub starts: bool,
+    pub ends: bool,
+}
+
+/// How an element moves, and when it shows: for the editor.
+#[derive(Clone)]
+pub struct Moves {
+    pub state: State,
+    pub tweens: Vec<Tween>,
+    pub window: (f64, f64),
+}
+
 /// What is wrong with a picture file, by its path and whether it is an SVG. Shared by the scenes, so each loads once.
 pub type Files = BTreeMap<(String, bool), Option<(&'static str, String)>>;
 
 type Item = Option<(f64, f64)>;
+type Window = (f64, f64);
 
 pub struct Painter<'a> {
     pub dir: &'a Path,
@@ -39,7 +72,12 @@ pub struct Painter<'a> {
     pub format: (usize, usize),
     pub moments: &'a Moments<'a>,
     pub files: &'a mut Files,
+    /// The clips of every slot.
+    pub slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
     pub shown: Option<Shown>,
+    pub wanted: Vec<Wanted>,
+    /// In the order in which `flat` lists the elements.
+    pub moves: Vec<Moves>,
     pub found: Vec<Finding>,
     /// The elements around the current one, outermost first.
     parents: Vec<&'a Placed>,
@@ -60,19 +98,32 @@ fn group(children: Vec<Node>, rect: Rect) -> Node {
 }
 
 impl<'a> Painter<'a> {
-    pub fn new(dir: &'a Path, template: &'a Template, format: (usize, usize), moments: &'a Moments<'a>, files: &'a mut Files) -> Self {
+    pub fn new(
+        dir: &'a Path,
+        template: &'a Template,
+        format: (usize, usize),
+        moments: &'a Moments<'a>,
+        slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
+        files: &'a mut Files,
+    ) -> Self {
         let (parents, known) = (Vec::new(), BTreeSet::new());
-        Painter { dir, template, format, moments, files, shown: None, found: Vec::new(), parents, known }
+        let (wanted, moves, found) = (Vec::new(), Vec::new(), Vec::new());
+        Painter { dir, template, format, moments, files, slots, shown: None, wanted, moves, found, parents, known }
     }
 
     pub fn paint(&mut self, placed: &'a [Placed]) -> Sides {
-        self.all(placed, None)
+        self.all(placed, None, (0.0, self.moments.end))
     }
 
-    fn all(&mut self, placed: &'a [Placed], item: Item) -> Sides {
+    /// Elements of the film, whose start and end are given in seconds of this scene.
+    pub fn paint_over(&mut self, placed: &'a [Placed], film: Window) -> Sides {
+        self.all(placed, None, film)
+    }
+
+    fn all(&mut self, placed: &'a [Placed], item: Item, window: Window) -> Sides {
         let mut sides = Sides::default();
         for element in placed {
-            let [under, over] = self.element(element, item);
+            let [under, over] = self.element(element, item, window);
             sides[0].extend(under);
             sides[1].extend(over);
         }
@@ -84,14 +135,34 @@ impl<'a> Painter<'a> {
         usize::from(self.shown.is_some())
     }
 
-    fn element(&mut self, placed: &'a Placed, item: Item) -> Sides {
+    fn element(&mut self, placed: &'a Placed, item: Item, around: Window) -> Sides {
         let item = placed.item.or(item);
         let own = &placed.element;
-        if own.kind == Kind::Clip {
-            self.clip(placed, item);
-            return Sides::default();
+        let start = around.0 + own.from.unwrap_or_default();
+        let window = (start, own.to.map_or(around.1, |to| (around.0 + to).min(around.1)));
+        if let (Some(from), Some(to)) = (own.from, own.to) {
+            if to <= from {
+                let message = format!("it shows until {to} s, which is not after its start at {from} s");
+                self.note(placed, "out-of-range", message, "set `to` to a later time, or remove it");
+            }
         }
-        let (state, tweens) = self.motion(placed, item);
+        let (state, tweens) = self.motion(placed, item, window);
+        self.moves.push(Moves { state, tweens: tweens.clone(), window });
+        if own.kind == Kind::Clip {
+            if !self.slots.contains_key(own.id.as_str()) {
+                return Sides::default();
+            }
+            if placed.rect.w <= 0.0 || placed.rect.h <= 0.0 {
+                self.note(placed, "invalid-value", "the clip element has no size".into(), "give it `w` and `h`");
+                return Sides::default();
+            }
+            if self.is_plain(placed, item, state, &tweens) {
+                let Rect { x, y, w, h } = placed.rect;
+                let [x, y, w, h] = [x, y, w, h].map(|n| n as usize);
+                self.shown = Some(Shown { element: placed.id.clone(), slot: own.id.clone(), x, y, w, h, scale: state.scale, tweens });
+                return Sides::default();
+            }
+        }
         let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false };
         look.is_cut = (state.clip_right, state.clip_bottom) != (0.0, 0.0) || look.tweens.iter().any(|t| is_cut(t.prop));
         // The engine draws the shadow of a box itself, but it would cut that too.
@@ -99,9 +170,9 @@ impl<'a> Painter<'a> {
 
         let first = self.side();
         let mut content = Sides::default();
-        content[first] = self.body(placed, of_box);
+        content[first] = self.body(placed, of_box, window);
         self.parents.push(placed);
-        let children = self.all(&placed.children, item);
+        let children = self.all(&placed.children, item, window);
         self.parents.pop();
         for (side, children) in children.into_iter().enumerate().filter(|(_, children)| !children.is_empty()) {
             match own.clip.filter(|_| own.kind == Kind::Rect) {
@@ -109,25 +180,17 @@ impl<'a> Painter<'a> {
                 None => content[side].extend(children),
             }
         }
-        if look.shadow.is_some() && first == 0 && content[0].is_empty() {
-            if let Some(Shown { element, .. }) = &self.shown {
-                let message =
-                    format!("the clip in \"{element}\" cannot cast the shadow of this element yet, and nothing else lies below it");
-                let fix = "move the shadow to a rectangle below the clip element, as large as it";
-                self.note(placed, "unsupported", message, fix);
-            }
-        }
         let [under, over] = content;
         // The shadow lies below everything the element shows, so also below the clip.
         let above = Look { shadow: look.shadow.clone().filter(|_| first == 1), tweens: look.tweens.clone(), ..look };
         // Here every node of the film passes with all that was put around it. What the elements inside made has passed
         // before, so a fault belongs to this one.
-        [self.whole(placed, under, look), self.whole(placed, over, above)]
+        [self.whole(placed, under, look, window), self.whole(placed, over, above, window)]
             .map(|node| node.and_then(|node| self.drawable(placed, node)).into_iter().collect())
     }
 
     /// The element as one node, or none if it shows nothing.
-    fn whole(&self, placed: &Placed, mut content: Vec<Node>, look: Look) -> Option<Node> {
+    fn whole(&self, placed: &Placed, mut content: Vec<Node>, look: Look, window: Window) -> Option<Node> {
         if content.is_empty() {
             return None;
         }
@@ -139,7 +202,10 @@ impl<'a> Painter<'a> {
         let mut whole = if is_alone { content.remove(0) } else { group(content, *rect) };
         let (x, y) = own.origin.unwrap_or((rect.w / 2.0, rect.h / 2.0));
         whole.origin = (rect.x + x, rect.y + y);
-        whole.clip = own.clip.filter(|_| own.kind != Kind::Rect && own.kind.uses("clip"));
+        whole.clip = match own.kind {
+            Kind::Clip | Kind::Video => own.radius.filter(|radius| *radius > 0.0),
+            kind => own.clip.filter(|_| kind != Kind::Rect && kind.uses("clip")),
+        };
         if shadow.is_some() && (is_alone || cuts || whole.clip.is_some()) {
             // The engine casts the shadow of a group's children, so what cuts them goes on a node inside.
             let (cut, rest) = tweens.into_iter().partition(|t| is_cut(t.prop));
@@ -151,12 +217,13 @@ impl<'a> Painter<'a> {
             (whole.base, whole.tweens) = (state, tweens);
         }
         whole.drop = shadow;
-        Some(self.in_its_time(placed, whole))
+        Some(self.in_its_time(placed, whole, window))
     }
 
-    /// Shows a caption from its start to its end only, whatever its own motion does.
-    fn in_its_time(&self, placed: &Placed, node: Node) -> Node {
-        let Some((start, end)) = placed.item else { return node };
+    /// Shows a caption or an element with a time from its start to its end only, whatever its own motion does.
+    fn in_its_time(&self, placed: &Placed, node: Node, window: Window) -> Node {
+        let is_timed = placed.element.from.is_some() || placed.element.to.is_some();
+        let Some((start, end)) = placed.item.or(is_timed.then_some(window)) else { return node };
         let jump = |from, to, at| Tween { prop: Prop::Opacity, from, to, at: self.moments.on_frame(at), dur: 0.0, ease: Ease::None };
         let base = State { opacity: 0.0, ..State::default() };
         // The box of the node inside: that of a text may be larger than the engine takes, and its lines fine.
@@ -165,11 +232,13 @@ impl<'a> Painter<'a> {
     }
 
     /// What the element shows itself, without its children.
-    fn body(&mut self, placed: &Placed, shadow: Option<Shadow>) -> Vec<Node> {
+    fn body(&mut self, placed: &Placed, shadow: Option<Shadow>, window: Window) -> Vec<Node> {
         let Placed { element: own, rect, .. } = placed;
         let clear = || Fill::Solid("#0000".into());
         let shape = match own.kind {
-            Kind::Group | Kind::Repeat | Kind::Captions | Kind::Clip => return Vec::new(),
+            Kind::Group | Kind::Repeat | Kind::Captions => return Vec::new(),
+            Kind::Clip => return self.clips(placed, window),
+            Kind::Video => return self.video(placed, window),
             Kind::Rect if own.fill.is_none() && own.stroke.is_none() && shadow.is_none() => return Vec::new(),
             Kind::Rect => Shape::Rect {
                 fill: own.fill.clone().unwrap_or_else(clear),
@@ -245,7 +314,7 @@ impl<'a> Painter<'a> {
         faults.is_empty().then_some(node)
     }
 
-    fn motion(&mut self, placed: &Placed, item: Item) -> (State, Vec<Tween>) {
+    fn motion(&mut self, placed: &Placed, item: Item, window: Window) -> (State, Vec<Tween>) {
         let own = &placed.element;
         let state = State {
             opacity: own.opacity.unwrap_or(1.0),
@@ -253,83 +322,103 @@ impl<'a> Painter<'a> {
             scale: own.scale.unwrap_or(1.0),
             ..State::default()
         };
-        let cx = motion::Context { presets: &self.template.presets, moments: self.moments, id: &placed.id, own: state, item };
+        let cx = motion::Context { presets: &self.template.presets, moments: self.moments, id: &placed.id, own: state, item, window };
         let (state, tweens, found) = motion::tweens(&own.motion, &cx);
         found.into_iter().for_each(|finding| self.add(placed, finding));
         (state, tweens)
     }
 
-    /// Notes where the scene's clips go, if any go into this element.
-    fn clip(&mut self, placed: &Placed, item: Item) {
+    /// Whether the engine can copy the pixels of the scene's clips into this element, which is much faster than drawing them.
+    fn is_plain(&self, placed: &Placed, item: Item, state: State, tweens: &[Tween]) -> bool {
         let own = &placed.element;
-        if !self.moments.scene.clips.iter().any(|clip| clip.slot == own.id) {
-            return;
-        }
-        if let Some(Shown { element, .. }) = &self.shown {
-            let message = format!("\"{element}\" shows a clip already, and a scene can have only one clip element with clips");
-            return self.note(placed, "unsupported", message, "put the clips into one slot, or move them to another scene");
-        }
-        if item.is_some() {
-            let message = "a clip cannot come and go with a caption yet";
-            self.note(placed, "unsupported", message.into(), "move the clip element out of the captions");
-        }
-        for parent in self.parents.clone() {
-            self.check_parent(parent, placed);
-        }
-        let (mut state, tweens) = self.motion(placed, item);
-        let mut faults = Vec::new();
-        if own.radius.is_some_and(|radius| radius != 0.0) {
-            faults.push("radius");
-        }
-        if own.shadow.is_some() {
-            faults.push("shadow");
-        }
-        for prop in [Prop::Opacity, Prop::X, Prop::Y, Prop::ScaleX, Prop::Rotation, Prop::Blur, Prop::ClipRight, Prop::ClipBottom] {
-            if *state.of(prop) != *State::default().of(prop) || tweens.iter().any(|t| t.prop == prop) {
-                faults.push(motion::name(prop));
-            }
-        }
-        if own.origin.is_some() && (state.scale != 1.0 || tweens.iter().any(|t| t.prop == Prop::Scale)) {
-            faults.push("origin");
-        }
-        for name in faults {
-            self.note(placed, "unsupported", format!("a clip cannot have `{name}` yet"), &format!("remove `{name}` from the clip element"));
-        }
-
+        let is_moved = |prop: Prop| {
+            let mut own = state;
+            *own.of(prop) != *State::default().of(prop) || tweens.iter().any(|t| t.prop == prop)
+        };
+        let turned = [Prop::Opacity, Prop::X, Prop::Y, Prop::ScaleX, Prop::Rotation, Prop::Blur, Prop::ClipRight, Prop::ClipBottom];
+        let is_small = state.scale < 1.0 || tweens.iter().any(|t| t.prop == Prop::Scale && (t.from < 1.0 || t.to < 1.0));
+        let has_time = own.from.is_some() || own.to.is_some();
+        let has_look =
+            own.radius.is_some_and(|radius| radius != 0.0) || own.shadow.is_some() || own.origin.is_some() && is_moved(Prop::Scale);
         let Rect { x, y, w, h } = placed.rect;
-        if w <= 0.0 || h <= 0.0 {
-            return self.note(placed, "invalid-value", "the clip element has no size".into(), "give it `w` and `h`");
-        }
         let (wide, high) = self.format;
-        if x < 0.0 || y < 0.0 || x + w > wide as f32 || y + h > high as f32 {
-            let message = format!("a clip cannot reach outside the film yet: x {x}, y {y}, w {w}, h {h} in {wide}x{high}");
-            return self.note(placed, "unsupported", message, "move it inside, or make it smaller");
-        }
-        let [x, y, w, h] = [x, y, w, h].map(|n| n as usize);
-        self.shown = Some(Shown { element: placed.id.clone(), slot: own.id.clone(), x, y, w, h, scale: state.scale, tweens });
+        let is_inside = x >= 0.0 && y >= 0.0 && x + w <= wide as f32 && y + h <= high as f32;
+        let is_still = !turned.into_iter().any(is_moved);
+        let is_alone = self.shown.is_none() && item.is_none() && !has_time && !has_look && !is_small;
+        let mut path = self.parents.iter().skip(1).copied().chain([placed]);
+        let is_free = self.parents.iter().all(|parent| !changes_clip(parent, path.next().expect("a child of every parent"), placed));
+        is_alone && is_still && is_inside && is_free
     }
 
-    /// The engine copies the pixels of a clip, so nothing around it may change them.
-    fn check_parent(&mut self, parent: &Placed, clip: &Placed) {
-        let own = &parent.element;
-        let radius = own.clip.filter(|_| own.kind.uses("clip"));
-        let faults = [
-            (!own.motion.is_empty(), "`motion`"),
-            (own.opacity.is_some_and(|n| n < 1.0), "`opacity`"),
-            (own.rotation.is_some_and(|n| n != 0.0), "`rotation`"),
-            (own.scale.is_some_and(|n| n != 1.0), "`scale`"),
-            (radius.is_some_and(|n| n > 0.0), "round corners in `clip`"),
-        ];
-        for (_, name) in faults.into_iter().filter(|(is_there, _)| *is_there) {
-            let message = format!("the clip in \"{}\" cannot follow {name} of the elements around it yet", clip.id);
-            self.note(parent, "unsupported", message, "remove that here, or move the clip element out of this one");
+    /// The scene's clips in this slot, each in its time.
+    fn clips(&mut self, placed: &Placed, window: Window) -> Vec<Node> {
+        let fps = self.moments.fps;
+        let parts = &self.slots[placed.element.id.as_str()];
+        let mut nodes = Vec::new();
+        for part in parts.iter().filter(|part| part.end > part.first) {
+            let (at, end) = (part.first as f64 / fps, part.end as f64 / fps);
+            let wanted = Wanted {
+                key: String::new(),
+                element: placed.id.clone(),
+                clip: Some(part.clip.id.clone()),
+                src: part.clip.src.clone(),
+                from: part.clip.r#in + (at - part.start).max(0.0),
+                at,
+                frames: 0,
+                size: (0, 0),
+                focus: part.clip.focus,
+                sound: part.clip.sound,
+                is_loose: false,
+                starts: true,
+                ends: true,
+            };
+            nodes.extend(self.reel(placed, wanted, (window.0.max(at), window.1.min(end))));
         }
-        let (a, b) = (parent.rect, clip.rect);
-        let is_inside = b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h;
-        if radius.is_some() && !is_inside {
-            let message = format!("the clip in \"{}\" reaches outside this box, which cannot cut it yet", clip.id);
-            self.note(parent, "unsupported", message, "make the clip element fit into the box, or remove `clip` here");
+        nodes
+    }
+
+    fn video(&mut self, placed: &Placed, window: Window) -> Vec<Node> {
+        let own = &placed.element;
+        let Some(src) = own.src.clone() else {
+            return self.lacks(placed, "a video needs `src` or `field`", "add one of them");
+        };
+        if placed.rect.w <= 0.0 || placed.rect.h <= 0.0 {
+            return self.lacks(placed, "the video has no size", "give it `w` and `h`");
         }
+        let wanted = Wanted {
+            key: String::new(),
+            element: placed.id.clone(),
+            clip: None,
+            src,
+            from: own.r#in.unwrap_or_default(),
+            at: window.0,
+            frames: 0,
+            size: (0, 0),
+            focus: own.focus.unwrap_or((0.5, 0.5)),
+            sound: own.sound,
+            is_loose: own.to.is_none(),
+            starts: true,
+            ends: true,
+        };
+        self.reel(placed, wanted, window).into_iter().collect()
+    }
+
+    /// A node for the part of a video that shows in this window and in the scene, starting on a frame.
+    fn reel(&mut self, placed: &Placed, wanted: Wanted, window: Window) -> Option<Node> {
+        let fps = self.moments.fps;
+        let frame = |seconds: f64| (seconds * fps - 1e-6).ceil().max(0.0) as usize;
+        let (first, end) = (frame(window.0), frame(window.1.min(self.moments.end)));
+        if end <= first {
+            return None;
+        }
+        let (at, frames) = (first as f64 / fps, end - first);
+        let even = |side: f32| ((side / 2.0).round() as usize).max(1) * 2;
+        let size = (even(placed.rect.w), even(placed.rect.h));
+        let key = format!("video {} of scene {}", self.wanted.len() + 1, self.moments.scene.id);
+        let reel = Reel { src: key.clone(), at, seconds: frames as f64 / fps, size, first: 0, crop: None, matrix: Matrix::Bt709 };
+        let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
+        self.wanted.push(Wanted { key, starts, ends, from: wanted.from + (at - wanted.at), at, frames, size, ..wanted });
+        self.drawable(placed, node(Shape::Video(reel), placed.rect))
     }
 
     fn lacks(&mut self, placed: &Placed, message: &str, fix: &str) -> Vec<Node> {
@@ -358,4 +447,28 @@ struct Look {
     shadow: Option<Shadow>,
     /// Whether `clipRight` or `clipBottom` cuts it.
     is_cut: bool,
+}
+
+/// The engine copies the pixels of a plain clip, so nothing around it may change them.
+/// `child` is the clip, or what holds it.
+fn changes_clip(parent: &Placed, child: &Placed, clip: &Placed) -> bool {
+    let own = &parent.element;
+    let draws = |placed: &Placed| match placed.element.kind {
+        Kind::Rect => placed.element.fill.is_some(),
+        kind => matches!(kind, Kind::Text | Kind::Image | Kind::Svg | Kind::Path | Kind::Radials),
+    };
+    // The shadow of a rectangle is its own. That of a group is cast by what lies below the clip, if there is anything.
+    let casts = own.kind != Kind::Rect && own.shadow.is_some();
+    let is_bare = !parent.children.iter().take_while(|other| !std::ptr::eq(*other, child)).any(draws);
+    let cut = own.clip.filter(|_| own.kind.uses("clip"));
+    let (a, b) = (parent.rect, clip.rect);
+    let is_inside = b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h;
+    !own.motion.is_empty()
+        || own.from.is_some()
+        || own.to.is_some()
+        || own.opacity.is_some_and(|n| n < 1.0)
+        || own.rotation.is_some_and(|n| n != 0.0)
+        || own.scale.is_some_and(|n| n != 1.0)
+        || casts && is_bare
+        || cut.is_some_and(|radius| radius > 0.0 || !is_inside)
 }

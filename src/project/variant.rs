@@ -191,7 +191,9 @@ impl Level {
             (Level::Presets, _) => Level::Preset,
             (Level::Template, "layouts") => Level::Layouts,
             (Level::Layouts, _) => Level::Layout,
-            (Level::Scene | Level::Layout, "elements") | (Level::Element, "children" | "item" | "element") => Level::Element,
+            (Level::Script | Level::Scene | Level::Layout, "elements") | (Level::Element, "children" | "item" | "element") => {
+                Level::Element
+            }
             (Level::Element | Level::Changes, "motion") => Level::Motion,
             (Level::Element | Level::Changes, "states") => Level::States,
             (Level::Overrides, _) => Level::Changes,

@@ -104,7 +104,7 @@ impl Playing<'_> {
         }
         let player = match &mut self.player {
             Some(player) => player,
-            none => none.insert(Player::open(&self.file, self.reel.size, self.reel.frame(t, fps), fps)?),
+            none => none.insert(Player::open(&self.file, self.reel, self.reel.frame(t, fps), fps)?),
         };
         let image = player.next().with_context(|| self.reel.src.clone())?;
         assets.reels.borrow_mut().insert(key, image);

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
-use crate::model::{Film, VideoLayer};
+use crate::model::{Film, Reel, VideoLayer};
 use crate::tiles::Tiles;
 
 pub(crate) fn ffmpeg() -> Command {
@@ -65,6 +65,7 @@ pub struct Media {
     pub video_seconds: f64,
     /// The container, as ffprobe names it.
     pub format: String,
+    pub codec: String,
     /// Of the first sound track; 0 without one.
     pub channels: u32,
     pub alpha: bool,
@@ -108,6 +109,7 @@ pub fn probe(path: &Path) -> Result<Media> {
         video_start: 0.0,
         video_seconds: 0.0,
         format: json["format"]["format_name"].as_str().unwrap_or("").into(),
+        codec: String::new(),
         channels: of("audio").next().and_then(|s| s["channels"].as_u64()).unwrap_or(0) as u32,
         alpha: false,
         rotation: 0,
@@ -133,6 +135,7 @@ pub fn probe(path: &Path) -> Result<Media> {
         }
         let format = s["pix_fmt"].as_str().unwrap_or("");
         media.pix_fmt = format.into();
+        media.codec = s["codec_name"].as_str().unwrap_or("").into();
         media.full_range = s["color_range"] == "pc" || format.starts_with("yuvj");
         let sides = s["sample_aspect_ratio"].as_str().and_then(|r| r.split_once(':'));
         let (wide, high) = sides.map_or((0.0, 0.0), |(w, h)| (w.parse().unwrap_or(0.0), h.parse().unwrap_or(0.0)));
@@ -211,17 +214,19 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn open(src: &Path, size: (usize, usize), first: usize, fps: f64) -> Result<Self> {
+    pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
         let mut c = ffmpeg();
         if first > 0 {
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
         c.args(["-threads", "1"]).arg("-i").arg(src);
-        c.args(["-vf", "scale=in_color_matrix=bt709:flags=accurate_rnd+full_chroma_int,format=bgra", "-f", "rawvideo", "-"]);
+        let matrix = if reel.matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
+        let to_rgb = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgra");
+        c.args(["-vf", &to_rgb, "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         widen(&pipe);
-        Ok(Player { child, pipe, size })
+        Ok(Player { child, pipe, size: reel.size })
     }
 
     pub fn next(&mut self) -> Result<Image> {

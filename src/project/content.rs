@@ -106,6 +106,10 @@ impl<'a> Builder<'a> {
         self.expand_all(&elements, &Around { prefix: String::new(), states: Vec::new(), values: Values::Scene(self.scene) })
     }
 
+    pub fn over(&mut self, elements: &[Element]) -> Vec<Node<'a>> {
+        self.expand_all(elements, &Around { prefix: String::new(), states: Vec::new(), values: Values::Scene(self.scene) })
+    }
+
     /// The layout's elements with the scene's own ones, each directly above the element it names, or else on top.
     fn elements(&mut self) -> Vec<Element> {
         let layouts = &self.cx.template.layouts;
@@ -182,7 +186,7 @@ impl<'a> Builder<'a> {
         let mut children = Vec::new();
         match element.kind {
             Kind::Text => text = Some(self.text(&element, &id, around)?),
-            Kind::Image | Kind::Svg => {
+            Kind::Image | Kind::Svg | Kind::Video => {
                 if let Some(field) = &element.field {
                     element.src = Some(self.field(field, &id, around)?.to_string());
                 }
@@ -247,6 +251,7 @@ impl<'a> Builder<'a> {
         if item.is_none() {
             (element.opacity, element.rotation, element.scale, element.origin) = (None, None, None, None);
             (element.shadow, element.motion) = (None, Vec::new());
+            (own.from, own.to) = (None, None);
             // Looked up once here, so that a wrong name is not reported for every caption.
             let Some(style) = self.style(&own, id) else { return Vec::new() };
             own.color = own.color.or_else(|| Some(self.paint(&style.color, id)));

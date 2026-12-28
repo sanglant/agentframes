@@ -97,15 +97,21 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec
     let plain =
         |src: PathBuf, from, seconds, at, volume, role| Piece { src, from, seconds, at, volume, fade_in: EDGE, fade_out: EDGE, role };
     for voice in &compiled.voices {
-        let piece = plain(voice.spoken.audio.clone(), 0.0, voice.spoken.seconds, voice.at, 0.0, Part::Voice);
+        let Some(audio) = voice.spoken.audio.clone() else { continue };
+        let piece = plain(audio, 0.0, voice.spoken.seconds, voice.at, 0.0, Part::Voice);
         pieces.push(Piece { fade_in: 0.0, fade_out: 0.0, ..piece });
     }
-    for job in &compiled.clips {
-        // What is wrong with the file is told when the clip itself is prepared.
-        let src = p.dir.join(&job.src);
-        let Some(volume) = job.sound.filter(|_| video::probe(&src).is_ok_and(|media| media.channels > 0)) else { continue };
-        let at = compiled.film.scenes[job.index].first as f64 / script.fps;
-        pieces.push(plain(src, job.from, job.frames as f64 / script.fps, at, volume, Part::Plain));
+    for sound in &compiled.sounds {
+        // What is wrong with the file is told when the video itself is prepared.
+        let src = p.dir.join(&sound.src);
+        let Ok(media) = video::probe(&src) else { continue };
+        let seconds = sound.seconds.min(media.seconds - sound.from);
+        if media.channels > 0 && seconds > 0.0 {
+            let piece = plain(src, sound.from, seconds, sound.at, sound.volume, Part::Plain);
+            // Where only the scene changes, the sound goes on.
+            let edge = |is_there: bool| if is_there { EDGE } else { 0.0 };
+            pieces.push(Piece { fade_in: edge(sound.starts), fade_out: edge(sound.ends), ..piece });
+        }
     }
     let scenes = p.script["scenes"].as_array();
     let is_scene = |id: &str| scenes.is_some_and(|scenes| scenes.iter().any(|scene| scene["id"] == id));

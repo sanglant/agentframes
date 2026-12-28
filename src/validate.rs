@@ -83,14 +83,14 @@ impl<'a> Check<'a> {
                 Ok(media) => media,
                 Err(e) => return self.found.push(format!("{at}: video `{}`: {e}", reel.src)),
             };
-        let frames = reel.frames(self.fps);
+        let frames = reel.first.saturating_add(reel.frames(self.fps));
         if (media.w, media.h) != reel.size || media.w == 0 {
             self.found
                 .push(format!("{at}: video `{}` is {}x{}, the film declares {}x{}", reel.src, media.w, media.h, reel.size.0, reel.size.1));
         } else if !media.constant_fps || (media.fps - self.fps).abs() > self.fps * 1e-3 {
             self.found.push(format!("{at}: video `{}` runs at {:.3} fps, the film at {} fps", reel.src, media.fps, self.fps));
         } else if media.frames < frames {
-            self.found.push(format!("{at}: video `{}` has {} frames, but {frames} are shown", reel.src, media.frames));
+            self.found.push(format!("{at}: video `{}` has {} frames, but frames up to {frames} are shown", reel.src, media.frames));
         }
     }
 

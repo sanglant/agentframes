@@ -149,8 +149,8 @@ pub enum Shape {
     Video(Reel),
 }
 
-/// A moving picture that is drawn like any other shape, so it can be turned, faded and covered. Its file starts with the
-/// first frame shown, runs at the film's rate and is BT.709. The scene's own `video` is faster, but only stands still.
+/// A moving picture that is drawn like any other shape, so it can be turned, faded and covered. Its file runs at the film's
+/// rate. The scene's own `video` is faster, but only stands still.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Reel {
     pub src: String,
@@ -159,6 +159,18 @@ pub struct Reel {
     pub seconds: f64,
     /// Width and height of the file.
     pub size: (usize, usize),
+    /// Frame of the file that shows first.
+    #[serde(default)]
+    pub first: usize,
+    /// The part of the picture that fills the box: x, y, width and height in the file's pixels. All of it without this.
+    #[serde(default)]
+    pub crop: Option<(f32, f32, f32, f32)>,
+    #[serde(default = "bt709")]
+    pub matrix: Matrix,
+}
+
+fn bt709() -> Matrix {
+    Matrix::Bt709
 }
 
 impl Reel {
@@ -167,7 +179,7 @@ impl Reel {
     }
 
     pub fn frame(&self, t: f64, fps: f64) -> usize {
-        ((t - self.at) * fps).round().max(0.0) as usize
+        self.first + ((t - self.at) * fps).round().max(0.0) as usize
     }
 
     pub fn frames(&self, fps: f64) -> usize {
@@ -385,6 +397,18 @@ impl Node {
                 Shape::Video(_) => false,
                 _ => true,
             }
+    }
+
+    /// Keeps the moving pictures for which `f` is true, and may change them. It also gets the size of the box.
+    pub fn retain_reels(nodes: &mut Vec<Node>, f: &mut dyn FnMut(&mut Reel, (f32, f32)) -> bool) {
+        nodes.retain_mut(|node| match &mut node.shape {
+            Shape::Video(reel) => f(reel, (node.w, node.h)),
+            Shape::Group { children } => {
+                Node::retain_reels(children, f);
+                true
+            }
+            _ => true,
+        });
     }
 
     /// Calls `f` with every moving picture in here.

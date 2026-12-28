@@ -1,5 +1,6 @@
 //! Turns each clip into what the engine takes: the box's size, the film's rate and BT.709, made once and kept.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -14,7 +15,7 @@ use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, Im
 
 use super::check::{rounded, Finding, Severity};
 use super::compile::{ClipJob, Compiled};
-use crate::model::{Tween, VideoLayer};
+use crate::model::{Node, Reel, Tween, VideoLayer};
 use crate::video::{self, Matrix, Media};
 
 pub(super) const CLIPS: &str = ".agentframes/cache/clips";
@@ -28,6 +29,11 @@ const WITHOUT_INDEX: [&str; 5] = ["mpegts", "mpeg", "mpegvideo", "h264", "hevc"]
 /// What ffmpeg says when a seek lands inside an open group of frames, although the pictures shown are right.
 const HARMLESS: [&str; 3] = ["mmco: unref short failure", "co located POCs unavailable", "Last message repeated"];
 const SCALER: &str = "flags=lanczos+accurate_rnd+full_chroma_int";
+/// Seconds of a video that are converted at a time, and the longest side it keeps.
+const PIECE: f64 = 20.0;
+const WIDEST: f64 = 2560.0;
+/// For pictures one can see through, which H.264 cannot hold.
+const CLEAR: [&str; 9] = ["-an", "-c:v", "ffv1", "-g", "1", "-colorspace", "bt709", "-color_range", "tv"];
 const ENCODING: [&str; 19] = [
     "-an",
     "-c:v",
@@ -79,6 +85,8 @@ fn too_short(job: &ClipJob, missing: f64) -> anyhow::Error {
 /// What a job gave: the layer, and what a finding may have to tell about its source.
 struct Made {
     layer: VideoLayer,
+    /// How many frames it shows. A loose one may have fewer than asked for, or none.
+    frames: usize,
     /// Sound channels of the source.
     channels: u32,
     /// What ffmpeg complained about while it made the layer all the same.
@@ -105,23 +113,51 @@ pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
 pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
     let made = each(&compiled.clips, |job| one(dir, job, fps));
     let mut found = Vec::new();
+    let mut reels: HashMap<&str, (Made, (f32, f32))> = HashMap::new();
     for (job, made) in compiled.clips.iter().zip(made) {
-        let told = made.map(|Made { layer, channels, trouble }| {
-            compiled.film.scenes[job.index].video = Some(layer);
-            (channels, trouble)
+        let told = made.map(|mut made| {
+            let told = (made.channels, made.trouble.take());
+            match &job.node {
+                Some(node) => drop(reels.insert(node, (made, job.focus))),
+                None => compiled.film.scenes[job.index].video = Some(made.layer),
+            }
+            told
         });
         found.extend(findings(job, told));
+    }
+    let mut show = |reel: &mut Reel, area: (f32, f32)| {
+        let Some((Made { layer, frames, .. }, focus)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
+            return false;
+        };
+        let size = (layer.w, layer.h);
+        let (seconds, crop) = (*frames as f64 / fps, Some(window(size, area, *focus)));
+        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix };
+        true
+    };
+    for scene in &mut compiled.film.scenes {
+        Node::retain_reels(&mut scene.under, &mut show);
+        Node::retain_reels(&mut scene.over, &mut show);
     }
     found
 }
 
+/// The largest part of a picture with the shape of the box, as near to the focus as its edges allow.
+fn window((w, h): (usize, usize), area: (f32, f32), focus: (f32, f32)) -> (f32, f32, f32, f32) {
+    let (w, h) = (w as f32, h as f32);
+    let share = (w / area.0).min(h / area.1);
+    let (wide, high) = (area.0 * share, area.1 * share);
+    let from = |focus: f32, all: f32, part: f32| (focus * all - part / 2.0).clamp(0.0, (all - part).max(0.0));
+    (from(focus.0, w, wide), from(focus.1, h, high), wide, high)
+}
+
 /// What the sound channels of a job's source, ffmpeg's complaints or the failure mean for the film.
 fn findings(job: &ClipJob, made: Result<(u32, Option<String>)>) -> Vec<Finding> {
-    let place = format!("script/scenes/{}/clips/{}", job.scene, job.clip);
+    let place = &job.path;
     let mut found = Vec::new();
     let mut note = |code, severity, message: String, fix: &str| {
-        let finding = Finding::error(code, &place, format!("{place}: {message}"), Some(fix.into()));
-        found.push(Finding { severity, scene: Some(job.scene.clone()), element: Some(job.element.clone()), ..finding });
+        let finding = Finding::error(code, place, format!("{place}: {message}"), Some(fix.into()));
+        let scene = place.starts_with("script/scenes/").then(|| job.scene.clone());
+        found.push(Finding { severity, scene, element: Some(job.element.clone()), ..finding });
     };
     match made {
         Ok((channels, trouble)) => {
@@ -167,6 +203,8 @@ struct Examined {
     media: Media,
     /// The scale of every frame, if the clip has any motion.
     scales: Option<Vec<f32>>,
+    /// How many of the frames asked for there are.
+    frames: usize,
 }
 
 fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
@@ -184,8 +222,8 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
     if media.format == "image2" || media.format.ends_with("_pipe") || media.frames <= 1 {
         return refused("is a picture, and a clip cannot be one yet", "show it with an image element, or make a video of it");
     }
-    if media.alpha {
-        return refused("has transparency, which a clip cannot have yet", "put it on a background and save it without transparency");
+    if media.alpha && job.node.is_none() {
+        return refused("has transparency, which this clip element cannot show", "use an element of the kind video for it");
     }
     if WITHOUT_INDEX.contains(&media.format.as_str()) {
         return refused(&format!("is in the format {}, where frames cannot be found exactly", media.format), "convert it to MP4");
@@ -196,6 +234,10 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
     // The end of the clip is rounded up to a whole frame, so less than one may be missing.
     let missing = job.from + job.frames as f64 / fps - end_of(&media);
     if missing > 1.0 / fps - 1e-6 {
+        if job.is_loose {
+            let frames = ((end_of(&media) - job.from) * fps + 1e-6).max(0.0) as usize;
+            return Ok(Examined { path, media, scales: None, frames });
+        }
         return Err(too_short(job, missing));
     }
     let scales: Vec<f32> = (0..job.frames).map(|n| scale_at(&job.scale, n as f64 / fps)).collect();
@@ -204,18 +246,43 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
         return Err(fault("out-of-range", message, "keep the scale at 1 or above"));
     }
     let zoomed = scales.iter().any(|&scale| scale > 1.0 + 1e-4);
-    Ok(Examined { path, media, scales: zoomed.then_some(scales) })
+    Ok(Examined { path, media, scales: zoomed.then_some(scales), frames: job.frames })
 }
 
 fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
-    let Examined { path, media, scales } = examine(dir, job, fps)?;
+    let Examined { path, media, scales, frames } = examine(dir, job, fps)?;
+    if job.node.is_some() {
+        return reel(dir, &path, &media, job, frames, fps);
+    }
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
     if scales.is_none() && is_ready(&media, job, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, channels: media.channels, trouble: None });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None });
     }
     let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref())?;
-    Ok(Made { layer: layer(made, 0, Matrix::Bt709), channels: media.channels, trouble })
+    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble })
+}
+
+/// A video for `Shape::Video`. It is converted in long pieces and in its own shape, so that cutting, moving and resizing it
+/// costs nothing. The layer tells the file, its size and its first frame.
+fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fps: f64) -> Result<Made> {
+    let shown = (media.w as f64 * media.sar, media.h as f64);
+    let share = (WIDEST / shown.0.max(shown.1)).min(1.0);
+    let even = |side: f64| ((side * share / 2.0).round() as usize).max(1) * 2;
+    let size = (even(shown.0), even(shown.1));
+    let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix };
+    let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), ..job.clone() };
+    if frames == 0 || !media.alpha && is_ready(media, &whole, fps) {
+        let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None });
+    }
+    let begin = (job.from / PIECE).floor() * PIECE;
+    let end = ((job.from + frames as f64 / fps) / PIECE - 1e-9).ceil() * PIECE;
+    let first = ((job.from - begin) * fps).round() as usize;
+    let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
+    let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
+    let (made, trouble) = convert(dir, path, media, &whole, fps, None)?;
+    Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble })
 }
 
 fn end_of(media: &Media) -> f64 {
@@ -297,10 +364,14 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
     let close = scales.is_some_and(|scales| scales.iter().any(|&scale| scale >= CLOSE));
     // A whole number, so that a zoom at rest puts every pixel where the clip without a zoom has it.
     let times = if close && cover(media, (job.w, job.h)) < 1.0 { 2 } else { 1 };
-    let filters = filters(media, (job.w, job.h), times, job.focus, fps)?;
+    let mut filters = filters(media, (job.w, job.h), times, job.focus, fps)?;
+    let (encoding, kind) = if media.alpha { (&CLEAR[..], ".mkv") } else { (&ENCODING[..], ".mp4") };
+    if media.alpha {
+        filters = clear(media, (job.w, job.h), fps);
+    }
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
     let what = format!("{RECIPE} {hash} {} {} {}x{} {scales:?} {filters}", job.from, job.frames, job.w, job.h);
-    let name = format!("{}.mp4", &blake3::hash(what.as_bytes()).to_hex()[..32]);
+    let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let file = clips.join(&name);
     let frames_in = |file: &Path| {
         let made = video::probe(file).ok().filter(|made| (made.w, made.h) == (job.w, job.h) && made.constant_fps);
@@ -309,13 +380,18 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
     let log = file.with_extension("log");
     if frames_in(&file) != job.frames {
         std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
-        let part = part_of(&file, ".mp4");
+        let part = part_of(&file, kind);
         let mut input = video::ffmpeg();
+        // ffmpeg's own decoders for these leave the transparency out.
+        let decoder = [("vp9", "libvpx-vp9"), ("vp8", "libvpx")].into_iter().find(|(codec, _)| media.alpha && media.codec == *codec);
+        if let Some((_, decoder)) = decoder {
+            input.args(["-c:v", decoder]);
+        }
         input.args(["-noaccurate_seek", "-ss", &format!("{:.6}", job.from), "-i"]).arg(video::literal(path));
         input.args(["-map", "0:V:0", "-frames:v", &job.frames.to_string(), "-vf"]);
         let made = match scales {
             None => {
-                input.arg(filters).args(ENCODING).arg(video::literal(&part));
+                input.arg(filters).args(encoding).arg(video::literal(&part));
                 run(input)
             }
             Some(scales) => {
@@ -354,11 +430,23 @@ fn cover(media: &Media, (w, h): (usize, usize)) -> f64 {
     (w as f64 / (media.w as f64 * media.sar)).max(h as f64 / media.h as f64)
 }
 
+/// The film's rate, each frame holding what a player would show then; the last may be repeated once.
+/// The 1000 us are for files that round their times to milliseconds, such as MKV and WebM.
+fn rate(fps: f64) -> String {
+    format!("settb=AVTB,setpts=PTS-1000,fps=fps={fps}:start_time=0:round=up,tpad=stop=1:stop_mode=clone")
+}
+
+/// The filters for a source with transparency, which is graphics and so not HDR.
+fn clear(media: &Media, (w, h): (usize, usize), fps: f64) -> String {
+    let from = if media.color_space == "bt709" { "bt709" } else { "bt601" };
+    let is_rgb = media.pix_fmt.contains("rgb") || media.pix_fmt.contains("bgr") || media.pix_fmt.starts_with("gbr");
+    let matrix = if is_rgb { String::new() } else { format!(":in_color_matrix={from}") };
+    format!("{},scale={w}:{h}:{SCALER}{matrix}:out_color_matrix=bt709:out_range=tv,format=yuva420p", rate(fps))
+}
+
 /// The ffmpeg filters from the source to a `w` x `h` box, both sides `times` as large, of limited-range BT.709 in the film's rate.
 fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32), fps: f64) -> Result<String> {
-    // Each frame of the result holds the source frame that a player would show then; the last may be repeated once.
-    // The 1000 us are for files that round their times to milliseconds, such as MKV and WebM.
-    let mut chain = vec![format!("settb=AVTB,setpts=PTS-1000,fps=fps={fps}:start_time=0:round=up,tpad=stop=1:stop_mode=clone")];
+    let mut chain = vec![rate(fps)];
     let range = if media.full_range { "pc" } else { "tv" };
     let rgb = ["rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr", "pal8", "x2rgb"].iter().any(|p| media.pix_fmt.starts_with(p));
     let hdr = is_hdr(media);

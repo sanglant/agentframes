@@ -45,6 +45,9 @@ pub struct Script {
     pub master: Option<Master>,
     #[serde(deserialize_with = "list")]
     pub scenes: Vec<Scene>,
+    /// What lies above all scenes, bottom first. `from` and `to` count from the start of the film.
+    #[serde(default, deserialize_with = "list")]
+    pub elements: Vec<Element>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -173,6 +176,9 @@ pub struct Scene {
     pub id: String,
     pub layout: String,
     pub length: Length,
+    /// What happens here, for the people and agents who make the film.
+    #[serde(default)]
+    pub note: Option<String>,
     #[serde(default)]
     pub fields: BTreeMap<String, Field>,
     #[serde(default, deserialize_with = "list")]
@@ -292,7 +298,9 @@ fn centre() -> (f32, f32) {
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Voice {
-    pub src: String,
+    /// Without a file the voice is only planned: `text` gives it a likely length.
+    #[serde(default)]
+    pub src: Option<String>,
     #[serde(default)]
     pub timings: Option<String>,
     #[serde(default)]
@@ -429,11 +437,23 @@ pub enum Kind {
     Clip,
     Captions,
     Repeat,
+    Video,
 }
 
 impl Kind {
-    const ALL: [Kind; 10] =
-        [Kind::Group, Kind::Rect, Kind::Radials, Kind::Path, Kind::Text, Kind::Image, Kind::Svg, Kind::Clip, Kind::Captions, Kind::Repeat];
+    const ALL: [Kind; 11] = [
+        Kind::Group,
+        Kind::Rect,
+        Kind::Radials,
+        Kind::Path,
+        Kind::Text,
+        Kind::Image,
+        Kind::Svg,
+        Kind::Clip,
+        Kind::Captions,
+        Kind::Repeat,
+        Kind::Video,
+    ];
 
     pub fn name(self) -> &'static str {
         words_of::<Kind>()[self as usize]
@@ -449,10 +469,12 @@ impl Kind {
             Kind::Text => &["field", "content", "style", "color", "align", "valign", "max_lines"],
             Kind::Image | Kind::Svg => &["clip", "src", "field"],
             Kind::Clip => &["radius"],
+            Kind::Video => &["src", "field", "in", "focus", "radius", "sound"],
             Kind::Captions => &["style", "color", "align", "valign", "max_lines", "max_chars", "item"],
             Kind::Repeat => &["item", "items", "where", "gap", "column", "states"],
         };
-        let shared = ["id", "kind", "x", "y", "w", "h", "hidden", "opacity", "rotation", "scale", "origin", "shadow", "motion"];
+        let shared =
+            ["id", "kind", "x", "y", "w", "h", "from", "to", "hidden", "opacity", "rotation", "scale", "origin", "shadow", "motion"];
         shared.contains(&property) || own.contains(&property)
     }
 }
@@ -472,6 +494,12 @@ pub struct Element {
     pub w: Option<Size>,
     #[serde(default)]
     pub h: Option<Size>,
+    /// Seconds from which and until which it shows, counted from the start of what is around it: the scene, the film for its
+    /// own elements, or a group with a time of its own. Its motion counts from there too.
+    #[serde(default)]
+    pub from: Option<f64>,
+    #[serde(default)]
+    pub to: Option<f64>,
     #[serde(default)]
     pub hidden: Option<bool>,
     #[serde(default)]
@@ -500,6 +528,15 @@ pub struct Element {
     pub d: Option<String>,
     #[serde(default)]
     pub src: Option<String>,
+    /// Seconds of the video's file at its first frame.
+    #[serde(default)]
+    pub r#in: Option<f64>,
+    /// The point of a video that stays visible when it is cropped, as shares of its width and height.
+    #[serde(default)]
+    pub focus: Option<(f32, f32)>,
+    /// Volume of a video's own sound in dB; without it the video is silent.
+    #[serde(default)]
+    pub sound: Option<f64>,
     /// Name of the scene's field with the text or the path.
     #[serde(default)]
     pub field: Option<String>,
@@ -572,7 +609,7 @@ macro_rules! changeable {
     };
 }
 
-changeable!(x y w h hidden opacity rotation scale origin clip shadow fill stroke radius layers d src field style color align valign
+changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d src r#in focus sound field style color align valign
     max_lines max_chars content row column items r#where gap states motion);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -967,6 +1004,9 @@ pub(super) fn check_template(template: &Template, at: &Spot, found: &mut Vec<Fin
 /// What the types alone do not refuse in a script. A scene's own elements share their ids with its layout.
 pub(super) fn check_script(script: &Script, template: Option<&Template>, names: &Names, at: &Spot, found: &mut Vec<Finding>) {
     check_ids(script.audio.iter().map(|track| &track.id), &at.key("audio"), found);
+    let mut over = Vec::new();
+    script.elements.iter().for_each(|element| check_element(element, &at.key("elements"), &mut over, found));
+    check_unique(&over, &at.key("elements"), found);
     let scenes = at.key("scenes");
     check_ids(script.scenes.iter().map(|scene| &scene.id), &scenes, found);
     for scene in &script.scenes {

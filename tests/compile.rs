@@ -2,7 +2,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use agentframes::model::{Node, Prop, Shape, State, Tween};
+use agentframes::model::{Node, Prop, Reel, Shape, State, Tween};
 use agentframes::project::check::Finding;
 use agentframes::project::compile::{self, ClipJob, Compiled, SceneTime};
 use agentframes::project::{variant, Project};
@@ -586,18 +586,26 @@ fn clip_in_group() {
     assert!(cut(&scene.under[1]) && cut(&scene.over[0]), "both sides are cut to the box");
 }
 
+/// The moving pictures among the layers, which are drawn and not copied.
+fn reels(c: &Compiled) -> Vec<Reel> {
+    let mut found = Vec::new();
+    let scene = &c.film.scenes[0];
+    scene.under.iter().chain(&scene.over).for_each(|node| node.reels(&mut |reel| found.push(reel.clone())));
+    found
+}
+
 #[test]
 fn a_shadow_with_only_the_clip_to_cast_it() {
-    let found = |children: Value| {
+    let copied = |children: Value| {
         let window = group("window", children, json!({"shadow": {"dy": 4, "blur": 10, "color": "ink"}}));
-        found(json!([window]), json!({"clips": [clip("one", json!({}))]}))
+        let c = compiled(json!([window]), json!({"clips": [clip("one", json!({}))]}));
+        assert_eq!(reels(&c).is_empty(), c.clips[0].node.is_none());
+        reels(&c).is_empty()
     };
-    let finding = only(found(json!([slot(json!({}))])), "unsupported", Some("window"));
-    says(&finding, &["shadow", "screen"]);
-    only(found(json!([slot(json!({})), rect("label", json!({}))])), "unsupported", Some("window"));
-    let nested = found(json!([group("inner", json!([slot(json!({}))]), json!({}))]));
-    only(nested, "unsupported", Some("window"));
-    assert_eq!(found(json!([rect("back", json!({})), slot(json!({}))])), []);
+    assert!(!copied(json!([slot(json!({}))])));
+    assert!(!copied(json!([slot(json!({})), rect("label", json!({}))])));
+    assert!(!copied(json!([group("inner", json!([slot(json!({}))]), json!({}))])));
+    assert!(copied(json!([rect("back", json!({})), slot(json!({}))])));
 }
 
 #[test]
@@ -612,10 +620,10 @@ fn clip_in_a_box() {
 
 #[test]
 fn clip_parent_moves() {
-    let found = |parent: Value| {
+    let drawn = |parent: Value| {
         let parent = with(json!({"x": 90, "y": 90, "w": 700, "h": 400}), parent);
         let elements = json!([group("window", json!([slot(json!({"x": 10, "y": 10}))]), parent)]);
-        found(elements, json!({"clips": [clip("one", json!({}))]}))
+        reels(&compiled(elements, json!({"clips": [clip("one", json!({}))]}))).len()
     };
     let parents = [
         moved(json!({"y": [[0, 10], [1, 0]]})),
@@ -627,9 +635,9 @@ fn clip_parent_moves() {
         json!({"clip": 0, "w": 300}),
     ];
     for parent in parents {
-        says(&only(found(parent), "unsupported", Some("window")), &["screen"]);
+        assert_eq!(drawn(parent.clone()), 1, "{parent}");
     }
-    assert_eq!(found(json!({"clip": 0})), []);
+    assert_eq!(drawn(json!({"clip": 0})), 0);
 }
 
 #[test]
@@ -638,36 +646,93 @@ fn a_clip_inside_captions() {
     let lines = |item: Value| json!([{"id": "lines", "kind": "captions", "w": 900, "h": 500, "item": item}]);
     let rest = json!({"voice": voice(&dir, "vo", 2.0), "clips": [clip("one", json!({}))]});
     for item in [slot(json!({})), group("window", json!([slot(json!({}))]), json!({}))] {
-        let found = output(&at(&dir, film(lines(item), json!([scene(rest.clone())]))), "en-wide").1;
-        assert_eq!(found[0].code, "unsupported", "{found:#?}");
-        says(&found[0], &["caption"]);
+        let c = clean(&at(&dir, film(lines(item), json!([scene(rest.clone())]))), "en-wide");
+        assert!(!reels(&c).is_empty());
     }
 }
 
 #[test]
-fn what_a_clip_cannot_do() {
-    let clips = json!({"clips": [clip("one", json!({}))]});
-    let faults = [
-        (json!({"radius": 12}), "radius"),
-        (json!({"shadow": {"dy": 1, "blur": 1, "color": "ink"}}), "shadow"),
-        (json!({"opacity": 0.5}), "opacity"),
-        (json!({"rotation": 2}), "rotation"),
-        (moved(json!({"opacity": [[0, 0], [1, 1]]})), "opacity"),
-        (moved(json!({"x": [[0, 0], [1, 1]]})), "x"),
-        (json!({"origin": [0, 0], "scale": 1.2}), "origin"),
+fn a_clip_can_look_and_move_like_anything_else() {
+    let clips = json!({"clips": [clip("one", json!({"out": 1})), clip("two", json!({"in": 3, "focus": [0.2, 0.5], "sound": -3}))]});
+    let looks = [
+        json!({"radius": 12}),
+        json!({"shadow": {"dy": 1, "blur": 1, "color": "ink"}}),
+        json!({"opacity": 0.5}),
+        json!({"rotation": 2}),
+        moved(json!({"opacity": [[0, 0], [1, 1]]})),
+        moved(json!({"x": [[0, 0], [1, 1]]})),
+        moved(json!({"scale": [[0, 0.5], [1, 1]]})),
+        json!({"origin": [0, 0], "scale": 1.2}),
+        json!({"x": 1500}),
+        json!({"from": 0, "to": 4}),
     ];
-    for (fault, name) in faults {
-        says(&only(found(json!([slot(fault)]), clips.clone()), "unsupported", Some("screen")), &[&format!("`{name}`")]);
+    for look in looks {
+        let c = compiled(json!([slot(look.clone())]), clips.clone());
+        let times: Vec<_> = reels(&c).iter().map(|reel| (reel.at, reel.seconds)).collect();
+        assert_eq!(times, [(0.0, 1.0), (1.0, 3.0)], "{look}");
+        assert_eq!((c.film.scenes.len(), c.clips.len()), (1, 2), "the scene is not cut into pieces");
+        assert_eq!((c.clips[1].from, c.clips[1].frames, c.clips[1].focus), (3.0, 90, (0.2, 0.5)));
+        assert_eq!((c.sounds.len(), c.sounds[0].at, c.sounds[0].from), (1, 1.0, 3.0));
     }
-    assert_eq!(found(json!([slot(json!({"radius": 0, "opacity": 1, "rotation": 0, "motion": []}))]), clips.clone()), []);
+    let plain = compiled(json!([slot(json!({"radius": 0, "opacity": 1, "rotation": 0, "motion": []}))]), clips);
+    assert_eq!(reels(&plain), [], "a plain one is copied, which is faster");
 
-    let second = json!([slot(json!({})), slot(json!({"id": "face"}))]);
-    assert_eq!(found(second.clone(), clips.clone()), []);
+    // Two at once: the lower one is copied, the upper one drawn.
     let both = json!({"clips": [clip("one", json!({})), clip("two", json!({"slot": "face"}))]});
-    only(found(second, both), "unsupported", Some("face"));
+    let c = compiled(json!([slot(json!({})), slot(json!({"id": "face", "w": 200, "h": 200}))]), both);
+    assert_eq!((c.clips.len(), reels(&c).len(), c.film.scenes[0].over.len()), (2, 1, 1));
+    let one = json!({"clips": [clip("one", json!({}))]});
+    only(found(json!([slot(json!({"w": 0}))]), one), "invalid-value", Some("screen"));
+}
 
-    says(&only(found(json!([slot(json!({"x": 1500}))]), clips.clone()), "unsupported", Some("screen")), &["1500"]);
-    only(found(json!([slot(json!({"w": 0}))]), clips), "invalid-value", Some("screen"));
+fn video(id: &str, rest: Value) -> Value {
+    with(json!({"id": id, "kind": "video", "src": "face.webm", "x": 10, "y": 10, "w": 301, "h": 200}), rest)
+}
+
+#[test]
+fn a_video_is_an_element_with_a_time() {
+    let entry = json!([{"id": "in", "at": 0.5, "tracks": {"opacity": [[0, 0], [0.5, 1]]}}, {"id": "out", "at": {"end": -1}, "tracks": {"opacity": [[0, 1], [1, 0]]}}]);
+    let c = compiled(json!([video("face", json!({"from": 1, "to": 3, "in": 5, "sound": 0, "motion": entry}))]), json!({}));
+    let job = &c.clips[0];
+    assert_eq!((job.from, job.frames, job.w, job.h, job.is_loose), (5.0, 60, 302, 200, false));
+    assert_eq!((reels(&c)[0].at, c.sounds[0].at, c.sounds[0].seconds), (1.0, 1.0, 2.0));
+    // Motion counts from the element's own start and end.
+    let node = &inside(&under(&c)[0])[0];
+    assert_eq!(node.tweens.iter().map(|t| (t.at * 100.0).round() / 100.0).collect::<Vec<_>>(), [1.5, 2.0]);
+
+    // Without an end it shows to the end of the scene, or of the file.
+    let c = compiled(json!([video("face", json!({"from": 1}))]), json!({}));
+    assert_eq!((c.clips[0].frames, c.clips[0].is_loose), (90, true));
+    // In a group with a time of its own the inner time counts from there.
+    let c = compiled(json!([group("g", json!([video("face", json!({"from": 0.5}))]), json!({"from": 1, "to": 2}))]), json!({}));
+    assert_eq!((reels(&c)[0].at, c.clips[0].frames), (1.5, 15));
+    only(found(json!([video("face", json!({"from": 2, "to": 1}))]), json!({})), "out-of-range", Some("face"));
+    // What lies outside the scene is no fault: the scene may have become shorter.
+    assert_eq!(compiled(json!([video("face", json!({"from": 5, "to": 6}))]), json!({})).clips.len(), 0);
+}
+
+#[test]
+fn elements_of_the_film_lie_over_its_scenes() {
+    let mut project =
+        film(json!([rect("card", json!({"x": 1}))]), json!([scene(json!({})), scene(json!({"id": "b"})), scene(json!({"id": "c"}))]));
+    let logo = rect("logo", with(json!({"x": 7, "from": 3, "to": 5}), moved(json!({"opacity": [[0, 0], [1, 1]]}))));
+    project.script["elements"] = json!([logo, video("face", json!({"from": 3.5, "to": 9, "sound": 0}))]);
+    let c = clean(&project, "en-wide");
+    let shown: Vec<Vec<f32>> = c.film.scenes.iter().map(|scene| lefts(&scene.under)).collect();
+    assert_eq!(shown, [vec![1.0, 7.0, 10.0], vec![1.0, 7.0, 10.0], vec![1.0, 10.0]]);
+    // The second scene starts at 4 s of the film, a second after the logo.
+    let start = |i: usize| inside(&c.film.scenes[i].under[1])[0].tweens[0].at.round();
+    assert_eq!((start(0), start(1)), (3.0, -1.0));
+    let faces: Vec<_> = c.clips.iter().map(|job| (job.from, job.frames, job.path.as_str())).collect();
+    assert_eq!(faces, [(0.0, 15, "script/elements/face"), (0.5, 120, "script/elements/face"), (4.5, 30, "script/elements/face")]);
+    let sounds: Vec<_> = c.sounds.iter().map(|sound| (sound.at, sound.starts, sound.ends)).collect();
+    assert_eq!(sounds, [(3.5, true, false), (4.0, false, false), (8.0, false, true)]);
+
+    project.script["elements"] = json!([rect("logo", json!({"fill": "nocolour"}))]);
+    let (_, found) = output(&project, "en-wide");
+    assert!(found.iter().all(|f| f.scene.is_none() && f.message.starts_with("script/elements/logo: ")), "{found:#?}");
+    project.script["elements"] = json!([rect("logo", json!({})), rect("logo", json!({}))]);
+    assert_eq!(output(&project, "en-wide").1[0].code, "duplicate-id");
 }
 
 #[test]
@@ -956,6 +1021,7 @@ fn whatever_compiles_without_a_finding_can_be_rendered() {
 
     let looks: Vec<Value> = surroundings.iter().flat_map(|more| faults.iter().map(|fault| with(more.clone(), fault.clone()))).collect();
     let bare = at(&dir, film(json!([]), json!([scene(json!({}))])));
+    ffmpeg(&["-f", "lavfi", "-i", "color=red:s=32x32:r=30:d=9", dir.join("reel.mp4").to_str().unwrap()]);
 
     // How many looks of this element are fine.
     let try_all = |element: &Value| {
@@ -981,6 +1047,14 @@ fn whatever_compiles_without_a_finding_can_be_rendered() {
                 assert!(found.iter().all(|f| f.code == "kind-mismatch") && !found.is_empty(), "{name}: {found:#?}");
                 continue;
             };
+            // The clips are prepared later; any film will do in their place.
+            let mut compiled = compiled;
+            for scene in &mut compiled.film.scenes {
+                Node::retain_reels(&mut scene.under, &mut |reel, _| {
+                    *reel = Reel { src: "reel.mp4".into(), size: (32, 32), ..reel.clone() };
+                    true
+                });
+            }
             assert_eq!(render::validate(&compiled.film, &project.dir), Vec::<String>::new(), "{name}: {found:#?}");
             accepted += usize::from(found.is_empty());
             assert!(found.iter().all(|f| f.scene.as_deref() == Some("a") && f.element.is_some()), "{name}: {found:#?}");

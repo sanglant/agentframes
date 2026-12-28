@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::check::{rounded, Finding, Site};
-use super::format::{Clip, Kind, Length, Pads, Scene, Script, Template, TransitionKind};
+use super::format::{Clip, Element, Kind, Length, Pads, Scene, Script, Template, TransitionKind};
 use super::layout::{self, Placed};
 use super::motion::Moments;
-use super::nodes::{Files, Painter, Shown, Sides};
+use super::nodes::{Files, Moves, Painter, Shown, Sides};
 use super::read::words_of;
 use super::variant::Output;
 use super::voice::{self, Spoken};
@@ -29,6 +29,24 @@ pub struct Compiled {
     pub voices: Vec<VoiceTime>,
     /// The boxes of every scene, bottom first, in the order of `scenes`.
     pub placed: Vec<Vec<Placed>>,
+    /// The same for the elements of the film that show during each scene.
+    pub over: Vec<Vec<Placed>>,
+    /// How the elements of `placed` and of `over` move, in the order in which they lie inside each other.
+    pub moves: Vec<[Vec<Moves>; 2]>,
+    /// The own sound of clips and videos.
+    pub sounds: Vec<ClipSound>,
+}
+
+/// The sound of a video, in seconds of the film.
+pub struct ClipSound {
+    pub src: String,
+    pub from: f64,
+    pub at: f64,
+    pub seconds: f64,
+    pub volume: f64,
+    /// Whether the video starts and ends here, or only a scene does.
+    pub starts: bool,
+    pub ends: bool,
 }
 
 /// A voice and when it starts, in seconds of the film.
@@ -41,8 +59,14 @@ pub struct VoiceTime {
 /// The part of a clip that one engine scene shows.
 #[derive(Clone)]
 pub struct ClipJob {
-    /// Position of the engine scene in `film.scenes`.
+    /// Position of the engine scene in `film.scenes`, or of the first one with the node.
     pub index: usize,
+    /// The file name in the `Shape::Video` that shows it; without one it is the video of the engine scene.
+    pub node: Option<String>,
+    /// It shows as long as the file lasts, if that is shorter.
+    pub is_loose: bool,
+    /// Where it is written in the project.
+    pub path: String,
     /// Ids of the project's scene, its clip and the clip element.
     pub scene: String,
     pub clip: String,
@@ -72,13 +96,13 @@ pub struct SceneTime {
 }
 
 /// A clip in its slot.
-struct Part<'a> {
-    clip: &'a Clip,
+pub(super) struct Part<'a> {
+    pub clip: &'a Clip,
     /// Seconds of the scene, and the frames `first..end` that show it.
-    start: f64,
-    stop: f64,
-    first: usize,
-    end: usize,
+    pub start: f64,
+    pub stop: f64,
+    pub first: usize,
+    pub end: usize,
 }
 
 /// The first frame at or after this time.
@@ -105,9 +129,21 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
 
     let fonts = template.tokens.fonts.clone();
     let film = Film { width: format.w, height: format.h, fps: script.fps, fonts, scenes: Vec::new(), audio: Vec::new() };
-    let compiled = Compiled { film, clips: Vec::new(), scenes: Vec::new(), talk: Vec::new(), voices: Vec::new(), placed: Vec::new() };
+    let compiled = Compiled {
+        film,
+        clips: Vec::new(),
+        scenes: Vec::new(),
+        talk: Vec::new(),
+        voices: Vec::new(),
+        placed: Vec::new(),
+        over: Vec::new(),
+        moves: Vec::new(),
+        sounds: Vec::new(),
+    };
     let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found };
-    script.scenes.iter().for_each(|scene| compiler.scene(scene));
+    let lengths: Vec<usize> = script.scenes.iter().map(|scene| compiler.frames(scene)).collect();
+    let film = lengths.iter().fold(0usize, |sum, frames| sum.saturating_add(*frames)) as f64 / script.fps;
+    script.scenes.iter().zip(lengths).for_each(|(scene, frames)| compiler.scene(scene, frames, film));
     (Some(compiler.compiled), compiler.found)
 }
 
@@ -157,7 +193,7 @@ fn voices(dir: &Path, scenes: &[Scene], o: &Output) -> (BTreeMap<String, Spoken>
             }
             Err(e) => e,
         };
-        let missing = [Some(&voice.src), voice.timings.as_ref()].into_iter().flatten().find(|file| !dir.join(file).is_file());
+        let missing = [voice.src.as_ref(), voice.timings.as_ref()].into_iter().flatten().find(|file| !dir.join(file).is_file());
         let (code, message, fix) = match missing {
             Some(file) => ("missing-file", format!("there is no file \"{file}\""), "correct the path, which starts at the project folder"),
             None => ("invalid-value", format!("{e:#}"), "use an ElevenLabs file with timestamps, or a sound file with `timings`"),
@@ -176,7 +212,8 @@ struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    fn scene(&mut self, scene: &'a Scene) {
+    /// `film` is the length of the whole film in seconds.
+    fn scene(&mut self, scene: &'a Scene, frames: usize, film: f64) {
         let cx = self.cx;
         let (fps, spoken) = (cx.script.fps, cx.spoken.get(&scene.id));
         let site = Site { output: &cx.output.name, scene: &scene.id };
@@ -185,11 +222,7 @@ impl<'a> Compiler<'a> {
             let message = format!("the transition \"{kind}\" does not exist yet");
             self.found.push(site.error("unsupported", "transition", None, message, "use \"cut\", or remove `transition`".into()));
         }
-        let pads = scene.voice.as_ref().map_or(cx.script.voice, |voice| Pads {
-            lead: voice.lead.unwrap_or(cx.script.voice.lead),
-            tail: voice.tail.unwrap_or(cx.script.voice.tail),
-        });
-        let frames = self.frames(scene, site, pads);
+        let pads = self.pads(scene);
         let end = frames as f64 / fps;
         let slots = self.slots(scene, site, frames);
 
@@ -198,13 +231,62 @@ impl<'a> Compiler<'a> {
         let (placed, found) = layout::place(cx, scene);
         self.found.extend(found);
         self.check_slots(scene, site);
-        let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, &mut self.files);
-        let sides = painter.paint(&placed);
-        let (shown, found) = (painter.shown, painter.found);
-        self.found.extend(found);
-        self.compiled.placed.push(placed);
-
         let first = self.compiled.scenes.last().map_or(0, |before| before.first.saturating_add(before.frames));
+        let begin = first as f64 / fps;
+        let shows = |e: &&Element| e.from.unwrap_or_default() < begin + end - 1e-6 && e.to.is_none_or(|to| to > begin + 1e-6);
+        let elements: Vec<Element> = cx.script.elements.iter().filter(shows).cloned().collect();
+        let (over, mut found) = layout::place_over(cx, scene, &elements);
+
+        let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, &slots, &mut self.files);
+        let mut sides = painter.paint(&placed);
+        let (own_found, own_moves, own_wanted) = (painter.found.len(), painter.moves.len(), painter.wanted.len());
+        for (side, more) in sides.iter_mut().zip(painter.paint_over(&over, (-begin, film - begin))) {
+            side.extend(more);
+        }
+        let Painter { shown, found: mut painted, mut moves, wanted, .. } = painter;
+        found.extend(painted.split_off(own_found));
+        self.found.extend(painted);
+        self.found.extend(found.into_iter().map(|finding| of_film(finding, &scene.id)));
+        let over_moves = moves.split_off(own_moves);
+        self.compiled.moves.push([moves, over_moves]);
+        self.compiled.placed.push(placed);
+        self.compiled.over.push(over);
+        for (i, wanted) in wanted.into_iter().enumerate() {
+            let path = match &wanted.clip {
+                Some(clip) => format!("script/scenes/{}/clips/{clip}", scene.id),
+                None if i >= own_wanted => format!("script/elements/{}", wanted.element),
+                None => format!("script/scenes/{}/elements/{}", scene.id, wanted.element),
+            };
+            self.compiled.sounds.extend(wanted.sound.map(|volume| ClipSound {
+                src: wanted.src.clone(),
+                from: wanted.from,
+                at: begin + wanted.at,
+                seconds: wanted.frames as f64 / fps,
+                volume,
+                starts: wanted.starts,
+                ends: wanted.ends,
+            }));
+            self.compiled.clips.push(ClipJob {
+                index: self.compiled.film.scenes.len(),
+                node: Some(wanted.key),
+                is_loose: wanted.is_loose,
+                path,
+                scene: scene.id.clone(),
+                clip: wanted.clip.unwrap_or_default(),
+                element: wanted.element,
+                src: wanted.src,
+                from: wanted.from,
+                frames: wanted.frames,
+                x: 0,
+                y: 0,
+                w: wanted.size.0,
+                h: wanted.size.1,
+                focus: wanted.focus,
+                scale: Vec::new(),
+                sound: wanted.sound,
+            });
+        }
+
         if let Some(spoken) = spoken {
             let start = first as f64 / fps + pads.lead;
             let (from, to) = speech(spoken);
@@ -217,8 +299,14 @@ impl<'a> Compiler<'a> {
         self.engine_scenes(scene, site, time, sides, shown.as_ref(), parts);
     }
 
+    fn pads(&self, scene: &Scene) -> Pads {
+        let film = self.cx.script.voice;
+        scene.voice.as_ref().map_or(film, |voice| Pads { lead: voice.lead.unwrap_or(film.lead), tail: voice.tail.unwrap_or(film.tail) })
+    }
+
     /// The length of the scene in frames, at least one.
-    fn frames(&mut self, scene: &Scene, site: Site, pads: Pads) -> usize {
+    fn frames(&mut self, scene: &Scene) -> usize {
+        let (pads, site) = (self.pads(scene), Site { output: &self.cx.output.name, scene: &scene.id });
         let seconds = match scene.length {
             Length::Seconds(seconds) => seconds,
             Length::Voice => {
@@ -295,13 +383,26 @@ impl<'a> Compiler<'a> {
             let phase = from as f64 / fps;
             if let (Some(part), Some(shown)) = (part, shown) {
                 let Clip { id, src, r#in, focus, sound, .. } = part.clip;
+                let source = r#in + (phase - part.start).max(0.0);
+                self.compiled.sounds.extend(sound.map(|volume| ClipSound {
+                    src: src.clone(),
+                    from: source,
+                    at: time.first.saturating_add(from) as f64 / fps,
+                    seconds: (to - from) as f64 / fps,
+                    volume,
+                    starts: true,
+                    ends: true,
+                }));
                 self.compiled.clips.push(ClipJob {
                     index: self.compiled.film.scenes.len(),
+                    node: None,
+                    is_loose: false,
+                    path: format!("script/scenes/{}/clips/{id}", scene.id),
                     scene: scene.id.clone(),
                     clip: id.clone(),
                     element: shown.element.clone(),
                     src: src.clone(),
-                    from: r#in + (phase - part.start).max(0.0),
+                    from: source,
                     frames: to - from,
                     x: shown.x,
                     y: shown.y,
@@ -323,6 +424,12 @@ impl<'a> Compiler<'a> {
             });
         }
     }
+}
+
+/// A finding about an element of the film, which was made as if the scene had it.
+fn of_film(finding: Finding, scene: &str) -> Finding {
+    let moved = |text: &str| text.replacen(&format!("script/scenes/{scene}/elements/"), "script/elements/", 1);
+    Finding { path: moved(&finding.path), message: moved(&finding.message), scene: None, ..finding }
 }
 
 /// From the first to the last spoken character. A voice without word times is all speech.

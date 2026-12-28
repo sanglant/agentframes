@@ -24,7 +24,7 @@ fn polish() -> (TempDir, Spoken) {
 fn spoken(text: &str) -> Spoken {
     let count = text.chars().count();
     Spoken {
-        audio: "voice.mp3".into(),
+        audio: Some("voice.mp3".into()),
         seconds: count as f64 / 10.0,
         text: text.into(),
         starts: (0..count).map(|i| i as f64 / 10.0).collect(),
@@ -85,17 +85,18 @@ fn linkedin_captions() {
 #[test]
 fn elevenlabs_audio_is_cached_once() {
     let (dir, spoken) = polish();
-    assert!(spoken.audio.starts_with(dir.join(".agentframes/cache/voice")), "{:?}", spoken.audio);
-    assert_eq!(spoken.audio.extension().unwrap(), "mp3");
+    let audio = spoken.audio.clone().unwrap();
+    assert!(audio.starts_with(dir.join(".agentframes/cache/voice")), "{audio:?}");
+    assert_eq!(audio.extension().unwrap(), "mp3");
     // 5.2 s of sound and the padding of the MP3 encoder.
     assert!((5.2..5.5).contains(&spoken.seconds), "{}", spoken.seconds);
     assert_eq!(spoken.text, "Kliknij żółty przycisk. Potem żółty przycisk znowu.");
     assert_eq!((spoken.starts.len(), spoken.ends.len()), (51, 51));
-    let written = std::fs::metadata(&spoken.audio).unwrap().modified().unwrap();
+    let written = std::fs::metadata(&audio).unwrap().modified().unwrap();
     let again = voice::load(dir.path(), &voice_of(json!({ "src": "polish.json" }))).unwrap();
-    assert_eq!(again.audio, spoken.audio);
-    assert_eq!(std::fs::metadata(&again.audio).unwrap().modified().unwrap(), written);
-    assert_eq!(std::fs::read_dir(spoken.audio.parent().unwrap()).unwrap().count(), 1, "no part file is left");
+    assert_eq!(again.audio.as_ref(), Some(&audio));
+    assert_eq!(std::fs::metadata(&audio).unwrap().modified().unwrap(), written);
+    assert_eq!(std::fs::read_dir(audio.parent().unwrap()).unwrap().count(), 1, "no part file is left");
 }
 
 #[test]
@@ -194,7 +195,7 @@ fn audio_with_word_timings() {
     std::fs::write(dir.join("words.json"), r#"[[0.1, 0.4, "Add"], [0.5, 0.6, " a "], [0.8, 1.5, "filter"]]"#).unwrap();
     let mut voice = voice_of(json!({ "src": "vo.wav", "timings": "words.json", "text": "Add a filter." }));
     let spoken = voice::load(dir.path(), &voice).unwrap();
-    assert_eq!((spoken.audio.as_path(), spoken.seconds), (wav.as_path(), 2.0));
+    assert_eq!((spoken.audio.as_ref(), spoken.seconds), (Some(&wav), 2.0));
     assert_eq!(spoken.text, "Add a filter");
     assert_eq!(spoken.starts, [0.1, 0.1, 0.1, 0.4, 0.5, 0.6, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8]);
     assert_eq!(spoken.ends, [0.4, 0.4, 0.4, 0.5, 0.6, 0.8, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]);
@@ -315,4 +316,13 @@ fn one_differing_word_is_a_correction() {
     assert!(!flag("Add a filter.", "Add a sieve."));
     assert!(flag("Say UK.", "Tell Britain."), "two words");
     assert!(flag("Save.", "Save it."), "another number of words");
+}
+
+#[test]
+fn a_planned_voice() {
+    let dir = TempDir::new();
+    let spoken = voice::load(dir.path(), &voice_of(json!({ "text": "[calm] Zażółć gęślą jaźń. And one more." }))).unwrap();
+    assert_eq!((spoken.audio, spoken.text.as_str()), (None, "Zażółć gęślą jaźń. And one more."));
+    assert!((2.0..3.5).contains(&spoken.seconds), "{}", spoken.seconds);
+    assert!(voice::load(dir.path(), &voice_of(json!({}))).is_err() && voice::load(dir.path(), &voice_of(json!({ "text": " " }))).is_err());
 }

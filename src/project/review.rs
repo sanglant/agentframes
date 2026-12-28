@@ -87,6 +87,10 @@ fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Ou
                 ));
             }
             let own = scene.voice.as_ref().expect("a voice was read");
+            if voice.spoken.audio.is_none() {
+                let message = "there is no audio yet; the length is a guess from `text`".into();
+                found.push(warning(site.error("voice-missing", "voice", None, message, "make the audio and set `src`".into())));
+            }
             if voice::outdated(own, &voice.spoken) {
                 let message = "the audio says something else than `text`".into();
                 let fix = "make the audio again, or correct `text`";

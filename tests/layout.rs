@@ -524,7 +524,7 @@ fn letters_the_font_lacks() {
 fn spoken(text: &str) -> BTreeMap<String, Spoken> {
     let count = text.chars().count();
     let times = |from: usize| (from..from + count).map(|i| i as f64 / 10.0).collect();
-    let spoken = Spoken { audio: "a.mp3".into(), seconds: count as f64 / 10.0, text: text.into(), starts: times(0), ends: times(1) };
+    let spoken = Spoken { audio: Some("a.mp3".into()), seconds: count as f64 / 10.0, text: text.into(), starts: times(0), ends: times(1) };
     BTreeMap::from([("a".to_string(), spoken)])
 }
 

@@ -224,5 +224,6 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `text-overflow` | Warning: shorten the text or give it more room |
 | `off-picture` | Warning: move the element into the picture |
 | `low-contrast` | Warning: change the colour of the text or of what is below |
+| `voice-missing` | Warning: the voice is only planned; make the audio and set `src` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
 | `field-unused`, `override-unused` | Warning: remove it, or correct the name |

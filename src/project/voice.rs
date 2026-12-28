@@ -9,10 +9,15 @@ use serde::{de::DeserializeOwned, Deserialize};
 use super::format::Voice;
 use crate::video;
 
+/// Seconds for a character of a planned voice, and for the pause after a sentence.
+const PACE: f64 = 1.0 / 15.0;
+const PAUSE: f64 = 0.35;
+
 #[derive(Clone, Debug)]
 pub struct Spoken {
-    pub audio: PathBuf,
-    /// Length of the audio.
+    /// None while the voice is only planned.
+    pub audio: Option<PathBuf>,
+    /// Length of the audio, or a guess from the text.
     pub seconds: f64,
     pub text: String,
     /// One entry per character of `text`, in seconds from the start of the audio.
@@ -49,7 +54,11 @@ struct Alignment {
 
 /// Reads the voice of a scene; paths in `v` start at the project folder `dir`.
 pub fn load(dir: &Path, v: &Voice) -> Result<Spoken> {
-    let src = dir.join(&v.src);
+    let Some(src) = &v.src else {
+        let text = v.text.as_deref().filter(|text| !text.trim().is_empty());
+        return Ok(planned(text.context("a voice needs `src`, or `text` while there is no audio yet")?));
+    };
+    let src = dir.join(src);
     let name = || src.display().to_string();
     let elevenlabs = src.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let (audio, letters) = if elevenlabs {
@@ -74,12 +83,26 @@ pub fn load(dir: &Path, v: &Voice) -> Result<Spoken> {
     within(&letters, media.seconds).with_context(|| timed.display().to_string())?;
     let letters = without_tags(letters);
     Ok(Spoken {
-        audio,
+        audio: Some(audio),
         seconds: media.seconds,
         text: letters.iter().map(|l| l.c).collect(),
         starts: letters.iter().map(|l| l.start).collect(),
         ends: letters.iter().map(|l| l.end).collect(),
     })
+}
+
+/// Speech at a usual pace, so that a film can be planned before its voices are made.
+fn planned(text: &str) -> Spoken {
+    let (mut now, mut starts, mut ends) = (0.0, Vec::new(), Vec::new());
+    let text = plain(text).split_whitespace().collect::<Vec<_>>().join(" ");
+    for c in text.chars() {
+        starts.push(now);
+        now += PACE;
+        ends.push(now);
+        now += if matches!(c, '.' | '?' | '!') { PAUSE } else { 0.0 };
+    }
+    let seconds = ends.last().copied().unwrap_or_default();
+    Spoken { audio: None, seconds, text, starts, ends }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {

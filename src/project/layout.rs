@@ -69,6 +69,21 @@ pub fn place(cx: &Context, scene: &Scene) -> (Vec<Placed>, Vec<Finding>) {
     (placed, builder.found)
 }
 
+/// Elements of the film itself, placed as they look during this scene, whose fields they can show.
+pub fn place_over(cx: &Context, scene: &Scene, elements: &[Element]) -> (Vec<Placed>, Vec<Finding>) {
+    // The changes a scene makes are for its own elements.
+    let scene = Scene { overrides: Default::default(), ..scene.clone() };
+    let mut builder = Builder::new(cx, &scene);
+    let mut nodes = builder.over(elements);
+    let film = [cx.format.0 as f32, cx.format.1 as f32];
+    for node in &mut nodes {
+        builder.measure_inside(node, film, [false; 2]);
+        node.align_captions([Place::Start; 2]);
+    }
+    let placed = nodes.into_iter().map(|node| node.placed([0.0; 2])).collect();
+    (placed, builder.found)
+}
+
 /// Sizes and offsets. Pairs are `[along x, along y]`, so rows and columns share the code.
 impl Builder<'_> {
     /// Measures a child that keeps its own x and y in a parent with this room.

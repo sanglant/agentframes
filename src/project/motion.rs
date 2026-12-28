@@ -47,6 +47,8 @@ pub struct Context<'a> {
     pub own: State,
     /// Start and end of the caption around the element.
     pub item: Option<(f64, f64)>,
+    /// When the element starts and ends to show, which is what `start` and `end` mean.
+    pub window: (f64, f64),
 }
 
 struct Key {
@@ -146,7 +148,7 @@ impl Context<'_> {
             }
         }
         let start = self.start(entry)?;
-        let stretch = if fit == Some(Fit::End) { (self.moments.end - start).max(0.0) } else { 1.0 };
+        let stretch = if fit == Some(Fit::End) { (self.window.1 - start).max(0.0) } else { 1.0 };
         let track = |(prop, keys): (&Prop, &Vec<Keyframe>)| Ok((*prop, self.keys(entry, *prop, keys, &params, start, stretch)?));
         tracks.iter().map(track).collect()
     }
@@ -196,10 +198,10 @@ impl Context<'_> {
 
     /// The moment the entry counts from.
     fn start(&self, entry: &Motion) -> Result<f64, Box<Finding>> {
-        let Moments { scene, language, lead, end, .. } = *self.moments;
+        let Moments { scene, language, lead, .. } = *self.moments;
         match &entry.at {
-            Anchor::Start(seconds) => Ok(*seconds),
-            Anchor::End(seconds) => Ok(end + seconds),
+            Anchor::Start(seconds) => Ok(self.window.0 + seconds),
+            Anchor::End(seconds) => Ok(self.window.1 + seconds),
             Anchor::Cue { cue, offset } => {
                 let Some(moment) = scene.cues.get(cue) else {
                     let message = format!("scene \"{}\" has no cue \"{cue}\" in \"{language}\"", scene.id);

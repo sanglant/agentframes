@@ -386,7 +386,8 @@ fn has_element(project: &Project, names: &Names, id: &str) -> bool {
             holders.items()
         }
     });
-    let lists = holders.flat_map(|holder| holder.variants()).filter_map(|holder| holder.key("elements"));
+    let lists = holders.chain(Place::root(project, names, "script"));
+    let lists = lists.flat_map(|holder| holder.variants()).filter_map(|holder| holder.key("elements"));
     lists.flat_map(|list| list.elements()).any(|element| element.id() == Some(id))
 }
 

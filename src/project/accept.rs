@@ -126,9 +126,14 @@ fn faults(project: &Project) -> Faults {
     for root in ["script", "template"] {
         let Some(root) = Place::root(project, &names, root) else { continue };
         let holders = ["scenes", "layouts"].into_iter().filter_map(|key| root.key(key));
-        for holder in
-            holders.flat_map(|holders| if holders.value.is_array() || holders.is_choice() { holders.items() } else { holders.inside() })
-        {
+        let own = if root.path == "script" { vec![root.clone()] } else { Vec::new() };
+        for holder in own.into_iter().chain(holders.flat_map(|holders| {
+            if holders.value.is_array() || holders.is_choice() {
+                holders.items()
+            } else {
+                holders.inside()
+            }
+        })) {
             for list in holder.variants().iter().filter_map(|holder| holder.key("elements")) {
                 let nesting = list.nesting();
                 if nesting > DEEPEST {
