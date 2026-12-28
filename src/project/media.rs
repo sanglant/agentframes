@@ -17,7 +17,7 @@ use super::compile::{ClipJob, Compiled};
 use crate::model::{Tween, VideoLayer};
 use crate::video::{self, Matrix, Media};
 
-const CLIPS: &str = ".agentframes/cache/clips";
+pub(super) const CLIPS: &str = ".agentframes/cache/clips";
 /// Goes into every key: raise it when the same job would give other pixels.
 const RECIPE: u32 = 2;
 const AT_ONCE: usize = 4;
@@ -92,58 +92,84 @@ pub fn prepare(dir: &Path, job: &ClipJob, fps: f64) -> Result<VideoLayer> {
 
 /// The layers in the order of the jobs, or the first error.
 pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLayer>> {
-    each(dir, jobs, fps).into_iter().map(|made| Ok(made?.layer)).collect()
+    each(jobs, |job| one(dir, job, fps)).into_iter().map(|made| Ok(made?.layer)).collect()
+}
+
+/// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output.
+pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
+    let seen = each(&compiled.clips, |job| Ok(examine(dir, job, fps)?.media.channels));
+    compiled.clips.iter().zip(seen).flat_map(|(job, seen)| findings(job, seen.map(|channels| (channels, None)))).collect()
 }
 
 /// Puts every clip into its engine scene. A clip that cannot be shown gives a finding, which names no output.
 pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
-    let made = each(dir, &compiled.clips, fps);
+    let made = each(&compiled.clips, |job| one(dir, job, fps));
     let mut found = Vec::new();
     for (job, made) in compiled.clips.iter().zip(made) {
-        let place = format!("script/scenes/{}/clips/{}", job.scene, job.clip);
-        let mut note = |code, message: String, fix: &str| {
-            let finding = Finding::error(code, &place, format!("{place}: {message}"), Some(fix.into()));
-            found.push(Finding { scene: Some(job.scene.clone()), element: Some(job.element.clone()), ..finding });
-        };
-        match made {
-            Ok(Made { layer, channels, trouble }) => {
-                compiled.film.scenes[job.index].video = Some(layer);
-                if job.sound.is_some() && channels == 0 {
-                    let message = format!("`sound` is set, but \"{}\" has no sound", job.src);
-                    note("clip-without-sound", message, "remove `sound`, or use a file with sound");
-                }
-                if let Some(trouble) = trouble {
-                    let message = format!("\"{}\" may be damaged, and some frames may look broken: {trouble}", job.src);
-                    note("clip-damaged", message, "look at the clip in the film, and use an intact copy of the file if it looks broken");
-                    found.last_mut().expect("just added").severity = Severity::Warning;
-                }
-            }
-            Err(e) => match e.downcast_ref::<Fault>() {
-                Some(fault) => note(fault.code, fault.message.clone(), &fault.fix),
-                None => note("unsupported", format!("{e:#}"), "check that ffmpeg can read the file, or convert it to H.264 in MP4"),
-            },
-        }
+        let told = made.map(|Made { layer, channels, trouble }| {
+            compiled.film.scenes[job.index].video = Some(layer);
+            (channels, trouble)
+        });
+        found.extend(findings(job, told));
     }
     found
 }
 
-/// What every job gave, a few jobs at a time.
-fn each(dir: &Path, jobs: &[ClipJob], fps: f64) -> Vec<Result<Made>> {
+/// What the sound channels of a job's source, ffmpeg's complaints or the failure mean for the film.
+fn findings(job: &ClipJob, made: Result<(u32, Option<String>)>) -> Vec<Finding> {
+    let place = format!("script/scenes/{}/clips/{}", job.scene, job.clip);
+    let mut found = Vec::new();
+    let mut note = |code, severity, message: String, fix: &str| {
+        let finding = Finding::error(code, &place, format!("{place}: {message}"), Some(fix.into()));
+        found.push(Finding { severity, scene: Some(job.scene.clone()), element: Some(job.element.clone()), ..finding });
+    };
+    match made {
+        Ok((channels, trouble)) => {
+            if job.sound.is_some() && channels == 0 {
+                let message = format!("`sound` is set, but \"{}\" has no sound", job.src);
+                note("clip-without-sound", Severity::Error, message, "remove `sound`, or use a file with sound");
+            }
+            if let Some(trouble) = trouble {
+                let message = format!("\"{}\" may be damaged, and some frames may look broken: {trouble}", job.src);
+                let fix = "look at the clip in the film, and use an intact copy of the file if it looks broken";
+                note("clip-damaged", Severity::Warning, message, fix);
+            }
+        }
+        Err(e) => match e.downcast_ref::<Fault>() {
+            Some(fault) => note(fault.code, Severity::Error, fault.message.clone(), &fault.fix),
+            None => {
+                note("unsupported", Severity::Error, format!("{e:#}"), "check that ffmpeg can read the file, or convert it to H.264 in MP4")
+            }
+        },
+    }
+    found
+}
+
+/// Does the work for every job, a few at a time.
+fn each<T: Send + Sync>(jobs: &[ClipJob], work: impl Fn(&ClipJob) -> Result<T> + Sync) -> Vec<Result<T>> {
     let next = AtomicUsize::new(0);
-    let made: Vec<OnceLock<Result<Made>>> = jobs.iter().map(|_| OnceLock::new()).collect();
+    let made: Vec<OnceLock<Result<T>>> = jobs.iter().map(|_| OnceLock::new()).collect();
     std::thread::scope(|scope| {
         for _ in 0..AT_ONCE.min(jobs.len()) {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(job) = jobs.get(i) else { break };
-                let _ = made[i].set(one(dir, job, fps));
+                let _ = made[i].set(work(job));
             });
         }
     });
     made.into_iter().map(|made| made.into_inner().expect("every job ran")).collect()
 }
 
-fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
+/// A source that can be shown as the job asks.
+struct Examined {
+    path: PathBuf,
+    media: Media,
+    /// The scale of every frame, if the clip has any motion.
+    scales: Option<Vec<f32>>,
+}
+
+fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
     let path = dir.join(&job.src);
     let src = &job.src;
     if !path.is_file() {
@@ -178,12 +204,17 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
         return Err(fault("out-of-range", message, "keep the scale at 1 or above"));
     }
     let zoomed = scales.iter().any(|&scale| scale > 1.0 + 1e-4);
+    Ok(Examined { path, media, scales: zoomed.then_some(scales) })
+}
+
+fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
+    let Examined { path, media, scales } = examine(dir, job, fps)?;
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
-    if !zoomed && is_ready(&media, job, fps) {
-        let layer = layer(src.clone(), (job.from * fps).round() as usize, media.matrix);
+    if scales.is_none() && is_ready(&media, job, fps) {
+        let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
         return Ok(Made { layer, channels: media.channels, trouble: None });
     }
-    let (made, trouble) = convert(dir, &path, &media, job, fps, zoomed.then_some(&scales))?;
+    let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref())?;
     Ok(Made { layer: layer(made, 0, Matrix::Bt709), channels: media.channels, trouble })
 }
 
@@ -231,7 +262,7 @@ fn scale_at(tweens: &[Tween], t: f64) -> f32 {
 }
 
 /// A part file of its own for every writer, so several processes can make the same result.
-fn part_of(file: &Path, extension: &str) -> PathBuf {
+pub(super) fn part_of(file: &Path, extension: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     file.with_extension(format!("{}.{}.part{extension}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
@@ -243,7 +274,7 @@ fn save(file: &Path, text: &str) -> Result<()> {
 }
 
 /// The hash of the file's content, read again only when its size or time of change differ.
-fn content_hash(clips: &Path, path: &Path) -> Result<String> {
+pub(super) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
     let metadata = std::fs::metadata(path)?;
     let stamp = format!("{} {} {}\n", metadata.len(), metadata.mtime(), metadata.mtime_nsec());
     let folder = clips.join("hashes");

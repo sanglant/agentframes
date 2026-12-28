@@ -1,0 +1,260 @@
+//! All checks of a film: what the compiler finds, and what would render but is probably not meant.
+
+use std::collections::BTreeSet;
+
+use skia_safe::Color;
+
+use super::accept::loose_ends;
+use super::check::{merged, rounded, Finding, Severity, Site};
+use super::compile::Compiled;
+use super::format::{Kind, Scene, Script, Template};
+use super::layout::{Placed, Rect};
+use super::refs::{Index, Kind as Name, Readers};
+use super::variant::{Names, Output};
+use super::{film, media, sound, voice, Project};
+use crate::color;
+use crate::model::Fill;
+
+/// Text of this size and above needs less contrast.
+const LARGE: f32 = 40.0;
+
+/// Errors first, then in the order of the scenes. A finding that several outputs share names them all.
+pub fn check(p: &Project, outputs: &[Output]) -> Vec<Finding> {
+    let mut found: Vec<Finding> = Vec::new();
+    for output in outputs {
+        let (compiled, mut own) = film::compiled(p, output);
+        if let (Some(compiled), Ok((script, template))) = (compiled, p.typed(output)) {
+            own.extend(media::inspect(&p.dir, &compiled, script.fps));
+            own.extend(sound::inspect(p, &script, &compiled));
+            own.extend(scenes(&script, &template, &compiled, output));
+        }
+        found.extend(own.into_iter().map(|finding| named(finding, output)));
+    }
+    let (gaps, strays) = loose_ends(p);
+    // The compiler tells the same about layouts in use, with the scene that shows it.
+    let told: BTreeSet<String> = found.iter().filter(|f| f.code == "unknown-reference").map(|f| claim(&f.message)).collect();
+    let is_asked = |finding: &Finding| finding.outputs.is_empty() || outputs.iter().any(|o| finding.outputs.contains(&o.name));
+    found.extend(gaps.into_iter().filter(|gap| is_asked(gap) && !told.contains(&claim(&gap.message))));
+    found.extend(strays.into_iter().filter(is_asked).map(|stray| Finding {
+        code: "override-unused",
+        severity: Severity::Warning,
+        fix: Some("remove the override, or correct the id".into()),
+        ..stray
+    }));
+    found.extend(unused_fields(p));
+
+    let mut found = merged(found);
+    let order: Vec<&str> = p.script["scenes"].as_array().into_iter().flatten().filter_map(|scene| scene["id"].as_str()).collect();
+    let place = |finding: &Finding| finding.scene.as_ref().and_then(|scene| order.iter().position(|id| id == scene));
+    found.sort_by_key(|finding| (finding.severity != Severity::Error, place(finding)));
+    found
+}
+
+fn named(finding: Finding, output: &Output) -> Finding {
+    let outputs = if finding.outputs.is_empty() { vec![output.name.clone()] } else { finding.outputs };
+    Finding { outputs, ..finding }
+}
+
+/// The part of a message such as `there is no font "x"` that says which name is missing.
+fn claim(message: &str) -> String {
+    let from = message.find("there is no").unwrap_or_default();
+    message[from..].split_inclusive('"').take(2).collect()
+}
+
+fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Output) -> Vec<Finding> {
+    let mut found = Vec::new();
+    for ((scene, time), placed) in script.scenes.iter().zip(&compiled.scenes).zip(&compiled.placed) {
+        let site = Site { output: &output.name, scene: &scene.id };
+        if let Some(layout) = template.layouts.get(&scene.layout).filter(|layout| !layout.formats.contains(&output.format)) {
+            let message =
+                format!("the layout \"{}\" is arranged for {}, not for {}", scene.layout, layout.formats.join(", "), output.format);
+            let fix = format!("arrange it and add \"{}\" to its `formats`", output.format);
+            found.push(site.error("format-missing", "layout", None, message, fix));
+        }
+        numbers(scene, site, &mut found);
+        if let Some(voice) = compiled.voices.iter().find(|voice| voice.scene == scene.id) {
+            let spoken_until = voice.at + voice.spoken.seconds - time.first as f64 / script.fps;
+            let seconds = time.frames as f64 / script.fps;
+            // The last frame is rounded up, never down.
+            if seconds < spoken_until - 1e-6 {
+                let message = format!("the scene lasts {} s, but its voice ends at {} s", rounded(seconds), rounded(spoken_until));
+                found.push(site.error(
+                    "length-below-voice",
+                    "length",
+                    None,
+                    message,
+                    "use \"voice\" as the length, or more seconds".into(),
+                ));
+            }
+            let own = scene.voice.as_ref().expect("a voice was read");
+            if voice::outdated(own, &voice.spoken) {
+                let message = "the audio says something else than `text`".into();
+                let fix = "make the audio again, or correct `text`";
+                found.push(warning(site.error("voice-outdated", "voice", None, message, fix.into())));
+            }
+            if own.captions.as_ref().is_some_and(|lines| !lines.is_empty() && voice::hand_captions(&voice.spoken, lines).1) {
+                let message = "the captions written by hand do not fit the audio".into();
+                let fix = "correct `captions`, or remove them to have them made from the audio";
+                found.push(warning(site.error("captions-outdated", "voice/captions", None, message, fix.into())));
+            }
+        }
+        let film = Rect { x: 0.0, y: 0.0, w: compiled.film.width as f32, h: compiled.film.height as f32 };
+        outside(placed, film, site, &mut found);
+        contrast(placed, template, site, &mut found);
+    }
+    found
+}
+
+fn warning(finding: Finding) -> Finding {
+    Finding { severity: Severity::Warning, ..finding }
+}
+
+/// Numbers that can be read, but make no sense.
+fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
+    let mut note = |place: String, message: String, fix: &str| {
+        found.push(site.error("out-of-range", &place, None, message, fix.into()));
+    };
+    for clip in &scene.clips {
+        let place = format!("clips/{}", clip.id);
+        if clip.out.is_some_and(|out| out <= clip.r#in) {
+            note(place.clone(), "`out` is not after `in`".into(), "set `out` to a later time, or remove it");
+        }
+        let (x, y) = clip.focus;
+        if ![x, y].iter().all(|share| (0.0..=1.0).contains(share)) {
+            note(place, format!("`focus` is [{x}, {y}], outside the picture"), "use shares of the width and height from 0 to 1");
+        }
+    }
+    let pads = scene.voice.iter().flat_map(|voice| [("lead", voice.lead), ("tail", voice.tail)]);
+    for (name, seconds) in pads.filter_map(|(name, seconds)| Some((name, seconds?))).filter(|(_, seconds)| *seconds < 0.0) {
+        note(format!("voice/{name}"), format!("`{name}` is {seconds} s"), "use 0 or more");
+    }
+}
+
+/// Text that reaches out of the picture, and anything else that lies wholly outside. Judged without motion, so at rest.
+fn outside(placed: &[Placed], film: Rect, site: Site, found: &mut Vec<Finding>) {
+    for element in placed {
+        let rect = element.rect;
+        let is_drawn = !matches!(element.element.kind, Kind::Group | Kind::Repeat | Kind::Captions);
+        let is_gone = rect.x >= film.w || rect.y >= film.h || rect.x + rect.w <= 0.0 || rect.y + rect.h <= 0.0;
+        let is_cut = |r: &Rect| r.x < -0.5 || r.y < -0.5 || r.x + r.w > film.w + 0.5 || r.y + r.h > film.h + 0.5;
+        let lines: Vec<Rect> = element.lines.iter().map(|line| Rect { x: line.x, y: line.y, w: line.w, h: line.h }).collect();
+        if lines.iter().any(is_cut) || is_drawn && is_gone && lines.is_empty() && element.element.kind != Kind::Text {
+            let what = if lines.is_empty() { "the element lies outside the picture" } else { "the text reaches out of the picture" };
+            let message = format!("{what}: x {:.0}, y {:.0}, w {:.0}, h {:.0}", rect.x, rect.y, rect.w, rect.h);
+            let place = format!("elements/{}", element.id);
+            found.push(warning(site.error("off-picture", &place, Some(&element.id), message, "move it into the picture".into())));
+        }
+        outside(&element.children, film, site, found);
+    }
+}
+
+/// A box that may be the background of a text. Without a colour nobody knows how the text looks on it.
+struct Ground {
+    rect: Rect,
+    color: Option<Color>,
+}
+
+fn contrast(placed: &[Placed], template: &Template, site: Site, found: &mut Vec<Finding>) {
+    let mut grounds = Vec::new();
+    let mut told = BTreeSet::new();
+    look(placed, true, &mut grounds, &mut |element, grounds| {
+        let style = element.element.style.as_ref().and_then(|name| template.tokens.text.get(name));
+        let Some(style) = style else { return };
+        for line in &element.lines {
+            let area = Rect { x: line.x, y: line.y, w: line.w, h: line.h };
+            let Some(ground) = grounds.iter().rev().find(|ground| touches(ground.rect, area)) else { return };
+            let Some(below) = ground.color.filter(|_| holds(ground.rect, area)) else { return };
+            for span in &line.spans {
+                let Some(own) = solid(&span.color) else { continue };
+                let ratio = ratio(own, below);
+                let wanted = if style.size >= LARGE { 3.0 } else { 4.5 };
+                if ratio < wanted && told.insert(element.element.id.clone()) {
+                    let hex = |c: Color| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+                    let message = format!("the contrast of {} on {} is {ratio:.1}, below {wanted}", hex(own), hex(below));
+                    let place = format!("elements/{}", element.id);
+                    let fix = "use a darker or lighter colour for the text or its background";
+                    found.push(warning(site.error("low-contrast", &place, Some(&element.id), message, fix.into())));
+                }
+            }
+        }
+    });
+}
+
+/// Goes through the elements from the bottom up and calls `text` with what lies below each text.
+fn look<'a>(placed: &'a [Placed], is_still: bool, grounds: &mut Vec<Ground>, text: &mut dyn FnMut(&'a Placed, &[Ground])) {
+    for element in placed {
+        let own = &element.element;
+        let is_still = is_still && own.motion.is_empty() && own.opacity.is_none_or(|n| n >= 1.0) && element.item.is_none();
+        match own.kind {
+            Kind::Text => text(element, grounds),
+            Kind::Group | Kind::Repeat | Kind::Captions => {}
+            Kind::Rect if own.fill.is_none() => {}
+            Kind::Rect => {
+                // The text of a caption comes and goes together with the box around it.
+                let color = own.fill.as_ref().and_then(solid).filter(|_| is_still || element.item.is_some());
+                grounds.push(Ground { rect: element.rect, color });
+            }
+            _ => grounds.push(Ground { rect: element.rect, color: None }),
+        }
+        look(&element.children, is_still, grounds, text);
+    }
+}
+
+fn solid(fill: &Fill) -> Option<Color> {
+    match fill {
+        Fill::Solid(hex) => color::parse(hex).ok().filter(|color| color.a() == 255),
+        Fill::Linear { .. } => None,
+    }
+}
+
+fn touches(a: Rect, b: Rect) -> bool {
+    a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+}
+
+fn holds(a: Rect, b: Rect) -> bool {
+    a.x <= b.x + 0.5 && a.y <= b.y + 0.5 && a.x + a.w >= b.x + b.w - 0.5 && a.y + a.h >= b.y + b.h - 0.5
+}
+
+/// The contrast ratio of WCAG.
+fn ratio(a: Color, b: Color) -> f64 {
+    let light = |c: Color| {
+        let part = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(c.r()) + 0.7152 * part(c.g()) + 0.0722 * part(c.b())
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn unused_fields(p: &Project) -> Vec<Finding> {
+    let names = Names::of(&p.script).unwrap_or_default();
+    let index = Index::of(p, &names);
+    let mut found = Vec::new();
+    for scene in &index.scenes {
+        let reads = |readers: &Readers| match readers {
+            Readers::Scene(id) => *id == scene.id,
+            Readers::Layouts(layouts) => layouts.iter().any(|layout| scene.layouts.contains(layout)),
+            Readers::Every => true,
+            Readers::Rows => false,
+        };
+        let is_read = |field: &String| index.refs.iter().any(|r| r.kind == Name::Field && r.name == *field && reads(&r.readers));
+        for field in scene.fields.iter().collect::<BTreeSet<_>>().into_iter().filter(|field| !is_read(field)) {
+            let path = format!("script/scenes/{}/fields/{field}", scene.id);
+            let message = format!("{path}: no element shows this field");
+            let fix = "remove it, or show it with an element";
+            found.push(warning(Finding::error("field-unused", &path, message, Some(fix.into()))));
+        }
+    }
+    found
+}
+
+/// Whether the findings stop a render.
+pub fn has_errors(found: &[Finding]) -> bool {
+    found.iter().any(|finding| finding.severity == Severity::Error)
+}

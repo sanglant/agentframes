@@ -1,0 +1,215 @@
+# AgentFrames: how to write a film
+
+A film is a folder with two JSON files. `script.json` says what the film tells: scenes, texts, clips, voice, music. `template.json` says how it looks: colours, fonts, layouts, motion. Paths inside both start at that folder. Never write into `.agentframes/`; it holds history and cache.
+
+## The loop
+
+1. `new` makes a small film that renders. Or write both files yourself.
+2. `get` shows an outline with the `revision`, all scenes with their times, and the layouts with their element ids. `get` with a path shows one value in full.
+3. `edit` applies operations made for that revision. The answer has the new revision and all findings.
+4. `check` lists what is wrong. Errors stop a render; warnings do not.
+5. `frame` draws pictures at given times, `--sheet` one per scene. Look at them: a film without findings can still look bad.
+6. `render` writes `out/<output>.mp4`. After a change it draws only what changed.
+
+A person may have the same film open in the editor. If someone changed a value after your revision, `edit` answers with a conflict and the present value: read it, decide, and send the edit again with the new revision. Do not write the files directly while the film is open elsewhere; such a change is recorded, but it cannot be checked first.
+
+## Commands
+
+```
+agentframes new <folder>
+agentframes get <project> [path]
+agentframes edit <project> <ops.json|-> --base REVISION
+agentframes check <project> [--output NAME]
+agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
+agentframes frame <project> [--output NAME] --sheet FILE.png
+agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
+agentframes history <project> [--since REVISION] [--undo NUMBER]
+agentframes open <project> [--port N]        the editor in the browser
+agentframes mcp [project]                    the same actions as MCP tools
+agentframes schema                           this text
+```
+
+With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi`, `lossless`.
+
+## A complete film
+
+script.json:
+
+```json film-script
+{
+  "fps": 30,
+  "languages": ["en"],
+  "formats": [{ "name": "wide", "w": 1920, "h": 1080 }],
+  "outputs": ["en-wide"],
+  "scenes": [
+    { "id": "hello", "layout": "title", "length": 3, "fields": { "title": "Hello" } },
+    { "id": "bye", "layout": "title", "length": 2, "fields": { "title": "Bye" } }
+  ]
+}
+```
+
+template.json:
+
+```json film-template
+{
+  "tokens": {
+    "colors": { "paper": "#f6f7f9", "ink": "#14182b" },
+    "fonts": { "bold": { "src": "assets/Jost.ttf", "wght": 700 } },
+    "text": { "title": { "font": "bold", "size": 120, "color": "ink" } }
+  },
+  "layouts": {
+    "title": {
+      "formats": ["wide"],
+      "elements": [
+        { "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "paper" },
+        {
+          "id": "title", "kind": "text", "x": 160, "y": 460, "w": 1600, "field": "title", "style": "title",
+          "motion": [{ "id": "in", "at": 0.2, "tracks": { "opacity": [[0, 0], [0.4, 1]], "y": [[0, 40], [0.4, 0, "power3Out"]] } }]
+        }
+      ]
+    }
+  }
+}
+```
+
+## Script
+
+| Key | Meaning |
+|---|---|
+| `fps` | A number or `"30000/1001"` |
+| `languages`, `cuts`, `formats` | Names of the variants. `cuts` is optional. A format has `name`, `w`, `h`, both even |
+| `outputs` | The films to export, named from one language, one cut (if there are any) and one format: `"en-wide"`, `"pl-social-tall"` |
+| `voice` | `lead` and `tail`: seconds of a scene before and after its voice, 0.5 and 0.7 unless given |
+| `audio` | Music and effects, see Sound |
+| `master` | `{"lufs": -14, "peak": -1}` unless given; `null` leaves all levels as they are in the files |
+| `scenes` | In order |
+
+### Scene
+
+| Key | Meaning |
+|---|---|
+| `id` | Unique, without a slash |
+| `layout` | Name of a layout |
+| `length` | Seconds, or `"voice"`: lead + voice + tail. Rounded up to whole frames |
+| `fields` | Texts and picture paths for the layout, by name. A list of rows such as `[{"text": "one"}]` feeds a `repeat` |
+| `clips` | Videos, see Clips |
+| `voice` | See Voice |
+| `cues` | Named moments: seconds, a spoken phrase, or `{"phrase": "again", "nth": 2}` |
+| `elements` | Extra elements of this scene only: `{"after": "title", "element": {...}}`; without `after` on top |
+| `overrides` | Changes of single elements in this scene: `{"title": {"y": 300, "hidden": false}}`. `null` takes a property away. Elements inside a repeat have a path: `"points/2/text"` |
+| `transition` | Only `{"kind": "cut"}` works so far |
+| `only` | The scene is only in outputs with these variants: `["social"]`, `["pl+tall"]` |
+
+### Variants
+
+Any value may differ by variant. Write an object whose keys are variant names: `"title": {"en": "Hello", "pl": "Cześć"}`, `"x": {"wide": 160, "tall": 80}`. Keys can be joined with `+` (`"pl+tall"`), and `"*"` stands for all others. The entry that names more dimensions wins. Every output needs a match, or the finding is `no-value`; two equally good matches are `ambiguous-value`.
+
+### Clips
+
+`{"id": "c1", "slot": "screen", "src": "assets/demo.mp4", "in": 2, "out": 8, "focus": [0.5, 0.5], "sound": -6}`
+
+- `slot` is the id of the layout's element of the kind `clip`. A clip is scaled to cover that box; `focus` is the point that stays visible when the edges are cut off, as shares of width and height.
+- Clips in one slot follow each other. All but the last need `out`. The last one runs to the end of the scene.
+- A clip is silent unless `sound` gives its volume in dB (0 is as recorded).
+- One clip is visible at a time, opaque, inside the picture, without a radius, a shadow or motion other than `scale` of at least 1.
+
+### Voice
+
+`{"src": "vo/intro.json", "text": "What is said.", "captions": ["What is", "said."]}`
+
+- `src` is an ElevenLabs file with timestamps, or a sound file with `timings`: a JSON list of `[start, end, "word"]`.
+- `text` is what should be said. If the audio says something else, `check` warns. `made_from` gives the text of the audio when the timings lack punctuation.
+- `captions` replaces the lines that are made from the speech. `lead` and `tail` replace the film's.
+
+### Sound
+
+`{"id": "music", "src": "assets/track.mp3", "role": "music", "at": 0, "in": 1.9, "loop": true, "volume": 0, "under": -10, "fade_in": 0.08, "fade_out": 0.8}`
+
+- `role` is `music` or `effect`. Music goes down by `under` dB while someone speaks and comes back in longer pauses. An effect keeps the level of its file.
+- `at` is seconds of the film or `{"scene": "bye", "offset": 0.2}`, which moves with the scene. `in` and `out` are seconds of the file.
+- With a `master`, speech is brought to -15 LUFS and music to -20 before `volume`, and the whole film to the master's level.
+
+## Template
+
+`tokens` has `colors` (`#rgb`, `#rrggbb`, `#rrggbbaa`), `fonts` (a path, or `{"src": path, "wght": 700}` for a variable font) and `text` styles: `font`, `size`, `color`, and optionally `spacing` (pixels between letters), `line_height` (1.2) and `case` (`"upper"`). Everything else uses them by name.
+
+A layout has `formats`, the names it has been arranged for, and `elements`, bottom first. Using it in another format is the error `format-missing`: arrange it with variant values, then add the name.
+
+### Elements
+
+Every element has `id` and `kind`. `x` and `y` count from the box around it.
+
+| Kind | Own properties |
+|---|---|
+| `rect` | `fill`, `radius`, `stroke` `{"width", "color"}`, and children |
+| `text` | `style`, and `field` or `content`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
+| `image`, `svg` | `src`, or `field` with a path |
+| `clip` | The place for the scene's clips |
+| `group` | `children` |
+| `path` | `d` (SVG path data, in pixels of its own box) and `fill` |
+| `radials` | `fill` and `layers`: `{"cx", "cy", "rx", "ry", "stops": [[0, colour], [1, colour]]}` |
+| `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
+| `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
+
+All kinds: `x`, `y`, `w`, `h`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
+
+- `w` and `h` are pixels, `"hug"` (as large as the content) or `"fill"` (what is left of the box around). A text without `h` is as high as its lines.
+- `row` or `column` on a group or rect places its children one after the other: `{"gap": 24, "align": "center", "justify": "start", "pad": [16, 32]}`. `align` is across, `justify` along (`start` `center` `end`), `pad` is one number or `[top and bottom, left and right]`.
+- `fill` and `color` take a colour name, a hex colour or `{"linear": {"angle": 180, "stops": [[0, "ink"], [1, "accent"]]}}`.
+- `content` mixes colours in one text: `[{"field": "title"}, {"text": ".", "color": "accent"}]`.
+- `states` of a repeat over scenes changes elements by position: `{"before": {...}, "current": {"label": {"opacity": 1}}, "after": {...}}`.
+
+A caption box: `{"id": "captions", "kind": "captions", "x": 160, "y": 900, "w": 1600, "h": 120, "item": {"id": "pill", "kind": "rect", "w": "hug", "h": "hug", "fill": "ink", "radius": 18, "row": {"pad": [16, 40]}, "children": [{"id": "line", "kind": "text", "w": "hug", "field": "caption", "style": "caption"}]}}`
+
+### Motion
+
+`"motion": [{"id": "in", "at": 0.2, "preset": "rise", "with": {"from": 64}}]`, or own `tracks` instead of a preset.
+
+- `tracks`: per property a list of `[time, value, ease]`. The ease belongs to the way into that keyframe; without one it is `power1Out`. Before the first keyframe its value holds, after the last one too.
+- Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `rotation` (degrees), `blur` (pixels), `clipRight` and `clipBottom` (pixels cut off).
+- Eases: `none`, `power1In` `power1Out` `power1InOut`, `power2In` `power2Out` `power2InOut`, `power3In` `power3Out` `power3InOut`, `expoIn` `expoOut`, `sineIn` `sineOut` `sineInOut`, `back2Out`, `backIn(1.7)`, `backOut(1.7)`.
+- `at` is seconds of the scene, `{"start": 0.2}`, `{"end": -0.5}` (from the end), `{"cue": "name", "offset": 0.1}`, `{"clip": "c1"}`, or inside captions `{"item": "start"}` and `{"item": "end"}`.
+- `"fit": "end"` makes the times shares of what is left of the scene: `[[0, 0], [1, 1, "none"]]` runs until its end.
+- `presets` in the template: `{"rise": {"params": {"from": 48, "time": 0.5}, "tracks": {"y": [[0, "$from"], ["$time", 0, "power3Out"]]}}}`.
+
+## Operations
+
+A list; all are applied, or none.
+
+| Operation | Effect |
+|---|---|
+| `{"op": "set", "path": P, "value": V}` | Writes a value and the objects around it that are missing |
+| `{"op": "remove", "path": P}` | Refused as `in_use` while something needs it |
+| `{"op": "insert", "path": LIST, "value": V, "before": ID}` | Adds an item; without `before` at the end |
+| `{"op": "move", "path": P, "before": ID}` | Moves an item in its list |
+| `{"op": "rename", "path": P, "id": NEW}` | Changes an id or a name and everything that refers to it |
+
+Paths start with `script` or `template` and use ids, not numbers: `script/scenes/hello/fields/title`, `script/scenes/hello/clips/c1/in`, `template/layouts/title/elements/title/x`, `template/tokens/colors/ink`. An element is found by its id alone, however deep it lies. To change one language, add it: `script/scenes/hello/fields/title/pl`. A list without ids, such as `content` or a field with rows, is set as a whole.
+
+Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base` (read the film again), `io`.
+
+## Findings
+
+| Code | Usual fix |
+|---|---|
+| `missing-id`, `duplicate-id` | Give every item its own id |
+| `no-value`, `ambiguous-value`, `invalid-variant` | Correct the variant keys, or add `"*"` |
+| `unknown-field`, `invalid-value`, `kind-mismatch`, `out-of-range` | The message says what is expected |
+| `invalid-operation` | The path leads nowhere: read the film again |
+| `unknown-reference` | Use a name that exists; the message suggests the closest |
+| `missing-file`, `not-a-font` | Correct the path, which starts at the project folder |
+| `missing-glyph` | The font lacks these letters: use another one |
+| `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
+| `clip-too-short` | Start earlier with `in`, or make the scene shorter |
+| `clip-without-sound` | Remove `sound` |
+| `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
+| `length-below-voice` | Use `"voice"` as the length |
+| `motion-overlap` | Two motions change one property at once: join them |
+| `format-missing` | Arrange the layout for that format, then list it in `formats` |
+| `scene-too-short`, `film-empty` | Give the scene a length, the film a scene |
+| `unsupported` | Not possible yet: the message says what to use instead |
+| `text-overflow` | Warning: shorten the text or give it more room |
+| `off-picture` | Warning: move the element into the picture |
+| `low-contrast` | Warning: change the colour of the text or of what is below |
+| `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
+| `field-unused`, `override-unused` | Warning: remove it, or correct the name |

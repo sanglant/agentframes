@@ -1,0 +1,29 @@
+{
+  "fps": 30,
+  "languages": ["en"],
+  "formats": [{ "name": "wide", "w": 1920, "h": 1080 }],
+  "outputs": ["en-wide"],
+  "scenes": [
+    {
+      "id": "opening",
+      "layout": "title",
+      "length": 3,
+      "fields": { "title": "Your film starts here", "subtitle": "Change this text and watch the picture follow" }
+    },
+    {
+      "id": "points",
+      "layout": "list",
+      "length": 5,
+      "fields": {
+        "title": "Three things to say",
+        "points": [{ "text": "One idea per line" }, { "text": "Short enough to read in time" }, { "text": "The last one stays longest" }]
+      }
+    },
+    {
+      "id": "closing",
+      "layout": "title",
+      "length": 3,
+      "fields": { "title": "Thank you", "subtitle": "example.com" }
+    }
+  ]
+}

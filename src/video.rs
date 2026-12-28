@@ -395,7 +395,15 @@ pub fn write_png(pixels: &[u8], png: &Path, w: usize, h: usize) -> Result<()> {
     let mut c = ffmpeg();
     c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-i", "-"]);
     // `-update` keeps a `%` in the name from being read as a frame number.
-    c.args(["-vf", "scale=in_color_matrix=bt709:in_range=tv", "-frames:v", "1", "-update", "1"]).arg(literal(png));
+    c.args([
+        "-vf",
+        "scale=in_color_matrix=bt709:in_range=tv:flags=neighbor+accurate_rnd+full_chroma_int,format=rgb24",
+        "-frames:v",
+        "1",
+        "-update",
+        "1",
+    ])
+    .arg(literal(png));
     let mut child = c.stdin(Stdio::piped()).spawn().context("ffmpeg")?;
     let sent = child.stdin.take().context("no pipe to ffmpeg")?.write_all(pixels);
     ensure!(child.wait()?.success(), "writing {} failed", png.display());

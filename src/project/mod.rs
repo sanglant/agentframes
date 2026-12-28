@@ -5,6 +5,7 @@ pub mod check;
 pub mod compile;
 mod content;
 mod diff;
+pub mod film;
 pub mod format;
 pub mod history;
 mod journal;
@@ -17,6 +18,8 @@ pub mod ops;
 mod path;
 mod read;
 mod refs;
+pub mod review;
+pub mod sound;
 mod text;
 pub mod variant;
 pub mod voice;
@@ -57,6 +60,23 @@ impl Project {
             Ok(value)
         };
         Ok(Project { dir: dir.into(), script: read("script.json", script)?, template: read("template.json", template)? })
+    }
+
+    /// The value at a path such as `script/scenes/intro/fields/title`.
+    pub fn value(&self, path: &str) -> Result<Value> {
+        let names = Names::of(&self.script).unwrap_or_default();
+        path::find(self, &names, path.trim_matches('/')).map(|place| place.value.clone()).map_err(|miss| match miss {
+            path::Miss::Missing { at, rest } => {
+                let known: Vec<String> = match at.level.holds_items() {
+                    true => at.items().iter().filter_map(|item| item.id().map(String::from)).collect(),
+                    false => at.value.as_object().map(|map| map.keys().cloned().collect()).unwrap_or_default(),
+                };
+                let step = rest.first().map(String::as_str).unwrap_or_default();
+                anyhow::anyhow!("{} has no \"{step}\"; it has: {}", at.path, known.join(", "))
+            }
+            path::Miss::Several(paths) => anyhow::anyhow!("{path} means several elements: {}", paths.join(", ")),
+            path::Miss::Wrong { path, message } => anyhow::anyhow!("{path}: {message}"),
+        })
     }
 
     /// Follows the content of both files, not their white space.

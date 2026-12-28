@@ -1,66 +1,258 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+use agentframes::project::film::Export;
+use agentframes::project::history::Author;
 use agentframes::render::{self, RenderOptions};
-use anyhow::{Context, Result};
+use agentframes::{app, mcp, server};
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
 
-const USAGE: &str = "agentframes render <film.json> -o out.mp4 [--encoder x264|x264-quick|x264-<preset>|vaapi|lossless|null] [--scale N] [--jobs N] [--threads N] [--chunk FRAMES] [--cache DIR]\nagentframes frame <film.json> <seconds> out.png\nagentframes measure <film.json> '[{\"font\":..,\"size\":..,\"ls\":..,\"text\":..}]'";
+const USAGE: &str = "agentframes new <folder>
+agentframes get <project> [path]
+agentframes edit <project> <ops.json|-> --base REVISION
+agentframes check <project> [--output NAME]
+agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
+agentframes frame <project> [--output NAME] --sheet FILE.png
+agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
+agentframes history <project> [--since REVISION] [--undo NUMBER]
+agentframes open <project> [--port N]
+agentframes mcp [project]
+agentframes schema
+Add --json for an answer that a program can read. `agentframes schema` explains how to write a film.
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let done = match args.first().map(String::as_str) {
-        Some("render") => render(&args),
-        Some("frame") => still(&args),
-        Some("measure") => measure(&args),
-        _ => {
-            eprintln!("{USAGE}");
-            std::process::exit(2);
-        }
-    };
-    if let Err(e) = done {
-        eprintln!("error: {e:#}");
-        std::process::exit(1);
+For the engine's own film.json:
+agentframes render <film.json> -o out.mp4 [--encoder x264|x264-quick|x264-<preset>|vaapi|lossless|null] [--scale N] [--jobs N] [--threads N] [--chunk FRAMES] [--cache DIR]
+agentframes frame <film.json> <seconds> out.png
+agentframes measure <film.json> '[{\"font\":..,\"size\":..,\"ls\":..,\"text\":..}]'";
+
+/// Used wrongly, as opposed to refused.
+#[derive(Debug)]
+struct Usage(String);
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}\n{USAGE}", self.0)
     }
 }
 
-fn arg(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+impl std::error::Error for Usage {}
+
+fn usage<T>(message: impl Into<String>) -> Result<T> {
+    Err(Usage(message.into()).into())
 }
 
-fn number<T: FromStr>(args: &[String], name: &str) -> Result<Option<T>> {
-    let parse = |v: String| v.parse().ok().with_context(|| format!("{name} needs a whole number, not \"{v}\""));
-    arg(args, name).map(parse).transpose()
+struct Args {
+    plain: Vec<String>,
+    named: Vec<(String, String)>,
+    json: bool,
 }
 
-fn nth(args: &[String], i: usize) -> Result<&str> {
-    args.get(i).map(String::as_str).with_context(|| format!("an argument is missing\n{USAGE}"))
+impl Args {
+    fn parse(all: impl Iterator<Item = String>, known: &[&str]) -> Result<Args> {
+        let mut args = Args { plain: Vec::new(), named: Vec::new(), json: false };
+        let mut all = all.peekable();
+        while let Some(arg) = all.next() {
+            if arg == "--json" {
+                args.json = true;
+            } else if known.contains(&arg.as_str()) {
+                let Some(value) = all.next() else { return usage(format!("{arg} needs a value")) };
+                args.named.push((arg, value));
+            } else if arg.starts_with('-') && arg != "-" && arg.parse::<f64>().is_err() {
+                return usage(format!("there is no option {arg} here"));
+            } else {
+                args.plain.push(arg);
+            }
+        }
+        Ok(args)
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.named.iter().find(|(known, _)| known == name).map(|(_, value)| value.as_str())
+    }
+
+    fn number<T: FromStr>(&self, name: &str) -> Result<Option<T>> {
+        match self.get(name).map(|value| value.parse().map_err(|_| value)) {
+            None => Ok(None),
+            Some(Ok(number)) => Ok(Some(number)),
+            Some(Err(value)) => usage(format!("{name} needs a number, not \"{value}\"")),
+        }
+    }
+
+    fn nth(&self, i: usize, what: &str) -> Result<&str> {
+        self.plain.get(i).map(String::as_str).map_or_else(|| usage(format!("{what} is missing")), Ok)
+    }
+
+    fn only(&self, most: usize) -> Result<()> {
+        self.plain.get(most).map_or(Ok(()), |extra| usage(format!("\"{extra}\" is one argument too many")))
+    }
 }
 
-fn measure(args: &[String]) -> Result<()> {
-    let widths = render::measure(Path::new(nth(args, 1)?), nth(args, 2)?)?;
+fn main() {
+    let mut all = std::env::args().skip(1);
+    let command = all.next().unwrap_or_default();
+    let json = std::env::args().any(|arg| arg == "--json");
+    match run(&command, all) {
+        Ok(is_fine) => std::process::exit(if is_fine { 0 } else { 1 }),
+        Err(e) => {
+            let is_usage = e.downcast_ref::<Usage>().is_some();
+            if json && !is_usage {
+                println!("{:#}", app::failure(&e));
+            } else {
+                eprintln!("error: {e:#}");
+            }
+            std::process::exit(if is_usage { 2 } else { 1 });
+        }
+    }
+}
+
+/// `false` if everything ran, but errors were found.
+fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
+    let known: &[&str] = match command {
+        "edit" => &["--base"],
+        "check" => &["--output"],
+        "frame" => &["--output", "--at", "-o", "--sheet"],
+        "render" => &["--output", "-o", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
+        "history" => &["--since", "--undo"],
+        "open" => &["--port"],
+        "new" | "get" | "mcp" | "schema" | "measure" => &[],
+        "help" | "--help" | "-h" => {
+            println!("{USAGE}");
+            return Ok(true);
+        }
+        "" => return usage("a command is missing"),
+        _ => return usage(format!("there is no command \"{command}\"")),
+    };
+    let args = Args::parse(rest, known)?;
+    let is_film = args.plain.first().is_some_and(|path| path.ends_with(".json"));
+    match command {
+        // Scripts that use the engine directly know only the exit codes 0 and 1.
+        "render" if is_film => return engine_render(&args).map(|()| true).map_err(|e| anyhow!("{e:#}")),
+        "frame" if is_film => return engine_frame(&args).map(|()| true).map_err(|e| anyhow!("{e:#}")),
+        "measure" => return measure(&args).map(|()| true),
+        "schema" => {
+            print!("{}", app::GUIDE);
+            return Ok(true);
+        }
+        "mcp" => {
+            args.only(1)?;
+            return mcp::serve(args.plain.first().map(Path::new)).map(|()| true);
+        }
+        _ => {}
+    }
+    let dir = Path::new(args.nth(0, "the project folder")?);
+    let output = args.get("--output");
+    args.only(if ["get", "edit"].contains(&command) { 2 } else { 1 })?;
+    let told = match command {
+        "new" => app::create(dir)?,
+        "get" => app::get(dir, args.plain.get(1).map(String::as_str))?,
+        "edit" => {
+            let Some(base) = args.get("--base") else { return usage("--base is missing: the revision that `get` showed") };
+            app::edit(dir, base, operations(args.nth(1, "the file with the operations, or -")?)?, Author::Agent)?
+        }
+        "check" => app::check(dir, output)?,
+        "frame" => match (args.get("--sheet"), args.get("--at")) {
+            (Some(file), None) => app::sheet(dir, output, Path::new(file))?,
+            (None, Some(times)) => {
+                let read = |time: &str| time.trim().parse::<f64>().or_else(|_| usage(format!("\"{time}\" is not a time in seconds")));
+                let times = times.split(',').map(read).collect::<Result<Vec<_>>>()?;
+                app::frames(dir, output, &times, &args.get("-o").map_or_else(|| dir.join("out"), PathBuf::from))?
+            }
+            _ => return usage("frame needs either --at or --sheet"),
+        },
+        "render" => {
+            let how = Export { encoder: args.get("--encoder").unwrap_or("x264-quick").into(), scale: args.number("--scale")?.unwrap_or(1) };
+            app::render(dir, output, args.get("-o").map(Path::new), &how, |line| eprintln!("{line}"))?
+        }
+        "history" => match args.number("--undo")? {
+            Some(seq) => app::undo(dir, seq, Author::Agent)?,
+            None => app::history(dir, args.get("--since"))?,
+        },
+        "open" => return server::serve(dir, args.number("--port")?).map(|()| true),
+        _ => unreachable!("every command is handled"),
+    };
+    let is_fine = command != "check" || told["errors"] == 0;
+    if args.json || command == "get" {
+        println!("{told:#}");
+    } else {
+        show(command, &told);
+    }
+    Ok(is_fine)
+}
+
+fn operations(file: &str) -> Result<Value> {
+    let mut text = String::new();
+    if file == "-" {
+        std::io::stdin().read_to_string(&mut text).context("the operations")?;
+    } else {
+        text = std::fs::read_to_string(file).with_context(|| file.to_string())?;
+    }
+    serde_json::from_str(&text).context("the operations are not JSON")
+}
+
+/// The answer in words.
+fn show(command: &str, told: &Value) {
+    let word = |value: &Value| value.as_str().map_or_else(|| value.to_string(), String::from);
+    match command {
+        "new" => println!("{} is ready. Look at it with `agentframes open`, or change it with `agentframes edit`.", word(&told["dir"])),
+        "edit" => println!("revision {}", word(&told["revision"])),
+        "frame" => {
+            let files = told["frames"].as_array().map_or_else(|| vec![&told["file"]], |frames| frames.iter().map(|f| &f["file"]).collect());
+            files.into_iter().for_each(|file| println!("{}", word(file)));
+        }
+        "render" => {
+            for film in told["films"].as_array().into_iter().flatten() {
+                println!("{}: {} frames in {} s", word(&film["file"]), film["frames"], film["took"]);
+            }
+        }
+        "history" if told.get("changes").is_some() => {
+            for change in told["changes"].as_array().into_iter().flatten() {
+                let paths: Vec<String> = change["touched"].as_array().into_iter().flatten().map(word).collect();
+                println!("{:>5}  {}  {:<7}  {}", change["seq"], word(&change["revision"]), word(&change["author"]), paths.join(", "));
+            }
+        }
+        _ => println!("revision {}", word(&told["revision"])),
+    }
+    if let Some(notice) = told["notice"].as_str() {
+        println!("note: {notice}");
+    }
+    for finding in told["findings"].as_array().into_iter().flatten() {
+        println!("{} {}: {}", word(&finding["severity"]), word(&finding["code"]), word(&finding["message"]));
+        if let Some(fix) = finding["fix"].as_str() {
+            println!("    {fix}");
+        }
+    }
+    if command == "check" {
+        println!("{} errors, {} warnings", told["errors"], told["warnings"]);
+    }
+}
+
+fn measure(args: &Args) -> Result<()> {
+    let widths = render::measure(Path::new(args.nth(0, "the film")?), args.nth(1, "the list of texts")?)?;
     println!("{}", serde_json::to_string(&widths)?);
     Ok(())
 }
 
-fn still(args: &[String]) -> Result<()> {
-    let (film, base) = render::load(Path::new(nth(args, 1)?))?;
-    let time = nth(args, 2)?;
+fn engine_frame(args: &Args) -> Result<()> {
+    let (film, base) = render::load(Path::new(args.nth(0, "the film")?))?;
+    let time = args.nth(1, "the time")?;
     let seconds = time.parse().ok().with_context(|| format!("\"{time}\" is not a time in seconds"))?;
-    render::still(&film, &base, seconds, Path::new(nth(args, 3)?))
+    render::still(&film, &base, seconds, Path::new(args.nth(2, "the picture's name")?))
 }
 
-fn render(args: &[String]) -> Result<()> {
-    let (film, base) = render::load(Path::new(nth(args, 1)?))?;
-    let out = arg(args, "-o").context("-o out.mp4 is missing")?;
+fn engine_render(args: &Args) -> Result<()> {
+    let (film, base) = render::load(Path::new(args.nth(0, "the film")?))?;
+    let Some(out) = args.get("-o") else { return usage("-o out.mp4 is missing") };
     let options = RenderOptions {
-        encoder: arg(args, "--encoder").unwrap_or("x264".into()),
-        scale: number(args, "--scale")?.unwrap_or(1),
-        jobs: number(args, "--jobs")?,
-        threads: number(args, "--threads")?,
-        chunk: number(args, "--chunk")?,
-        cache: arg(args, "--cache").map(PathBuf::from),
+        encoder: args.get("--encoder").unwrap_or("x264").into(),
+        scale: args.number("--scale")?.unwrap_or(1),
+        jobs: args.number("--jobs")?,
+        threads: args.number("--threads")?,
+        chunk: args.number("--chunk")?,
+        cache: args.get("--cache").map(PathBuf::from),
     };
-    let report = render::render(&film, &base, Path::new(&out), &options)?;
+    let report = render::render(&film, &base, Path::new(out), &options)?;
     for s in &report.scenes {
         if s.cached {
             println!("  {:<10} {:>4} frames  cached", s.id, s.frames);

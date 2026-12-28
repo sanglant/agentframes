@@ -77,7 +77,7 @@ fn prepared(dir: &TempDir, job: &ClipJob, fps: f64) -> VideoLayer {
 fn compiled(job: &ClipJob, size: (usize, usize)) -> Compiled {
     let scene = Scene { id: job.scene.clone(), first: 0, frames: job.frames, phase: 0.0, under: Vec::new(), video: None, over: Vec::new() };
     let film = Film { width: size.0, height: size.1, fps: 30.0, fonts: BTreeMap::new(), scenes: vec![scene], audio: Vec::new() };
-    Compiled { film, clips: vec![job.clone()], scenes: Vec::new(), talk: Vec::new() }
+    Compiled { film, clips: vec![job.clone()], scenes: Vec::new(), talk: Vec::new(), voices: Vec::new(), placed: Vec::new() }
 }
 
 /// The film with the clip in it; a film without findings must be one the engine accepts.

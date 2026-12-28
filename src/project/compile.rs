@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::check::{rounded, Finding, Site};
 use super::format::{Clip, Kind, Length, Pads, Scene, Script, Template, TransitionKind};
-use super::layout;
+use super::layout::{self, Placed};
 use super::motion::Moments;
 use super::nodes::{Files, Painter, Shown, Sides};
 use super::read::words_of;
@@ -26,6 +26,16 @@ pub struct Compiled {
     pub scenes: Vec<SceneTime>,
     /// When someone speaks, in seconds of the film, with the scene's id.
     pub talk: Vec<(f64, f64, String)>,
+    pub voices: Vec<VoiceTime>,
+    /// The boxes of every scene, bottom first, in the order of `scenes`.
+    pub placed: Vec<Vec<Placed>>,
+}
+
+/// A voice and when it starts, in seconds of the film.
+pub struct VoiceTime {
+    pub scene: String,
+    pub at: f64,
+    pub spoken: Spoken,
 }
 
 /// The part of a clip that one engine scene shows.
@@ -95,7 +105,7 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
 
     let fonts = template.tokens.fonts.clone();
     let film = Film { width: format.w, height: format.h, fps: script.fps, fonts, scenes: Vec::new(), audio: Vec::new() };
-    let compiled = Compiled { film, clips: Vec::new(), scenes: Vec::new(), talk: Vec::new() };
+    let compiled = Compiled { film, clips: Vec::new(), scenes: Vec::new(), talk: Vec::new(), voices: Vec::new(), placed: Vec::new() };
     let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found };
     script.scenes.iter().for_each(|scene| compiler.scene(scene));
     (Some(compiler.compiled), compiler.found)
@@ -192,12 +202,14 @@ impl<'a> Compiler<'a> {
         let sides = painter.paint(&placed);
         let (shown, found) = (painter.shown, painter.found);
         self.found.extend(found);
+        self.compiled.placed.push(placed);
 
         let first = self.compiled.scenes.last().map_or(0, |before| before.first.saturating_add(before.frames));
         if let Some(spoken) = spoken {
             let start = first as f64 / fps + pads.lead;
             let (from, to) = speech(spoken);
             self.compiled.talk.push((start + from, start + to, scene.id.clone()));
+            self.compiled.voices.push(VoiceTime { scene: scene.id.clone(), at: start, spoken: spoken.clone() });
         }
         let time = SceneTime { id: scene.id.clone(), first, frames };
         self.compiled.scenes.push(time.clone());

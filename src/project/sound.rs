@@ -1,0 +1,411 @@
+//! Mixes the sound of one output into one file: voices, clip sound, music that goes down under speech, and effects.
+//! The levels and the way music moves follow `tools/film.py` of `youtube-film-kit`, whose author agreed.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{ensure, Context, Result};
+
+use super::check::Finding;
+use super::compile::Compiled;
+use super::format::{Master, Role, Script, Track, TrackAt};
+use super::media::{content_hash, part_of, CLIPS};
+use super::Project;
+use crate::video::{self, literal};
+
+const SOUND: &str = ".agentframes/cache/sound";
+/// Goes into every key: raise it when the same film would sound different.
+const RECIPE: u32 = 1;
+const RATE: f64 = 48000.0;
+/// Loudness of speech and of music on its own before the master level is set, in LUFS.
+const SPEECH: f64 = -15.0;
+const MUSIC: f64 = -20.0;
+/// Seconds in which music goes down before speech, and comes back after it.
+const DOWN: f64 = 0.8;
+const UP: f64 = 1.2;
+/// Music stays down in pauses shorter than this, inside one scene and between two.
+const PAUSE: f64 = 8.0;
+const PAUSE_BETWEEN: f64 = 4.0;
+/// Seconds over which the end of a loop turns into its start.
+const CROSSFADE: f64 = 1.5;
+/// Keeps a cut in a sound from clicking.
+const EDGE: f64 = 0.01;
+/// Quieter than this counts as silence at the ends of a loop: -50 dB.
+const SILENCE: f32 = 0.003_162;
+
+/// Interleaved left and right.
+type Stereo = Vec<f32>;
+
+/// A sound with its place in the film.
+struct Piece {
+    src: PathBuf,
+    /// Where it starts in the source, and how much is used at most.
+    from: f64,
+    seconds: f64,
+    /// Seconds of the film.
+    at: f64,
+    /// In dB, on top of the level its role gives it.
+    volume: f64,
+    fade_in: f64,
+    fade_out: f64,
+    role: Part,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Voice,
+    /// Sound of a clip, and effects: as loud as the file is.
+    Plain,
+    Music {
+        under: f64,
+        is_loop: bool,
+    },
+}
+
+/// The mix as a path from the project folder, or none if the film is silent. Tracks that cannot be used give findings,
+/// which name no output.
+pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<String>, Vec<Finding>)> {
+    let (pieces, found) = pieces(p, script, compiled);
+    if pieces.is_empty() {
+        return Ok((None, found));
+    }
+    let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
+    let total = (frames as f64 / script.fps * RATE).round() as usize;
+    let mut what = format!("{RECIPE} {total} {:?} {:?}", script.master, compiled.talk);
+    for piece in &pieces {
+        let hash = content_hash(&p.dir.join(CLIPS), &piece.src).with_context(|| piece.src.display().to_string())?;
+        let Piece { from, seconds, at, volume, fade_in, fade_out, role, .. } = piece;
+        what += &format!(" {hash} {from} {seconds} {at} {volume} {fade_in} {fade_out} {role:?}");
+    }
+    let name = format!("{SOUND}/{}.wav", &blake3::hash(what.as_bytes()).to_hex()[..32]);
+    let file = p.dir.join(&name);
+    if !file.is_file() {
+        let mixed = mixed(&pieces, &compiled.talk, total, script.master)?;
+        save(&file, &mixed)?;
+    }
+    Ok((Some(name), found))
+}
+
+/// What is wrong with the tracks, without mixing them.
+pub fn inspect(p: &Project, script: &Script, compiled: &Compiled) -> Vec<Finding> {
+    pieces(p, script, compiled).1
+}
+
+fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec<Finding>) {
+    let (mut pieces, mut found) = (Vec::new(), Vec::new());
+    let plain =
+        |src: PathBuf, from, seconds, at, volume, role| Piece { src, from, seconds, at, volume, fade_in: EDGE, fade_out: EDGE, role };
+    for voice in &compiled.voices {
+        let piece = plain(voice.spoken.audio.clone(), 0.0, voice.spoken.seconds, voice.at, 0.0, Part::Voice);
+        pieces.push(Piece { fade_in: 0.0, fade_out: 0.0, ..piece });
+    }
+    for job in &compiled.clips {
+        // What is wrong with the file is told when the clip itself is prepared.
+        let src = p.dir.join(&job.src);
+        let Some(volume) = job.sound.filter(|_| video::probe(&src).is_ok_and(|media| media.channels > 0)) else { continue };
+        let at = compiled.film.scenes[job.index].first as f64 / script.fps;
+        pieces.push(plain(src, job.from, job.frames as f64 / script.fps, at, volume, Part::Plain));
+    }
+    let scenes = p.script["scenes"].as_array();
+    let is_scene = |id: &str| scenes.is_some_and(|scenes| scenes.iter().any(|scene| scene["id"] == id));
+    for track in &script.audio {
+        let place = format!("script/audio/{}", track.id);
+        let mut note = |code, message: String, fix: &str| {
+            found.push(Finding::error(code, &place, format!("{place}: {message}"), Some(fix.into())));
+        };
+        let at = match &track.at {
+            TrackAt::Seconds(at) => *at,
+            TrackAt::Scene { scene, offset } => match compiled.scenes.iter().find(|time| time.id == *scene) {
+                Some(time) => time.first as f64 / script.fps + offset,
+                // The scene may only be missing from this output, and the track goes with it.
+                None if is_scene(scene) => continue,
+                None => {
+                    note("unknown-reference", format!("there is no scene \"{scene}\""), "use the id of a scene");
+                    continue;
+                }
+            },
+        };
+        let src = p.dir.join(&track.src);
+        if !src.is_file() {
+            note("missing-file", format!("there is no file \"{}\"", track.src), "correct the path, which starts at the project folder");
+            continue;
+        }
+        let seconds = match video::probe(&src) {
+            Ok(media) if media.channels > 0 => media.seconds,
+            Ok(_) => {
+                note("invalid-value", format!("\"{}\" has no sound", track.src), "use a sound file");
+                continue;
+            }
+            Err(e) => {
+                note("invalid-value", format!("\"{}\" cannot be read: {e:#}", track.src), "use a sound file that ffmpeg can read");
+                continue;
+            }
+        };
+        let faults = faults(track, seconds);
+        if faults.is_empty() {
+            pieces.push(piece(track, src, seconds, at));
+        }
+        faults.into_iter().for_each(|(message, fix)| note("out-of-range", message, fix));
+    }
+    (pieces, found)
+}
+
+fn faults(track: &Track, seconds: f64) -> Vec<(String, &'static str)> {
+    let mut faults = Vec::new();
+    if !(track.r#in >= 0.0 && track.r#in < seconds) {
+        let message = format!("`in` is {} s, but the file has {seconds} s", track.r#in);
+        faults.push((message, "set `in` to a time inside the file"));
+    }
+    if track.out.is_some_and(|out| out <= track.r#in) {
+        faults.push(("`out` is not after `in`".into(), "set `out` to a later time, or remove it"));
+    }
+    if track.fade_in < 0.0 || track.fade_out < 0.0 {
+        faults.push(("a fade cannot be shorter than 0 s".into(), "set the fade to 0 or more"));
+    }
+    if track.under > 0.0 {
+        faults.push(("`under` would make the music louder while someone speaks".into(), "set `under` to 0 or below"));
+    }
+    faults
+}
+
+fn piece(track: &Track, src: PathBuf, seconds: f64, at: f64) -> Piece {
+    let role = match track.role {
+        Role::Music => Part::Music { under: track.under, is_loop: track.r#loop },
+        Role::Effect => Part::Plain,
+    };
+    let out = track.out.unwrap_or(seconds).min(seconds);
+    // What would play before the film starts is skipped.
+    let skipped = (-at).max(0.0);
+    let (from, at) = (track.r#in + if track.r#loop { 0.0 } else { skipped }, at.max(0.0));
+    let (volume, fade_in, fade_out) = (track.volume, track.fade_in, track.fade_out);
+    Piece { src, from, seconds: (out - from).max(0.0), at, volume, fade_in, fade_out, role }
+}
+
+fn amplitude(db: f64) -> f32 {
+    10f64.powf(db / 20.0) as f32
+}
+
+fn mixed(pieces: &[Piece], talk: &[(f64, f64, String)], total: usize, master: Option<Master>) -> Result<Stereo> {
+    let mut sum: Stereo = vec![0.0; total * 2];
+    let mut voices: Stereo = vec![0.0; total * 2];
+    for piece in pieces {
+        let at = (piece.at * RATE).round() as usize;
+        if at >= total || piece.seconds <= 0.0 {
+            continue;
+        }
+        let room = total - at;
+        let mut sound = decode(piece)?;
+        if let Part::Music { is_loop: true, .. } = piece.role {
+            sound = looped(&sound, room);
+        }
+        sound.truncate(room * 2);
+        // Without a master level nobody asked for other levels than those of the files.
+        let level = match piece.role {
+            Part::Music { .. } if master.is_some() => loudness(&sound)?.map_or(0.0, |(lufs, _)| MUSIC - lufs),
+            _ => 0.0,
+        };
+        fade(&mut sound, piece.fade_in, piece.fade_out);
+        let gain = amplitude(level + piece.volume);
+        let into = if piece.role == Part::Voice { &mut voices } else { &mut sum };
+        let into = &mut into[at * 2..];
+        match piece.role {
+            Part::Music { under, .. } if under < 0.0 && !talk.is_empty() => {
+                let levels = music_level(talk, total, 0.0, under);
+                for (i, (o, s)) in into.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
+                    let gain = gain * levels[at + i];
+                    o[0] += s[0] * gain;
+                    o[1] += s[1] * gain;
+                }
+            }
+            _ => into.iter_mut().zip(&sound).for_each(|(o, s)| *o += s * gain),
+        }
+    }
+    let level = match master {
+        Some(_) => loudness(&voices)?.map_or(0.0, |(lufs, _)| SPEECH - lufs),
+        None => 0.0,
+    };
+    let gain = amplitude(level);
+    sum.iter_mut().zip(&voices).for_each(|(o, s)| *o += s * gain);
+    match master {
+        Some(master) => mastered(sum, master),
+        None => Ok(sum),
+    }
+}
+
+/// How loud music is at every sample, as a factor: `solo` dB on its own, `under` dB while someone speaks.
+pub fn music_level(talk: &[(f64, f64, String)], total: usize, solo: f64, under: f64) -> Vec<f32> {
+    let mut spans: Vec<(f64, f64, &str)> = Vec::new();
+    for (start, end, scene) in talk {
+        match spans.last_mut() {
+            Some(last) if start - last.1 < if last.2 == scene { PAUSE } else { PAUSE_BETWEEN } => {
+                *last = (last.0, end.max(last.1), scene);
+            }
+            _ => spans.push((*start, *end, scene)),
+        }
+    }
+    let mut levels = vec![amplitude(solo); total];
+    let sample = |t: f64| ((t * RATE).max(0.0) as usize).min(total);
+    for (start, end, _) in spans {
+        let from = sample(start - DOWN);
+        for (i, level) in levels[from..sample(end + UP).max(from)].iter_mut().enumerate() {
+            let t = (from + i) as f64 / RATE;
+            let share = ((t - start + DOWN) / DOWN).min((end + UP - t) / UP).clamp(0.0, 1.0);
+            let share = share * share * (3.0 - 2.0 * share);
+            *level = level.min(amplitude(solo + (under - solo) * share));
+        }
+    }
+    levels
+}
+
+/// The sound again and again, each end turning into the next start, until it fills `room` samples.
+fn looped(sound: &[f32], room: usize) -> Stereo {
+    let is_heard = |s: &[f32]| s[0].abs().max(s[1].abs()) > SILENCE;
+    let first = sound.chunks_exact(2).position(is_heard).unwrap_or(0);
+    let last = sound.chunks_exact(2).rposition(is_heard).map_or(0, |i| i + 1);
+    let once = &sound[first * 2..last * 2];
+    let length = once.len() / 2;
+    if length == 0 || length >= room {
+        return once.to_vec();
+    }
+    let cross = ((CROSSFADE * RATE) as usize).min(length / 3);
+    let step = length - cross;
+    let mut all = vec![0.0; room * 2];
+    for (turn, at) in (0..room).step_by(step.max(1)).enumerate() {
+        for (i, s) in once.chunks_exact(2).enumerate().take(room - at) {
+            let share = |i: usize| (i as f32 / cross.max(1) as f32 * std::f32::consts::FRAC_PI_2).sin();
+            let coming = if turn > 0 && i < cross { share(i) } else { 1.0 };
+            let going = if i >= step { share(length - i) } else { 1.0 };
+            all[(at + i) * 2] += s[0] * coming * going;
+            all[(at + i) * 2 + 1] += s[1] * coming * going;
+        }
+    }
+    all
+}
+
+fn fade(sound: &mut [f32], fade_in: f64, fade_out: f64) {
+    let length = sound.len() / 2;
+    // The usual fade out is longer than many effects.
+    let [up, down] = [fade_in, fade_out].map(|seconds| ((seconds * RATE) as usize).min(length / 2));
+    for (i, s) in sound.chunks_exact_mut(2).enumerate() {
+        let left = length - 1 - i;
+        let share = |n: usize, of: usize| if n < of { n as f32 / of as f32 } else { 1.0 };
+        let gain = share(i, up) * share(left, down);
+        s[0] *= gain;
+        s[1] *= gain;
+    }
+}
+
+fn decode(piece: &Piece) -> Result<Stereo> {
+    let name = || piece.src.display().to_string();
+    let channels = video::probe(&piece.src).with_context(name)?.channels;
+    // ffmpeg's own step from mono to stereo lowers the sound by 3 dB.
+    let stereo = if channels == 1 { "pan=stereo|c0=c0|c1=c0" } else { "aformat=channel_layouts=stereo" };
+    let mut c = video::ffmpeg();
+    c.args(["-ss", &format!("{:.6}", piece.from), "-t", &format!("{:.6}", piece.seconds), "-i"]).arg(literal(&piece.src));
+    c.args(["-map", "0:a:0", "-af", &format!("aresample=48000,{stereo}"), "-f", "f32le", "-"]);
+    let (bytes, _) = pipe(c, &[]).with_context(name)?;
+    Ok(samples(&bytes))
+}
+
+fn samples(bytes: &[u8]) -> Stereo {
+    let mut all: Stereo = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    all.truncate(all.len() / 2 * 2);
+    all
+}
+
+/// Runs ffmpeg with these samples as its input, and returns what it wrote and what it said.
+fn pipe(mut c: Command, input: &[f32]) -> Result<(Vec<u8>, String)> {
+    c.stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() }).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().context("ffmpeg")?;
+    let (stdin, mut stdout, mut stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (written, said) = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let Some(mut stdin) = stdin else { return };
+            // A failed ffmpeg stops reading, which its status tells better.
+            let _ = input.chunks(1 << 14).try_for_each(|part| {
+                let bytes: Vec<u8> = part.iter().flat_map(|s| s.to_le_bytes()).collect();
+                stdin.write_all(&bytes)
+            });
+        });
+        let said = scope.spawn(move || {
+            let mut said = Vec::new();
+            let _ = stderr.as_mut().map(|stderr| stderr.read_to_end(&mut said));
+            String::from_utf8_lossy(&said).into_owned()
+        });
+        let mut written = Vec::new();
+        let _ = stdout.as_mut().map(|stdout| stdout.read_to_end(&mut written));
+        (written, said.join().unwrap_or_default())
+    });
+    let status = child.wait()?;
+    ensure!(status.success(), "ffmpeg failed ({status}): {}", said.trim());
+    Ok((written, said))
+}
+
+fn from_samples(c: &mut Command) {
+    c.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "-"]);
+}
+
+/// Integrated loudness in LUFS and true peak in dBTP. `None` for silence, and for sound too short to have a loudness.
+pub fn loudness(sound: &[f32]) -> Result<Option<(f64, f64)>> {
+    if sound.iter().all(|s| *s == 0.0) {
+        return Ok(None);
+    }
+    let mut c = Command::new("ffmpeg");
+    c.args(["-hide_banner", "-nostats"]);
+    from_samples(&mut c);
+    c.args(["-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"]);
+    let (_, said) = pipe(c, sound)?;
+    let summary = said.rsplit("Summary:").next().unwrap_or_default();
+    let value = |name: &str| {
+        let line = summary.lines().find_map(|line| line.trim().strip_prefix(name))?;
+        line.split_whitespace().next()?.parse::<f64>().ok()
+    };
+    let (Some(lufs), Some(peak)) = (value("I:"), value("Peak:")) else { return Ok(None) };
+    Ok((lufs > -69.0).then_some((lufs, peak)))
+}
+
+/// Brings the sum to the master's loudness and holds its peaks under the limit.
+fn mastered(sum: Stereo, master: Master) -> Result<Stereo> {
+    let Some((lufs, peak)) = loudness(&sum)? else { return Ok(sum) };
+    let mut gain = master.lufs - lufs;
+    if peak + gain <= master.peak {
+        let factor = amplitude(gain);
+        return Ok(sum.into_iter().map(|s| s * factor).collect());
+    }
+    // A limiter takes some loudness away, so what is missing is added and tried again.
+    let mut best = Vec::new();
+    for _ in 0..4 {
+        best = limited(&sum, gain, master.peak)?;
+        let Some((lufs, _)) = loudness(&best)? else { break };
+        if (master.lufs - lufs).abs() <= 0.1 {
+            break;
+        }
+        gain += master.lufs - lufs;
+    }
+    Ok(best)
+}
+
+fn limited(sum: &[f32], gain: f64, peak: f64) -> Result<Stereo> {
+    let mut c = video::ffmpeg();
+    from_samples(&mut c);
+    // At four times the rate the limiter also sees the peaks between samples. Coming back adds a little, hence the margin.
+    let limit = amplitude(peak - 0.3);
+    let filter =
+        format!("volume={gain}dB,aresample=192000,alimiter=limit={limit}:attack=5:release=50:level=disabled:latency=1,aresample=48000");
+    c.args(["-af", &filter, "-f", "f32le", "-ac", "2", "-"]);
+    let mut all = samples(&pipe(c, sum)?.0);
+    all.resize(sum.len(), 0.0);
+    Ok(all)
+}
+
+fn save(file: &Path, sound: &[f32]) -> Result<()> {
+    let folder = file.parent().context("a file has a folder")?;
+    std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
+    let part = part_of(file, ".wav");
+    let mut c = video::ffmpeg();
+    from_samples(&mut c);
+    c.args(["-c:a", "pcm_s24le"]).arg(literal(&part));
+    let saved = pipe(c, sound).and_then(|_| std::fs::rename(&part, file).with_context(|| file.display().to_string()));
+    saved.inspect_err(|_| drop(std::fs::remove_file(&part)))
+}

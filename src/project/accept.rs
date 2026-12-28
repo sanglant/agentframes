@@ -71,6 +71,13 @@ pub fn check(before: &Project, after: &Project, touched: &[String], is_undo: boo
     Ok(())
 }
 
+/// Names that lead nowhere, also in layouts that no scene uses, and changes of elements that the scene does not have.
+pub fn loose_ends(project: &Project) -> (Vec<Finding>, Vec<Finding>) {
+    let faults = faults(project);
+    let gaps = faults.findings.into_iter().filter(|finding| finding.code == "unknown-reference");
+    (gaps.collect(), faults.strays.into_iter().map(|(_, stray)| stray).collect())
+}
+
 type Key = (&'static str, String, Vec<String>);
 
 /// What makes two faults the same one. A reference is judged for the whole film, whatever outputs are listed.

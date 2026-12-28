@@ -235,6 +235,14 @@ impl Store {
         Ok(self.after(&last, |entry| entry.revision == revision)?)
     }
 
+    /// The last changes, oldest first.
+    pub fn recent(&self, count: usize) -> Result<Vec<Entry>> {
+        let _lock = self.lock()?;
+        let mut entries: Vec<Entry> = self.numbers().into_iter().take(count).filter_map(|seq| self.load(seq)).collect();
+        entries.reverse();
+        Ok(entries)
+    }
+
     fn change(&self, author: Author, plan: impl Fn(&State) -> Result<Plan, EditError>) -> Result<Entry, EditError> {
         let mut lock = self.lock().map_err(io)?;
         for _ in 0..TRIES {
