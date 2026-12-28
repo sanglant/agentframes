@@ -25,16 +25,16 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 
 ## How a frame is made
 
-1. `main.rs` cuts scenes into chunks. Each chunk is drawn and encoded on its own, several at a time, and the pieces are joined without re-encoding.
+1. `validate.rs` checks the film (called as `render::validate`), then `render.rs` cuts scenes into chunks. Each chunk is drawn and encoded on its own, several at a time, and the pieces are joined without re-encoding.
 2. `draw.rs` draws the layers with Skia, the library Chrome uses, which is why the result can match HyperFrames.
 3. `frame.rs` keeps two plates, `under` and `over` the recording, and repaints only the boxes whose nodes changed. Blending happens in YUV; the recording never passes through RGB.
 4. `video.rs` runs `ffmpeg` processes for decoding, encoding, audio and joining. `tiles.rs` tracks the changed squares.
 
-`model.rs` is the film format. `export-linkedin.mjs` is the only example of writing one.
+`model.rs` is the film format. The engine is a library (`lib.rs`); `main.rs` only reads arguments and prints. `export-linkedin.mjs` is the only example of writing one.
 
 ## Verifying a change
 
-There are no unit tests; the check is the picture and the clock.
+`cargo test --release` checks the engine's handling of input and what the shapes draw (`tests/engine.rs`, `tests/drawing.rs`); speed and picture quality are checked by the picture and the clock.
 
 - **Same pixels:** render with `--encoder lossless` before and after, and compare `ffmpeg -v error -i F.mp4 -map 0:v -f md5 -`. An optimisation keeps the hash.
 - **Changed pixels on purpose:** `node compare.mjs <film.mp4> <hyperframes.mp4>` prints PSNR per scene. The film scores about 40 dB in 1080p and 4K; the intro is lowest at about 36. Then look at decoded frames.
@@ -56,7 +56,7 @@ There are no unit tests; the check is the picture and the clock.
 
 - **The CPU encodes 4K, not the GPU.** This GPU's H.264 encoder alone needs 13.7 s for the film, so it cannot meet the target.
 - **`x264-quick` is `ultrafast` at CRF 15 plus CABAC, deblocking, AQ and mbtree.** On this film it matches `veryfast` in quality for about a third less encoder CPU. Files are about 36% larger than with `x264`. The settings were tuned on screen-recording footage only.
-- **Recordings are read as BT.601** because x11grab leaves them untagged, and converted to BT.709 in `to_bt709`. A tagged source would get wrong colours.
+- **Recordings are read as BT.601** because x11grab leaves them untagged, and converted to BT.709 in `to_bt709`. A clip tagged BT.709 needs `"matrix": "bt709"`, or `validate` refuses it.
 - **Sideways upscaling sums are halved** before they go into `i16`: the bicubic overshoot on white overflowed and left black dots on sharp edges.
 - **Mono narration is copied to both channels with `pan`.** FFmpeg's own mono-to-stereo step lowers it by 3 dB.
 - **CSS and Skia place text differently.** Skia puts half of the letter spacing before the first glyph, and Chrome rounds the baseline; `Shape::Text` corrects both.
