@@ -159,7 +159,20 @@ All kinds: `x`, `y`, `w`, `h`, `hidden`, `opacity`, `rotation`, `scale`, `origin
 - `content` mixes colours in one text: `[{"field": "title"}, {"text": ".", "color": "accent"}]`.
 - `states` of a repeat over scenes changes elements by position: `{"before": {...}, "current": {"label": {"opacity": 1}}, "after": {...}}`.
 
-A caption box: `{"id": "captions", "kind": "captions", "x": 160, "y": 900, "w": 1600, "h": 120, "item": {"id": "pill", "kind": "rect", "w": "hug", "h": "hug", "fill": "ink", "radius": 18, "row": {"pad": [16, 40]}, "children": [{"id": "line", "kind": "text", "w": "hug", "field": "caption", "style": "caption"}]}}`
+Captions in a box, centred at the bottom. `captions` has no `row` or `column`; the group around it places the line:
+
+```json
+{
+  "id": "below", "kind": "group", "x": 160, "y": 880, "w": 1600, "h": 120, "column": { "align": "center", "justify": "end" },
+  "children": [{
+    "id": "captions", "kind": "captions", "w": "hug", "h": "hug",
+    "item": {
+      "id": "pill", "kind": "rect", "w": "hug", "h": "hug", "fill": "ink", "radius": 18, "row": { "pad": [16, 40] },
+      "children": [{ "id": "line", "kind": "text", "w": "hug", "field": "caption", "style": "caption" }]
+    }
+  }]
+}
+```
 
 ### Motion
 

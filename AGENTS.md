@@ -1,13 +1,13 @@
 # AgentFrames — agent guide
 
-A native video renderer in Rust: a film described in JSON goes in, an MP4 comes out, with no browser. It exists because exporting with HyperFrames (HTML captured frame by frame in Chrome) is slow. Status: proof of concept on one film.
+Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out, with no browser in the export. Agents edit it over MCP or the command line, a person in a local editor. It exists because exporting with HyperFrames (HTML captured frame by frame in Chrome) is slow. Status: early; phase 1 of `docs/superpowers/specs/2026-12-28-film-editor-design.md` without its two test films, plus MCP and a first editor.
 
 ## Goal and requirements
 
 - **Faster than HyperFrames at the same picture.** Target set by the user: the 59 s test film in 4K, encoded with **x264**, in 12 s. Met on a quiet Ryzen 7 8845HS (16 threads).
 - **One binary for any x86-64 CPU.** Hot loops choose AVX-512, AVX2 or SSE4.1 at run time through `#[multiversion]`; keep `target-cpu` out of the build flags.
-- **Agents write the film.** The JSON is the interface for them, so it stays plain data with explicit pixels and times.
-- **Wanted later:** preview and manual corrections in an HTML page served by a local server. The user asked for this; nothing is built or designed.
+- **Agents write the film.** The project's JSON is the interface for them; `src/project/guide.md` (`agentframes schema`) explains it and has to stay complete.
+- **One set of actions.** Whatever the editor can change, MCP and the command line can change too, and the other way round: all three call `src/app.rs`.
 
 ## Setup
 
@@ -23,6 +23,15 @@ node export-linkedin.mjs           # writes film.json; needs the binary to measu
 
 Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick` (the fast one), `vaapi`, `lossless` (reference for quality), `null` (times the drawing alone). `--cache DIR` re-renders only scenes whose content changed.
 
+## From project to film
+
+1. `project/history.rs` is the only writer of `script.json` and `template.json`: operations against a revision, conflicts, undo.
+2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
+3. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
+4. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. `editor/index.html` is compiled into the program, so rebuild after changing it.
+
+Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
+
 ## How a frame is made
 
 1. `validate.rs` checks the film (called as `render::validate`), then `render.rs` cuts scenes into chunks. Each chunk is drawn and encoded on its own, several at a time, and the pieces are joined without re-encoding.
@@ -30,11 +39,11 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 3. `frame.rs` keeps two plates, `under` and `over` the recording, and repaints only the boxes whose nodes changed. Blending happens in YUV; the recording never passes through RGB.
 4. `video.rs` runs `ffmpeg` processes for decoding, encoding, audio and joining. `tiles.rs` tracks the changed squares.
 
-`model.rs` is the film format. The engine is a library (`lib.rs`); `main.rs` only reads arguments and prints. `export-linkedin.mjs` is the only example of writing one.
+`model.rs` is the film format. `export-linkedin.mjs` writes one directly, without a project.
 
 ## Verifying a change
 
-`cargo test --release` checks the engine's handling of input and what the shapes draw (`tests/engine.rs`, `tests/drawing.rs`); speed and picture quality are checked by the picture and the clock.
+`cargo test --release` covers the engine, the project format, clips, sound, checks, commands, MCP and the server; speed and picture quality are checked by the picture and the clock.
 
 - **Same pixels:** render with `--encoder lossless` before and after, and compare `ffmpeg -v error -i F.mp4 -map 0:v -f md5 -`. An optimisation keeps the hash.
 - **Changed pixels on purpose:** `node compare.mjs <film.mp4> <hyperframes.mp4>` prints PSNR per scene. The film scores about 40 dB in 1080p and 4K; the intro is lowest at about 36. Then look at decoded frames.
@@ -58,6 +67,11 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 - **`x264-quick` is `ultrafast` at CRF 15 plus CABAC, deblocking, AQ and mbtree.** On this film it matches `veryfast` in quality for about a third less encoder CPU. Files are about 36% larger than with `x264`. The settings were tuned on screen-recording footage only.
 - **Recordings are read as BT.601** because x11grab leaves them untagged, and converted to BT.709 in `to_bt709`. A clip tagged BT.709 needs `"matrix": "bt709"`, or `validate` refuses it.
 - **Sideways upscaling sums are halved** before they go into `i16`: the bicubic overshoot on white overflowed and left black dots on sharp edges.
+- **Clip times get 1 ms of tolerance** in `media::filters`, because MKV, WebM and some MP4 files round to milliseconds; less makes every third frame disappear. Formats without an index (`.ts`, `.mpg`) are refused: ffmpeg's seek lands on wrong frames.
+- **A baked zoom works on a copy exactly 1 or 2 times the box**, so that at rest it matches the clip without a zoom.
+- **`write_png` needs `accurate_rnd+full_chroma_int`**; without them ffmpeg makes stills 2 levels darker than the video.
+- **Fades are at most half of a sound**, or the usual 0.8 s fade out would swallow short effects.
+- **The server checks `Host`, `Origin` and the content type**, so that other pages in the same browser cannot read or change a film.
 - **Mono narration is copied to both channels with `pan`.** FFmpeg's own mono-to-stereo step lowers it by 3 dB.
 - **CSS and Skia place text differently.** Skia puts half of the letter spacing before the first glyph, and Chrome rounds the baseline; `Shape::Text` corrects both.
 - **Pictures move by whole pixels** while unscaled, and large shadows are drawn small and enlarged. Both are speed choices that cannot be seen in motion.
@@ -65,13 +79,14 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 ## Limits
 
 - The recording has to sit at an even position, unscaled relative to the film, opaque, and with one recording per scene.
-- Nothing converts HyperFrames HTML. The test film was transcribed by hand in 187 lines, and that is the main cost of using the engine.
+- Nothing converts HyperFrames HTML. The test film was transcribed by hand in 187 lines.
+- In a project: one clip at a time, hard cuts, no transparency. `check` says `unsupported` for the rest.
 - The test recording is 1600x900, so in 4K it is enlarged; only text and graphics gain sharpness.
 - ARM and other physical CPUs are untested.
 
 ## Open questions for the user
 
-- What comes next: an automatic export from the `template/` of `grank-videos`, or the HTML preview. The suggestion so far is the export, checked on `global-dashboard-demo`, with HyperFrames kept for preview.
+- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or transitions and several clips at once.
 - Whether to link libx264 into the process. It would skip copying about 22 GB of frames through pipes per 4K export. It needs the `libx264-dev` headers, and distributing the program would then fall under the GPL.
 
 ## Knowledge
