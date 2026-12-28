@@ -355,6 +355,12 @@ impl<'a> Builder<'a> {
         if color::parse(color).is_ok() {
             return color.into();
         }
+        if colors.contains_key(name) {
+            let message = format!("the colour \"{name}\" is \"{color}\", which is no colour");
+            let fix = "write it in `template/tokens/colors` as #rgb, #rgba, #rrggbb or #rrggbbaa";
+            self.note("invalid-value", Some(id), message, fix.into());
+            return MAGENTA.into();
+        }
         self.unknown(Some(id), "colour", name, colors.keys().map(String::as_str).collect());
         MAGENTA.into()
     }

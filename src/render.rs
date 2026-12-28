@@ -129,6 +129,11 @@ impl Failure {
 }
 
 pub fn render(film: &Film, base: &Path, out: &Path, o: &RenderOptions) -> Result<RenderReport> {
+    render_telling(film, base, out, o, &|_| ())
+}
+
+/// Renders like `render`, and tells every time how many more frames are done.
+pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, done: &(dyn Fn(usize) + Sync)) -> Result<RenderReport> {
     let begin = Instant::now();
     ensure!(o.scale > 0 && o.jobs != Some(0) && o.threads != Some(0) && o.chunk != Some(0), "scale, jobs, threads and chunk start at 1");
     let encoder = Encoder::parse(&o.encoder)?;
@@ -160,6 +165,7 @@ pub fn render(film: &Film, base: &Path, out: &Path, o: &RenderOptions) -> Result
     let mut order: Vec<usize> = (0..chunks.len()).filter(|&c| files.insert(chunks[c].file.clone())).collect();
     // Scenes without a recording animate the whole picture and take longest, so they go first.
     order.sort_by_key(|&c| film.scenes[chunks[c].scene].video.is_some());
+    done(chunks.iter().map(|chunk| chunk.frames.len()).sum::<usize>() - order.iter().map(|&c| chunks[c].frames.len()).sum::<usize>());
     let shared = Shared::default();
     let next = AtomicUsize::new(0);
     let log = Mutex::new(Vec::new());
@@ -174,6 +180,7 @@ pub fn render(film: &Film, base: &Path, out: &Path, o: &RenderOptions) -> Result
             ensure!(!failure.happened(), "stopped");
             renderer.advance(f)?;
             sink.write(renderer.pixels())?;
+            done(1);
         }
         sink.finish()?;
         Ok(renderer.painted_px)
@@ -186,6 +193,8 @@ pub fn render(film: &Film, base: &Path, out: &Path, o: &RenderOptions) -> Result
             let part = chunk.file.with_extension("part.mp4");
             painted = draw(chunk, &part).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
             std::fs::rename(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
+        } else {
+            done(chunk.frames.len());
         }
         log.lock().unwrap().push((chunk.scene, hit, painted, started.elapsed().as_secs_f64()));
         Ok(())

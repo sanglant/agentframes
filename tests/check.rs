@@ -95,6 +95,13 @@ fn names_that_nothing_uses_and_names_that_do_not_exist() {
 }
 
 #[test]
+fn a_colour_that_is_none() {
+    let found = changed(|_, template| template["tokens"]["colors"]["accent"] = json!("#12"));
+    let finding = only(&found, "invalid-value", Severity::Error);
+    assert!(finding.message.contains("\"accent\" is \"#12\""), "{}", finding.message);
+}
+
+#[test]
 fn a_film_that_is_far_too_long() {
     let found = changed(|script, _| script["scenes"][0]["length"] = json!(1e12));
     assert!(only(&found, "out-of-range", Severity::Error).message.contains("intro/length"));

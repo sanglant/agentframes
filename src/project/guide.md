@@ -197,7 +197,7 @@ A list; all are applied, or none.
 | `{"op": "move", "path": P, "before": ID}` | Moves an item in its list |
 | `{"op": "rename", "path": P, "id": NEW}` | Changes an id or a name and everything that refers to it |
 
-Paths start with `script` or `template` and use ids, not numbers: `script/scenes/hello/fields/title`, `script/scenes/hello/clips/c1/in`, `template/layouts/title/elements/title/x`, `template/tokens/colors/ink`. An element is found by its id alone, however deep it lies. To change one language, add it: `script/scenes/hello/fields/title/pl`. A list without ids, such as `content` or a field with rows, is set as a whole.
+Paths start with `script` or `template` and use ids, not numbers: `script/scenes/hello/fields/title`, `script/scenes/hello/clips/c1/in`, `template/layouts/title/elements/title/x`, `template/tokens/colors/ink`. An element is found by its id alone, however deep it lies. A value that has variants takes the variant as one more step: `script/scenes/hello/fields/title/pl`. For a plain value, set the whole: `{"*": "Hello", "pl": "Cześć"}`. A list without ids, such as `content` or a field with rows, is set as a whole.
 
 Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base` (read the film again), `io`.
 

@@ -185,7 +185,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "render" => {
             let scale = arguments["scale"].as_u64().unwrap_or(1) as usize;
             let how = Export { encoder: word("encoder").unwrap_or("x264-quick").into(), scale };
-            app::render(&dir, output, word("folder").map(Path::new), &how, |_| ())?
+            app::render(&dir, output, word("folder").map(Path::new), &how, &|_| ())?
         }
         "history" => app::history(&dir, word("since"))?,
         "undo" => app::undo(&dir, arguments["seq"].as_u64().context("`seq` is missing")?, Author::Agent)?,

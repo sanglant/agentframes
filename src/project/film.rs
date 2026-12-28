@@ -156,8 +156,14 @@ impl Default for Export {
     }
 }
 
-/// Renders one output, unless something is wrong with it. Returns the warnings too.
-pub fn export(p: &Project, output: &Output, out: &Path, how: &Export) -> Result<(RenderReport, Vec<Finding>)> {
+/// Renders one output, unless something is wrong with it, and tells how many more frames are done. Returns the warnings too.
+pub fn export(
+    p: &Project,
+    output: &Output,
+    out: &Path,
+    how: &Export,
+    done: &(dyn Fn(usize) + Sync),
+) -> Result<(RenderReport, Vec<Finding>)> {
     let mut found = super::review::check(p, std::slice::from_ref(output));
     if has_errors(&found) {
         return Err(refused(found));
@@ -181,7 +187,7 @@ pub fn export(p: &Project, output: &Output, out: &Path, how: &Export) -> Result<
     let part = media::part_of(out, ".mp4");
     let options =
         RenderOptions { encoder: how.encoder.clone(), scale: how.scale, jobs: None, threads: None, chunk: None, cache: Some(cache) };
-    let report = render::render(&compiled.film, &p.dir, &part, &options)
+    let report = render::render_telling(&compiled.film, &p.dir, &part, &options, done)
         .and_then(|report| std::fs::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
         .inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     sweep(&p.dir.join(CACHE));

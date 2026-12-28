@@ -26,6 +26,10 @@ const PREVIEWS: &str = ".agentframes/cache/preview";
 struct Job {
     is_running: bool,
     told: Value,
+    /// What was asked for, and the frames done and in all.
+    asked: Value,
+    done: usize,
+    total: usize,
 }
 
 struct Editor {
@@ -146,7 +150,11 @@ impl Editor {
             ("POST", "/api/render") => self.render(&body()?)?,
             ("GET", "/api/render") => {
                 let job = self.job.lock().unwrap();
-                json!({ "running": job.is_running, "result": job.told })
+                let mut told = json!({ "running": job.is_running, "result": job.told, "done": job.done, "total": job.total });
+                for key in ["export", "output", "scale"] {
+                    told[key] = job.asked[key].clone();
+                }
+                told
             }
             _ => return Ok(json_answer("404 Not Found", &json!({ "error": "not_found", "message": "there is nothing here" }))),
         };
@@ -163,17 +171,24 @@ impl Editor {
             if job.is_running {
                 bail!("a render is running already");
             }
-            *job = Job { is_running: true, told: Value::Null };
+            let asked = json!({ "export": is_export, "output": output, "scale": how.scale });
+            *job = Job { is_running: true, asked, ..Job::default() };
         }
         let editor = self.clone();
         std::thread::spawn(move || {
             let into = editor.dir.join(if is_export { "out" } else { PREVIEWS });
-            let work = || app::render(&editor.dir, output.as_deref(), Some(&into), &how, |_| ());
+            let tell = |progress: app::Progress| {
+                let mut job = editor.job.lock().unwrap();
+                // Threads tell in any order.
+                (job.done, job.total) = (job.done.max(progress.done), progress.total);
+            };
+            let work = || app::render(&editor.dir, output.as_deref(), Some(&into), &how, &tell);
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
             let done = done.unwrap_or_else(|_| Err(anyhow!("the render stopped unexpectedly; the terminal shows why")));
             let mut told = done.unwrap_or_else(|e| app::failure(&e));
             told["export"] = json!(is_export);
-            *editor.job.lock().unwrap() = Job { is_running: false, told };
+            let mut job = editor.job.lock().unwrap();
+            (job.is_running, job.told) = (false, told);
         });
         Ok(json!({ "running": true }))
     }

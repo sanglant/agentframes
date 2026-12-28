@@ -264,6 +264,8 @@ fn the_editor_server() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert!(result["films"][0]["frames"] == 330, "{result}");
+    let job = get("/api/render");
+    assert_eq!([&job["done"], &job["total"], &job["output"], &job["export"]], [&json!(330), &json!(330), &json!("en-wide"), &json!(false)]);
     let (status, part) = http(port, "GET", "/films/preview/en-wide.mp4", "Range: bytes=4-7\r\n", "");
     assert_eq!((status, &part[..]), (206, &b"ftyp"[..]));
     assert_eq!(http(port, "GET", "/films/preview/../../../script.json", "", "").0, 404);

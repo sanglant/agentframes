@@ -163,7 +163,15 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         },
         "render" => {
             let how = Export { encoder: args.get("--encoder").unwrap_or("x264-quick").into(), scale: args.number("--scale")?.unwrap_or(1) };
-            app::render(dir, output, args.get("-o").map(Path::new), &how, |line| eprintln!("{line}"))?
+            let last = std::sync::Mutex::new(String::new());
+            let tell = |progress: app::Progress| {
+                let mut last = last.lock().unwrap();
+                if *last != progress.output {
+                    eprintln!("rendering {}", progress.output);
+                    *last = progress.output.into();
+                }
+            };
+            app::render(dir, output, args.get("-o").map(Path::new), &how, &tell)?
         }
         "history" => match args.number("--undo")? {
             Some(seq) => app::undo(dir, seq, Author::Agent)?,

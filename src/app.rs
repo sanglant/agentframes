@@ -1,6 +1,7 @@
 //! What a project can be asked to do, as JSON in and out. The command line, MCP and the editor all go through here.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
@@ -193,8 +194,15 @@ pub fn picture(dir: &Path, output: Option<&str>, time: Option<f64>, width: usize
     film::picture(&p, &output, time, width)
 }
 
+/// How far a render is, in frames of all its outputs.
+pub struct Progress<'a> {
+    pub output: &'a str,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// Renders one output or all of them. Nothing is written if one of them has an error.
-pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Export, mut told: impl FnMut(&str)) -> Result<Value> {
+pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Export, told: &(dyn Fn(Progress) + Sync)) -> Result<Value> {
     let p = open(dir)?;
     let outputs = chosen(&p, output)?;
     let found = review::check(&p, &outputs);
@@ -204,10 +212,15 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
     let into: PathBuf = into.map_or_else(|| p.dir.join("out"), Path::to_path_buf);
     let mut films = Vec::new();
     let mut later: Vec<Finding> = Vec::new();
+    let frames =
+        |output: &Output| film::compiled(&p, output).0.map_or(0, |c| c.film.scenes.iter().map(|scene| scene.frames).sum::<usize>());
+    let total = outputs.iter().map(frames).sum();
+    let done = AtomicUsize::new(0);
     for output in &outputs {
-        told(&format!("rendering {}", output.name));
+        let tell = |more: usize| told(Progress { output: &output.name, done: done.fetch_add(more, Ordering::Relaxed) + more, total });
+        tell(0);
         let file = into.join(format!("{}.mp4", output.name));
-        let (report, found) = film::export(&p, output, &file, how)?;
+        let (report, found) = film::export(&p, output, &file, how, &tell)?;
         let cached = report.scenes.iter().filter(|scene| scene.cached).count();
         let took = rounded(report.seconds);
         films.push(json!({ "output": output.name, "file": file, "frames": report.frames, "took": took, "scenes": report.scenes.len(), "cached": cached }));
