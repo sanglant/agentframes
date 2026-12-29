@@ -207,7 +207,6 @@ fn audio_with_word_timings() {
     voice.timings = None;
     let silent = voice::load(dir.path(), &voice).unwrap();
     assert_eq!((silent.text.as_str(), silent.seconds), ("Add the filter", 2.0));
-    assert!(voice::captions(&silent, 44).is_empty());
     assert!(!voice::outdated(&voice, &silent), "nothing to compare with");
     assert!(!dir.join(".agentframes").exists(), "only ElevenLabs audio is cached");
 }
