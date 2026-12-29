@@ -17,6 +17,13 @@ use crate::project::history::{Author, EditError, Store};
 
 const PORT: u16 = 7878;
 const PAGE: &str = include_str!("editor/index.html");
+macro_rules! parts {
+    ($($name:literal)*) => { &[$(($name, include_str!(concat!("editor/", $name)))),*] };
+}
+/// What the page loads from `/editor/`.
+const PARTS: &[(&str, &str)] = parts!(
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js"
+);
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
 const LARGEST_REFUSED: u64 = 1 << 30;
@@ -147,6 +154,13 @@ impl Editor {
         let body = || serde_json::from_slice::<Value>(&request.body).context("the body is not JSON");
         let told = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/") => return Ok(Answer { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE.into() }),
+            ("GET", path) if path.starts_with("/editor/") => {
+                let Some((name, text)) = PARTS.iter().find(|(name, _)| path.strip_prefix("/editor/") == Some(name)) else {
+                    return Ok(json_answer("404 Not Found", &json!({ "error": "not_found", "message": "there is nothing here" })));
+                };
+                let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" };
+                return Ok(Answer { status: "200 OK", kind, body: (*text).into() });
+            }
             ("GET", "/api/revision") => json!({ "revision": Store::open(dir)?.project()?.revision() }),
             ("GET", "/api/film") => {
                 let mut told = app::get(dir, None)?;
@@ -164,7 +178,7 @@ impl Editor {
                 let body = app::thumb(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0), width)?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
-            ("GET", "/api/history") => app::history(dir, None)?,
+            ("GET", "/api/history") => app::history(dir, None, number("count").map_or(app::RECENT, |n| n as usize))?,
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;

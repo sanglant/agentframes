@@ -382,11 +382,7 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
         std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
         let part = part_of(&file, kind);
         let mut input = video::ffmpeg();
-        // ffmpeg's own decoders for these leave the transparency out.
-        let decoder = [("vp9", "libvpx-vp9"), ("vp8", "libvpx")].into_iter().find(|(codec, _)| media.alpha && media.codec == *codec);
-        if let Some((_, decoder)) = decoder {
-            input.args(["-c:v", decoder]);
-        }
+        input.args(clear_decoder(media));
         input.args(["-noaccurate_seek", "-ss", &format!("{:.6}", job.from), "-i"]).arg(video::literal(path));
         input.args(["-map", "0:V:0", "-frames:v", &job.frames.to_string(), "-vf"]);
         let made = match scales {
@@ -434,6 +430,13 @@ fn cover(media: &Media, (w, h): (usize, usize)) -> f64 {
 /// The 1000 us are for files that round their times to milliseconds, such as MKV and WebM.
 fn rate(fps: f64) -> String {
     format!("settb=AVTB,setpts=PTS-1000,fps=fps={fps}:start_time=0:round=up,tpad=stop=1:stop_mode=clone")
+}
+
+/// ffmpeg's own decoders for these leave the transparency out.
+pub(super) fn clear_decoder(media: &Media) -> impl Iterator<Item = &'static str> {
+    let known = [("vp9", "libvpx-vp9"), ("vp8", "libvpx")].into_iter();
+    let decoder = known.filter(|(codec, _)| media.alpha && media.codec == *codec).map(|(_, decoder)| decoder).next();
+    decoder.into_iter().flat_map(|decoder| ["-c:v", decoder])
 }
 
 /// The filters for a source with transparency, which is graphics and so not HDR.

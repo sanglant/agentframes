@@ -728,6 +728,14 @@ fn elements_of_the_film_lie_over_its_scenes() {
     let sounds: Vec<_> = c.sounds.iter().map(|sound| (sound.at, sound.starts, sound.ends)).collect();
     assert_eq!(sounds, [(3.5, true, false), (4.0, false, false), (8.0, false, true)]);
 
+    // Times that a mouse makes: whatever the sums round to, a video starts at its first frame and never before it.
+    for tenth in 1..110 {
+        let from = f64::from(tenth) / 10.0;
+        project.script["elements"] = json!([video("face", json!({"from": from, "to": from + 1.0}))]);
+        let c = clean(&project, "en-wide");
+        assert_eq!(c.clips[0].from, 0.0, "from {from}");
+    }
+
     project.script["elements"] = json!([rect("logo", json!({"fill": "nocolour"}))]);
     let (_, found) = output(&project, "en-wide");
     assert!(found.iter().all(|f| f.scene.is_none() && f.message.starts_with("script/elements/logo: ")), "{found:#?}");

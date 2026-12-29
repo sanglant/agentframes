@@ -205,7 +205,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             let how = Export { encoder: word("encoder").unwrap_or("x264-quick").into(), scale };
             app::render(&dir, output, word("folder").map(Path::new), &how, &|_| ())?
         }
-        "history" => app::history(&dir, word("since"))?,
+        "history" => app::history(&dir, word("since"), app::RECENT)?,
         "undo" => app::undo(&dir, arguments["seq"].as_u64().context("`seq` is missing")?, Author::Agent)?,
         _ => unreachable!("every tool is handled"),
     };

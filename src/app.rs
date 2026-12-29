@@ -23,6 +23,8 @@ use crate::project::{review, Project};
 use crate::video;
 
 pub const GUIDE: &str = include_str!("project/guide.md");
+/// How many changes the history shows unless asked for more.
+pub const RECENT: usize = 50;
 const STARTER: [(&str, &str); 2] =
     [("script.json", include_str!("project/starter/script.json")), ("template.json", include_str!("project/starter/template.json"))];
 
@@ -236,12 +238,12 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
     Ok(json!({ "revision": p.revision(), "films": films, "findings": later }))
 }
 
-/// The changes after a revision, or the last ones, oldest first.
-pub fn history(dir: &Path, since: Option<&str>) -> Result<Value> {
+/// The changes after a revision, or the last `count`, oldest first.
+pub fn history(dir: &Path, since: Option<&str>, count: usize) -> Result<Value> {
     let store = Store::open(dir)?;
     let entries = match since {
         Some(revision) => store.since(revision)?,
-        None => store.recent(50)?,
+        None => store.recent(count.min(1000))?,
     };
     let told = |entry: &Entry| {
         let Entry { seq, revision, author, at, ops, touched, undoes, .. } = entry;

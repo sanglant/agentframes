@@ -181,7 +181,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         }
         "history" => match args.number("--undo")? {
             Some(seq) => app::undo(dir, seq, Author::Agent)?,
-            None => app::history(dir, args.get("--since"))?,
+            None => app::history(dir, args.get("--since"), app::RECENT)?,
         },
         "open" => return server::serve(dir, args.number("--port")?).map(|()| true),
         _ => unreachable!("every command is handled"),

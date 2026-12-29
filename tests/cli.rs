@@ -245,6 +245,7 @@ fn the_editor_server() {
     let json_head = "Content-Type: application/json\r\n";
 
     assert!(String::from_utf8(http(port, "GET", "/", "", "").1).unwrap().contains("<title>"));
+    assert_eq!((http(port, "GET", "/editor/base.js", "", "").0, http(port, "GET", "/editor/server.rs", "", "").0), (200, 404));
     let told = get("/api/film");
     let base = told["revision"].as_str().unwrap();
     assert_eq!(told["script"]["scenes"][0]["id"], "opening");
@@ -257,6 +258,7 @@ fn the_editor_server() {
     let late = edit.replace("By hand", "Too late");
     assert_eq!(http(port, "POST", "/api/edit", json_head, &late).0, 409);
     assert_eq!(get("/api/history")["changes"].as_array().unwrap().last().unwrap()["author"], "editor");
+    assert_eq!(get("/api/history?count=1")["changes"].as_array().unwrap().len(), 1);
     let boxes = get("/api/boxes?output=en-wide&t=1");
     let title = boxes["elements"].as_array().unwrap().iter().find(|e| e["id"] == "title").unwrap().clone();
     assert_eq!((&title["text"], &title["field"]), (&json!("By hand"), &json!("title")));

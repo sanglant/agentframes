@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -453,9 +454,11 @@ pub fn asset_digests(film: &Film, base: &Path) -> Result<Digests> {
 }
 
 fn key(parts: &[&str]) -> String {
+    // A rebuilt engine may draw differently, so its own binary is part of the key. This path leads to the program that runs,
+    // also after its file was replaced.
+    static OWN: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(&std::fs::read("/proc/self/exe").expect("the running program")));
     let mut hasher = blake3::Hasher::new();
-    // A rebuilt engine may draw differently, so its own binary is part of the key.
-    hasher.update(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
+    hasher.update(OWN.as_bytes());
     for part in parts {
         hasher.update(&(part.len() as u64).to_le_bytes());
         hasher.update(part.as_bytes());

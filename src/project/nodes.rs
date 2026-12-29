@@ -417,7 +417,10 @@ impl<'a> Painter<'a> {
         let key = format!("video {} of scene {}", self.wanted.len() + 1, self.moments.scene.id);
         let reel = Reel { src: key.clone(), at, seconds: frames as f64 / fps, size, first: 0, crop: None, matrix: Matrix::Bt709 };
         let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
-        self.wanted.push(Wanted { key, starts, ends, from: wanted.from + (at - wanted.at), at, frames, size, ..wanted });
+        let from = wanted.from + (at - wanted.at);
+        // Sums of times differ by rounding errors, and a file has nothing before its start.
+        let from = if from.abs() < 1e-6 { 0.0 } else { from };
+        self.wanted.push(Wanted { key, starts, ends, from, at, frames, size, ..wanted });
         self.drawable(placed, node(Shape::Video(reel), placed.rect))
     }
 

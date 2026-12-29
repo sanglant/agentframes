@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
-use super::media::part_of;
+use super::media::{clear_decoder, part_of};
 use crate::video::{self, literal};
 
 const FOLDER: &str = "assets";
@@ -125,13 +125,18 @@ pub fn peaks(path: &Path, count: usize) -> Result<Vec<f32>> {
     Ok((0..count).map(|i| (loudest(i) as f32 / 32768.0 * 1000.0).round() / 1000.0).collect())
 }
 
-/// A small JPEG of a picture, or of a video at this time.
+/// A small JPEG of a picture, or of a video at this time. What one can see through lies on grey.
 pub fn thumb(path: &Path, seconds: f64, width: usize) -> Result<Vec<u8>> {
     let mut c = video::ffmpeg();
+    let media = video::glance(path)?;
+    c.args(clear_decoder(&media));
     if kind_of(path) == Some("video") {
         c.args(["-ss", &format!("{:.3}", seconds.max(0.0))]);
     }
-    let size = format!("scale='min({},iw)':-2", width.clamp(16, 1920) / 2 * 2);
+    let mut size = format!("scale='min({},iw)':-2", width.clamp(16, 1920) / 2 * 2);
+    if media.alpha {
+        size += ",format=rgba,split[a][b];[a]drawbox=color=0x808080:t=fill:replace=1[grey];[grey][b]overlay";
+    }
     c.arg("-i").arg(literal(path)).args(["-frames:v", "1", "-vf", &size, "-q:v", "4", "-f", "mjpeg", "-"]);
     let picture = output(c)?;
     ensure!(!picture.is_empty(), "there is no picture at {seconds} s");
