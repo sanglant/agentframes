@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use multiversion::multiversion;
-use skia_safe::{surfaces, AlphaType, Color, ColorType, IRect, ImageInfo, Matrix, Rect, RoundOut};
+use skia_safe::{
+    surfaces, AlphaType, Color, ColorType, FilterMode, IRect, Image, ImageInfo, Matrix, MipmapMode, Paint, Rect, RoundOut, SamplingOptions,
+};
 
 use crate::draw::{bounds, damage, draw, reel_key, Assets, Shared};
 use crate::model::{Film, Node, Reel, Scene, VideoLayer};
@@ -69,6 +71,53 @@ impl<'a> Plate<'a> {
     }
 }
 
+/// Frame `i` of a scene, `width` pixels wide.
+pub fn quick(film: &Film, scene: &Scene, base: &Path, i: usize, width: usize, assets: &Assets) -> Result<Image> {
+    let t = scene.phase + i as f64 / film.fps;
+    let mut reels: Vec<&Reel> = Vec::new();
+    for node in scene.under.iter().chain(&scene.over) {
+        node.reels(&mut |reel| reels.extend(Some(reel).filter(|reel| reel.shows(t) && !reels.contains(reel))));
+    }
+    // Every file is read by a program of its own, so they are asked for at the same time.
+    let recording = scene.video.as_ref().map(|v| {
+        let whole = Some((0.0, 0.0, v.w as f32, v.h as f32));
+        Reel {
+            src: v.src.clone(),
+            at: 0.0,
+            seconds: f64::MAX,
+            size: (v.w, v.h),
+            first: v.first,
+            crop: whole,
+            matrix: v.matrix,
+            plays: None,
+        }
+    });
+    let still = |reel: &Reel, n: usize| Player::still(&base.join(&reel.src), reel, n, film.fps).with_context(|| reel.src.clone());
+    let (shown, below) = std::thread::scope(|scope| {
+        let running: Vec<_> =
+            reels.iter().map(|reel| scope.spawn(|| Ok((reel_key(reel), still(reel, reel.frame(t, film.fps))?)))).collect();
+        let below = recording.as_ref().map(|reel| still(reel, reel.first + i)).transpose();
+        let shown = running.into_iter().map(|one| one.join().expect("reading a video does not panic")).collect::<Result<Vec<_>>>();
+        (shown, below)
+    });
+    assets.reels.borrow_mut().extend(shown?);
+
+    let k = width as f32 / film.width as f32;
+    let height = (film.height as f32 * k).round().max(1.0) as i32;
+    let mut surface = surfaces::raster_n32_premul((width as i32, height)).context("the picture is too large")?;
+    let canvas = surface.canvas();
+    canvas.clear(Color::BLACK);
+    canvas.scale((k, k));
+    scene.under.iter().for_each(|node| draw(canvas, assets, node, t));
+    if let (Some(image), Some(v)) = (below?, &scene.video) {
+        let area = Rect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
+        let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
+        canvas.draw_image_rect_with_sampling_options(image, None, area, smooth, &Paint::default());
+    }
+    scene.over.iter().for_each(|node| draw(canvas, assets, node, t));
+    Ok(surface.image_snapshot())
+}
+
 /// Even-aligned boxes inside the screen; overlapping ones are joined.
 fn merge(rects: Vec<IRect>, screen: IRect) -> Vec<IRect> {
     let mut out: Vec<IRect> = Vec::new();
@@ -105,6 +154,11 @@ impl Playing<'_> {
             return Ok(());
         }
         let frame = self.reel.frame(t, fps);
+        if assets.shared.is_live {
+            let image = Player::still(&self.file, self.reel, frame, fps).with_context(|| self.reel.src.clone())?;
+            assets.reels.borrow_mut().insert(key, image);
+            return Ok(());
+        }
         let player = match &mut self.player {
             Some(_) if frame == self.last => return Ok(()),
             Some(player) => player,
@@ -152,7 +206,12 @@ impl<'a> SceneRenderer<'a> {
         let ctm = Matrix::scale((scale as f32, scale as f32));
         let assets = Assets::new(base, &film.fonts, shared)?;
         let open = |v: &VideoLayer| {
-            let decoder = Decoder::open(&base.join(&v.src), v.first + frames.start, frames.len(), film.fps, v)?;
+            let (src, first) = (base.join(&v.src), v.first + frames.start);
+            let decoder = if shared.is_live {
+                Decoder::still(&src, first, film.fps, v)?
+            } else {
+                Decoder::open(&src, first, frames.len(), film.fps, v)?
+            };
             anyhow::Ok((decoder, Tiles::new(v.w, v.h, TILE), Upscaler::new(scale)))
         };
         let video = scene.video.as_ref().map(open).transpose()?;

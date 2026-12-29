@@ -9,8 +9,10 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 
+use skia_safe::Image;
+
 use crate::draw::{Assets, Shared, LARGEST};
-use crate::frame::SceneRenderer;
+use crate::frame::{self, SceneRenderer};
 use crate::model::{self, Film, Font, Scene};
 use crate::video::{self, Encoder};
 
@@ -254,10 +256,23 @@ pub fn shot(film: &Film, base: &Path, seconds: f64) -> Result<Vec<u8>> {
         bail!("time {seconds} s is outside the film (0 to {end} s)");
     };
     let i = n as usize - scene.first;
-    let shared = Shared::default();
+    let shared = Shared::live();
     let mut renderer = SceneRenderer::new(film, scene, base, 1, i..i + 1, &shared)?;
     renderer.advance(i)?;
     Ok(renderer.pixels().to_vec())
+}
+
+/// The picture at this time in a size of its own, for looking at while somebody works. It is drawn in RGB at once, so it differs from
+/// the film by the rounding of its colours.
+pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize) -> Result<Image> {
+    checked(film, base)?;
+    let n = (seconds * film.fps).round();
+    let found = film.scenes.iter().find(|s| n >= s.first as f64 && n < (s.first + s.frames) as f64);
+    let scene = found.with_context(|| format!("time {seconds} s is outside the film"))?;
+    let i = n as usize - scene.first;
+    let shared = Shared::live();
+    let assets = Assets::new(base, &film.fonts, &shared)?;
+    frame::quick(film, scene, base, i, width, &assets)
 }
 
 /// Text widths for the exporter, so layout needs no browser either. `fonts` is a JSON file with a `fonts` map.

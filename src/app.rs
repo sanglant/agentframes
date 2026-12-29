@@ -18,7 +18,7 @@ use crate::project::format::{Element, Field, Kind, Length, Role, TrackAt};
 use crate::project::grow;
 use crate::project::history::{Author, EditError, Entry, Store};
 use crate::project::layout::Placed;
-use crate::project::ops::Op;
+use crate::project::ops::{apply, Op};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, subtitles, Project};
@@ -493,9 +493,30 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
 /// Where everything is at one moment, for pointing at it in the picture. `matrix` leads from the element's box to the
 /// picture, in the order of CSS: a, b, c, d, e, f.
 pub fn boxes(dir: &Path, output: Option<&str>, seconds: f64) -> Result<Value> {
-    let p = open(dir)?;
-    let output = film::output(&p, output)?;
-    let (compiled, found) = film::compiled(&p, &output);
+    placed_at(&open(dir)?, output, seconds)
+}
+
+/// The film as it would be with these operations, which are not kept: for what somebody is changing at this moment.
+fn drafted(dir: &Path, ops: Value) -> Result<Project> {
+    let ops: Vec<Op> = serde_json::from_value(ops).context("the operations cannot be read")?;
+    let mut p = open(dir)?;
+    apply(&mut p, &ops)?;
+    Ok(p)
+}
+
+/// The picture at a time as somebody who works on the film sees it, with changes that are not kept yet.
+pub fn draft(dir: &Path, output: Option<&str>, seconds: f64, width: usize, ops: Value) -> Result<Vec<u8>> {
+    let p = drafted(dir, ops)?;
+    film::quick(&p, &film::output(&p, output)?, seconds, width)
+}
+
+pub fn draft_boxes(dir: &Path, output: Option<&str>, seconds: f64, ops: Value) -> Result<Value> {
+    placed_at(&drafted(dir, ops)?, output, seconds)
+}
+
+fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
+    let output = film::output(p, output)?;
+    let (compiled, found) = film::compiled(p, &output);
     let compiled = compiled.ok_or(Refused(found))?;
     let (script, _) = p.typed(&output).map_err(Refused)?;
     let fps = compiled.film.fps;

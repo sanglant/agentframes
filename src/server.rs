@@ -22,7 +22,7 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js"
     "cuts.js" "many.js" "outs.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
@@ -186,12 +186,23 @@ impl Editor {
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;
-                let body = app::picture(dir, word("output"), Some(time), width)?;
+                let body = app::draft(dir, word("output"), time, width, json!([]))?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/edit") => {
                 let body = body()?;
                 app::edit(dir, body["base"].as_str().context("`base` is missing")?, body["ops"].clone(), Author::Editor)?
+            }
+            ("POST", "/api/draft") => {
+                let body = body()?;
+                let time = body["t"].as_f64().context("`t` is missing: seconds of the film")?;
+                let ops = if body["ops"].is_null() { json!([]) } else { body["ops"].clone() };
+                if body["boxes"] == true {
+                    return Ok(json_answer("200 OK", &app::draft_boxes(dir, body["output"].as_str(), time, ops)?));
+                }
+                let width = body["w"].as_u64().unwrap_or(1280) as usize;
+                let body = app::draft(dir, body["output"].as_str(), time, width, ops)?;
+                return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/undo") => app::undo(dir, body()?["seq"].as_u64().context("`seq` is missing")?, Author::Editor)?,
             ("POST", "/api/part") => {

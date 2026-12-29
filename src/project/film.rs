@@ -115,6 +115,14 @@ pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Resu
     smaller(images::raster_from_data(&info, pixels, w * 4).context("the picture cannot be drawn")?, width)
 }
 
+/// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it.
+pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    let (film, at) = scene_at(p, output, seconds)?;
+    let image = render::quick(&film, &p.dir, at, width.clamp(16, film.width))?;
+    let data = image.encode(None, EncodedImageFormat::JPEG, 90).context("the picture cannot be written")?;
+    Ok(data.as_bytes().to_vec())
+}
+
 /// BT.709 4:2:0 of limited range as BGRA.
 fn to_rgb(yuv: &[u8], w: usize, h: usize) -> Vec<u8> {
     let (luma, chroma) = yuv.split_at(w * h);

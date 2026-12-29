@@ -16,6 +16,7 @@ use skia_safe::{
     SamplingOptions, TileMode, Typeface,
 };
 
+use crate::live::Kept;
 use crate::model::{Fill, Font, Node, Reel, Shadow, Shape, Span, State, Stroke};
 
 /// The longest side of a picture, a film or a surface drawn ahead.
@@ -27,6 +28,14 @@ pub struct Shared {
     images: Once<Image>,
     scaled: Once<Option<(Image, Point)>>,
     pub plates: Once<Vec<u8>>,
+    /// For single pictures: the frames of videos stay in memory.
+    pub is_live: bool,
+}
+
+impl Shared {
+    pub fn live() -> Self {
+        Shared { is_live: true, ..Shared::default() }
+    }
 }
 
 pub struct Once<T>(Mutex<HashMap<String, Arc<OnceLock<Arc<T>>>>>);
@@ -67,6 +76,15 @@ fn read(base: &Path, src: &str) -> Result<Data> {
 }
 
 pub fn load_face(base: &Path, font: &Font) -> Result<Typeface> {
+    static KNOWN: Kept<Typeface> = Kept::new(64 << 20);
+    let file = font.src();
+    let weight = if let Font::Weight { wght, .. } = font { wght.to_string() } else { String::new() };
+    // The size of the file stands for what the font takes.
+    let size = || std::fs::metadata(base.join(file)).map_or(0, |data| data.len() as usize);
+    KNOWN.get(&base.join(file), &weight, || Ok((read_face(base, font)?, size())))
+}
+
+fn read_face(base: &Path, font: &Font) -> Result<Typeface> {
     let file = font.src();
     let face = FontMgr::default().new_from_data(read(base, file)?, None).with_context(|| format!("{file}: not a font"))?;
     let Font::Weight { wght, .. } = font else { return Ok(face) };
@@ -80,8 +98,14 @@ pub fn load_face(base: &Path, font: &Font) -> Result<Typeface> {
 }
 
 pub fn load_image(base: &Path, src: &str) -> Result<Image> {
-    let decoded = Image::from_encoded(read(base, src)?).and_then(|i| i.make_raster_image(None, None)?.with_default_mipmaps());
-    decoded.with_context(|| format!("{src}: not an image"))
+    static KNOWN: Kept<Image> = Kept::new(512 << 20);
+    KNOWN.get(&base.join(src), "", || {
+        let decoded = Image::from_encoded(read(base, src)?).and_then(|i| i.make_raster_image(None, None)?.with_default_mipmaps());
+        let image = decoded.with_context(|| format!("{src}: not an image"))?;
+        // Four bytes a pixel, and a third more for the smaller copies.
+        let bytes = image.width() as usize * image.height() as usize * 16 / 3;
+        Ok((image, bytes))
+    })
 }
 
 /// An SVG and its own size.

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
+use crate::live;
 use crate::model::{Film, Reel, VideoLayer};
 use crate::tiles::Tiles;
 
@@ -183,8 +184,8 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
 }
 
 pub struct Decoder {
-    child: Child,
-    pipe: ChildStdout,
+    /// None if the only frame that is wanted is there already.
+    source: Option<(Child, ChildStdout)>,
     raw: Vec<u8>,
     before: Vec<u8>,
     /// The current frame converted from BT.601.
@@ -196,26 +197,40 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn open(src: &Path, first: usize, frames: usize, fps: f64, layer: &VideoLayer) -> Result<Self> {
-        let (w, h) = (layer.w, layer.h);
+        let source = Some(Self::start(src, first, Some(frames), fps)?);
+        let blank = vec![0; layer.w * layer.h * 3 / 2];
+        Ok(Decoder { source, raw: blank.clone(), before: blank.clone(), frame: blank, w: layer.w, fresh: true, matrix: layer.matrix })
+    }
+
+    /// For one picture, whose frame may still be in memory.
+    pub fn still(src: &Path, n: usize, fps: f64, layer: &VideoLayer) -> Result<Self> {
+        let (file, size) = (src.to_path_buf(), layer.w * layer.h * 3 / 2);
+        let raw = live::frame(src, &format!("yuv {fps}"), n, size, move |first| Self::start(&file, first, None, fps))?.to_vec();
+        Ok(Decoder { source: None, raw, before: Vec::new(), frame: vec![0; size], w: layer.w, fresh: true, matrix: layer.matrix })
+    }
+
+    fn start(src: &Path, first: usize, frames: Option<usize>, fps: f64) -> Result<(Child, ChildStdout)> {
         let mut c = ffmpeg();
         if first > 0 {
             // A quarter frame early, so rounding never skips the wanted frame.
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
         // One thread: many decoders run side by side.
-        c.args(["-threads", "1"]).arg("-i").arg(src).args(["-frames:v", &frames.to_string()]);
+        c.args(["-threads", "1"]).arg("-i").arg(src);
+        c.args(frames.into_iter().flat_map(|frames| ["-frames:v".into(), frames.to_string()]));
         c.args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         widen(&pipe);
-        let blank = vec![0; w * h * 3 / 2];
-        Ok(Decoder { child, pipe, raw: blank.clone(), before: blank.clone(), frame: blank, w, fresh: true, matrix: layer.matrix })
+        Ok((child, pipe))
     }
 
     /// Reads one frame and marks the squares that differ from the one before.
     pub fn next(&mut self, changed: &mut Tiles) -> Result<()> {
-        std::mem::swap(&mut self.raw, &mut self.before);
-        self.pipe.read_exact(&mut self.raw).context("the recording ended before the scene")?;
+        if let Some((_, pipe)) = &mut self.source {
+            std::mem::swap(&mut self.raw, &mut self.before);
+            pipe.read_exact(&mut self.raw).context("the recording ended before the scene")?;
+        }
         if std::mem::take(&mut self.fresh) {
             changed.mark(IRect::from_wh(i32::MAX, i32::MAX));
         } else {
@@ -247,27 +262,43 @@ pub struct Player {
 
 impl Player {
     pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
+        let (child, pipe) = Self::start(src, reel.matrix, first, fps)?;
+        Ok(Player { child, pipe, size: reel.size })
+    }
+
+    /// One frame, which may still be in memory.
+    pub fn still(src: &Path, reel: &Reel, n: usize, fps: f64) -> Result<Image> {
+        let (file, matrix, (w, h)) = (src.to_path_buf(), reel.matrix, reel.size);
+        let how = format!("bgra {fps} {}", matrix == Matrix::Bt709);
+        picture(&live::frame(src, &how, n, w * h * 4, move |first| Self::start(&file, matrix, first, fps))?, (w, h))
+    }
+
+    fn start(src: &Path, matrix: Matrix, first: usize, fps: f64) -> Result<(Child, ChildStdout)> {
         let mut c = ffmpeg();
         if first > 0 {
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
         c.args(["-threads", "1"]).arg("-i").arg(src);
-        let matrix = if reel.matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
+        let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
         let to_rgb = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgra");
         c.args(["-vf", &to_rgb, "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         widen(&pipe);
-        Ok(Player { child, pipe, size: reel.size })
+        Ok((child, pipe))
     }
 
     pub fn frame(&mut self) -> Result<Image> {
         let (w, h) = self.size;
         let mut pixels = vec![0; w * h * 4];
         self.pipe.read_exact(&mut pixels).context("a video ended before the scene")?;
-        let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Unpremul, None);
-        images::raster_from_data(&info, Data::new_copy(&pixels), w * 4).context("a frame cannot be drawn")
+        picture(&pixels, self.size)
     }
+}
+
+fn picture(pixels: &[u8], (w, h): (usize, usize)) -> Result<Image> {
+    let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Unpremul, None);
+    images::raster_from_data(&info, Data::new_copy(pixels), w * 4).context("a frame cannot be drawn")
 }
 
 impl Drop for Player {
@@ -308,8 +339,10 @@ fn to_bt709(src: &[u8], dst: &mut [u8], w: usize, r: IRect) {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some((child, _)) = &mut self.source {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 

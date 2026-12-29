@@ -2,6 +2,7 @@ pub mod app;
 pub mod color;
 pub mod draw;
 pub mod frame;
+pub mod live;
 pub mod mcp;
 pub mod model;
 pub mod project;
