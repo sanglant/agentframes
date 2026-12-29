@@ -450,6 +450,12 @@ function lane(section, key, height, label, kids, props = {}) {
     h("div", { key: "label", class: "label", ...labelProps }, label), h("div", { key: "strip", class: "strip" }, kids));
 }
 
+/** What a lane inside the scenes is called: after the layer of the scene that is selected, or after those of the others. */
+function laneNames(all) {
+  const here = all.filter(([scene, bar]) => bar && scene.id === sceneNow()), found = here.length ? here : all.filter(([, bar]) => bar), [scene, bar] = here[0] ?? found[0] ?? [];
+  return { isHere: here.length > 0, kind: bar?.kind, bar: here[0]?.[1], scene, text: [...new Set(found.map(([, bar]) => bar.id))].join(", ") || "Empty" };
+}
+
 function viewTime() {
   if (!S.film || !total() || !S.line) return [h("div", { key: "empty", class: "none" }, h("p", { class: "soft" }, !S.film ? "" : scenes().length ? "The timeline appears when the errors are fixed. See “Problems”." : "The timeline appears with the first scene."))];
   const line = shownLine(), pps = zoom(), wide = Math.max(room(), line.seconds * pps + 28), live = S.live;
@@ -503,8 +509,8 @@ function viewTime() {
     }) : lane("film", "film-none", LOW, [icon("layers"), h("span", { class: "soft" }, "Over the film")], [cuts, h("span", { key: "hint", class: "hint soft" }, "Drag a layer here to show it across scenes")], { "data-first": true }),
     Array.from({ length: layers }, (_, i) => layers - 1 - i).map((n, i) => {
       const all = line.scenes.flatMap(scene => list(packs.get(scene.id)?.[n]).map(own => [scene, scene.elements.find(bar => bar.id === own.id)])), height = all.some(([, bar]) => isTall(bar)) ? TALL : LOW;
-      return [lane("scene", `layer-${n}`, height, [icon("layers"), h("span", { class: "cut" }, `Scene layer ${n + 1}`)], [cuts, all.map(([scene, bar]) => bar && viewElementBar(ofScene(scene.id, bar.id, bar.source), bar, height)), !live?.lift && line.scenes.map(scene => joins(list(packs.get(scene.id)?.[n]).map(own => scene.elements.find(bar => bar.id === own.id)), bar => ofScene(scene.id, bar.id, bar.source)))],
-        { "data-n": n, "data-first": i === 0, labelProps: { title: "Layers inside each scene. Higher lanes lie in front." } }), all.map(([scene, bar]) => bar && below(ofScene(scene.id, bar.id, bar.source), bar))];
+      return [lane("scene", `layer-${n}`, height, [icon(KIND_ICON[laneNames(all, line).kind] ?? "layers"), h("span", { class: "cut grow", translate: "no", "data-other": !laneNames(all, line).isHere }, laneNames(all, line).text)], [cuts, all.map(([scene, bar]) => bar && viewElementBar(ofScene(scene.id, bar.id, bar.source), bar, height)), !live?.lift && line.scenes.map(scene => joins(list(packs.get(scene.id)?.[n]).map(own => scene.elements.find(bar => bar.id === own.id)), bar => ofScene(scene.id, bar.id, bar.source)))],
+        { "data-n": n, "data-first": i === 0, labelProps: { title: `${laneNames(all, line).text}: in ${laneNames(all, line).isHere ? "this scene" : "other scenes"}. Higher lanes lie in front.`, "data-on": all.some(([scene, bar]) => bar && isPicked(ofScene(scene.id, bar.id, bar.source))), onclick: () => { const { bar, scene } = laneNames(all, line); if (bar) choose(ofScene(scene.id, bar.id, bar.source)); } } }), all.map(([scene, bar]) => bar && below(ofScene(scene.id, bar.id, bar.source), bar))];
     }),
     Array.from({ length: slots }, (_, n) => lane("clips", `clips-${n}`, TALL + 2, [icon("video"), h("span", { class: "cut" }, slots > 1 ? `Clips ${n + 1}` : "Clips")], [cuts, line.scenes.map(scene => {
       const slot = slotsOf(scene)[n], clips = scene.clips.filter(clip => clip.slot === slot);

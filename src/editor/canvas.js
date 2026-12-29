@@ -49,7 +49,7 @@ function isWithin(box, { x, y }) {
   return p.x >= box.x - more && p.x <= box.x + box.w + more && p.y >= box.y - more && p.y <= box.y + box.h + more;
 }
 /** The uppermost thing at a place; a group is only met through what it shows. */
-const hitAt = place => S.boxes.all.findLast(box => box.seen && !["group", "repeat", "captions"].includes(box.kind) && isWithin(box, place));
+const hitAt = place => S.boxes.all.findLast(box => box.seen && !isLocked(itemOfBox(box)) && !["group", "repeat", "captions"].includes(box.kind) && isWithin(box, place));
 /** What a click there selects: the outermost element, or a part of the group that is open. */
 function pickAt(place) {
   const box = hitAt(place);
@@ -65,7 +65,7 @@ function pressPicture(e) {
   document.activeElement?.blur?.();
   const place = inFilm(e), isDeep = e.ctrlKey || e.metaKey, box = isDeep ? hitAt(place) : pickAt(place), item = box && itemOfBox(box), chosen = boxForPick();
   // What fills the whole picture is never moved by a drag, or every slip would shift the background.
-  const inChosen = chosen?.seen && !coversAll(chosen) && (box === chosen || !isDeep && isOn(lookOf(chosen), place)) ? chosen : null;
+  const inChosen = chosen?.seen && !coversAll(chosen) && !isLocked(S.pick) && (box === chosen || !isDeep && isOn(lookOf(chosen), place)) ? chosen : null;
   const held = inChosen ?? (box && !coversAll(box) ? box : null), all = S.more.length ? pickedBoxes() : [], isMany = all.length > 1 && all.some(one => isOn(lookOf(one), place));
   follow(e, {
     click: () => {

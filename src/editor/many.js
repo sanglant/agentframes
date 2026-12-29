@@ -84,7 +84,7 @@ function dragFrame(e) {
       const { l, r, t, b } = S.band;
       S.band = null;
       const inside = S.inside, touched = S.boxes.all.filter(box => {
-        if (!box.seen || coversAll(box)) return false;
+        if (!box.seen || coversAll(box) || isLocked(itemOfBox(box))) return false;
         const around = aroundOf(box), isTop = inside ? parentOf(box)?.id === inside : !around.length;
         const own = boundsOf(cornersOf(lookOf(box)));
         return isTop && own.l < r && own.r > l && own.t < b && own.b > t;

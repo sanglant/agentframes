@@ -308,11 +308,13 @@ const ROOM = "agentframes:room";
 const remember = () => {
   try {
     localStorage.setItem(memory(), JSON.stringify(S.previews));
+    localStorage.setItem(`${memory()}:locked`, JSON.stringify([...S.locked]));
     localStorage.setItem(ROOM, JSON.stringify({ mode: S.mode, side: S.side, isSnapping: S.isSnapping, ...(S.sized && { height: S.height }) }));
   } catch { /* private window */ }
 };
 function boot() {
   try { S.previews = JSON.parse(localStorage.getItem(memory())) || {}; } catch { S.previews = {}; }
+  try { S.locked = new Set(JSON.parse(localStorage.getItem(`${memory()}:locked`)) ?? []); } catch { S.locked = new Set(); }
   try { Object.assign(S, JSON.parse(localStorage.getItem(ROOM))); } catch { /* the usual arrangement */ }
   const place = new URLSearchParams(location.hash.slice(1));
   if (S.film.outputs.some(out => out.name === place.get("output"))) S.out = place.get("output");

@@ -163,8 +163,8 @@ function viewSide() {
   if (!S.film) return [];
   const all = scenes();
   return [
-    h("div", { key: "tabs", class: "tabs", role: "tablist" }, [["scenes", "Scenes", all.length], ["media", "Media", list(S.assets).filter(asset => asset.kind !== "font").length], ["joins", "Transitions"]].map(([id, name, n]) => h("button", { key: id, role: "tab", "aria-selected": String(S.side === id), onclick: () => { S.side = id; remember(); render(); } }, name, n != null && h("span", { class: "soft num" }, n)))),
-    ...(S.side === "media" ? viewMedia() : S.side === "joins" ? viewJoinSide() : viewScenes()),
+    h("div", { key: "tabs", class: "tabs", role: "tablist" }, [["scenes", "Scenes"], ["layers", "Layers"], ["media", "Media"], ["joins", "Transitions"]].map(([id, name]) => h("button", { key: id, role: "tab", "aria-selected": String(S.side === id), onclick: () => { S.side = id; remember(); render(); } }, name))),
+    ...(S.side === "media" ? viewMedia() : S.side === "joins" ? viewJoinSide() : S.side === "layers" ? viewLayers() : viewScenes()),
   ];
 }
 
@@ -294,7 +294,7 @@ const KEYS = [
   ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"]]],
   ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
   ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
-  ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"]]],
+  ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"], ["Ctrl G", "Group, with Shift take apart"], ["Ctrl Shift L H", "Lock, hide"]]],
   ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
 ];
 function openHelp() {
@@ -316,6 +316,9 @@ document.onkeydown = e => {
   if (S.mode === "script" || !total()) return;
   if (mod && key === "d") return done(() => copyItem());
   if (mod && key === "a") return done(chooseAll);
+  if (mod && key === "g") return done(e.shiftKey ? ungroupPicked : groupPicked);
+  if (mod && e.shiftKey && key === "l" && allPicked().length) return done(() => toggleLock());
+  if (mod && e.shiftKey && key === "h" && S.pick?.kind === "element") return done(() => toggleHidden(S.pick));
   if (mod && ["+", "=", "-"].includes(e.key)) return done(() => zoomView(camera().k * (e.key === "-" ? 1 / 1.4 : 1.4)));
   if (e.shiftKey && !mod && !e.altKey && ["Digit0", "Digit1", "Digit2"].includes(e.code)) return done({ Digit0: zoomFull, Digit1: zoomFit, Digit2: zoomToPick }[e.code]);
   if (mod && key === "c" && !String(getSelection()) && S.pick) return done(copyAny);

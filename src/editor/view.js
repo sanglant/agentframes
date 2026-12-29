@@ -163,6 +163,8 @@ const layerEntries = item => {
     !many && i >= 0 && ["Bring forward", () => shiftLayer(item, 1), "PgUp", i >= stack.length - 1], !many && i >= 0 && ["Send backward", () => shiftLayer(item, -1), "PgDn", i <= 0], null,
     ["Animate", () => { S.anim || toggleAnimate(); }, "A", many], !many && ["Add a keyframe here", () => keyHere(item), "K"], !many && momentsOf(motionModel(item)).length > 0 && ["Play the move in a loop", loopMove, "L"], null,
     !many && ["Split at the playhead", () => split(), "S", !!over || isIn], !many && item.source !== "film" && !over && !isIn && ["Show it over the film", () => makeFilm(item)], !many && item.source === "film" && ["Put it into a scene", () => makeScene(item)], !many && item.scene && S.line?.scenes.at(-1)?.id !== item.scene && ["Take to the next scene", () => takeAlong(item)], null,
+    ["Group", groupPicked, "Ctrl G"], !many && read(item, "kind") === "group" && ["Ungroup", ungroupPicked, "Ctrl Shift G"], !many && !item.id.includes("/") && ["Rename", () => { S.side = "layers"; S.renaming = item; for (const bar of barsTo(item).slice(0, -1)) S.openLayers.add(lockKey({ ...item, id: bar.id })); render(); setTimeout(() => { $("rename")?.focus(); $("rename")?.select(); }); }],
+    [allPicked().every(one => S.locked.has(lockKey(one))) ? "Unlock" : "Lock", () => toggleLock(), "Ctrl Shift L"], !many && [read(item, "hidden") === true ? "Show" : "Hide", () => toggleHidden(item), "Ctrl Shift H"], null,
     ["Zoom to it", zoomToPick, "Shift 2"]];
 };
 /** The menu on the picture: what lies below the pointer, and what can be done with it. */
@@ -178,7 +180,7 @@ function pictureMenu(e) {
 }
 /** Selects everything of the scene that can be moved. */
 function chooseAll() {
-  const all = S.boxes.all.filter(box => box.seen && !coversAll(box) && (S.inside ? parentOf(box)?.id === S.inside : box.parent == null)).map(itemOfBox);
+  const all = S.boxes.all.filter(box => box.seen && !coversAll(box) && !isLocked(itemOfBox(box)) && (S.inside ? parentOf(box)?.id === S.inside : box.parent == null)).map(itemOfBox);
   S.keys = new Set();
   S.pick = all.at(-1) ?? null;
   S.more = all.slice(0, -1);
