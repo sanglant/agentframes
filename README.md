@@ -4,7 +4,7 @@ AgentFrames makes videos from data. A film is a folder with two JSON files, one 
 
 It exists because exporting with HyperFrames, which captures HTML frame by frame in Chrome, is slow.
 
-**Status: early.** Films with several videos over each other, voice, captions, music and hard cuts work. Transitions between scenes do not exist yet.
+**Status: early.** Films with several videos over each other, transitions, voice, captions and music work.
 
 ## Requirements
 
@@ -33,7 +33,7 @@ For Claude Code, in the folder where you keep the film:
 claude mcp add agentframes -- /path/to/agentframes mcp /path/to/my-film
 ```
 
-Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `assets`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
+Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 

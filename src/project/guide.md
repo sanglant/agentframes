@@ -21,6 +21,8 @@ agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
 agentframes import <project> <file>            copies a file into the film's assets
+agentframes add-language <project> <name> [--from NAME]
+agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -87,6 +89,7 @@ template.json:
 | `master` | `{"lufs": -14, "peak": -1}` unless given; `null` leaves all levels as they are in the files |
 | `scenes` | In order |
 | `elements` | Elements over all scenes, bottom first, see Layers |
+| `markers` | Moments to cut at, such as the beats of the music: `[{"at": 3.2, "text": "drop"}]`. They show nothing |
 
 ### Scene
 
@@ -108,6 +111,8 @@ template.json:
 ### Variants
 
 Any value may differ by variant. Write an object whose keys are variant names: `"title": {"en": "Hello", "pl": "Cześć"}`, `"x": {"wide": 160, "tall": 80}`. Keys can be joined with `+` (`"pl+tall"`), and `"*"` stands for all others. The entry that names more dimensions wins. Every output needs a match, or the finding is `no-value`; two equally good matches are `ambiguous-value`.
+
+`add-language` and `add-format` do this for a whole film in one change: they add the outputs, copy the texts that differ by language, plan the voices, and give every element a first place in the new format. Then translate, look at `frame`, and correct what does not fit.
 
 ### Clips
 

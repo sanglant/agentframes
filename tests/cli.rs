@@ -189,7 +189,25 @@ fn mcp() {
     assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
     let tools = ask(2, "tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-    assert_eq!(names, ["guide", "new", "get", "edit", "check", "import", "assets", "timeline", "frame", "render", "history", "undo"]);
+    assert_eq!(
+        names,
+        [
+            "guide",
+            "new",
+            "get",
+            "edit",
+            "check",
+            "import",
+            "add_language",
+            "add_format",
+            "assets",
+            "timeline",
+            "frame",
+            "render",
+            "history",
+            "undo"
+        ]
+    );
 
     let mut call = |id: u32, name: &str, arguments: Value| ask(id, "tools/call", json!({ "name": name, "arguments": arguments }));
     let read = |answer: &Value| -> Value { serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
@@ -304,5 +322,47 @@ fn the_editor_server() {
     let (status, part) = http(port, "GET", "/films/preview/en-wide.mp4", "Range: bytes=4-7\r\n", "");
     assert_eq!((status, &part[..]), (206, &b"ftyp"[..]));
     assert_eq!(http(port, "GET", "/films/preview/../../../script.json", "", "").0, 404);
+    let (status, part) = http(port, "POST", "/api/part", json_head, r#"{"output": "en-wide", "from": 2.5, "to": 4.0}"#);
+    let part: Value = serde_json::from_slice(&part).unwrap();
+    assert_eq!((status, &part["from"], &part["to"]), (200, &json!(2.5), &json!(4.0)));
+    assert_eq!(video::probe(Path::new(part["file"].as_str().unwrap())).unwrap().frames, 45);
+    assert_eq!(http(port, "GET", &format!("/films/preview/{}", part["name"].as_str().unwrap()), "", "").0, 200);
     assert!(!Path::new(&film).join("out").exists(), "a preview is no export");
+}
+
+#[test]
+fn another_language_and_format_in_one_step_each() {
+    let dir = TempDir::new();
+    let film = film(&dir);
+    let ops = json!([
+        {"op": "set", "path": "script/scenes/opening/fields/title", "value": {"en": "Hello"}},
+        {"op": "set", "path": "script/scenes/opening/voice", "value": {"text": "Said in English."}},
+        {"op": "set", "path": "script/elements", "value": [{"id": "badge", "kind": "rect", "x": 1660, "y": 40, "w": 220, "h": 80, "fill": "accent"}]},
+    ]);
+    told(&["edit", &film, "-", "--base", &revision(&film), "--json"], &ops.to_string(), 0);
+    let answer = told(&["add-language", &film, "pl", "--json"], "", 0);
+    assert!(answer["findings"].as_array().unwrap().iter().all(|f| f["severity"] == "warning"), "{answer}");
+    assert_eq!(told(&["get", &film, "script/outputs"], "", 0)["value"], json!(["en-wide", "pl-wide"]));
+    assert_eq!(told(&["get", &film, TITLE], "", 0)["value"], json!({"en": "Hello", "pl": "Hello"}));
+    let voice = told(&["get", &film, "script/scenes/opening/voice"], "", 0)["value"].clone();
+    assert_eq!(voice["pl"], json!({"text": "Said in English."}));
+
+    let answer = told(&["add-format", &film, "tall", "--size", "1080x1920", "--json"], "", 0);
+    assert!(
+        answer["findings"].as_array().unwrap().iter().all(|f| f["code"] == "voice-missing"),
+        "nothing sticks out or overflows: {answer}"
+    );
+    let outputs = told(&["get", &film, "script/outputs"], "", 0)["value"].clone();
+    assert_eq!(outputs, json!(["en-wide", "pl-wide", "en-tall", "pl-tall"]));
+    let value = |path: &str| told(&["get", &film, path], "", 0)["value"].clone();
+    assert_eq!(value("template/layouts/title/elements/words/w"), json!({"*": 1600, "tall": 900.0}));
+    // A small thing keeps its size and its corner, a recording its shape.
+    assert_eq!(value("script/elements/badge/w"), json!(220));
+    assert_eq!(value("script/elements/badge/x"), json!({"*": 1660, "tall": 860.0}));
+    assert_eq!(value("template/layouts/recording/elements/recording/h"), json!({"*": 1080, "tall": 608.0}));
+    // Each was one change that can be taken back.
+    let last = told(&["history", &film, "--json"], "", 0)["changes"].as_array().unwrap().last().unwrap()["seq"].to_string();
+    told(&["history", &film, "--undo", &last, "--json"], "", 0);
+    assert_eq!(value("script/outputs"), json!(["en-wide", "pl-wide"]));
+    assert_eq!(told(&["add-language", &film, "en", "--json"], "", 1)["error"], "failed");
 }

@@ -48,6 +48,17 @@ pub struct Script {
     /// What lies above all scenes, bottom first. `from` and `to` count from the start of the film.
     #[serde(default, deserialize_with = "list")]
     pub elements: Vec<Element>,
+    /// Moments of the film to cut at or to line things up with. They show nothing.
+    #[serde(default)]
+    pub markers: Vec<Marker>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Marker {
+    pub at: f64,
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -958,6 +969,7 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
     }
     let words = words![
         Script,
+        Marker,
         Format,
         Pads,
         Master,

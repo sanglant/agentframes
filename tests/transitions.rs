@@ -177,3 +177,43 @@ fn a_clip_plays_on_under_the_next_scene_and_the_next_clip() {
         assert!((got - want).abs() <= 2.5, "frame {n}: {got}, wanted {want}");
     }
 }
+
+#[test]
+fn a_part_is_the_same_as_in_the_film() {
+    let dir = TempDir::new();
+    ramp(&dir, "long.mp4", 3.0);
+    let screen = json!([{"id": "screen", "kind": "clip", "x": 0, "y": 0, "w": 320, "h": 180}]);
+    let transition = json!({"transition": {"kind": "crossfade", "length": 0.3}});
+    let mut p = project(&dir, [screen, json!([back("#0000ff")])], transition);
+    p.script["scenes"][0]["clips"] = json!([{"id": "c", "slot": "screen", "src": "long.mp4", "in": 0.5}]);
+    let whole = lumas(&export(&p));
+    let output = variant::outputs(&p.script).unwrap().remove(0);
+    let out = dir.join(".agentframes/cache/preview/part.mp4");
+    assert_eq!(film::part(&p, &output, (0.5, 1.2), &out).unwrap(), (0.5, 1.2));
+    let part = lumas(&out);
+    assert_eq!(part.len(), 21);
+    for (n, (part, whole)) in part.iter().zip(&whole[15..]).enumerate() {
+        assert!((part - whole).abs() <= 3.0, "frame {n}: {part} and {whole}");
+    }
+}
+
+#[test]
+fn morphing_letters_keep_their_shape() {
+    let dir = TempDir::new();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts/Jost-VariableFont_wght.ttf"), dir.join("Jost.ttf"))
+        .unwrap();
+    // An `o` is as wide as it is high, whatever the longer text beside it does.
+    let text = |words: &str, x: f64, y: f64| json!([back("#000000"), {"id": "t", "kind": "text", "x": x, "y": y, "w": 200, "style": "s", "content": [{"text": words}]}]);
+    let transition = json!({"transition": {"kind": "morph", "length": 0.5, "ease": "none"}});
+    let mut p = project(&dir, [text("o", 20.0, 20.0), text("oooooo", 60.0, 100.0)], transition);
+    p.template["tokens"] = json!({"fonts": {"f": "Jost.ttf"}, "text": {"s": {"font": "f", "size": 60, "color": "#ffffff"}}});
+    let all = frames(&export(&p));
+    let bright =
+        |frame: &[u8]| -> Vec<(usize, usize)> { (0..320 * 180).filter(|i| frame[i * 3] > 90).map(|i| (i % 320, i / 320)).collect() };
+    let left = |points: &[(usize, usize)]| points.iter().map(|p| p.0).min().unwrap();
+    let height = |points: &[(usize, usize)]| points.iter().map(|p| p.1).max().unwrap() - points.iter().map(|p| p.1).min().unwrap();
+    let (before, between) = (bright(&all[10]), bright(&all[37]));
+    assert!(height(&before).abs_diff(height(&between)) <= 1, "{} and {}", height(&before), height(&between));
+    // Near the middle of its way from x 20 to x 60 it still begins where it stands.
+    assert!((left(&between) - left(&before)).abs_diff(19) <= 1, "{} and {}", left(&before), left(&between));
+}

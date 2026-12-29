@@ -8,6 +8,7 @@ mod diff;
 pub mod files;
 pub mod film;
 pub mod format;
+pub mod grow;
 pub mod history;
 mod journal;
 pub mod layout;

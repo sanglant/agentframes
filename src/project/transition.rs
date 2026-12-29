@@ -1,7 +1,7 @@
 //! How one scene or clip replaces another. The one before goes on below or beside the new one for the length of the
 //! transition, so nothing after it moves in time.
 
-use super::format::{Direction, Element, Kind, Transition, TransitionKind};
+use super::format::{Align, Direction, Element, Kind, Transition, TransitionKind};
 use super::layout::{Placed, Rect};
 use crate::draw::turned;
 use crate::model::{Ease, Node, Prop, Shape, State, Tween};
@@ -154,8 +154,18 @@ impl Look {
     fn of(placed: &Placed) -> Look {
         let own = &placed.element;
         let r = placed.rect;
-        // The box of a text says little about its letters.
-        let area = placed.lines_area().unwrap_or(r);
+        // Letters keep their shape: a text counts as a square as high as its line, standing where the text begins.
+        let area = match placed.lines.first() {
+            Some(line) => {
+                let x = match own.align.unwrap_or(Align::Left) {
+                    Align::Left => line.x + line.h / 2.0,
+                    Align::Center => line.x + line.w / 2.0,
+                    Align::Right => line.x + line.w - line.h / 2.0,
+                };
+                Rect { x: x - line.h / 2.0, y: line.y, w: line.h, h: line.h }
+            }
+            None => r,
+        };
         let (rotation, scale) = (own.rotation.unwrap_or_default(), own.scale.unwrap_or(1.0));
         let origin = own.origin.unwrap_or((r.w / 2.0, r.h / 2.0));
         let m = turned((r.x + origin.0, r.y + origin.1), &State { rotation, scale, ..State::default() });

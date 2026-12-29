@@ -1,6 +1,6 @@
 # AgentFrames — agent guide
 
-Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out, with no browser in the export. Agents edit it over MCP or the command line, a person in a local editor. It exists because exporting with HyperFrames (HTML captured frame by frame in Chrome) is slow. Status: early. Of `docs/superpowers/specs/2026-12-28-film-editor-design.md`, phase 1 is done without its two test films, phase 2 without transitions, and MCP and an editor exist.
+Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out, with no browser in the export. Agents edit it over MCP or the command line, a person in a local editor. It exists because exporting with HyperFrames (HTML captured frame by frame in Chrome) is slow. Status: early. Of `docs/superpowers/specs/2026-12-28-film-editor-design.md`, phases 1 and 2 are done without the two test films, and MCP and an editor exist.
 
 ## Goal and requirements
 
@@ -69,6 +69,8 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **`x264-quick` is `ultrafast` at CRF 15 plus CABAC, deblocking, AQ and mbtree.** On this film it matches `veryfast` in quality for about a third less encoder CPU. Files are about 36% larger than with `x264`. The settings were tuned on screen-recording footage only.
 - **Recordings are read as BT.601** because x11grab leaves them untagged, and converted to BT.709 in `to_bt709`. A clip tagged BT.709 needs `"matrix": "bt709"`, or `validate` refuses it.
 - **Sideways upscaling sums are halved** before they go into `i16`: the bicubic overshoot on white overflowed and left black dots on sharp edges.
+- **A transition moves nothing in time** (`transition.rs`): the scene or clip before goes on under the new one, unlike in the design, where the film got shorter. Otherwise adding one would shift voice and music against the picture. Its first frames are an engine scene of their own in which every clip is drawn (`Pass::is_drawn`); afterwards the fast copy takes over.
+- **A morph takes entrances and exits away** from the elements that both scenes have (`without_entrance`), also outside the transition, or they would jump where it ends.
 - **Clip times get 1 ms of tolerance** in `media::filters`, because MKV, WebM and some MP4 files round to milliseconds; less makes every third frame disappear. Formats without an index (`.ts`, `.mpg`) are refused: ffmpeg's seek lands on wrong frames.
 - **A baked zoom works on a copy exactly 1 or 2 times the box**, so that at rest it matches the clip without a zoom.
 - **Videos among the elements are converted in pieces of 20 s and in their own shape** (`media::reel`); the engine picks the frames and the part shown. Otherwise every cut or resize in the editor would convert again.
@@ -85,13 +87,12 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 - In a `film.json`, a scene's `video` has to sit at an even position, unscaled relative to the film and opaque.
 - Nothing converts HyperFrames HTML. The test film was transcribed by hand in 187 lines.
-- In a project: hard cuts between scenes only. `check` says `unsupported` for transitions.
 - The test recording is 1600x900, so in 4K it is enlarged; only text and graphics gain sharpness.
 - ARM and other physical CPUs are untested.
 
 ## Open questions for the user
 
-- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or transitions.
+- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or beat detection for cuts to music.
 - Whether to link libx264 into the process. It would skip copying about 22 GB of frames through pipes per 4K export. It needs the `libx264-dev` headers, and distributing the program would then fall under the GPL.
 
 ## Knowledge

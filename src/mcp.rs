@@ -136,6 +136,21 @@ fn tools(has_project: bool) -> Vec<Value> {
             &["file"],
             false,
         ),
+        tool(
+            "add_language",
+            "Adds a language with its outputs in one change. Texts that differ by language start as copies to translate, voices as plans.",
+            json!({ "name": { "type": "string", "description": "Such as pl" }, "from": { "type": "string", "description": "Language to copy; the first one without it" } }),
+            &["name"],
+            false,
+        ),
+        tool(
+            "add_format",
+            "Adds a format such as 1080x1920 with its outputs and a first arrangement of every element, in one change. Look at `frame` for the new output and correct what does not fit.",
+            json!({ "name": { "type": "string", "description": "Such as tall" }, "w": { "type": "integer" }, "h": { "type": "integer" },
+                "from": { "type": "string", "description": "Format to start from; the first one without it" } }),
+            &["name", "w", "h"],
+            false,
+        ),
         tool("assets", "Every video, picture, sound and font the film's folder has.", json!({}), &[], true),
         tool(
             "timeline",
@@ -195,6 +210,11 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "check" => app::check(&dir, output)?,
         "import" => app::import(&dir, Path::new(word("file").context("`file` is missing")?))?,
         "assets" => app::assets(&dir)?,
+        "add_language" => app::add_language(&dir, word("name").context("`name` is missing")?, word("from"), Author::Agent)?,
+        "add_format" => {
+            let side = |key: &str| arguments[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));
+            app::add_format(&dir, word("name").context("`name` is missing")?, (side("w")?, side("h")?), word("from"), Author::Agent)?
+        }
         "timeline" => app::timeline(&dir, output)?,
         "frame" => {
             let picture = app::picture(&dir, output, arguments["at"].as_f64(), WIDTH)?;

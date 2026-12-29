@@ -405,6 +405,14 @@ fn limited(sum: &[f32], gain: f64, peak: f64) -> Result<Stereo> {
     Ok(all)
 }
 
+/// Copies a part of a finished mix, given by its start and length.
+pub fn cut(mix: &Path, (start, seconds): (f64, f64), to: &Path) -> Result<()> {
+    let mut c = video::ffmpeg();
+    c.args(["-ss", &format!("{start:.6}"), "-t", &format!("{seconds:.6}"), "-i"]).arg(literal(mix));
+    c.args(["-c:a", "pcm_s24le"]).arg(literal(to));
+    pipe(c, &[]).map(drop)
+}
+
 fn save(file: &Path, sound: &[f32]) -> Result<()> {
     let folder = file.parent().context("a file has a folder")?;
     std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;

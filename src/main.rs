@@ -14,6 +14,8 @@ agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
 agentframes import <project> <file>
+agentframes add-language <project> <name> [--from NAME]
+agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -118,6 +120,8 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "frame" => &["--output", "--at", "-o", "--sheet"],
         "render" => &["--output", "-o", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
         "history" => &["--since", "--undo"],
+        "add-language" => &["--from"],
+        "add-format" => &["--from", "--size"],
         "open" => &["--port"],
         "new" | "get" | "import" | "assets" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
@@ -146,7 +150,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     }
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
-    args.only(if ["get", "edit", "import"].contains(&command) { 2 } else { 1 })?;
+    args.only(if ["get", "edit", "import", "add-language", "add-format"].contains(&command) { 2 } else { 1 })?;
     let told = match command {
         "new" => app::create(dir)?,
         "get" => app::get(dir, args.plain.get(1).map(String::as_str))?,
@@ -157,6 +161,14 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "check" => app::check(dir, output)?,
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?))?,
         "assets" => app::assets(dir)?,
+        "add-language" => app::add_language(dir, args.nth(1, "the name of the language")?, args.get("--from"), Author::Agent)?,
+        "add-format" => {
+            let size = args.get("--size").and_then(|size| size.split_once('x'));
+            let Some((Ok(w), Ok(h))) = size.map(|(w, h)| (w.parse(), h.parse())) else {
+                return usage("--size needs a size such as 1080x1920");
+            };
+            app::add_format(dir, args.nth(1, "the name of the format")?, (w, h), args.get("--from"), Author::Agent)?
+        }
         "timeline" => app::timeline(dir, output)?,
         "frame" => match (args.get("--sheet"), args.get("--at")) {
             (Some(file), None) => app::sheet(dir, output, Path::new(file))?,
@@ -210,7 +222,7 @@ fn show(command: &str, told: &Value) {
     let word = |value: &Value| value.as_str().map_or_else(|| value.to_string(), String::from);
     match command {
         "new" => println!("{} is ready. Look at it with `agentframes open`, or change it with `agentframes edit`.", word(&told["dir"])),
-        "edit" => println!("revision {}", word(&told["revision"])),
+        "edit" | "add-language" | "add-format" => println!("revision {}", word(&told["revision"])),
         "import" => println!("{}", word(&told["src"])),
         "frame" => {
             let files = told["frames"].as_array().map_or_else(|| vec![&told["file"]], |frames| frames.iter().map(|f| &f["file"]).collect());

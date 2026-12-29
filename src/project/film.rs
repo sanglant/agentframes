@@ -231,6 +231,63 @@ pub fn export(
     Ok((report, found))
 }
 
+/// Renders a short part of the film, from its first frame at or after `from`, so that it can be judged at once. What is wrong
+/// elsewhere does not matter, and what is wrong in it shows. Returns the seconds it really covers.
+pub fn part(p: &Project, output: &Output, (from, to): (f64, f64), out: &Path) -> Result<(f64, f64)> {
+    let (compiled, found) = compiled(p, output);
+    let Some(mut compiled) = compiled else { return Err(refused(found)) };
+    let (script, _) = p.typed(output).map_err(refused)?;
+    let fps = compiled.film.fps;
+    let all = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
+    let first = ((from * fps).round().max(0.0) as usize).min(all.saturating_sub(1));
+    let end = ((to * fps).round().max(0.0) as usize).clamp(first + 1, all.max(first + 1));
+    let (mix, _) = sound::mix(p, &script, &compiled)?;
+
+    let seen: Vec<bool> = compiled.film.scenes.iter().map(|scene| scene.first < end && scene.first + scene.frames > first).collect();
+    let mut keys = std::collections::HashSet::new();
+    for scene in compiled.film.scenes.iter().zip(&seen).filter(|(_, seen)| **seen).map(|(scene, _)| scene) {
+        let time = |n: usize| scene.phase + (n as f64 - scene.first as f64) / fps;
+        let (start, stop) = (time(first.max(scene.first)), time(end.min(scene.first + scene.frames)));
+        scene.under.iter().chain(&scene.over).for_each(|node| {
+            node.reels(&mut |reel| {
+                keys.extend((reel.at < stop && reel.at + reel.seconds > start).then(|| reel.src.clone()));
+            })
+        });
+    }
+    compiled.clips.retain(|job| job.node.as_ref().map_or(seen[job.index], |node| keys.contains(node)));
+    media::fill(&p.dir, &mut compiled, fps);
+
+    let mut film = compiled.film;
+    film.scenes.retain_mut(|scene| {
+        let (a, b) = (first.max(scene.first), end.min(scene.first + scene.frames));
+        if b <= a {
+            return false;
+        }
+        let skipped = a - scene.first;
+        scene.phase += skipped as f64 / fps;
+        scene.video.iter_mut().for_each(|video| video.first += skipped);
+        (scene.first, scene.frames) = (a - first, b - a);
+        true
+    });
+    let folder = out.parent().context("a file has a folder")?;
+    std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
+    let (start, seconds) = (first as f64 / fps, (end - first) as f64 / fps);
+    let wav = media::part_of(out, ".wav");
+    if let Some(mix) = mix {
+        sound::cut(&p.dir.join(mix), (start, seconds), &wav)?;
+        let src = wav.strip_prefix(&p.dir).ok().and_then(Path::to_str).context("the cache lies in the project")?;
+        film.audio = vec![AudioClip { src: src.into(), at: 0.0 }];
+    }
+    let part = media::part_of(out, ".mp4");
+    let cache = Some(p.dir.join(CACHE).join("render"));
+    let options = RenderOptions { encoder: Export::default().encoder, scale: 1, jobs: None, threads: None, chunk: Some(15), cache };
+    let done = render::render(&film, &p.dir, &part, &options)
+        .and_then(|_| std::fs::rename(&part, out).with_context(|| out.display().to_string()))
+        .inspect_err(|_| drop(std::fs::remove_file(&part)));
+    let _ = std::fs::remove_file(&wav);
+    done.map(|()| (start, start + seconds))
+}
+
 /// Deletes what the cache does not need. Everything in it can be made again, so a failure does not matter.
 fn sweep(cache: &Path) {
     let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();

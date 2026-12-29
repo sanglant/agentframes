@@ -15,6 +15,7 @@ use crate::project::compile::Moves;
 use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
 use crate::project::format::{Element, Field, Kind, Length, Role, TrackAt};
+use crate::project::grow;
 use crate::project::history::{Author, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::ops::Op;
@@ -259,6 +260,38 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
     Ok(json!({ "revision": p.revision(), "films": films, "findings": later }))
 }
 
+/// Seconds of a part that is rendered to be looked at. A longer one is what `render` is for.
+const LONGEST_PART: f64 = 20.0;
+
+/// Renders a short part of the film into the cache and tells which seconds it covers.
+pub fn part(dir: &Path, output: Option<&str>, from: f64, to: f64) -> Result<Value> {
+    ensure!(from >= 0.0 && to > from, "a part needs `from` and a later `to`");
+    let p = open(dir)?;
+    let output = film::output(&p, output)?;
+    let to = to.min(from + LONGEST_PART);
+    let name = format!("{}-part.mp4", output.name);
+    let file = p.dir.join(".agentframes/cache/preview").join(&name);
+    let (from, to) = film::part(&p, &output, (from, to), &file)?;
+    Ok(json!({ "revision": p.revision(), "output": output.name, "file": file, "name": name, "from": rounded(from), "to": rounded(to) }))
+}
+
+/// Adds a language with its outputs. What differs by language starts as a copy of `from`, to be translated.
+pub fn add_language(dir: &Path, name: &str, from: Option<&str>, author: Author) -> Result<Value> {
+    grown(dir, author, |p| grow::language(p, name, from))
+}
+
+/// Adds a format with its outputs and a first arrangement of everything, to be corrected.
+pub fn add_format(dir: &Path, name: &str, size: (usize, usize), from: Option<&str>, author: Author) -> Result<Value> {
+    grown(dir, author, |p| grow::format(p, name, size, from))
+}
+
+fn grown(dir: &Path, author: Author, ops: impl Fn(&Project) -> Result<Vec<Op>>) -> Result<Value> {
+    let store = Store::open(dir)?;
+    let p = store.project()?;
+    let entry = store.edit(&p.revision(), author, ops(&p)?).map_err(|e| refused_at(&store, e))?;
+    after(&store, &entry)
+}
+
 /// The changes after a revision, or the last `count`, oldest first.
 pub fn history(dir: &Path, since: Option<&str>, count: usize) -> Result<Value> {
     let store = Store::open(dir)?;
@@ -429,7 +462,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         .collect();
     Ok(json!({
         "revision": p.revision(), "output": output.name, "fps": fps, "w": compiled.film.width, "h": compiled.film.height, "seconds": rounded(length),
-        "scenes": scenes, "elements": elements, "audio": tracks,
+        "scenes": scenes, "elements": elements, "audio": tracks, "markers": script.markers,
     }))
 }
 

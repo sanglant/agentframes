@@ -190,6 +190,21 @@ impl Editor {
                 app::edit(dir, body["base"].as_str().context("`base` is missing")?, body["ops"].clone(), Author::Editor)?
             }
             ("POST", "/api/undo") => app::undo(dir, body()?["seq"].as_u64().context("`seq` is missing")?, Author::Editor)?,
+            ("POST", "/api/part") => {
+                let body = body()?;
+                let time = |key: &str| body[key].as_f64().with_context(|| format!("`{key}` is missing: seconds of the film"));
+                app::part(dir, body["output"].as_str(), time("from")?, time("to")?)?
+            }
+            ("POST", "/api/language") => {
+                let body = body()?;
+                app::add_language(dir, body["name"].as_str().context("`name` is missing")?, body["from"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/format") => {
+                let body = body()?;
+                let side = |key: &str| body[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));
+                let name = body["name"].as_str().context("`name` is missing")?;
+                app::add_format(dir, name, (side("w")?, side("h")?), body["from"].as_str(), Author::Editor)?
+            }
             ("POST", "/api/render") => self.render(&body()?)?,
             ("GET", "/api/render") => {
                 let job = self.job.lock().unwrap();
