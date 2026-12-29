@@ -22,6 +22,7 @@ async function wantPicture() {
   const main = wantedPicture();
   const isMain = !S.playing && S.mode === "montage" && main.key !== S.picture.key;
   const small = isMain ? null : wantedThumbs().find(({ name, key }) => S.thumbs.get(name)?.key !== key);
+  if (!isMain && (S.isLive || S.isDragging)) return;
   if (!isMain && !small) return prepare();
   isDrawing = true;
   const slow = isMain && setTimeout(() => { S.picture.slow = true; render(); }, 400);
@@ -46,6 +47,7 @@ async function wantPicture() {
       $("still").src = stillUrl = url;
       await $("still").decode().catch(() => {});
       if (old) URL.revokeObjectURL(old);
+      closeLive();
     }
     Object.assign(S.picture, { key: main.key, error, slow: false });
     if (!S.playing && wantedPicture().key === main.key) S.hold = false;
@@ -69,6 +71,7 @@ function seek(t, isKept) {
   S.wantPlay = false;
   // This selects the scene that was playing.
   if (S.playing) stop();
+  if (S.isLive && !S.writing) endLive(true);
   S.t = snap(t);
   S.hold = false;
   S.sel = isKept ? chosen : sceneAt(S.t) ?? S.sel;
@@ -96,7 +99,8 @@ function makePart(from, to, isLoop) {
     if (!answer.ok) throw new Error("The part could not be read.");
     const part = { from: told.from, to: told.to, revision: told.revision, out, isLoop, url: URL.createObjectURL(await answer.blob()) };
     parts.push(part);
-    for (const old of parts.filter(part => !isFresh(part) && part !== S.reel).concat(parts.filter(isFresh).slice(0, -6)).filter(part => part !== S.reel)) { URL.revokeObjectURL(old.url); parts = parts.filter(part => part !== old); }
+    const isHeld = part => part === S.reel || [video, spare].some(player => player.getAttribute("src") === part.url);
+    for (const old of parts.filter(part => !isFresh(part)).concat(parts.filter(isFresh).slice(0, -6)).filter(part => !isHeld(part))) { URL.revokeObjectURL(old.url); parts = parts.filter(part => part !== old); }
     return part;
   });
   return partChain;
@@ -111,7 +115,7 @@ function prepare() {
   restKey = key;
   clearTimeout(restTimer);
   restTimer = setTimeout(() => {
-    if (S.playing || S.wantPlay || S.busy || S.isDragging || S.mode !== "montage" || document.hidden || isCurrent() || isExporting() || errorsIn(S.out).length || partAt(S.t) || S.t >= total() - 2 / fps()) return;
+    if (S.playing || S.wantPlay || S.busy || S.isLive || S.isDragging || S.mode !== "montage" || document.hidden || isCurrent() || isExporting() || errorsIn(S.out).length || partAt(S.t) || S.t >= total() - 2 / fps()) return;
     makePart(S.t, Math.min(total(), S.t + PART)).then(render, () => {});
   }, 900);
 }
@@ -152,7 +156,7 @@ async function queueNext() {
   now.next = true;
   try {
     const part = partAt(now.to) ?? await makePart(now.to, Math.min(total(), now.to + PART + 2));
-    if (S.reel !== now) return;
+    if (S.reel !== now || !S.playing || !parts.includes(part)) { now.next = null; return; }
     now.next = part;
     spare.src = part.url;
   } catch { now.next = null; }
@@ -199,11 +203,14 @@ function goOn() {
 }
 function stop() {
   video.pause();
+  spare.removeAttribute("src");
+  if (S.reel !== WHOLE) S.reel.next = null;
   const back = S.loop?.back;
   S.playing = false;
   S.t = snap(back ?? heldAt());
   S.loop = null;
   if (back != null) S.hold = false;
+  writeTaps();
   if (!$("panel").contains(document.activeElement) && !S.pick) S.sel = sceneAt(S.t) ?? S.sel;
   render();
   wantPicture();

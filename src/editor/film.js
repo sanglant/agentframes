@@ -174,6 +174,13 @@ const formats = () => [...new Set(S.film.outputs.map(out => out.format))];
 function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   const way = go(path, true), whole = way.value, out = output();
   if (value === undefined) return whole === undefined ? [] : [{ op: "remove", path: way.path }];
+  if (S.only && S.film.outputs.length > 1) {
+    const key = ownKey(out);
+    if (isChoice(whole)) return [{ op: "set", path: `${way.path}/${key}`, value }];
+    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0 }[way.path.split("/").pop()]);
+    if (rest === undefined) throw new Error("Give it a value in all outputs first. Then this output can have its own.");
+    return [{ op: "set", path: way.path, value: { "*": rest, [key]: value } }];
+  }
   const shares = isPerFormat && formats().length > 1;
   if (!isChoice(whole)) {
     if (!shares) return [{ op: "set", path: way.path, value }];
@@ -214,6 +221,7 @@ const isPicture = kind => ["image", "svg", "video", "clip"].includes(kind);
 /** Whether what is selected is still in the film. */
 function isThere(item) {
   if (item.kind === "cut") return !!joinOf(item);
+  if (item.kind === "marker") return !!markerAt(item.id);
   if (item.kind === "audio") return !!at(`script/audio/${item.id}`);
   if (item.kind === "element" && item.source === "film") return !!elementOf(item);
   const scene = sceneOf(item.scene);

@@ -23,6 +23,8 @@ function viewPanel() {
 
 function viewProperties() {
   const item = S.pick && isThere(S.pick) ? S.pick : null;
+  if (item?.kind === "element" && allPicked().length > 1) return viewMany();
+  if (item?.kind === "marker") return viewMarker(item);
   if (item?.kind === "element") return viewElement(item);
   if (item?.kind === "cut") return viewCut(item);
   if (item?.kind === "clip") return viewClip(item);
@@ -216,6 +218,7 @@ function viewElement(item) {
   return h("div", { key: barKey(item), class: "body" },
     viewTitle(KIND_ICON[kind] ?? "rect", item.id, about, over ? null : base),
     over && h("p", { key: "scope", class: "note" }, S.scope === "scene" ? `Changes stay in scene ${item.scene}. ` : `Changes go to every scene with the layout “${layout}”. `, h("button", { class: "link", onclick: () => { S.scope = S.scope === "scene" ? "template" : "scene"; render(); } }, S.scope === "scene" ? "Change the whole template" : "Change only this scene")),
+    viewReach(item),
     isText && h("section", { key: "words" },
       kind === "text" && (words ? h("div", { class: "f" }, h("label", { for: "words" }, "Text"), wordsField(item, words)) : h("p", { class: "soft" }, read(item, "field") === "caption" ? "Shows what is spoken." : "Made of several parts. Ask your agent to change them.")),
       h("div", { class: "pair" }, choiceField("Text style", style, stylesOf().map(name => [name, name]), value => set({ style: value }, "Change the style")), colorField(item, "color", "Colour", styleColor),
@@ -229,6 +232,7 @@ function viewElement(item) {
         elementNumber(item, "rotation", "Rotation", { unit: "°", hint: "0", isOptional: true }), elementNumber(item, "opacity", "Opacity", { unit: "%", factor: 100, hint: "100", least: 0, most: 100, step: 5, isOptional: true }),
         corner && elementNumber(item, corner, "Corner radius", { hint: "0", least: 0, isOptional: true, step: 2 })),
       kind === "rect" && colorField(item, "fill", "Fill")),
+    !S.anim && isFree && box?.seen && viewAlign(1),
     h("section", { key: "time" }, h("div", { class: "pair" }, elementNumber(item, "from", "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: from the beginning.` }), elementNumber(item, "to", "Ends at", { unit: "s", hint: String(+(now.stop - now.start).toFixed(2)), least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: until the end.` }),
         kind === "video" && elementNumber(item, "in", "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 })),
       kind === "video" && soundFields("sound", read(item, "sound"), { ...own(item, "sound"), set: value => set({ sound: value }, "Change the sound") }, src),
@@ -281,7 +285,7 @@ function viewClip(item) {
     h("section", { key: "time" }, h("div", { class: "pair" }, plainNumber(`${path}/in`, "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { unit: "s", hint: bar ? String(+(bar.in + bar.to - bar.from).toFixed(2)) : "", least: 0, isOptional: true, step: 0.1, title: "Empty: until the scene ends. Only the last clip can be left empty." }))),
     h("section", { key: "sound" }, soundFields("sound", resolve(`${path}/sound`).value, { path: `${path}/sound`, set: value => setAt(`${path}/sound`, value, "Change the sound") }, clip.src)),
     h("section", { key: "focus" }, focusField(clip.src, resolve(`${path}/focus`).value, clip.in ?? 0, value => setAt(`${path}/focus`, value, "Change the focus"))),
-    h("section", { key: "file" }, fileField(item.id, resolve(`${path}/src`).value, ["video"], value => setAt(`${path}/src`, value, "Change the file")), h("div", { class: "acts" }, h("button", { disabled: n <= 0, onclick: () => shiftClip(item, -1) }, icon("back"), "Earlier"), h("button", { disabled: n >= queue.length - 1, onclick: () => shiftClip(item, 1) }, "Later", icon("next")), h("button", { onclick: () => choose(ofScene(item.scene, clip.slot, "layout")) }, `Select its box, ${clip.slot}`), h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete"))),
+    h("section", { key: "file" }, fileField(item.id, resolve(`${path}/src`).value, ["video"], value => setAt(`${path}/src`, value, "Change the file")), h("div", { class: "acts" }, h("button", { disabled: n <= 0, onclick: () => shiftClip(item, -1) }, icon("back"), "Earlier"), h("button", { disabled: n >= queue.length - 1, onclick: () => shiftClip(item, 1) }, "Later", icon("next")), h("button", { onclick: () => choose(ofScene(item.scene, clip.slot, "layout")) }, `Select its box, ${clip.slot}`), h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete"), h("button", { title: "The scene gets shorter by as much (Shift Del)", onclick: () => closeGap(item) }, icon("close"), "Delete and close the gap"))),
     back(item.scene));
 }
 
@@ -362,8 +366,14 @@ function viewStyle(name, style, colors, fonts) {
 
 // ---------- Problems and history
 
+/** Voices that nobody has checked, and captions that are only near: not errors, but not finished either. */
+function viewOpenVoices() {
+  const open = scenes().filter(scene => timesOf(scene.id)).map(scene => ({ scene, states: voiceStates(scene).filter(state => !state.isGood && !(state.key === "sound" && hasFinding(scene.id, "voice-missing")) && !(state.key === "times" && hasFinding(scene.id, "timings-missing")) && !(state.key === "text" && hasFinding(scene.id, "voice-outdated"))) })).filter(({ states }) => states.length);
+  return open.length > 0 && h("section", { key: "voices", class: "openvoices" }, h("h3", { class: "lab" }, "Voices to look at"), h("ul", null, open.map(({ scene, states }) => h("li", { key: scene.id }, h("button", { class: "link", translate: "no", onclick: () => { choose({ kind: "voice", id: "voice", scene: scene.id }); if (middle(scene.id) != null) seek(middle(scene.id), true); } }, scene.id), h("span", { class: "soft" }, ` ${states.map(state => state.text).join(". ")}`)))));
+}
 function viewProblems() {
-  if (!S.findings.length) return h("div", { class: "none" }, h("p", null, "No problems found."), h("p", { class: "soft" }, "Missing files, texts that do not fit and low contrast would be listed here."));
+  const voices = viewOpenVoices();
+  if (!S.findings.length) return voices ? h("div", { class: "body" }, h("p", null, "No problems found."), voices) : h("div", { class: "none" }, h("p", null, "No problems found."), h("p", { class: "soft" }, "Missing files, texts that do not fit and low contrast would be listed here."));
   const go = finding => {
     if (finding.outputs.length && !finding.outputs.includes(S.out)) switchOutput(finding.outputs[0]);
     const time = timesOf(finding.scene);
@@ -376,12 +386,12 @@ function viewProblems() {
   };
   const isShort = finding => finding.outputs.length && finding.outputs.length < S.film.outputs.length;
   const sorted = [...S.findings].sort((a, b) => (a.severity === "error" ? 0 : 1) - (b.severity === "error" ? 0 : 1));
-  return h("ul", { class: "list" }, sorted.map((finding, i) => h("li", { key: i },
+  return h("div", null, h("ul", { class: "list" }, sorted.map((finding, i) => h("li", { key: i },
     h("div", { class: "top" }, h("span", { class: "mark", "data-kind": finding.severity }, icon(finding.severity === "error" ? "error" : "warn"), finding.severity === "error" ? "Error" : "Warning"),
       h("span", { class: "soft cut grow", translate: "no" }, [finding.element, isShort(finding) && finding.outputs.join(", ")].filter(Boolean).join(", ")),
       finding.scene && sceneOf(finding.scene) && h("button", { class: "link", "aria-label": `Go to scene ${finding.scene}`, onclick: () => go(finding) }, finding.scene)),
     h("p", { title: finding.message }, bare(finding.message)),
-    finding.fix && h("p", { class: "soft" }, `Fix: ${finding.fix}`))));
+    finding.fix && h("p", { class: "soft" }, `Fix: ${finding.fix}`)))), voices && h("div", { class: "body" }, voices));
 }
 
 const WHO = { editor: "Editor", agent: "Agent", outside: "Outside" };
@@ -398,7 +408,53 @@ function viewHistory() {
     return h("li", { key: step.id, "data-gone": isGone },
       h("div", { class: "top" }, h("b", null, WHO[step.author]), h("span", { class: "soft grow", title: new Date(step.last.at).toLocaleString("en-GB") }, ago(step.last.at)),
         step.active.length > 0 && h("button", { class: "link", disabled: !!S.busy, "aria-label": `${isUndoing ? "Redo" : "Undo"}: ${text}`, onclick: () => takeBack(step) }, isUndoing ? "Redo" : "Undo")),
-      h("p", { class: "said" }, (isUndoing ? "undid: " : step.depth ? "redid: " : "") + text));
+      h("p", { class: "said" }, (isUndoing ? "undid: " : step.depth ? "redid: " : "") + text),
+      step.last.ops.length > 0 && h("button", { class: "link more", "aria-expanded": String(S.opened === step.id), onclick: () => openStep(step) }, S.opened === step.id ? "Hide what changed" : `What changed${step.members.reduce((sum, change) => sum + change.ops.length, 0) > 1 ? ` (${step.members.reduce((sum, change) => sum + change.ops.length, 0)})` : ""}`),
+      S.opened === step.id && viewStep(step));
   }));
+}
+
+/** One entry of the history in full: every value before and after, by scene. */
+const entries = new Map();
+async function openStep(step) {
+  if (S.opened === step.id) { S.opened = null; return render(); }
+  S.opened = step.id;
+  render();
+  for (const { seq } of step.members) if (!entries.has(seq)) try { entries.set(seq, await api(`/api/history?seq=${seq}`)); } catch (e) { entries.set(seq, { error: reason(e) }); }
+  render();
+}
+function changesOf(step) {
+  const by = new Map();
+  for (const { seq } of step.members) {
+    const own = entries.get(seq);
+    if (!own || own.error) continue;
+    const back = list(own.inverse);
+    for (const op of own.ops) {
+      const id = op.op === "insert" ? idOf(op.value) : null, path = id != null ? `${op.path}/${id}` : op.path, undoes = back.find(other => other.path === op.path && other.op !== "insert") ?? (op.op === "remove" ? back.find(other => other.op === "insert" && `${other.path}/${idOf(other.value)}` === op.path) : null);
+      const old = by.get(path), was = old ? old.was : op.op === "set" && undoes?.op === "set" ? undoes.value : op.op === "remove" ? undoes?.value : undefined, now = op.op === "set" || op.op === "insert" ? op.value : undefined;
+      by.set(path, { path, op: op.op, was, now, id: op.id });
+    }
+  }
+  return [...by.values()];
+}
+/** The parts of a value that differ, so that a long list is told by what changed in it. */
+function differences(path, was, now) {
+  if (isObject(was) && isObject(now)) return [...new Set([...Object.keys(was), ...Object.keys(now)])].filter(key => !same(was[key], now[key])).flatMap(key => differences(`${path}/${key}`, was[key], now[key]));
+  if (Array.isArray(was) && Array.isArray(now) && was.length === now.length && was.every(isObject)) return was.flatMap((one, i) => same(one, now[i]) ? [] : differences(`${path}/${idOf(one) ?? i + 1}`, one, now[i]));
+  return [{ path, was, now }];
+}
+const tell = value => value === undefined ? "nothing" : value === null ? "taken away" : typeof value === "string" ? quoted(value, 80) : typeof value === "object" ? idOf(value) ?? cutText(JSON.stringify(value).replace(/["{}]/g, "").replace(/,/g, ", "), 80) : String(value);
+function viewStep(step) {
+  if (step.members.some(({ seq }) => !entries.has(seq))) return h("p", { class: "soft" }, "Reading…");
+  const failed = step.members.map(({ seq }) => entries.get(seq).error).find(Boolean), groups = new Map();
+  if (failed) return h("p", { class: "fault" }, failed);
+  for (const change of changesOf(step)) {
+    const [root, kind, id, ...rest] = change.path.split("/"), isScene = root === "script" && kind === "scenes" && id, group = isScene ? id : root === "template" ? kind === "layouts" ? `Layout ${id}` : "Styles of the template" : "The film", tail = isScene || root === "template" && kind === "layouts" ? rest : [kind, id, ...rest].filter(Boolean);
+    const parts = change.op === "rename" ? [{ path: tail.join("/"), was: tail.at(-1), now: change.id }] : change.op === "move" ? [{ path: tail.join("/"), text: "moved to another place" }] : change.op === "set" ? differences(tail.join("/"), change.was, change.now) : [{ path: tail.join("/"), was: change.was, now: change.now }];
+    groups.set(group, { scene: isScene ? id : null, all: [...(groups.get(group)?.all ?? []), ...parts] });
+  }
+  const names = new Set(dimensions().flatMap(([, all]) => all)), named = path => { const steps = path.split("/").filter(step => step && !["fields", "elements", "overrides"].includes(step)), only = steps.filter(step => step !== "*" && step.split("+").every(name => names.has(name))); return [steps.filter(step => step !== "*" && !only.includes(step)).join(" · ") || "scene", only.length ? ` (only ${only.join(", ")})` : ""].join(""); };
+  return h("div", { class: "changes" }, [...groups].map(([group, { scene, all }]) => h("section", { key: group }, h("h4", null, scene && sceneOf(scene) ? h("button", { class: "link", title: "Go there", onclick: () => select(scene, true) }, group) : group),
+    h("ul", null, all.slice(0, 40).map((part, i) => h("li", { key: i }, h("b", null, named(part.path)), " ", part.text ?? [part.was !== undefined && [h("del", null, tell(part.was)), " "], part.now === undefined ? h("span", { class: "soft" }, "taken away") : h("ins", null, tell(part.now))]))), all.length > 40 && h("p", { class: "soft" }, `and ${all.length - 40} more`))));
 }
 

@@ -38,13 +38,23 @@ function viewMedia() {
   const all = S.assets, usable = list(all).filter(asset => asset.kind !== "font"), text = JSON.stringify(S.film?.script ?? "");
   return [
     h("div", { key: "do", class: "mediabar" }, h("button", { class: "main", onclick: () => $("files").click() }, icon("plus"), "Import files"), h("span", { class: "soft" }, "or drop them anywhere")),
+    S.files.some(src => ["image", "svg", "video"].includes(assetOf(src)?.kind)) && viewFileActs(),
     S.imports.length > 0 && h("ul", { key: "coming", class: "coming", role: "status" }, S.imports.map(entry => h("li", { key: entry.id }, h("span", { class: "cut grow" }, entry.name), h("span", { class: "soft num" }, bytes(entry.size)), h("progress", { "aria-label": `Importing ${entry.name}` })))),
     all && !usable.length && !S.imports.length ? h("div", { key: "none", class: "none" }, h("p", null, "No pictures, videos or sounds yet."), h("p", { class: "soft" }, "Files you import are copied into the film's assets folder."))
       : h("div", { key: "list", class: "scroll media" }, KINDS.map(([kind, title]) => {
         const files = usable.filter(asset => groupOf(asset) === kind);
         return files.length > 0 && h("section", { key: kind }, h("h3", null, title), h("ul", { role: "list", class: kind === "sound" ? "sounds" : "grid" }, files.map(asset => viewAsset(asset, text.includes(JSON.stringify(asset.src).slice(1, -1))))));
-      }), usable.length > 0 && h("p", { key: "how", class: "soft how" }, "Drag a file onto the picture or the timeline, or double click it to add it at the playhead.")),
+      }), usable.length > 0 && h("p", { key: "how", class: "soft how" }, "Drag a file onto the picture or the timeline, or double click it to add it at the playhead. Ctrl click selects several, to make scenes of them.")),
   ];
+}
+
+/** Scenes from the files that are selected, in the order they were selected. */
+function viewFileActs() {
+  const n = S.files.filter(src => assetOf(src) && assetOf(src).kind !== "sound").length, hasStills = S.files.some(src => ["image", "svg"].includes(assetOf(src)?.kind));
+  return h("div", { key: "acts", class: "fileacts" }, h("b", null, n === 1 ? "1 file selected" : `${n} files selected`),
+    hasStills && h("div", { class: "pair" }, h("label", null, h("span", { class: "soft" }, "Seconds each"), h("input", { class: "num", inputmode: "decimal", value: String(S.each), onchange: e => { const value = Number(e.target.value.replace(",", ".")); if (value > 0 && value < 600) S.each = value; e.target.value = String(S.each); } })),
+      h("label", null, h("span", { class: "soft" }, "Pictures"), h("select", { value: S.isFull === false ? "fit" : "fill", onchange: e => { S.isFull = e.target.value === "fill"; render(); } }, h("option", { value: "fill" }, "Fill"), h("option", { value: "fit" }, "Whole")))),
+    h("button", { class: "main", onclick: () => addAsScenes(S.isFull !== false) }, icon("scenes"), n === 1 ? "Add as a scene" : `Add as ${n} scenes`));
 }
 
 function viewAsset(asset, isUsed) {
@@ -53,6 +63,7 @@ function viewAsset(asset, isUsed) {
   return h("li", { key: asset.src }, h("div", {
     class: "asset", tabindex: "0", draggable: "true", role: "button", "aria-label": `${name}, ${about}. Press Enter to add it at the playhead.`, title: `${asset.src}\n${about}${isUsed ? "\nUsed in the film" : ""}`, "data-fresh": S.freshAsset === asset.src,
     ondragstart: e => { S.carry = asset; e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData("text/x-agentframes", asset.src); },
+    onclick: e => { const isIn = S.files.includes(asset.src); S.files = e.ctrlKey || e.metaKey || e.shiftKey ? isIn ? S.files.filter(src => src !== asset.src) : [...S.files, asset.src] : isIn && S.files.length === 1 ? [] : [asset.src]; render(); }, "aria-pressed": String(S.files.includes(asset.src)), "data-n": S.files.length > 1 && S.files.includes(asset.src) ? S.files.indexOf(asset.src) + 1 : null,
     ondragend: endCarry, ondblclick: () => addAsset(asset), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); addAsset(asset); } },
   },
     isSound ? h("span", { class: "pic" }, viewWave(asset.src, 0, asset.seconds)) : h("span", { class: "pic", style: url ? `background-image:url(${url})` : null }, !url && icon(asset.kind === "video" ? "video" : "image"), asset.seconds != null && h("span", { class: "long num" }, lasting(asset.seconds))),
@@ -65,6 +76,18 @@ function viewAsset(asset, isUsed) {
 const isFiles = e => list([...(e.dataTransfer?.types ?? [])]).includes("Files");
 function endCarry() { S.carry = S.spot = null; S.isDropping = false; render(); }
 
+/** Where something will be once it is dropped: its time, and whether the scene or the film has it. */
+function landing(asset, spot) {
+  const home = lineSceneAt(Math.min(spot.t, total() - 0.5 / fps())), t = onFrame(spot.t), isFilm = spot.section === "film", to = end => asset?.seconds != null ? Math.min(end, t + asset.seconds) : end, span = (from, to) => `${short(from)} – ${short(to)}`;
+  if (!home) return {};
+  if (asset?.kind === "sound") return spot.section === "voice" ? { bar: { from: home.from, to: Math.min(home.to, home.from + asset.seconds) }, label: `The voice of ${home.id}` } : { bar: { from: t, to: Math.min(total(), t + (asset.seconds ?? 1)) }, label: `${asset.seconds > 20 ? "Music" : "An effect"} from ${short(t)}` };
+  if (spot.section === "scenes" && (!asset || asset.kind === "video")) return { bar: { from: home.from, to: home.to }, label: `The recording of ${home.id}` };
+  if (spot.section === "clips" && asset?.kind === "video") return { bar: { from: t, to: to(home.to) }, label: `A clip in ${home.id}` };
+  if (["voice", "audio", "clips"].includes(spot.section)) return { label: "Drop it on the layers above" };
+  const end = isFilm ? asset?.seconds != null ? to(total()) : Math.min(total(), t + 4) : to(home.to);
+  return { scene: home.id, bar: { from: t, to: end }, label: `${isFilm ? "Over the film" : `In scene ${home.id}`}, ${span(t, end)}` };
+}
+
 /** What the pointer would drop onto. */
 function dropPlace(e, asset) {
   if (S.mode !== "montage" || !S.line) return null;
@@ -73,12 +96,13 @@ function dropPlace(e, asset) {
   if (e.clientX >= frame.left && e.clientX <= frame.right && e.clientY >= frame.top && e.clientY <= frame.bottom) {
     if (asset?.kind === "sound") return { t: S.t };
     const { x, y } = inFilm(e), [w0, h0] = asset?.size ?? [16, 9], out = output(), scale = Math.min(out.w * 0.5 / w0, out.h * 0.6 / h0, asset?.size && asset.kind !== "svg" ? 1 : Infinity);
-    return { t: S.t, x, y, box: { x: x - w0 * scale / 2, y: y - h0 * scale / 2, w: w0 * scale, h: h0 * scale } };
+    return { t: S.t, x, y, box: { x: x - w0 * scale / 2, y: y - h0 * scale / 2, w: w0 * scale, h: h0 * scale }, at: { x: e.clientX, y: e.clientY }, label: asset?.kind === "video" && isWaiting(sceneAt(S.t)) ? `The recording of ${sceneAt(S.t)}` : `In scene ${sceneAt(S.t)}, from ${short(S.t)}` };
   }
-  const spot = spotAt(e.clientX, e.clientY);
-  if (!spot) return null;
-  spot.t = clamp(spot.t + stick([spot.t], edges(), e).by, 0, total());
-  return { ...spot, guide: spot.t };
+  const under = spotAt(e.clientX, e.clientY);
+  if (!under) return null;
+  // The scene is the one at the moment that it sticks to, not the one below the pointer.
+  const t = clamp(under.t + stick([under.t], edges(), e).by, 0, total()), spot = { ...spotAt(e.clientX, e.clientY, Math.min(t, total() - 0.5 / fps())), t, guide: t, at: { x: e.clientX, y: e.clientY } };
+  return { ...spot, ...landing(asset, spot) };
 }
 
 document.addEventListener("dragover", e => {

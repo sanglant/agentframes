@@ -122,11 +122,12 @@ function dragJoin(e, item, key, join) {
   follow(e, {
     scroller: $("lanes"),
     click: () => openJoin(node, item),
-    cancel: () => { S.live = null; },
+    cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
       if (!isEdge) { S.live = { tip: "A transition starts at the cut. Drag its end to change the length." }; return paint(); }
       const stuck = stick([join.at + join.length + dx / pps], sticky, e);
       length = clamp(join.length + dx / pps + stuck.by, 1 / fps(), Math.min(join.most, 10));
+      if (item.of !== "layer") tryLive(() => write(joinPath(item), { ...resolve(joinPath(item)).value, length: ms(length) }));
       S.live = { join: { key, length }, guide: stuck.guide, tip: `${joinName(join)}, ${length.toFixed(2)} s` };
       paint();
     },
@@ -173,7 +174,7 @@ function viewJoinPop() {
   return [h("header", { key: "head", class: "pophead" }, h("b", null, item.of === "scene" ? `From ${join.before} to ${item.id}` : item.of === "clip" ? `Clip ${join.before} to ${item.id}` : `${join.before} to ${item.id}`), h("button", { class: "bare", title: "Play the cut over and over (L)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
     h("div", { key: "kinds", class: "kinds" }, kindsFor(item).map(one => viewTile(one, sides, { way: one[0] === join.kind ? join.direction : null, isOn: one[0] === join.kind, onclick: () => setJoin(item, { kind: one[0] }) }))),
     viewWays(item, join),
-    join.kind !== "cut" && h("label", { key: "length", class: "slide" }, h("span", null, "Length"), h("input", { type: "range", min: "0.1", max: String(Math.min(3, Math.max(0.2, join.most)).toFixed(1)), step: "0.1", value: length.toFixed(1), oninput: e => { S.live = { join: { key, length: Number(e.target.value) } }; paint(); }, onchange: e => setJoin(item, { length: Number(e.target.value) }) }), h("b", { class: "num" }, `${length.toFixed(2)} s`)),
+    join.kind !== "cut" && h("label", { key: "length", class: "slide" }, h("span", null, "Length"), h("input", { type: "range", min: "0.1", max: String(Math.min(3, Math.max(0.2, join.most)).toFixed(1)), step: "0.1", value: length.toFixed(1), oninput: e => { S.live = { join: { key, length: Number(e.target.value) } }; if (item.of !== "layer") tryLive(() => write(joinPath(item), { ...resolve(joinPath(item)).value, length: Number(e.target.value) })); paint(); }, onchange: e => setJoin(item, { length: Number(e.target.value) }) }), h("b", { class: "num" }, `${length.toFixed(2)} s`)),
     join.kind === "morph" && h("p", { key: "morph", class: "soft" }, (n => n ? `${plural(n, "element")} will travel. The properties on the right show which.` : "Nothing is in both scenes yet. The properties on the right show how to match things.")(matchesOf(item).travels.length))];
 }
 
@@ -248,13 +249,13 @@ function matchUp(before, after, from, to) {
   tryTo(() => [{ op: "rename", path: base, id: name }], "Match", () => {}).then(seq => seq && toast(`${other.id} is called ${name} now${base.startsWith("template/") ? `, in every scene with the layout ${pick(sceneOf(home).layout)}` : ""}. It travels with the morph.`, ["Undo", () => takeBack(steps().find(step => step.active.includes(seq)))]));
 }
 
-/** Copies an element with its name into the next scene, to the place where it is at the end of this one. */
-async function takeAlong(item, to) {
-  const next = to ?? S.line.scenes[S.line.scenes.findIndex(scene => scene.id === item.scene) + 1]?.id, kind = read(item, "kind");
-  if (!next) return toast("There is no scene after this one.");
-  if (["repeat", "captions", "clip"].includes(kind)) return toast(`${KIND_NAME[kind]} cannot be copied to another scene.`);
-  if (item.id.includes("/")) return toast("A row of a list belongs to its list and cannot be taken by itself.");
-  if (elementIn(sceneOf(next).elements, item.id) || elementIn(S.film.template.layouts?.[pick(sceneOf(next).layout)]?.elements, item.id)) return toast(`${item.id} is in ${next} already.`);
+/** An element as one that could stand in any scene: with its words, and with the place that the picture shows it at. */
+async function asOwn(item) {
+  const kind = read(item, "kind"), { over } = homeOf(item), isFree = !over && barsTo(item).length < 2, changes = over ? at(over) : null;
+  if (item.id.includes("/")) { toast("A row of a list belongs to its list and cannot be taken by itself."); return null; }
+  const element = withWords({ ...structuredClone(elementOf(item)), ...Object.fromEntries(Object.entries(structuredClone(changes ?? {})).filter(([, value]) => value != null)) }, item.scene ?? S.sel);
+  for (const key of ["from", "to", "motion", "hidden"]) delete element[key];
+  if (isFree) return element;
   // Every format has it at another place.
   const boxes = {};
   for (const format of formats()) {
@@ -265,10 +266,19 @@ async function takeAlong(item, to) {
     if (box) boxes[format] = Object.fromEntries(["x", "y", "w", "h"].map(key => [key, Math.round(box[key])]));
   }
   const all = Object.entries(boxes);
-  if (!all.length) return toast(`${item.id} could not be found on the picture.`);
-  const { over } = homeOf(item), changes = over ? at(over) : null, element = withWords({ ...structuredClone(elementOf(item)), ...Object.fromEntries(Object.entries(structuredClone(changes ?? {})).filter(([, value]) => value != null)) }, item.scene);
-  for (const key of ["from", "to", "motion", "hidden"]) delete element[key];
+  if (!all.length) { toast(`${item.id} could not be found on the picture.`); return null; }
   for (const key of kind === "text" ? ["x", "y", "w"] : ["x", "y", "w", "h"]) { const values = all.map(([format, box]) => [format, box[key]]); element[key] = values.every(([, value]) => value === values[0][1]) ? values[0][1] : Object.fromEntries(values); }
+  return element;
+}
+
+/** Copies an element with its name into the next scene, to the place where it is at the end of this one. */
+async function takeAlong(item, to) {
+  const next = to ?? S.line.scenes[S.line.scenes.findIndex(scene => scene.id === item.scene) + 1]?.id, kind = read(item, "kind");
+  if (!next) return toast("There is no scene after this one.");
+  if (["repeat", "captions", "clip"].includes(kind)) return toast(`${KIND_NAME[kind]} cannot be copied to another scene.`);
+  if (elementIn(sceneOf(next).elements, item.id) || elementIn(S.film.template.layouts?.[pick(sceneOf(next).layout)]?.elements, item.id)) return toast(`${item.id} is in ${next} already.`);
+  const element = await asOwn(item);
+  if (!element) return;
   const cut = sceneCut(next), join = joinOf(cut), isMorph = join?.kind === "morph";
   const seq = await tryTo(() => [...(isMorph ? [] : write(joinPath(cut), { kind: "morph", length: join?.length || 0.6 })), { op: "insert", path: `script/scenes/${next}/elements`, value: { element } }], "Take to the next scene", () => { choose(ofScene(next, item.id)); S.t = snap((joinOf(cut)?.at ?? S.t) + (joinOf(cut)?.length ?? 0) + 0.1); });
   if (seq) toast(`${item.id} is in ${next} too. Move it to where it should arrive: the morph takes it there.`, ["Play the cut", () => { const { at, length } = joinOf(cut); loopRange(at - 0.7, at + length + 0.7); }]);

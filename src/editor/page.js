@@ -28,6 +28,7 @@ function draw() {
   document.body.dataset.mode = S.mode;
   document.body.style.setProperty("--time", `${S.height}px`);
   // The page shows the change of a pointer until the server has drawn the film with it.
+  if (S.ghosts?.isDone && !S.busy && S.film && S.picture.key === wantedPicture().key && S.boxes.key === wantedBoxes().key) S.ghosts = null;
   if (S.ghost?.isDone && !S.busy && S.film && S.picture.key === wantedPicture().key && S.boxes.key === wantedBoxes().key) S.ghost = null;
   patch($("bar"), viewBar());
   patch($("notices"), viewNotices());
@@ -100,6 +101,8 @@ function viewBar() {
     S.film.outputs.length > 1 && h("label", null, h("span", { class: "soft" }, "Output"),
       h("select", { value: S.out, onchange: e => switchOutput(e.target.value) },
         S.film.outputs.map(out => h("option", { key: out.name, value: out.name }, out.w ? `${out.name}, ${out.w} × ${out.h}` : out.name)))),
+    S.film.outputs.length > 1 && h("button", { class: "only", "aria-pressed": String(S.only), title: S.only ? `Changes stay in ${S.out}. Click to share them again.` : "Changes also reach outputs that share the value. Click to change only this one.", onclick: () => { S.only = !S.only; render(); } }, S.only ? `Only ${S.out}` : "Only this one"),
+    h("button", { title: "Add a language or a format", onclick: e => openPop({ kind: "output" }, e.currentTarget.getBoundingClientRect()) }, icon("plus"), "Output"),
     iconButton("help", "Shortcuts (?)", { onclick: openHelp }),
     h("button", { class: "main", onclick: openExport }, isExporting ? `Exporting${share == null ? "…" : ` ${share}%`}` : "Export"),
   ];
@@ -118,6 +121,7 @@ function switchOutput(name) {
   if (S.playing) stop();
   const inside = S.t - (timesOf(S.sel)?.start ?? 0);
   S.out = name;
+  S.only = false;
   S.wantPlay = false;
   const time = timesOf(S.sel);
   S.t = snap(time ? time.start + Math.min(inside, time.seconds) : S.t);
@@ -273,6 +277,7 @@ function viewExport() {
     h("fieldset", { key: "size" }, h("legend", null, "Size"), [1, 2].map(scale => h("label", { key: scale, class: "choice" },
       h("input", { type: "radio", name: "scale", checked: S.scale === scale, onchange: () => { S.scale = scale; render(); } }), h("span", { class: "num" }, size(scale)), scale === 2 && h("span", { class: "soft" }, "double, takes longer")))),
     errors.length > 0 && h("div", { key: "errors", class: "f" }, h("p", { class: "fault" }, `Fix ${plural(errors.length, "error")} before exporting.`)),
+    voiceSums().missing + voiceSums().unchecked + voiceSums().near > 0 && h("div", { key: "voices", class: "f" }, h("b", null, "Voices and captions"), viewVoiceSums()),
     unsaved > 0 && h("p", { key: "unsaved", style: "color:var(--warn)" }, `${plural(unsaved, "change")} not saved yet will not be in the film.`),
     h("div", { key: "acts", class: "acts" },
       errors.length ? h("button", { class: "main", onclick: () => { close(); show("problems"); } }, "Show problems")
@@ -284,10 +289,10 @@ function viewExport() {
 
 const KEYS = [
   ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"]]],
-  ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
+  ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
   ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
   ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"]]],
-  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom in or out"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"]]],
+  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom in or out"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
 ];
 function openHelp() {
   const close = () => $("help").close();
@@ -307,22 +312,24 @@ document.onkeydown = e => {
   if (!mod && !e.altKey && (key === "1" || key === "2")) return done(() => setMode(key === "1" ? "script" : "montage"));
   if (S.mode === "script" || !total()) return;
   if (mod && key === "d") return done(() => copyItem());
-  if (mod && key === "c" && pickedKeys().size) return done(copyKeys);
-  if (mod && key === "v" && S.clip) return done(pasteKeys);
+  if (mod && key === "c" && !String(getSelection()) && S.pick) return done(copyAny);
+  if (mod && key === "v" && S.clip) return done(pasteAny);
+  if (mod && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return done(() => toMarker(e.key === "ArrowLeft" ? -1 : 1));
   if (mod || e.altKey) return;
   if (e.key === " " && !isControl) return done(play);
   if (e.target.closest("select, input")) return;
   const frame = 1 / fps(), arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (arrow && allPicked().length > 1) return done(() => { const boxes = freeOnes(pickedBoxes()), by = arrow.map(n => n * (e.shiftKey ? 10 : 1)); if (!S.busy) tryTo(() => shiftBoxes(boxes, boxes.map(() => ({ x: by[0], y: by[1] }))), "Move"); });
   if (arrow && S.pick?.kind === "element" && boxForPick()) return done(() => nudge(...arrow.map(n => n * (e.shiftKey ? 10 : 1))));
   if (arrow?.[0]) return done(() => seek(S.t + arrow[0] * (e.shiftKey ? 1 : frame), !!S.pick));
   if (e.repeat && !",.+-=".includes(e.key)) return;
   const does = {
     ",": () => seek(S.t - frame, !!S.pick), ".": () => seek(S.t + frame, !!S.pick), Home: () => seek(0, !!S.pick), End: () => seek(total(), !!S.pick),
-    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
-    "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => deleteItem(), Backspace: () => S.pick && deleteItem(),
+    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, m: addMarker, l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
+    "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => e.shiftKey ? closeGap() : deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     "+": () => setZoom(zoom() * 1.5), "=": () => setZoom(zoom() * 1.5), "-": () => setZoom(zoom() / 1.5), "\\": () => { S.zoom = null; render(); },
-    Escape: () => { if (S.pop) closePop(); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
+    Escape: () => { if (S.pop) closePop(); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];
   if (work) done(work);

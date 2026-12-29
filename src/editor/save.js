@@ -21,6 +21,7 @@ const serial = work => { const done = chain.then(work); chain = done.catch(() =>
 const readLine = out => api(`/api/timeline${out ? `?output=${encodeURIComponent(out)}` : ""}`).catch(e => { if (e.isOffline) throw e; return null; });
 
 async function load() {
+  const asked = S.out;
   let film, check, history, line;
   try {
     [film, check, history, line] = await Promise.all([api("/api/film"), api("/api/check"), api(`/api/history?count=${S.reach}`), readLine(S.out)]);
@@ -45,8 +46,10 @@ async function load() {
   const news = first ? [] : history.changes.filter(change => change.seq > wasAt);
   for (const op of news.flatMap(change => change.ops)) if (op.op === "rename") keepUp(op);
   if (first) boot();
-  if (S.line && S.line.output !== S.out) S.line = await readLine(S.out);
+  // The output that was shown can be gone, and its timeline with it.
+  if (asked && asked !== S.out || S.line && S.line.output !== S.out) S.line = await readLine(S.out);
   if (S.pick && !isThere(S.pick)) S.pick = S.inside = null;
+  S.more = S.pick ? S.more.filter(isThere) : [];
   if (S.sel == null || !sceneOf(S.sel)) S.sel = sceneAt(S.t) ?? scenes()[0]?.id ?? null;
   const now = timesOf(S.sel);
   // The picture stays at the same moment of the same scene when scenes before it change.
@@ -116,6 +119,8 @@ function type(path, raw, { label, parse = raw => raw, delay = 500, ops, look }) 
     if (draft.state === "typing" && same(draft.value, draft.was)) S.drafts.delete(path);
     else if (!draft.problem) draft.timer = setTimeout(save, delay, path);
   }
+  // The picture shows what is typed at once; it is written a moment later.
+  if (!draft.problem) S.drafts.size ? tryLive(draftOps) : endLive(false);
   render();
 }
 
@@ -145,6 +150,7 @@ async function saving(path, isRetry) {
       if (!isRetry) await saving(draft.path, true);
     } else Object.assign(draft, { state: "refused", problem: reason(e) });
   }
+  settleLive();
   render();
   wantPicture();
 }
@@ -202,6 +208,7 @@ async function act(make, label, after, base) {
     } finally {
       S.busy--;
       if (!S.busy) S.live = null;
+      settleLive();
       render();
       wantPicture();
     }
@@ -246,6 +253,7 @@ function changeLayout(id, layout) {
 function select(id, isForced) {
   S.sel = id;
   S.pick = S.inside = null;
+  S.more = [];
   if (S.tab !== "styles") S.tab = "props";
   const isInside = sceneAt(S.t) === id;
   if ((!isInside || isForced) && middle(id) != null) seek(middle(id), true);

@@ -95,7 +95,7 @@ const SCENE_KINDS = () => [["recording", "Recording", "A video that fills the pi
 
 /** A new scene after another one. Nothing else in the film changes, but the later scenes start later. */
 function insertScene(after, kind = "blank") {
-  const all = scenes(), i = all.findIndex(scene => scene.id === after), id = freeId(kind === "recording" ? "recording" : kind === "blank" ? "scene" : kind), next = after ? all[i + 1]?.id : undefined;
+  const all = scenes(), i = all.findIndex(scene => scene.id === after), id = freeId(kind === "recording" ? "take" : kind === "blank" ? "scene" : kind), next = after ? all[i + 1]?.id : undefined;
   S.pop = null;
   S.adding = false;
   return act(() => { const { name, ops } = layoutFor(kind); return [...ops, { op: "insert", path: "script/scenes", value: { id, layout: name, length: 3, ...(READY[kind] ? {} : { fields: missingFields(name) }) }, ...(next && { before: next }) }]; }, "Add scene", () => { S.sel = id; S.pick = null; S.t = snap(S.t); })
@@ -205,4 +205,15 @@ function viewRow(scene, i, all) {
     h("button", { class: "between", title: "Add a scene here", "aria-label": `Add a scene after ${id}`, onclick: e => askScene(e, id) }, icon("plus")));
 }
 
-function viewDropPop() { return null; }
+/** What a video becomes that was dropped on a scene. */
+function viewDropPop() {
+  const { asset, where } = S.pop, id = where.scene, home = lineScene(id);
+  if (!home) return null;
+  const has = home.to - home.from, long = asset.seconds ?? has, isLonger = long > has + 0.02, isShorter = long < has - 0.02, isBehind = freeSlot(id) == null && !isBare(id), isVoiced = home.by_voice;
+  const pick = (key, name, about, work) => h("button", { key, class: "option", onclick: work }, h("b", null, name), h("span", { class: "soft" }, about)), fills = isBehind ? "Fills the picture, behind the texts" : "Fills the picture";
+  return [h("header", { key: "head", class: "pophead" }, h("b", null, `${fileName(asset.src)} in ${id}`), iconButton("x", "Close", { onclick: closePop })),
+    h("p", { key: "about", class: "soft" }, `The file has ${lasting(long)}, the scene ${has.toFixed(1)} s${isVoiced ? ", as long as its voice" : ""}.`),
+    h("div", { key: "options", class: "options" }, !isShorter && pick("trim", isLonger ? `Recording, scene stays ${has.toFixed(1)} s` : "Recording", `${fills}${isLonger ? "; the rest is cut off" : ""}`, () => makeRecording(id, asset, false)),
+      (isLonger || isShorter) && pick("fit", `Recording, scene becomes ${long.toFixed(1)} s`, `${fills}; later scenes start ${isLonger ? "later" : "earlier"}`, () => makeRecording(id, asset, true)),
+      pick("layer", "A layer on top", "Smaller, to move and resize as you like", () => { S.pop = null; addAsset(asset, { ...where, section: "scene", above: undefined }); }))];
+}

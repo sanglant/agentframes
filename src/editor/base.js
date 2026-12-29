@@ -68,6 +68,8 @@ const S = {
   drafts: new Map(), clash: null, busy: 0, own: new Set(), fresh: new Map(), blocked: new Set(),
   playing: false, wantPlay: false, loop: null, hold: false, previews: {}, playError: null,
   job: null, exportOf: "", scale: 1, exported: null, exportError: null, copied: false,
+  /** What is selected besides `pick`, files chosen in the media panel, taps for markers, and whether changes stay in this output. */
+  more: [], ghosts: null, band: null, files: [], each: 3, taps: [], only: false,
   picture: { key: null, error: null, slow: false }, thumbs: new Map(), toasts: [],
 };
 

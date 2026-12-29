@@ -8,6 +8,7 @@ const lineSceneAt = t => S.line?.scenes.find(scene => t >= scene.from - 1e-6 && 
 
 function choose(item, { isKept } = {}) {
   if (!isSame(item, S.pick)) S.keys = new Set();
+  S.more = [];
   S.pick = item;
   if (!isKept) S.inside = null;
   if (item?.scene) S.sel = item.scene;
@@ -121,7 +122,7 @@ const isInside = (t, from, to) => t > from + 0.5 / fps() && t < to - 0.5 / fps()
 const atEnd = entry => isObject(entry?.at) && "end" in entry.at;
 
 function split(item = S.pick, t = S.t) {
-  if (!item || item.kind === "cut") return splitScene(S.sel, t);
+  if (!item || ["cut", "marker"].includes(item.kind)) return splitScene(sceneAt(t) ?? S.sel, t);
   if (item.kind === "voice") return toast("A voice cannot be cut here. Split its text in the script view.");
   if (item.kind === "audio") return splitTrack(item, t);
   if (item.kind === "clip") return splitClip(item, t);
@@ -239,7 +240,8 @@ function splitScene(id, t, texts) {
 
 function copyItem(item = S.pick) {
   if (!item) return S.sel && duplicate(S.sel);
-  if (["voice", "cut"].includes(item.kind)) return;
+  if (["voice", "cut", "marker"].includes(item.kind)) return;
+  if (item === S.pick && allPicked().length > 1) return copyElements().then(pasteElements);
   if (item.kind === "audio") {
     const id = freeId(item.id, new Set(list(S.film.script.audio).map(idOf))), bar = S.line?.audio.find(track => track.id === item.id);
     return tryTo(() => {
@@ -269,12 +271,21 @@ function copyItem(item = S.pick) {
 
 function deleteItem(item = S.pick) {
   if (item === S.pick && pickedKeys().size) return deleteKeys();
+  if (item === S.pick && allPicked().length > 1) return deleteMany();
+  if (item?.kind === "marker") return deleteMarker(item.id);
   if (!item) return S.sel && remove(S.sel);
   if (item.kind === "cut") return setJoin(item, { kind: "cut" });
   const undoable = text => seq => seq && toast(text, ["Undo", () => takeBack(steps().find(step => step.active.includes(seq)))], "info");
   const clear = () => { S.pick = null; };
   if (item.kind === "audio") return act(() => [{ op: "remove", path: `script/audio/${item.id}` }], "Delete the sound", clear).then(undoable(`Deleted ${item.id}`));
-  if (item.kind === "clip") return act(() => [{ op: "remove", path: `script/scenes/${item.scene}/clips/${item.id}` }], "Delete the clip", clear).then(undoable(`Deleted clip ${item.id}`));
+  if (item.kind === "clip") {
+    // The last clip of a place runs on to the end of the scene, so it can show what was cut away before.
+    const queue = lineScene(item.scene)?.clips.filter(clip => clip.slot === clipBar(item)?.slot) ?? [], last = queue.filter(clip => clip.id !== item.id).at(-1), before = last && last.to - last.from;
+    return act(() => [{ op: "remove", path: `script/scenes/${item.scene}/clips/${item.id}` }], "Delete the clip", clear).then(seq => {
+      const now = last && lineScene(item.scene)?.clips.find(clip => clip.id === last.id), more = now ? now.to - now.from - before : 0;
+      if (seq) toast(`Deleted clip ${item.id}.${more > 0.02 ? ` ${last.id} shows ${more.toFixed(2)} s more of its file.` : ""}`, more > 0.02 ? ["Close the gap instead", () => takeBack(steps().find(step => step.active.includes(seq))).then(() => closeGap(item))] : undoStep(seq), "info");
+    });
+  }
   if (item.kind === "voice") return act(() => {
     const length = resolve(`script/scenes/${item.scene}/length`), time = timesOf(item.scene);
     return [...(length.value === "voice" ? [{ op: "set", path: length.path, value: time?.seconds ?? 3 }] : []), { op: "remove", path: `script/scenes/${item.scene}/voice` }];
@@ -299,13 +310,12 @@ function boxFor(make) {
   return isOne ? each[0][1] : Object.fromEntries(Object.keys(each[0][1]).map(key => [key, Object.fromEntries(each.map(([name, box]) => [name, box[key]]))]));
 }
 
-/** Adds an element at a moment: to the scene there, or over the film. */
+/** Adds an element at a moment: to the scene there and not beyond it, or over the film if that was asked for. */
 function addElement(element, { t = S.t, isFilm, above, scene, seconds } = {}) {
   const home = scene ? lineScene(scene) : lineSceneAt(t);
   if (!home) return toast(scenes().length ? "The film has errors that stop the picture. Fix them first; “Problems” lists them." : "Add a scene first.");
   const begin = onFrame(clamp(t, isFilm ? 0 : home.from, (isFilm ? total() : home.to) - 1 / fps()));
-  // A video that is longer than what is left of the scene goes over the next ones.
-  if (isFilm == null && element.kind === "video" && begin + (seconds ?? 0) > home.to + 0.05) isFilm = true;
+  const isLonger = !isFilm && element.kind === "video" && begin + (seconds ?? 0) > home.to + 0.05;
   const value = { ...element }, start = isFilm ? 0 : home.from;
   if (begin - start > 1e-3) value.from = ms(begin - start);
   if (isFilm) value.to = ms(Math.min(total(), begin + (seconds ?? 4)));
@@ -319,7 +329,7 @@ function addElement(element, { t = S.t, isFilm, above, scene, seconds } = {}) {
     const { after, before } = above == null ? {} : ownPlace(home.id, value.id, above);
     return [{ op: "insert", path: `script/scenes/${home.id}/elements`, value: { ...(after && { after }), element: value }, ...(before && { before }) }];
   }, "Add", () => { choose(item); if (sceneAt(S.t) !== home.id && !isFilm || S.t < begin) S.t = begin; }).then(seq => {
-    if (seq) toast(`Added ${value.id} ${isFilm ? "over the film" : `to scene ${home.id}`}, from ${clock(begin)}`, null, "info");
+    if (seq) toast(`Added ${value.id} ${isFilm ? "over the film" : `to scene ${home.id}`}, from ${clock(begin)}.${isLonger ? " It ends with the scene." : ""}`, isLonger ? ["Show it over the film", () => tryTo(() => toFilm(item, { to: Math.min(total(), begin + seconds) }), "Show it over the film", () => choose(ofFilm(item.id)))] : null, "info");
     return seq && item;
   });
 }
@@ -347,6 +357,8 @@ function addAsset(asset, where = {}) {
   if (kind === "sound") return where.section === "voice" ? setVoice(where.scene, asset) : addSound(asset, where.t ?? S.t);
   if (where.section === "voice" || where.section === "audio") return toast(`${name} is a picture. Drop it on the layers above.`);
   if (where.section === "clips" && where.slot && kind === "video") return addClip(asset, where);
+  // A video on a scene that waits for a picture can become its recording: that is for the person to say.
+  if (kind === "video" && ["scenes", undefined].includes(where.section)) { const home = where.scene ?? lineSceneAt(where.t ?? S.t)?.id; if (home && (where.section === "scenes" || isWaiting(home))) return askDrop(asset, { ...where, scene: home }); }
   const [w0, h0] = asset.size ?? [1600, 900];
   const box = boxFor((w, h, isShown) => {
     const scale = Math.min(w * 0.5 / w0, h * 0.6 / h0, kind === "svg" ? Infinity : 1), size = [Math.round(w0 * scale), Math.round(h0 * scale)];
@@ -355,6 +367,36 @@ function addAsset(asset, where = {}) {
   });
   return addElement({ id: freeElement(name), kind, src, ...box }, { t: where.t, isFilm: where.section === "film" ? true : where.section === "scene" ? false : undefined, above: where.above, scene: where.scene, seconds: kind === "video" ? asset.seconds : undefined });
 }
+/** Whether a scene shows nothing yet but its background, or has a place for clips that is empty. */
+function isWaiting(id) {
+  const home = lineScene(id), shows = bars => list(bars).some(bar => !["rect", "clip"].includes(bar.kind) && !(["group", "repeat"].includes(bar.kind) && !shows(bar.inside)));
+  return !!home && (freeSlot(id) != null || !home.clips.length && !shows(home.elements));
+}
+const freeSlot = id => { const home = lineScene(id); return slotsOf(home).find(slot => !home.clips.some(clip => clip.slot === slot)) ?? null; };
+const isBare = id => { const home = lineScene(id), shows = bars => list(bars).some(bar => bar.kind !== "rect" || shows(bar.inside)); return !home.clips.length && !shows(home.elements); };
+/** Makes a video the picture of a scene. `isFit` gives the scene the length of the video. */
+function makeRecording(id, asset, isFit) {
+  const home = lineScene(id), slot = freeSlot(id), length = asset.seconds != null && (isFit || asset.seconds < home.to - home.from - 0.02) ? wholeFrames(asset.seconds) : null, path = `script/scenes/${id}`;
+  let picked = null;
+  S.pop = null;
+  return tryTo(() => {
+    const time = length != null ? write(`${path}/length`, length) : [];
+    if (slot || isBare(id)) {
+      const { name, ops } = slot ? { ops: [] } : layoutFor("recording"), own = slot ?? slotIn(name) ?? "recording", clip = { id: freeClip(list(at(`${path}/clips`))), slot: own, src: asset.src };
+      picked = { kind: "clip", id: clip.id, scene: id };
+      return [...ops, ...(name ? [{ op: "set", path: `${path}/layout`, value: name }] : []), at(`${path}/clips`) ? { op: "insert", path: `${path}/clips`, value: clip } : { op: "set", path: `${path}/clips`, value: [clip] }, ...time];
+    }
+    // Behind the texts of the scene, directly above its background.
+    const under = home.elements[0]?.kind === "rect" ? home.elements[0].id : null, element = { id: freeElement(fileName(asset.src)), kind: "video", src: asset.src, ...boxFor((w, h) => ({ x: 0, y: 0, w, h })) }, first = list(sceneOf(id).elements)[0];
+    picked = ofScene(id, element.id);
+    return [{ op: "insert", path: `${path}/elements`, value: { ...(under && { after: under }), element }, ...(first && { before: idOf(first) }) }, ...time];
+  }, "Add the recording", () => choose(picked)).then(seq => seq && toast(`${fileName(asset.src)} fills the picture of ${id}${length != null ? `, which is ${length.toFixed(2)} s long now` : ""}.`, undoStep(seq), "info"));
+}
+function askDrop(asset, where) {
+  const x = where.at?.x ?? innerWidth / 2, y = where.at?.y ?? innerHeight * 0.55;
+  openPop({ kind: "drop", asset, where }, { left: x, width: 0, top: y, bottom: y });
+}
+
 function addSound(asset, t) {
   const id = freeId(freeElement(fileName(asset.src)), new Set(list(S.film.script.audio).map(idOf))), isMusic = asset.seconds > 20;
   return act(() => [{ op: "insert", path: "script/audio", value: { id, src: asset.src, role: isMusic ? "music" : "effect", at: onFrame(t) } }], "Add the sound", () => choose({ kind: "audio", id }))

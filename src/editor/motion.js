@@ -356,16 +356,17 @@ function dragKeys(e, item, id, ids) {
   follow(e, {
     scroller: $("lanes"),
     click: () => { if (isMore && S.keys.has(id)) S.keys.delete(id); else if (isMore) S.keys = chosen; else { S.keys = new Set(ids); if (ids.length === 1) seek(times[0], true); } render(); },
-    cancel: () => { S.live = null; },
+    cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
       const stuck = stick(times.map(t => t + dx / pps), sticky, e);
       by = clamp(dx / pps + stuck.by, model.win.from - times[0], model.win.to - times.at(-1));
       S.keys = chosen;
+      tryLive(() => { const model = motionModel(item); shiftKeys(model, chosen, by); return motionWrites(item, motionJson(model), model.props.has("x") || model.props.has("y")); });
       S.live = { keys: { ids: chosen, by }, guide: stuck.guide, tip: times.length > 1 ? `${times.length} keyframes, ${by >= 0 ? "+" : "−"}${Math.abs(by).toFixed(2)} s` : `keyframe at ${short(times[0] + by)}` };
       paint();
     },
     end: () => {
-      if (Math.abs(by) < 1e-3) { S.live = null; return; }
+      if (Math.abs(by) < 1e-3) { S.live = null; endLive(false); return; }
       delete S.live.guide; delete S.live.tip;
       let found = chosen;
       editKeys(item, times.length > 1 ? "Move keyframes" : "Move the keyframe", model => { found = shiftKeys(model, chosen, by); }, { base, after: () => { S.keys = found; } }).then(seq => { if (!seq) { S.live = null; render(); } });
@@ -377,20 +378,22 @@ function dragKeys(e, item, id, ids) {
 function dragPreset(e, item, own, edge) {
   const pps = zoom(), base = S.film.revision, all = Object.values(own.tracks).flat().map(key => key.at), from = Math.min(...all), to = Math.max(...all), isOut = atEnd(own.entry), seconds = motionTime(own.entry);
   let by = 0;
+  const moved = () => writes(item, { motion: list(read(item, "motion")).map(entry => entry.id !== own.id ? entry : edge ? { ...entry, ...(isOut && edge === "from" && { at: { end: ms(entry.at.end + by) } }), with: { ...entry.with, time: ms(seconds + (edge === "to" ? by : -by)) } } : { ...entry, at: movedAnchor(entry.at, by) }) });
   const rect = e.currentTarget.getBoundingClientRect();
   follow(e, {
     scroller: $("lanes"),
     click: () => { S.keys.clear(); openPop({ kind: "preset", id: own.id }, rect); },
-    cancel: () => { S.live = null; },
+    cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
       const t = edge === "to" ? to : from, stuck = stick([t + dx / pps], edges(), e), win = windowOf(item);
       by = clamp(dx / pps + stuck.by, edge ? edge === "to" ? 1 / fps() - seconds : -Infinity : win.from - from, edge ? edge === "from" ? seconds - 1 / fps() : Infinity : win.to - to);
+      tryLive(moved);
       S.live = { preset: { id: own.id, by, edge }, guide: stuck.guide, tip: edge ? `${nameOf(own.preset)}, ${(to - from + (edge === "to" ? by : -by)).toFixed(2)} s` : `${nameOf(own.preset)} at ${short(from + by)}` };
       paint();
     },
     end: () => {
       if (Math.abs(by) < 1e-3) { S.live = null; return; }
-      act(() => writes(item, { motion: list(read(item, "motion")).map(entry => entry.id !== own.id ? entry : edge ? { ...entry, ...(isOut && edge === "from" && { at: { end: ms(entry.at.end + by) } }), with: { ...entry.with, time: ms(seconds + (edge === "to" ? by : -by)) } } : { ...entry, at: movedAnchor(entry.at, by) }) }), "Change the motion", null, base);
+      act(moved, "Change the motion", null, base);
     },
   });
 }
@@ -400,6 +403,11 @@ const movedAnchor = (at, by) => !isObject(at) ? ms((at ?? 0) + by) : "end" in at
 const freePreset = (item, id) => editKeys(item, "Turn into keyframes", model => { const own = model.entries.find(own => own.id === id); ownTracks(model, own); model.told = []; Object.keys(own.tracks).forEach(prop => model.props.add(prop)); model.props.delete("x"); model.props.delete("y"); }, { after: () => { S.pop = null; } });
 
 const giveEase = (model, ids, ease) => eachKey(model, ids, (own, prop, chosen) => { ownTracks(model, own); for (const key of chosen) key.ease = ease; });
+/** Shows a curve while its handles are dragged. */
+function tryEase(item, ids, ease) {
+  S.trialEase = ease && { ids, ease };
+  if (ease) tryLive(() => trialOps(item)); else endLive(true);
+}
 const setEase = (item, ids, ease) => editKeys(item, "Change the curve", model => giveEase(model, ids, ease));
 
 /** The shapes a stretch of the path can have, seen in the direction of the move. `side` says how far each handle bows to the left. */
@@ -512,7 +520,7 @@ function viewPop() {
     return [h("header", { key: "head", class: "pophead" }, h("b", null, keys[0].row === "place" ? "Path and speed" : "How it changes"), h("button", { class: "bare", title: "Play it over and over (L)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
       keys[0].row === "place" && viewPathShapes(item, new Set(ids)),
       h("h3", { key: "speed", class: "lab" }, "Speed", h("span", { class: "soft" }, " how fast it goes along the way")),
-      viewEases(current, ease => setEase(item, new Set(ids), ease), ease => { S.trialEase = ease && { ids: new Set(ids), ease }; })];
+      viewEases(current, ease => setEase(item, new Set(ids), ease), ease => tryEase(item, new Set(ids), ease))];
   }
   if (kind === "preset" && model) {
     const own = model.entries.find(own => own.id === id), side = own && atEnd(own.entry) ? "out" : "in";
@@ -524,6 +532,7 @@ function viewPop() {
   if (kind === "join") return viewJoinPop();
   if (kind === "scene") return [h("header", { key: "head", class: "pophead" }, h("b", null, S.pop.after ? `New scene after ${S.pop.after}` : "The first scene"), iconButton("x", "Close", { onclick: closePop })), h("ul", { key: "list", class: "layouts" }, viewSceneKinds(S.pop.after))];
   if (kind === "drop") return viewDropPop();
+  if (kind === "output") return viewOutputPop();
   return null;
 }
 
@@ -566,10 +575,11 @@ function followBend(e, item, id, at, change) {
   e.preventDefault();
   follow(e, {
     click: last => { if (isSecondClick(e)) return; S.keys = new Set([chosen]); openPop({ kind: "ease", ids: [chosen] }, { left: last.clientX, width: 0, top: last.clientY - 8, bottom: last.clientY + 8 }); },
-    cancel: () => { S.trialBend = S.move = null; },
+    cancel: () => { endLive(false); S.trialBend = S.move = null; },
     move: held => {
       const make = change(held);
       S.trialBend = model => make(model, ownOf(model, id));
+      tryLive(() => trialOps(item));
       S.move = { tip: "bends the path", isPath: true };
       paint();
     },
@@ -641,7 +651,7 @@ function dragPathKey(e, box, item, key) {
       S.keys = new Set([key.id]);
       seek(key.at, true);
     },
-    cancel: () => { S.trial = null; S.move = null; },
+    cancel: () => { endLive(false); S.trial = null; S.move = null; },
     move: ({ dx, dy, e }) => {
       const k = scaleOfFrame();
       let x = dx / k, y = dy / k;
@@ -649,6 +659,7 @@ function dragPathKey(e, box, item, key) {
       const own = turnOnly(turn, x, y);
       values = { x: Math.round(at0.x + own.x), y: Math.round(at0.y + own.y) };
       S.trial = { at: key.at, values };
+      tryLive(() => trialOps(item));
       S.move = { tip: `${short(key.at)}: ${values.x}, ${values.y}`, isPath: true };
       paint();
     },
@@ -740,6 +751,6 @@ function viewMotionNow(item) {
       const now = () => valueAt(motionModel(item), prop, t);
       return numberField(label, { path: `keys/${barKey(item)}/${prop}/${frame}`, value: tidy(prop, now()), look: () => tidy(prop, now()), ops: value => { const model = motionModel(item); putKeys(model, t, { [prop]: value }, { anchor: anchorFor(item, t) }); return motionWrites(item, motionJson(model), prop === "x" || prop === "y"); }, ...rest });
     })),
-    last.length > 0 && h("div", { class: "f" }, h("span", { class: "lab" }, "How it gets there"), last[0].row === "place" && viewPathShapes(item, S.keys), viewEases(last[0].ease, ease => setEase(item, S.keys, ease), ease => { S.trialEase = ease && { ids: S.keys, ease }; })),
+    last.length > 0 && h("div", { class: "f" }, h("span", { class: "lab" }, "How it gets there"), last[0].row === "place" && viewPathShapes(item, S.keys), viewEases(last[0].ease, ease => setEase(item, S.keys, ease), ease => tryEase(item, S.keys, ease))),
     h("div", { class: "acts" }, h("button", { onclick: () => loopMove() }, icon("loop"), S.loop ? "Stop" : "Play in a loop"), chosen.length > 0 && h("button", { onclick: deleteKeys }, icon("bin"), "Delete")));
 }
