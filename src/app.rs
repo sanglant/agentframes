@@ -292,6 +292,13 @@ fn grown(dir: &Path, author: Author, ops: impl Fn(&Project) -> Result<Vec<Op>>) 
     after(&store, &entry)
 }
 
+/// One change with what it replaced: `inverse` holds the operations that lead back.
+pub fn change(dir: &Path, seq: u64) -> Result<Value> {
+    let Entry { revision, parent, author, at, ops, inverse, touched, undoes, .. } = Store::open(dir)?.entry(seq)?;
+    Ok(json!({ "seq": seq, "revision": revision, "parent": parent, "author": author, "at": at, "ops": ops, "inverse": inverse,
+        "touched": touched, "undoes": undoes }))
+}
+
 /// The changes after a revision, or the last `count`, oldest first.
 pub fn history(dir: &Path, since: Option<&str>, count: usize) -> Result<Value> {
     let store = Store::open(dir)?;

@@ -130,6 +130,12 @@ fn a_voice_and_what_belongs_to_it() {
     let lines = json!({ "captions": ["Wrong words that nobody", "ever said in this place"] });
     only(&spoken(&dir, json!("voice"), lines), "captions-outdated", Severity::Warning);
     only(&spoken(&dir, json!("voice"), json!({ "lead": -1 })), "out-of-range", Severity::Error);
+    // How long a planned voice will be is only a guess.
+    let planned = spoken(&dir, json!(0.5), json!({ "src": null, "timings": null, "text": "Quite a long sentence for so short a scene." }));
+    assert!(
+        planned.iter().any(|f| f.code == "length-below-voice") && planned.iter().all(|f| f.severity == Severity::Warning),
+        "{planned:#?}"
+    );
     // Without word times the captions stay, spread over the audio, and that is told where captions are shown.
     let plain = |extra: Value| {
         let mut all = json!({ "timings": null, "text": "Hello there, everyone!" });

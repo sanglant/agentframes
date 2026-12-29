@@ -78,13 +78,10 @@ fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Ou
             // The last frame is rounded up, never down.
             if seconds < spoken_until - 1e-6 {
                 let message = format!("the scene lasts {} s, but its voice ends at {} s", rounded(seconds), rounded(spoken_until));
-                found.push(site.error(
-                    "length-below-voice",
-                    "length",
-                    None,
-                    message,
-                    "use \"voice\" as the length, or more seconds".into(),
-                ));
+                let fix = "use \"voice\" as the length, or more seconds";
+                let finding = site.error("length-below-voice", "length", None, message, fix.into());
+                // The length of a planned voice is only a guess, which must not stop a film.
+                found.push(if voice.spoken.audio.is_none() { warning(finding) } else { finding });
             }
             let own = scene.voice.as_ref().expect("a voice was read");
             if voice.spoken.audio.is_none() {

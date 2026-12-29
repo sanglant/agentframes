@@ -21,7 +21,7 @@ agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME] --sheet FILE.png
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
-agentframes history <project> [--since REVISION] [--undo NUMBER]
+agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes open <project> [--port N]
 agentframes mcp [project]
 agentframes schema
@@ -119,7 +119,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "check" | "timeline" => &["--output"],
         "frame" => &["--output", "--at", "-o", "--sheet"],
         "render" => &["--output", "-o", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
-        "history" => &["--since", "--undo"],
+        "history" => &["--since", "--undo", "--show"],
         "add-language" => &["--from"],
         "add-format" => &["--from", "--size"],
         "open" => &["--port"],
@@ -191,6 +191,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             };
             app::render(dir, output, args.get("-o").map(Path::new), &how, &tell)?
         }
+        "history" if args.get("--show").is_some() => app::change(dir, args.number("--show")?.expect("it is there"))?,
         "history" => match args.number("--undo")? {
             Some(seq) => app::undo(dir, seq, Author::Agent)?,
             None => app::history(dir, args.get("--since"), app::RECENT)?,
@@ -233,6 +234,7 @@ fn show(command: &str, told: &Value) {
                 println!("{}: {} frames in {} s", word(&film["file"]), film["frames"], film["took"]);
             }
         }
+        "history" if told.get("inverse").is_some() => println!("{told:#}"),
         "history" if told.get("changes").is_some() => {
             for change in told["changes"].as_array().into_iter().flatten() {
                 let paths: Vec<String> = change["touched"].as_array().into_iter().flatten().map(word).collect();

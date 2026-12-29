@@ -280,7 +280,9 @@ fn the_editor_server() {
     let late = edit.replace("By hand", "Too late");
     assert_eq!(http(port, "POST", "/api/edit", json_head, &late).0, 409);
     assert_eq!(get("/api/history")["changes"].as_array().unwrap().last().unwrap()["author"], "editor");
-    assert_eq!(get("/api/history?count=1")["changes"].as_array().unwrap().len(), 1);
+    let last = get("/api/history?count=1")["changes"].as_array().unwrap()[0].clone();
+    let whole = get(&format!("/api/history?seq={}", last["seq"]));
+    assert_eq!((&whole["ops"][0]["value"], &whole["inverse"][0]["value"]), (&json!("By hand"), &json!("Your film starts here")));
     let boxes = get("/api/boxes?output=en-wide&t=1");
     let title = boxes["elements"].as_array().unwrap().iter().find(|e| e["id"] == "title").unwrap().clone();
     assert_eq!((&title["text"], &title["field"]), (&json!("By hand"), &json!("title")));

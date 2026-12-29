@@ -180,8 +180,8 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "history",
-            "The changes after a revision, or the last 50, with who made them.",
-            json!({ "since": { "type": "string", "description": "A revision" } }),
+            "The changes after a revision, or the last 50, with who made them; or, with `seq`, one change in full with what it replaced.",
+            json!({ "since": { "type": "string", "description": "A revision" }, "seq": { "type": "integer", "description": "Number of a change" } }),
             &[],
             true,
         ),
@@ -225,6 +225,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             let how = Export { encoder: word("encoder").unwrap_or("x264-quick").into(), scale };
             app::render(&dir, output, word("folder").map(Path::new), &how, &|_| ())?
         }
+        "history" if arguments["seq"].is_u64() => app::change(&dir, arguments["seq"].as_u64().unwrap_or_default())?,
         "history" => app::history(&dir, word("since"), app::RECENT)?,
         "undo" => app::undo(&dir, arguments["seq"].as_u64().context("`seq` is missing")?, Author::Agent)?,
         _ => unreachable!("every tool is handled"),

@@ -243,6 +243,12 @@ impl Store {
         Ok(entries)
     }
 
+    /// One change in full, if the history still has it.
+    pub fn entry(&self, seq: u64) -> Result<Entry> {
+        let _lock = self.lock()?;
+        self.load(seq).with_context(|| format!("there is no change {seq} in the history"))
+    }
+
     fn change(&self, author: Author, plan: impl Fn(&State) -> Result<Plan, EditError>) -> Result<Entry, EditError> {
         let mut lock = self.lock().map_err(io)?;
         for _ in 0..TRIES {

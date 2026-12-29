@@ -179,6 +179,7 @@ impl Editor {
                 let body = app::thumb(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0), width)?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
+            ("GET", "/api/history") if word("seq").is_some() => app::change(dir, number("seq").context("`seq` must be a number")? as u64)?,
             ("GET", "/api/history") => app::history(dir, None, number("count").map_or(app::RECENT, |n| n as usize))?,
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;

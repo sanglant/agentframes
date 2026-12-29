@@ -28,7 +28,7 @@ agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME] --sheet FILE.png
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
-agentframes history <project> [--since REVISION] [--undo NUMBER]
+agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes open <project> [--port N]        the editor in the browser
 agentframes mcp [project]                    the same actions as MCP tools
 agentframes schema                           this text
@@ -261,7 +261,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
 | `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
-| `length-below-voice` | Use `"voice"` as the length |
+| `length-below-voice` | Use `"voice"` as the length. Only a warning while the voice is planned |
 | `motion-overlap` | Two motions change one property at once: join them |
 | `format-missing` | Arrange the layout for that format, then list it in `formats` |
 | `scene-too-short`, `film-empty` | Give the scene a length, the film a scene |
