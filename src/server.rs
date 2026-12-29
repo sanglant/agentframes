@@ -1,0 +1,443 @@
+//! The editor's local server: one page, and the actions of the project as JSON over HTTP. Only this computer can reach it.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use serde_json::{json, Value};
+
+use crate::app;
+use crate::project::film::Export;
+use crate::project::history::{Author, EditError, Store};
+
+const PORT: u16 = 7878;
+const PAGE: &str = include_str!("editor/index.html");
+macro_rules! parts {
+    ($($name:literal)*) => { &[$(($name, include_str!(concat!("editor/", $name)))),*] };
+}
+/// What the page loads from `/editor/`.
+const PARTS: &[(&str, &str)] = parts!(
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
+    "cuts.js" "many.js" "outs.js"
+);
+const LARGEST_HEAD: u64 = 64 << 10;
+const LARGEST_BODY: usize = 16 << 20;
+const LARGEST_REFUSED: u64 = 1 << 30;
+const PREVIEWS: &str = ".agentframes/cache/preview";
+
+/// What the last render came to. One runs at a time.
+#[derive(Default)]
+struct Job {
+    is_running: bool,
+    told: Value,
+    /// What was asked for, and the frames done and in all.
+    asked: Value,
+    done: usize,
+    total: usize,
+}
+
+struct Editor {
+    dir: PathBuf,
+    port: u16,
+    job: Mutex<Job>,
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: BTreeMap<String, String>,
+    head: BTreeMap<String, String>,
+    /// Length of the body, and the body unless it is a file.
+    length: usize,
+    body: Vec<u8>,
+}
+
+struct Answer {
+    status: &'static str,
+    kind: &'static str,
+    body: Vec<u8>,
+}
+
+fn json_answer(status: &'static str, told: &Value) -> Answer {
+    Answer { status, kind: "application/json", body: told.to_string().into_bytes() }
+}
+
+/// Serves the editor until the program is stopped, and opens it in the browser.
+pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
+    Store::open(dir)?;
+    let listener = match port {
+        Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| format!("port {port}"))?,
+        None => (PORT..PORT + 20)
+            .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
+            .with_context(|| format!("no free port from {PORT} on"))?,
+    };
+    let port = listener.local_addr()?.port();
+    let url = format!("http://127.0.0.1:{port}/");
+    println!("The editor is at {url} - stop it with Ctrl+C.");
+    if std::env::var_os("AGENTFRAMES_NO_BROWSER").is_none() {
+        let _ = Command::new("xdg-open").arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    }
+    let editor = Arc::new(Editor { dir: dir.canonicalize()?, port, job: Mutex::default() });
+    for stream in listener.incoming().flatten() {
+        let editor = editor.clone();
+        std::thread::spawn(move || {
+            // The browser went away; there is nobody to tell.
+            let _ = editor.connection(&stream).and_then(|()| finish(stream));
+        });
+    }
+    Ok(())
+}
+
+impl Editor {
+    fn connection(self: &Arc<Self>, mut stream: &TcpStream) -> Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let mut reader = BufReader::new(stream);
+        let request = match read(&mut reader) {
+            Ok(request) => request,
+            Err(e) => return send(&mut stream, json_answer("400 Bad Request", &app::failure(&e))),
+        };
+        if let Err(e) = self.is_own(&request) {
+            return send(&mut stream, json_answer("403 Forbidden", &app::failure(&e)));
+        }
+        if let ("GET", Some(name)) = (request.method.as_str(), request.path.strip_prefix("/films/")) {
+            return self.film(&mut stream, name, request.head.get("range").map(String::as_str));
+        }
+        let answer = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/import") => self.import(&request, &mut reader),
+            _ => self.answer(&request),
+        };
+        let answer = answer.unwrap_or_else(|e| {
+            let is_conflict = matches!(e.downcast_ref::<EditError>(), Some(EditError::Conflict(_) | EditError::UnknownBase));
+            json_answer(if is_conflict { "409 Conflict" } else { "400 Bad Request" }, &app::failure(&e))
+        });
+        send(&mut stream, answer)
+    }
+
+    /// Other pages in the same browser must not read or change the film: not through a name that leads here, and not by
+    /// sending a form.
+    fn is_own(&self, request: &Request) -> Result<()> {
+        let names = [format!("127.0.0.1:{}", self.port), format!("localhost:{}", self.port)];
+        let host = request.head.get("host").map(String::as_str).unwrap_or_default();
+        ensure!(names.iter().any(|name| name == host), "this server is not \"{host}\"");
+        if request.method == "GET" {
+            return Ok(());
+        }
+        let origin = request.head.get("origin");
+        ensure!(
+            origin.is_none_or(|origin| names.iter().any(|name| *origin == format!("http://{name}"))),
+            "this page may not change the film"
+        );
+        // Neither kind can be sent by a form, so a browser asks this server first, which does not answer.
+        let wanted = if request.path == "/api/import" { "application/octet-stream" } else { "application/json" };
+        ensure!(request.head.get("content-type").is_some_and(|kind| kind.starts_with(wanted)), "the body must be {wanted}");
+        Ok(())
+    }
+
+    /// Takes a file, which can be too large to hold, straight from the connection.
+    fn import(&self, request: &Request, content: &mut impl Read) -> Result<Answer> {
+        let name = request.query.get("name").context("`name` is missing")?;
+        let length = request.length as u64;
+        let mut content = content.take(length);
+        let told = app::receive(&self.dir, name, &mut content)?;
+        ensure!(content.limit() == 0, "the file did not arrive whole");
+        Ok(json_answer("200 OK", &told))
+    }
+
+    fn answer(self: &Arc<Self>, request: &Request) -> Result<Answer> {
+        let dir = &self.dir;
+        let word = |key: &str| request.query.get(key).map(String::as_str);
+        let number = |key: &str| word(key).and_then(|n| n.parse::<f64>().ok());
+        let body = || serde_json::from_slice::<Value>(&request.body).context("the body is not JSON");
+        let told = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/") => return Ok(Answer { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE.into() }),
+            ("GET", path) if path.starts_with("/editor/") => {
+                let Some((name, text)) = PARTS.iter().find(|(name, _)| path.strip_prefix("/editor/") == Some(name)) else {
+                    return Ok(json_answer("404 Not Found", &json!({ "error": "not_found", "message": "there is nothing here" })));
+                };
+                let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" };
+                return Ok(Answer { status: "200 OK", kind, body: (*text).into() });
+            }
+            ("GET", "/api/revision") => json!({ "revision": Store::open(dir)?.project()?.revision() }),
+            ("GET", "/api/film") => {
+                let mut told = app::get(dir, None)?;
+                told["template"] = app::get(dir, Some("template"))?["value"].take();
+                told["script"] = app::get(dir, Some("script"))?["value"].take();
+                told
+            }
+            ("GET", "/api/check") => app::check(dir, word("output"))?,
+            ("GET", "/api/boxes") => app::boxes(dir, word("output"), number("t").context("`t` is missing: seconds of the film")?)?,
+            ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
+            ("GET", "/api/assets") => app::assets(dir)?,
+            ("GET", "/api/peaks") => app::peaks(dir, word("src").context("`src` is missing")?, number("n").unwrap_or(1000.0) as usize)?,
+            ("GET", "/api/font") => {
+                let body = app::font(dir, word("name").or(word("src")).context("`name` is missing")?)?;
+                let kind = if body.starts_with(b"OTTO") { "font/otf" } else { "font/ttf" };
+                return Ok(Answer { status: "200 OK", kind, body });
+            }
+            ("GET", "/api/sound") => {
+                let mut told = app::sound(dir, word("output"))?;
+                let name = told["src"].as_str().and_then(|src| src.rsplit('/').next()).map(|name| format!("/films/sound/{name}"));
+                told["src"] = json!(name);
+                told
+            }
+            ("GET", "/api/folders") => app::folders(dir, word("path"))?,
+            ("POST", "/api/reveal") => self.reveal()?,
+            ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
+            ("GET", "/api/speech") => app::programs(Some(dir))?,
+            ("GET", "/api/thumb") => {
+                let width = number("w").unwrap_or(320.0) as usize;
+                let body = app::thumb(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0), width)?;
+                return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
+            }
+            ("GET", "/api/history") if word("seq").is_some() => app::change(dir, number("seq").context("`seq` must be a number")? as u64)?,
+            ("GET", "/api/history") => app::history(dir, None, number("count").map_or(app::RECENT, |n| n as usize))?,
+            ("GET", "/api/frame") => {
+                let time = number("t").context("`t` is missing: seconds of the film")?;
+                let width = number("w").unwrap_or(1280.0) as usize;
+                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, false, json!([]))?;
+                return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
+            }
+            ("POST", "/api/edit") => {
+                let body = body()?;
+                app::edit(dir, body["base"].as_str().context("`base` is missing")?, body["ops"].clone(), Author::Editor)?
+            }
+            ("POST", "/api/draft") => {
+                let body = body()?;
+                let time = body["t"].as_f64().context("`t` is missing: seconds of the film")?;
+                let ops = if body["ops"].is_null() { json!([]) } else { body["ops"].clone() };
+                if body["boxes"] == true {
+                    return Ok(json_answer("200 OK", &app::draft_boxes(dir, body["output"].as_str(), time, ops)?));
+                }
+                let width = body["w"].as_u64().unwrap_or(1280) as usize;
+                let is_clear = body["clear"] == true;
+                let body =
+                    app::draft(dir, body["output"].as_str(), time, width, body["area"].as_str().map(area).transpose()?, is_clear, ops)?;
+                return Ok(Answer { status: "200 OK", kind: if is_clear { "image/png" } else { "image/jpeg" }, body });
+            }
+            ("POST", "/api/undo") => app::undo(dir, body()?["seq"].as_u64().context("`seq` is missing")?, Author::Editor)?,
+            ("POST", "/api/part") => {
+                let body = body()?;
+                let time = |key: &str| body[key].as_f64().with_context(|| format!("`{key}` is missing: seconds of the film"));
+                app::part(dir, body["output"].as_str(), time("from")?, time("to")?)?
+            }
+            ("POST", "/api/tighten") => {
+                let body = body()?;
+                let name = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                app::tighten(dir, name("scene")?, name("clip")?, body["pause"].as_f64().unwrap_or(app::PAUSE), Author::Editor)?
+            }
+            ("POST", "/api/beats") => {
+                let body = body()?;
+                let every = body["every"].as_u64().unwrap_or(1) as usize;
+                app::beats(dir, body["track"].as_str().context("`track` is missing")?, every, body["output"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/transcribe") => {
+                let body = body()?;
+                let what = app::spoken(body["file"].as_str(), body["scene"].as_str())?;
+                app::transcribe(dir, what, body["language"].as_str(), body["with"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/language") => {
+                let body = body()?;
+                app::add_language(dir, body["name"].as_str().context("`name` is missing")?, body["from"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/format") => {
+                let body = body()?;
+                let side = |key: &str| body[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));
+                let name = body["name"].as_str().context("`name` is missing")?;
+                app::add_format(dir, name, (side("w")?, side("h")?), body["from"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/render") => self.render(&body()?)?,
+            ("GET", "/api/render") => {
+                let job = self.job.lock().unwrap();
+                let mut told = json!({ "running": job.is_running, "result": job.told, "done": job.done, "total": job.total });
+                for key in ["export", "output", "scale"] {
+                    told[key] = job.asked[key].clone();
+                }
+                told
+            }
+            _ => return Ok(json_answer("404 Not Found", &json!({ "error": "not_found", "message": "there is nothing here" }))),
+        };
+        Ok(json_answer("200 OK", &told))
+    }
+
+    /// Opens the folder of the last export in the file manager of this computer.
+    fn reveal(&self) -> Result<Value> {
+        let file = {
+            let job = self.job.lock().unwrap();
+            job.told["films"][0]["file"].as_str().map(PathBuf::from).filter(|_| job.told["export"] == true)
+        };
+        let file = file.context("nothing has been exported since the editor was started")?;
+        let folder = file.parent().context("the file has no folder")?;
+        Command::new("xdg-open")
+            .arg(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("xdg-open")?;
+        Ok(json!({ "folder": folder }))
+    }
+
+    /// Starts a render: a preview into the cache, or an export into the film's `out` folder.
+    fn render(self: &Arc<Self>, asked: &Value) -> Result<Value> {
+        let is_export = asked["export"] == true;
+        let output = asked["output"].as_str().map(String::from);
+        let text = |key: &str| asked[key].as_str().map(str::trim).filter(|text| !text.is_empty()).map(String::from);
+        let how = Export {
+            scale: asked["scale"].as_u64().unwrap_or(1) as usize,
+            fps: asked["fps"].as_f64(),
+            name: text("name").filter(|_| is_export),
+            encoder: text("encoder").unwrap_or_else(|| Export::default().encoder),
+        };
+        let into = if is_export { app::place(&self.dir, &text("folder").unwrap_or_else(|| "out".into())) } else { self.dir.join(PREVIEWS) };
+        {
+            let mut job = self.job.lock().unwrap();
+            if job.is_running {
+                bail!("a render is running already");
+            }
+            let asked = json!({ "export": is_export, "output": output, "scale": how.scale });
+            *job = Job { is_running: true, asked, ..Job::default() };
+        }
+        let editor = self.clone();
+        std::thread::spawn(move || {
+            let tell = |progress: app::Progress| {
+                let mut job = editor.job.lock().unwrap();
+                // Threads tell in any order.
+                (job.done, job.total) = (job.done.max(progress.done), progress.total);
+            };
+            let work = || app::render(&editor.dir, output.as_deref(), Some(&into), &how, &tell);
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let done = done.unwrap_or_else(|_| Err(anyhow!("the render stopped unexpectedly; the terminal shows why")));
+            let mut told = done.unwrap_or_else(|e| app::failure(&e));
+            told["export"] = json!(is_export);
+            let mut job = editor.job.lock().unwrap();
+            (job.is_running, job.told) = (false, told);
+        });
+        Ok(json!({ "running": true }))
+    }
+
+    /// `preview/<output>.mp4` or `out/<output>.mp4`, whole or in part, as a player asks for it.
+    fn film(&self, stream: &mut &TcpStream, name: &str, range: Option<&str>) -> Result<()> {
+        let (folder, file) = name.split_once('/').unwrap_or_default();
+        let folder = match folder {
+            "preview" => PREVIEWS,
+            "out" => "out",
+            "sound" => ".agentframes/cache/sound",
+            _ => return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))),
+        };
+        let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']);
+        let opened = std::fs::File::open(self.dir.join(folder).join(file)).ok().filter(|_| is_plain);
+        let Some(mut file) = opened else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
+        let length = file.metadata()?.len();
+        let asked = range.and_then(|range| range.strip_prefix("bytes=")?.split_once('-'));
+        let number = |text: &str| text.trim().parse::<u64>().ok();
+        let (first, last) = match asked.map(|(first, last)| (number(first), number(last))) {
+            Some((Some(first), last)) => (first, last.unwrap_or(u64::MAX)),
+            Some((None, Some(end))) => (length.saturating_sub(end), u64::MAX),
+            _ => (0, u64::MAX),
+        };
+        let last = last.min(length.saturating_sub(1));
+        if first > last {
+            let head = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{length}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            return Ok(stream.write_all(head.as_bytes())?);
+        }
+        let kind = if name.ends_with(".wav") { "audio/wav" } else { "video/mp4" };
+        let status = if asked.is_some() { "206 Partial Content" } else { "200 OK" };
+        let size = last - first + 1;
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{length}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        )?;
+        file.seek(SeekFrom::Start(first))?;
+        std::io::copy(&mut file.take(size), stream)?;
+        Ok(())
+    }
+}
+
+/// Four numbers such as `0,0,640,360`.
+fn area(text: &str) -> Result<[f32; 4]> {
+    let numbers: Vec<f32> = text.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+    numbers.try_into().ok().context("`area` must be x,y,w,h in pixels of the film")
+}
+
+fn read(reader: &mut impl BufRead) -> Result<Request> {
+    let mut lines = Vec::new();
+    let mut size = 0;
+    loop {
+        let mut line = String::new();
+        size += reader.by_ref().take(LARGEST_HEAD).read_line(&mut line)? as u64;
+        ensure!(size <= LARGEST_HEAD && !line.is_empty(), "the request is not complete");
+        if line.trim_end().is_empty() {
+            break;
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    let first = lines.first().context("the request is empty")?;
+    let mut words = first.split(' ');
+    let (method, target) = (words.next().unwrap_or_default().to_string(), words.next().unwrap_or("/"));
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(key, value)| (decoded(key), decoded(value))).collect();
+    let head: BTreeMap<String, String> =
+        lines[1..].iter().filter_map(|line| line.split_once(':')).map(|(key, value)| (key.to_lowercase(), value.trim().into())).collect();
+    let length = head.get("content-length").and_then(|length| length.parse().ok()).unwrap_or(0);
+    let mut body = Vec::new();
+    if path != "/api/import" {
+        ensure!(length <= LARGEST_BODY, "the request is too large");
+        body = vec![0; length];
+        reader.read_exact(&mut body)?;
+    }
+    Ok(Request { method, path: decoded(path), query, head, length, body })
+}
+
+/// Text from an address, where `%C4%85` stands for a letter.
+fn decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let (mut all, mut i) = (Vec::with_capacity(bytes.len()), 0);
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|hex| std::str::from_utf8(hex).ok()).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                all.push(byte);
+                i += 2;
+            }
+            (b'+', _) => all.push(b' '),
+            (byte, _) => all.push(byte),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&all).into_owned()
+}
+
+/// Reads what is left of a refused request. Closed with unread data, the connection would break before the answer arrives.
+fn finish(stream: TcpStream) -> Result<()> {
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    std::io::copy(&mut (&stream).take(LARGEST_REFUSED), &mut std::io::sink())?;
+    Ok(())
+}
+
+fn send(stream: &mut &TcpStream, answer: Answer) -> Result<()> {
+    let Answer { status, kind, body } = answer;
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    Ok(stream.write_all(&body)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decoded;
+
+    #[test]
+    fn addresses() {
+        assert_eq!(decoded("Za%C5%BC%C3%B3%C5%82%C4%87+a%2Fb%"), "Zażółć a/b%");
+    }
+}

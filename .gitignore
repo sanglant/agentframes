@@ -1,0 +1,32 @@
+.agentframes/
+target/
+/npm/agentframes
+*.tgz
+/out/
+/film.json
+/fonts/
+.venv/
+# >>> ove-run managed (per-machine agent config) >>>
+.ove/
+.mcp.json
+.claude/settings.local.json
+.claude/CLAUDE.local.md
+.gemini/settings.json
+.gemini/GEMINI.local.md
+.cursor/mcp.json
+.cursor/rules/ove-run.mdc
+.codex/config.toml
+.codex/AGENTS.local.md
+.codex/hooks.json
+.github/copilot-instructions.local.md
+.github/copilot/settings.local.json
+.github/hooks/ove-run.json
+.copilot/mcp-config.json
+.opencode/ove-run.md
+.amp/settings.json
+.amp/ove-run.md
+.agents/rules/ove-run.md
+.agents/hooks.json
+.agents/mcp_config.json
+opencode.json
+# <<< ove-run managed <<<

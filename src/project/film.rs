@@ -1,0 +1,360 @@
+//! Pictures and films from a project: compiles one output, prepares its clips and sound, and hands it to the engine.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use skia_safe::{
+    images, surfaces, AlphaType, Color, ColorType, Data, EncodedImageFormat, Font, FontMgr, Image, ImageInfo, Paint, Rect, SamplingOptions,
+};
+
+use super::check::Finding;
+use super::compile::{self, Compiled};
+use super::review::has_errors;
+use super::variant::{self, Output};
+use super::{media, sound, Project};
+use crate::draw::load_image;
+use crate::model::{AudioClip, Film};
+use crate::render::{self, RenderOptions, RenderReport};
+
+/// Seconds. The sound of a film is mixed in memory, and a longer one is most likely a slip.
+const LONGEST: f64 = 3600.0;
+/// The widest part of a picture that is drawn for a screen.
+const SCREEN: usize = 3840;
+const CACHE: &str = ".agentframes/cache";
+/// Unused files of the cache go after this time, and the oldest ones when all are larger than `LARGEST`.
+const UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
+const LARGEST: u64 = 5 << 30;
+/// The font of the labels on a contact sheet, and of a new project.
+pub const JOST: &[u8] = include_bytes!("../../tests/fixtures/fonts/Jost-VariableFont_wght.ttf");
+
+/// Why there is no film: what is wrong with the project.
+#[derive(Debug)]
+pub struct Refused(pub Vec<Finding>);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0.iter().map(|finding| finding.message.as_str()).collect::<Vec<_>>().join("\n"))
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(found: Vec<Finding>) -> anyhow::Error {
+    Refused(found.into_iter().filter(|finding| has_errors(std::slice::from_ref(finding))).collect()).into()
+}
+
+/// The output of this name, or the only one, or the first.
+pub fn output(p: &Project, name: Option<&str>) -> Result<Output> {
+    let outputs = variant::outputs(&p.script)?;
+    let Some(name) = name else { return Ok(outputs[0].clone()) };
+    let known: Vec<&str> = outputs.iter().map(|output| output.name.as_str()).collect();
+    let found = outputs.iter().find(|output| output.name == name);
+    found.cloned().with_context(|| format!("there is no output \"{name}\"; the project has {}", known.join(", ")))
+}
+
+/// The film without its clips and sound, unless it is too long to be meant.
+pub fn compiled(p: &Project, output: &Output) -> (Option<Compiled>, Vec<Finding>) {
+    let (compiled, mut found) = compile::compile(p, output);
+    let Some(film) = compiled else { return (None, found) };
+    let seconds = film.scenes.iter().map(|scene| scene.frames as f64).sum::<f64>() / film.film.fps;
+    if seconds <= LONGEST {
+        return (Some(film), found);
+    }
+    let longest = film.scenes.iter().max_by_key(|scene| scene.frames).expect("a long film has scenes");
+    let path = format!("script/scenes/{}/length", longest.id);
+    let message = format!("{path}: the film lasts {seconds:.0} s, more than the {LONGEST:.0} s allowed");
+    let finding = Finding::error("out-of-range", &path, message, Some("make the scene shorter".into()));
+    found.push(Finding { outputs: vec![output.name.clone()], ..finding });
+    (None, found)
+}
+
+/// Writes the picture at this time. It also shows a film with errors, as far as it can.
+pub fn frame(p: &Project, output: &Output, seconds: f64, png: &Path) -> Result<()> {
+    let (film, at) = scene_at(p, output, seconds)?;
+    render::still(&film, &p.dir, at, png)
+}
+
+/// The film with only the scene of this time, ready to be drawn, and the time in it.
+fn scene_at(p: &Project, output: &Output, seconds: f64) -> Result<(Film, f64)> {
+    let (compiled, found) = compiled(p, output);
+    let Some(mut compiled) = compiled else { return Err(refused(found)) };
+    let fps = compiled.film.fps;
+    let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
+    let end = frames as f64 / fps;
+    let n = (seconds * fps).round();
+    // Its very end shows the last frame.
+    let n = if n == frames as f64 { n - 1.0 } else { n };
+    let shown = compiled.film.scenes.iter().position(|s| n >= s.first as f64 && n < (s.first + s.frames) as f64);
+    let Some(i) = shown.filter(|_| seconds >= 0.0) else { bail!("{seconds} s is outside the film, which lasts {end:.2} s") };
+
+    // Only this scene, so that a picture does not wait for the clips of the others.
+    let scene = compiled.film.scenes.swap_remove(i);
+    let at = (n - scene.first as f64) / fps;
+    compiled.film.scenes = vec![crate::model::Scene { first: 0, ..scene }];
+    // Its videos among the elements belong to the first engine scene of their scene.
+    let mut keys = std::collections::HashSet::new();
+    let scene = &compiled.film.scenes[0];
+    let t = scene.phase + at;
+    scene.under.iter().chain(&scene.over).for_each(|node| {
+        node.reels(&mut |reel| {
+            keys.extend(reel.shows(t).then(|| reel.src.clone()));
+        })
+    });
+    compiled.clips.retain(|job| job.node.as_ref().map_or(job.index == i, |node| keys.contains(node)));
+    compiled.clips.iter_mut().for_each(|job| job.index = 0);
+    media::fill(&p.dir, &mut compiled, fps);
+    Ok((compiled.film, at))
+}
+
+/// The picture at this time as a JPEG, at most this wide: small enough to send.
+pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    let (film, at) = scene_at(p, output, seconds)?;
+    let (w, h) = (film.width, film.height);
+    let yuv = render::shot(&film, &p.dir, at)?;
+    let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Opaque, None);
+    let pixels = Data::new_copy(&to_rgb(&yuv, w, h));
+    smaller(images::raster_from_data(&info, pixels, w * 4).context("the picture cannot be drawn")?, width)
+}
+
+/// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it. Of an `area` (x, y, w, h in
+/// pixels of the film) it can be sharper than the film.
+pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>, is_clear: bool) -> Result<Vec<u8>> {
+    let (film, at) = scene_at(p, output, seconds)?;
+    let most = if area.is_some() { SCREEN } else { film.width };
+    let area = area.map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h));
+    let image = render::quick(&film, &p.dir, at, width.clamp(16, most), area, is_clear)?;
+    let data = if is_clear { png(&image) } else { image.encode(None, EncodedImageFormat::JPEG, 90) };
+    let data = data.context("the picture cannot be written")?;
+    Ok(data.as_bytes().to_vec())
+}
+
+/// As a PNG that is made fast rather than small.
+fn png(image: &Image) -> Option<Data> {
+    let pixels = image.peek_pixels()?;
+    let mut options = skia_safe::png_encoder::Options::default();
+    options.z_lib_level = 1;
+    let mut bytes = Vec::new();
+    skia_safe::png_encoder::encode(&pixels, &mut bytes, &options).then(|| Data::new_copy(&bytes))
+}
+
+/// BT.709 4:2:0 of limited range as BGRA.
+fn to_rgb(yuv: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (luma, chroma) = yuv.split_at(w * h);
+    let (us, vs) = chroma.split_at(w * h / 4);
+    let mut pixels = vec![255; w * h * 4];
+    for (y, row) in pixels.chunks_exact_mut(w * 4).enumerate() {
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let c = y / 2 * (w / 2) + x / 2;
+            let light = (i32::from(luma[y * w + x]) - 16) * 76309;
+            let (u, v) = (i32::from(us[c]) - 128, i32::from(vs[c]) - 128);
+            let colour = |sum: i32| ((light + sum + 32768) >> 16).clamp(0, 255) as u8;
+            (pixel[0], pixel[1], pixel[2]) = (colour(138438 * u), colour(-13975 * u - 34925 * v), colour(117489 * v));
+        }
+    }
+    pixels
+}
+
+/// A picture file as a JPEG, at most this wide.
+pub fn jpeg(file: &[u8], width: usize) -> Result<Vec<u8>> {
+    smaller(Image::from_encoded(Data::new_copy(file)).context("the picture cannot be read")?, width)
+}
+
+fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
+    let share = (width as f32 / image.width() as f32).min(1.0);
+    let size = ((image.width() as f32 * share).round() as i32, (image.height() as f32 * share).round() as i32);
+    let mut surface = surfaces::raster_n32_premul(size).context("the picture is too large")?;
+    let smooth = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
+    let area = Rect::from_wh(size.0 as f32, size.1 as f32);
+    surface.canvas().draw_image_rect_with_sampling_options(image, None, area, smooth, &Paint::default());
+    let data = surface.image_snapshot().encode(None, EncodedImageFormat::JPEG, 88).context("the picture cannot be written")?;
+    Ok(data.as_bytes().to_vec())
+}
+
+/// One picture per scene, at its middle, with its id and time.
+pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path) -> Result<()> {
+    let mut shown: Vec<(&Output, f64, String)> = Vec::new();
+    let mut shape = 0.0f32;
+    for output in outputs {
+        let (compiled, found) = compiled(p, output);
+        let Some(compiled) = compiled else { return Err(refused(found)) };
+        let fps = compiled.film.fps;
+        shape = shape.max(compiled.film.height as f32 / compiled.film.width as f32);
+        let end = |scene: &compile::SceneTime| (scene.first + scene.frames) as f64 / fps;
+        let middles = || compiled.scenes.iter().map(|scene| (scene.first + scene.frames / 2) as f64 / fps).collect();
+        for time in times.map_or_else(middles, <[f64]>::to_vec) {
+            let scene = compiled.scenes.iter().find(|scene| time < end(scene)).or(compiled.scenes.last()).map_or("", |scene| &scene.id);
+            let name = if outputs.len() > 1 { format!("{}, {scene}  {time:.1} s", output.name) } else { format!("{scene}  {time:.1} s") };
+            shown.push((output, time, name));
+        }
+    }
+    ensure!(!shown.is_empty() && shown.len() <= 64, "a contact sheet shows 1 to 64 pictures, not {}", shown.len());
+    let across = times.map_or(shown.len(), <[f64]>::len).clamp(1, 4);
+    let (w, gap, label) = (480.0f32, 16.0f32, 40.0f32);
+    let h = (w * shape).round();
+    let size = |count: usize, side: f32| (count as f32 * (side + gap) + gap) as i32;
+    let sheet = (size(across, w), size(shown.len().div_ceil(across), h + label));
+    let mut surface = surfaces::raster_n32_premul(sheet).context("the contact sheet is too large")?;
+    let canvas = surface.canvas();
+    canvas.clear(Color::from_rgb(24, 26, 31));
+    let face = FontMgr::new().new_from_data(Data::new_copy(JOST), None).context("the font of the labels")?;
+    let font = Font::new(face, 20.0);
+    let mut white = Paint::default();
+    white.set_color(Color::WHITE).set_anti_alias(true);
+    let folder = p.dir.join(CACHE).join("frames");
+    std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
+    let part = media::part_of(&folder.join("sheet"), ".png");
+    for (i, (output, time, name)) in shown.iter().enumerate() {
+        frame(p, output, *time, &part)?;
+        let picture = load_image(&folder, part.file_name().and_then(|name| name.to_str()).context("a plain name")?)?;
+        let (x, y) = (gap + (i % across) as f32 * (w + gap), gap + (i / across) as f32 * (h + label + gap));
+        let smooth = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
+        // A high picture among wide ones keeps its shape.
+        let share = (h / picture.height() as f32).min(w / picture.width() as f32);
+        let own = Rect::from_xywh(x, y, picture.width() as f32 * share, picture.height() as f32 * share);
+        canvas.draw_image_rect_with_sampling_options(picture, None, own, smooth, &Paint::default());
+        canvas.draw_str(name, (x, y + h + 27.0), &font, &white);
+    }
+    let _ = std::fs::remove_file(&part);
+    let data = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).context("the picture cannot be written")?;
+    std::fs::write(png, data.as_bytes()).with_context(|| png.display().to_string())
+}
+
+pub struct Export {
+    pub encoder: String,
+    pub scale: usize,
+    /// Frames per second instead of the film's. Nothing moves in time; more frames make motion smoother.
+    pub fps: Option<f64>,
+    /// Name of the file, without its ending. With several outputs, each adds its own name.
+    pub name: Option<String>,
+}
+
+impl Default for Export {
+    fn default() -> Self {
+        Export { encoder: "x264-quick".into(), scale: 1, fps: None, name: None }
+    }
+}
+
+/// Renders one output, unless something is wrong with it, and tells how many more frames are done. Returns the warnings too.
+pub fn export(
+    p: &Project,
+    output: &Output,
+    out: &Path,
+    how: &Export,
+    done: &(dyn Fn(usize) + Sync),
+) -> Result<(RenderReport, Vec<Finding>)> {
+    let mut found = super::review::check(p, std::slice::from_ref(output));
+    if has_errors(&found) {
+        return Err(refused(found));
+    }
+    let (compiled, _) = compiled(p, output);
+    let mut compiled = compiled.ok_or_else(|| anyhow!("the film changed while it was read"))?;
+    let (script, _) = p.typed(output).map_err(refused)?;
+    let mut later = media::fill(&p.dir, &mut compiled, script.fps);
+    let (mix, more) = sound::mix(p, &script, &compiled)?;
+    later.extend(more);
+    if has_errors(&later) {
+        return Err(refused(later));
+    }
+    found.extend(later);
+    compiled.film.audio = mix.into_iter().map(|src| AudioClip { src, at: 0.0 }).collect();
+    if let Some(folder) = out.parent() {
+        std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
+    }
+    let cache = p.dir.join(CACHE).join("render");
+    // The old film stays until the new one is whole.
+    let part = media::part_of(out, ".mp4");
+    let options =
+        RenderOptions { encoder: how.encoder.clone(), scale: how.scale, jobs: None, threads: None, chunk: None, cache: Some(cache) };
+    let report = render::render_telling(&compiled.film, &p.dir, &part, &options, done)
+        .and_then(|report| std::fs::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
+        .inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    sweep(&p.dir.join(CACHE));
+    Ok((report, found))
+}
+
+/// Renders a short part of the film, from its first frame at or after `from`, so that it can be judged at once. What is wrong
+/// elsewhere does not matter, and what is wrong in it shows. Returns the seconds it really covers.
+pub fn part(p: &Project, output: &Output, (from, to): (f64, f64), out: &Path) -> Result<(f64, f64)> {
+    let (compiled, found) = compiled(p, output);
+    let Some(mut compiled) = compiled else { return Err(refused(found)) };
+    let (script, _) = p.typed(output).map_err(refused)?;
+    let fps = compiled.film.fps;
+    let all = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
+    let first = ((from * fps).round().max(0.0) as usize).min(all.saturating_sub(1));
+    let end = ((to * fps).round().max(0.0) as usize).clamp(first + 1, all.max(first + 1));
+    let (mix, _) = sound::mix(p, &script, &compiled)?;
+
+    let seen: Vec<bool> = compiled.film.scenes.iter().map(|scene| scene.first < end && scene.first + scene.frames > first).collect();
+    let mut keys = std::collections::HashSet::new();
+    for scene in compiled.film.scenes.iter().zip(&seen).filter(|(_, seen)| **seen).map(|(scene, _)| scene) {
+        let time = |n: usize| scene.phase + (n as f64 - scene.first as f64) / fps;
+        let (start, stop) = (time(first.max(scene.first)), time(end.min(scene.first + scene.frames)));
+        scene.under.iter().chain(&scene.over).for_each(|node| {
+            node.reels(&mut |reel| {
+                keys.extend((reel.at < stop && reel.at + reel.seconds > start).then(|| reel.src.clone()));
+            })
+        });
+    }
+    compiled.clips.retain(|job| job.node.as_ref().map_or(seen[job.index], |node| keys.contains(node)));
+    media::fill(&p.dir, &mut compiled, fps);
+
+    let mut film = compiled.film;
+    film.scenes.retain_mut(|scene| {
+        let (a, b) = (first.max(scene.first), end.min(scene.first + scene.frames));
+        if b <= a {
+            return false;
+        }
+        let skipped = a - scene.first;
+        scene.phase += skipped as f64 / fps;
+        scene.video.iter_mut().for_each(|video| video.first += skipped);
+        (scene.first, scene.frames) = (a - first, b - a);
+        true
+    });
+    let folder = out.parent().context("a file has a folder")?;
+    std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
+    let (start, seconds) = (first as f64 / fps, (end - first) as f64 / fps);
+    let wav = media::part_of(out, ".wav");
+    if let Some(mix) = mix {
+        sound::cut(&p.dir.join(mix), (start, seconds), &wav)?;
+        let src = wav.strip_prefix(&p.dir).ok().and_then(Path::to_str).context("the cache lies in the project")?;
+        film.audio = vec![AudioClip { src: src.into(), at: 0.0 }];
+    }
+    let part = media::part_of(out, ".mp4");
+    let cache = Some(p.dir.join(CACHE).join("render"));
+    let options = RenderOptions { encoder: Export::default().encoder, scale: 1, jobs: None, threads: None, chunk: Some(15), cache };
+    let done = render::render(&film, &p.dir, &part, &options)
+        .and_then(|_| std::fs::rename(&part, out).with_context(|| out.display().to_string()))
+        .inspect_err(|_| drop(std::fs::remove_file(&part)));
+    let _ = std::fs::remove_file(&wav);
+    done.map(|()| (start, start + seconds))
+}
+
+/// Deletes what the cache does not need. Everything in it can be made again, so a failure does not matter.
+fn sweep(cache: &Path) {
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut folders = vec![cache.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let Ok(metadata) = entry.metadata() else { continue };
+            if metadata.is_dir() {
+                folders.push(entry.path());
+            } else if let Ok(changed) = metadata.modified() {
+                let used = metadata.accessed().map_or(changed, |read| read.max(changed));
+                files.push((used, metadata.len(), entry.path()));
+            }
+        }
+    }
+    files.sort();
+    let mut size: u64 = files.iter().map(|(_, size, _)| size).sum();
+    let now = SystemTime::now();
+    for (used, length, file) in files {
+        if size <= LARGEST && now.duration_since(used).is_ok_and(|age| age < UNUSED) {
+            break;
+        }
+        // Another process may be writing a film from what was used a moment ago.
+        if now.duration_since(used).is_ok_and(|age| age > Duration::from_secs(3600)) && std::fs::remove_file(&file).is_ok() {
+            size -= length;
+        }
+    }
+}

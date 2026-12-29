@@ -1,22 +1,77 @@
 # AgentFrames
 
-AgentFrames is a video renderer written in Rust. You describe a film in JSON, and it draws the frames with Skia and encodes an MP4 through FFmpeg. No browser is involved.
+AgentFrames makes videos from data. A film is a folder with two JSON files, one for what it says and one for how it looks. An AI agent writes them from the command line or over MCP, you correct them in a local editor, and a renderer in Rust draws the frames with Skia and encodes an MP4 through FFmpeg. No browser takes part in the export.
 
-It exists because exporting with HyperFrames, which captures HTML frame by frame in Chrome, is slow. The JSON is plain data with explicit pixels and times, so that AI agents can write it.
+It exists because exporting with HyperFrames, which captures HTML frame by frame in Chrome, is slow.
 
-**Status: proof of concept, built and measured on one film.** The source code is not in this repository yet. The first commit holds only this README and [AGENTS.md](AGENTS.md), so the commands below will work once the code is published. AGENTS.md explains how a frame is made and why the main decisions were taken.
+**Status: early.** Films with several videos over each other, transitions, voice, captions and music work.
 
 ## Requirements
 
 - Linux on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
-- A stable Rust toolchain.
+- A stable Rust toolchain, for building it.
 - `ffmpeg` with libx264, and `ffprobe`, on the `PATH`.
 
-## Build and render
+## Make a film
+
+Install it for your user account. This builds the program from source, which takes some minutes:
 
 ```bash
-cargo build --release    # the first build downloads a prebuilt Skia
-./target/release/agentframes render film.json -o film.mp4
+npm install -g --install-links github:sanglant/agentframes    # or: cargo install --locked --git https://github.com/sanglant/agentframes
+```
+
+npm needs `--install-links` here: without it npm 10 links to a folder that it then deletes.
+
+Then, in any folder:
+
+```bash
+mkdir my-film && cd my-film
+agentframes                                   # opens the film of this folder, or begins one
+agentframes render .                          # writes out/en-wide.mp4
+```
+
+In an empty folder `agentframes` makes a small film to start from and opens the editor in your browser. Where a film lies already, it opens that. Beside other files, such as your recordings, it asks first and touches none of them.
+
+`agentframes schema` prints how a film is written, and `agentframes help` lists all commands.
+
+## Let an agent work on it
+
+For Claude Code, in the folder where you keep the film:
+
+```bash
+claude mcp add agentframes -- agentframes mcp
+```
+
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
+
+The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
+
+## Speech to text
+
+`agentframes transcribe` writes down what is said with the time of each word, for captions that fit. The recognizer is a program of its own that you install; AgentFrames downloads nothing. Choose one for a film with `"speech"` in `script.json`:
+
+| `speech` | Download | Word times | License |
+|---|---|---|---|
+| `tinyasr` (default) | about 35 MB for each group of languages | yes | GPL-3.0 |
+| `whisper` | 190 MB (`small-q5_1`) to 1.6 GB (`large-v3-turbo`) | yes | MIT |
+| `kirinki` | 133 MB for 12 languages | no, estimated | Apache-2.0 |
+
+`agentframes speech` shows which are installed and which files belong into which folder. All three are built from source:
+
+- **TinyASR:** in [its repository](https://github.com/dkaraush/tinyasr) run `cargo build --release --features c-api`, then `cc -O2 -Iinclude /path/to/agentframes/speech/tinyasr.c target/release/libtinyasr.a -lm -lpthread -ldl -o agentframes-tinyasr`. Unpack `silero_vad.onnx.gz` and the models of your languages, such as `pl-cs-sk.tzf.gz`, with `gunzip`.
+- **Whisper:** build `whisper-cli` in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and download a [`ggml` model](https://huggingface.co/ggerganov/whisper.cpp).
+- **Kirinki:** build `kirinki_cli` in the `cpp` folder of [its repository](https://github.com/Feanor-Labs/kirinki) and unpack `portable/kirinki-global-v1.zip` from [its model page](https://huggingface.co/FeanorLabs/Kirinki-Global).
+
+The three connections were written from the documentation of these programs and tested with stand-ins, not with the programs themselves.
+
+`node compare-speech.mjs` runs all that are installed on narration whose words are known, and shows wrong words, how far the word times are off, speed and memory.
+
+## The engine alone
+
+The renderer also takes a single `film.json` with explicit pixels and times:
+
+```bash
+agentframes render film.json -o film.mp4
 ```
 
 A small `film.json`, two seconds long, in which a rounded box fades in:
@@ -35,7 +90,7 @@ A small `film.json`, two seconds long, in which a rounded box fades in:
 }
 ```
 
-Useful options: `--scale 2` renders this 1080p film in 4K, and `--cache DIR` re-renders only the scenes whose content changed. `agentframes frame film.json 1.5 out.png` saves the frame at 1.5 seconds as a picture.
+Useful options: `--fps 60` renders a project smoother than its own frame rate, `--scale 2` renders this 1080p film in 4K, and `--cache DIR` re-renders only the scenes whose content changed. A project always uses its own cache. `agentframes frame film.json 1.5 out.png` saves the frame at 1.5 seconds as a picture.
 
 ## Encoders
 
@@ -43,8 +98,8 @@ Choose one with `--encoder`:
 
 | Name | Use |
 |---|---|
-| `x264` | The default, with the same settings as HyperFrames |
-| `x264-quick` | Faster; files are about 36% larger than with `x264` |
+| `x264` | The default for a `film.json`, with the same settings as HyperFrames |
+| `x264-quick` | The default for a project. Faster; files are about 36% larger than with `x264` |
 | `x264-<preset>` | The `x264` settings with another libx264 preset, such as `x264-veryfast` |
 | `vaapi` | H.264 on the GPU |
 | `lossless` | A reference for judging quality |
@@ -67,5 +122,5 @@ The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 
 ## Limits
 
 - HyperFrames HTML is not converted. The test film was transcribed by hand, and that is the main cost of using the engine.
-- A scene can hold one video clip. It must be opaque, unscaled and at an even position.
+- MPEG transport streams (`.ts`) and `.mpg` files have to be converted to MP4 first.
 - ARM and other physical CPUs are untested.

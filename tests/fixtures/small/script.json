@@ -1,0 +1,65 @@
+{
+  "fps": 30,
+  "languages": [
+    "en",
+    "pl"
+  ],
+  "cuts": [
+    "play",
+    "social"
+  ],
+  "formats": [
+    {
+      "name": "wide",
+      "w": 1920,
+      "h": 1080
+    },
+    {
+      "name": "tall",
+      "w": 1080,
+      "h": 1920
+    }
+  ],
+  "outputs": [
+    "play-en-wide",
+    "play-pl-wide",
+    "social-pl-wide",
+    "social-pl-tall"
+  ],
+  "scenes": [
+    {
+      "id": "intro",
+      "layout": "title",
+      "length": 2,
+      "fields": {
+        "title": {
+          "en": "Find it fast",
+          "pl": "Znajdź szybko"
+        }
+      }
+    },
+    {
+      "id": "outro",
+      "layout": "card",
+      "length": {
+        "play": 1.5,
+        "social": 2.5
+      },
+      "fields": {
+        "label": {
+          "en": "Get it",
+          "pl": "Pobierz",
+          "pl+social": "Pobierz za darmo"
+        }
+      },
+      "overrides": {
+        "label": {
+          "y": {
+            "wide": 60,
+            "tall": 80
+          }
+        }
+      }
+    }
+  ]
+}

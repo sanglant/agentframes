@@ -1,0 +1,3 @@
+# The unoptimised build needs more than a test thread's usual 2 MiB for the deepest film that is accepted.
+[env]
+RUST_MIN_STACK = "8388608"

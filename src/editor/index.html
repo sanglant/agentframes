@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AgentFrames</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23222'/%3E%3Cpath d='M9 2v12' stroke='%23ff6b3d' stroke-width='2'/%3E%3Cpath d='M3 5h4v6H3z' fill='%23eee'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/editor/style.css">
+</head>
+<body data-mode="montage">
+<svg hidden aria-hidden="true">
+  <symbol id="i-play" viewBox="0 0 16 16"><path d="M5 3l8 5-8 5z" fill="currentColor"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.5 3.5v9M10.5 3.5v9" stroke-width="2.4"/></symbol>
+  <symbol id="i-start" viewBox="0 0 16 16"><path d="M4 3v10M13 3L6.5 8 13 13z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 16 16"><path d="M10 3.5L5.5 8l4.5 4.5"/></symbol>
+  <symbol id="i-next" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
+  <symbol id="i-up" viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4"/></symbol>
+  <symbol id="i-down" viewBox="0 0 16 16"><path d="M8 3v10M4 9l4 4 4-4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 16 16"><path d="M6 6h7.5v7.5H6zM3.5 10H2.5V2.5H10v1"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 16 16"><path d="M2.5 4.5h11M6 4V2.5h4V4M4 4.5l.7 9h6.6l.7-9M6.7 7v4M9.3 7v4"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+  <symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 16 16"><path d="M5.5 3L2.5 6l3 3M3 6h6.5a3.5 3.5 0 010 7H6"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 16 16"><path d="M10.5 3l3 3-3 3M13 6H6.500a3.500 3.500 0 000 7H10"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.500L14.500 13.500h-13zM8 6.500v3.500M8 12v.1"/></symbol>
+  <symbol id="i-error" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.700v4M8 11v.1"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 16 16"><path d="M3 8.500l3.500 3.500L13 4.500"/></symbol>
+  <symbol id="i-minus" viewBox="0 0 16 16"><path d="M3 8h10"/></symbol>
+  <symbol id="i-text" viewBox="0 0 16 16"><path d="M3 4.500V3h10v1.500M8 3v10M6 13h4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 16 16"><path d="M2 3h12v10H2zM2 11l3.500-3.500 3 3L10.500 9 14 12"/><circle cx="10.500" cy="5.800" r="1"/></symbol>
+  <symbol id="i-video" viewBox="0 0 16 16"><path d="M2 3h12v10H2zM5 3v10M11 3v10M2 8h3M11 8h3"/></symbol>
+  <symbol id="i-rect" viewBox="0 0 16 16"><path d="M2.500 4h11v8h-11z"/></symbol>
+  <symbol id="i-group" viewBox="0 0 16 16"><path d="M2 5V2h3M11 2h3v3M14 11v3h-3M5 14H2v-3M5.500 5.500h5v5h-5z"/></symbol>
+  <symbol id="i-caption" viewBox="0 0 16 16"><path d="M2 3h12v10H2zM4.500 10h4M10.500 10h1"/></symbol>
+  <symbol id="i-scenes" viewBox="0 0 16 16"><path d="M2 5h12v8H2zM4 2.500h8"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 16 16"><path d="M8 2l6 3.200-6 3.200-6-3.200zM2 8.300l6 3.200 6-3.200M2 11l6 3.200L14 11"/></symbol>
+  <symbol id="i-voice" viewBox="0 0 16 16"><path d="M8 2a2 2 0 00-2 2v3.500a2 2 0 004 0V4a2 2 0 00-2-2zM3.500 7.500a4.500 4.500 0 009 0M8 12v2"/></symbol>
+  <symbol id="i-sound" viewBox="0 0 16 16"><path d="M2 8h1.500M5 5v6M7.500 2.500v11M10 5v6M12.500 7v2M14 8h.1"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.500 8S4 3.800 8 3.800 14.500 8 14.500 8 12 12.200 8 12.200 1.500 8 1.500 8z"/><circle cx="8" cy="8" r="1.800"/></symbol>
+  <symbol id="i-closed" viewBox="0 0 16 16"><path d="M1.500 7S4 10.800 8 10.800 14.500 7 14.500 7M4 9.800L3 11.800M8 10.800v2.200M12 9.800l1 2"/></symbol>
+  <symbol id="i-split" viewBox="0 0 16 16"><path d="M8 2v12M5.500 5H2v6h3.500M10.500 5H14v6h-3.500"/></symbol>
+  <symbol id="i-magnet" viewBox="0 0 16 16"><path d="M3 2.500h3V8a2 2 0 004 0V2.500h3V8A5 5 0 013 8zM3 5.500h3M10 5.500h3"/></symbol>
+  <symbol id="i-turn" viewBox="0 0 16 16"><path d="M12.800 8A4.800 4.800 0 118 3.200h3M9 1l2.300 2.200L9 5.400"/></symbol>
+  <symbol id="i-grip" viewBox="0 0 16 16"><path d="M6 4v.1M10 4v.1M6 8v.1M10 8v.1M6 12v.1M10 12v.1" stroke-width="2"/></symbol>
+  <symbol id="i-key" viewBox="0 0 16 16"><path d="M8 2.500L13.500 8 8 13.500 2.500 8z"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 16 16"><path d="M4 6V5.500A2.500 2.500 0 016.500 3H13M10.500 .8L12.800 3l-2.300 2.200M12 10v.5A2.500 2.500 0 019.500 13H3M5.500 10.800L3.200 13l2.300 2.200"/></symbol>
+  <symbol id="i-join" viewBox="0 0 16 16"><path d="M2.500 3.500v9L8 8zM13.500 3.500v9L8 8z"/></symbol>
+  <symbol id="i-curve" viewBox="0 0 16 16"><path d="M2.500 13C9 13 7 3 13.500 3"/><circle cx="2.500" cy="13" r="1.200"/><circle cx="13.500" cy="3" r="1.200"/></symbol>
+  <symbol id="i-mark" viewBox="0 0 16 16"><path d="M4 14V2.500M4 3h8.500l-2 3 2 3H4"/></symbol>
+  <symbol id="i-close" viewBox="0 0 16 16"><path d="M1.500 3v10M14.500 3v10M2.500 8h4M4.500 6l2 2-2 2M13.500 8h-4M11.500 6l-2 2 2 2"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><path d="M4 7.500h8V13H4zM5.500 7.500V5.500a2.500 2.500 0 015 0v2"/></symbol>
+  <symbol id="i-unlock" viewBox="0 0 16 16"><path d="M4 7.500h8V13H4zM5.500 7.500V5a2.500 2.500 0 014.800-1"/></symbol>
+  <symbol id="i-watch" viewBox="0 0 16 16"><circle cx="8" cy="9" r="5"/><path d="M8 9V6M6.500 1.500h3M8 1.500V4M12 4.500l1-1"/></symbol>
+  <symbol id="i-graph" viewBox="0 0 16 16"><path d="M2.500 2v11.500H14M4.500 11c4 0 3-7 9-7"/></symbol>
+  <symbol id="i-dropper" viewBox="0 0 16 16"><path d="M10 2.500l3.500 3.500-1.500 1.500-3.500-3.500zM9 5L3 11v2h2l6-6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.500"/><path d="M10.500 10.500L14 14"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 16 16"><path d="M2 4h4l1.500 1.500H14V13H2z"/></symbol>
+  <symbol id="i-ellipse" viewBox="0 0 16 16"><ellipse cx="8" cy="8" rx="5.500" ry="4.500"/></symbol>
+  <symbol id="i-shape" viewBox="0 0 16 16"><path d="M3 12.500C4 5 8 11 13 3.500"/></symbol>
+  <symbol id="i-cover" viewBox="0 0 16 16"><path d="M2.500 4h11v8h-11zM5 6.500h.1M8 6.500h.1M11 6.500h.1M5 9.500h.1M8 9.500h.1M11 9.500h.1"/></symbol>
+  <symbol id="i-help" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M6.200 6.200a1.900 1.900 0 113 1.500c-.8.600-1.200.900-1.200 1.700M8 11.400v.1"/></symbol>
+</svg>
+<header id="bar"></header>
+<div id="notices" role="alert"></div>
+<nav id="side" aria-label="Scenes and media"></nav>
+<main id="stage">
+  <div id="grips"></div>
+  <div id="tools"></div>
+  <div id="view"><div id="frame">
+    <img id="still" alt="" draggable="false" hidden>
+    <img id="sharp" alt="" draggable="false" hidden>
+    <canvas id="layers" hidden></canvas>
+    <canvas id="cine" hidden></canvas>
+    <video id="film" playsinline preload="auto" hidden></video>
+    <video id="film-next" playsinline preload="auto" hidden></video>
+    <div id="marks"></div>
+  </div>
+  <div id="over"></div>
+  <div id="toolbar" role="toolbar" aria-label="Tools"></div>
+  </div>
+</main>
+<aside id="panel" aria-label="Properties"></aside>
+<footer id="time"></footer>
+<section id="script" aria-label="Script" hidden></section>
+<div id="pop" hidden></div>
+<div id="toasts" role="status"></div>
+<div id="curtain" hidden></div>
+<input id="files" type="file" multiple hidden accept="video/*,image/*,audio/*,.svg,.mkv,.webm,.ttf,.otf" aria-label="Files to import">
+<dialog id="export" aria-label="Export"></dialog>
+<dialog id="find" aria-label="Search"></dialog>
+<dialog id="help" aria-label="Shortcuts"></dialog>
+<script src="/editor/base.js"></script>
+<script src="/editor/film.js"></script>
+<script src="/editor/save.js"></script>
+<script src="/editor/play.js"></script>
+<script src="/editor/player.js"></script>
+<script src="/editor/items.js"></script>
+<script src="/editor/timeline.js"></script>
+<script src="/editor/canvas.js"></script>
+<script src="/editor/motion.js"></script>
+<script src="/editor/live.js"></script>
+<script src="/editor/view.js"></script>
+<script src="/editor/compose.js"></script>
+<script src="/editor/layers.js"></script>
+<script src="/editor/graph.js"></script>
+<script src="/editor/cuts.js"></script>
+<script src="/editor/many.js"></script>
+<script src="/editor/outs.js"></script>
+<script src="/editor/media.js"></script>
+<script src="/editor/script.js"></script>
+<script src="/editor/panel.js"></script>
+<script src="/editor/props.js"></script>
+<script src="/editor/tools.js"></script>
+<script src="/editor/insert.js"></script>
+<script src="/editor/export.js"></script>
+<script src="/editor/frame.js"></script>
+<script src="/editor/page.js"></script>
+</body>
+</html>

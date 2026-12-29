@@ -1,0 +1,117 @@
+{
+  "tokens": {
+    "colors": { "paper": "#f6f7f9", "ink": "#14182b", "soft": "#4a5068", "accent": "#5b5bd6" },
+    "fonts": {
+      "bold": { "src": "assets/Jost.ttf", "wght": 700 },
+      "regular": { "src": "assets/Jost.ttf", "wght": 400 }
+    },
+    "text": {
+      "title": { "font": "bold", "size": 120, "line_height": 1.05, "spacing": -2, "color": "ink" },
+      "heading": { "font": "bold", "size": 80, "line_height": 1.1, "color": "ink" },
+      "body": { "font": "regular", "size": 52, "line_height": 1.25, "color": "soft" }
+    }
+  },
+  "presets": {
+    "rise": {
+      "params": { "from": 48, "time": 0.5 },
+      "tracks": {
+        "y": [[0, "$from"], ["$time", 0, "power3Out"]],
+        "opacity": [[0, 0], ["$time", 1]]
+      }
+    }
+  },
+  "layouts": {
+    "title": {
+      "formats": ["wide"],
+      "elements": [
+        { "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "paper" },
+        {
+          "id": "words",
+          "kind": "group",
+          "x": 160,
+          "y": 0,
+          "w": 1600,
+          "h": 1080,
+          "column": { "gap": 36, "justify": "center" },
+          "children": [
+            {
+              "id": "bar",
+              "kind": "rect",
+              "w": 120,
+              "h": 12,
+              "radius": 6,
+              "fill": "accent",
+              "motion": [{ "id": "in", "at": 0.1, "preset": "rise" }]
+            },
+            {
+              "id": "title",
+              "kind": "text",
+              "w": "fill",
+              "field": "title",
+              "style": "title",
+              "motion": [{ "id": "in", "at": 0.2, "preset": "rise" }]
+            },
+            {
+              "id": "subtitle",
+              "kind": "text",
+              "w": "fill",
+              "field": "subtitle",
+              "style": "body",
+              "motion": [{ "id": "in", "at": 0.35, "preset": "rise" }]
+            }
+          ]
+        }
+      ]
+    },
+    "list": {
+      "formats": ["wide"],
+      "elements": [
+        { "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "paper" },
+        {
+          "id": "title",
+          "kind": "text",
+          "x": 160,
+          "y": 150,
+          "w": 1600,
+          "field": "title",
+          "style": "heading",
+          "motion": [{ "id": "in", "at": 0.1, "preset": "rise" }]
+        },
+        {
+          "id": "points",
+          "kind": "repeat",
+          "items": { "field": "points" },
+          "x": 160,
+          "y": 360,
+          "w": 1600,
+          "h": 540,
+          "gap": 24,
+          "column": {},
+          "motion": [{ "id": "in", "at": 0.4, "preset": "rise" }],
+          "item": {
+            "id": "point",
+            "kind": "group",
+            "w": "fill",
+            "h": "fill",
+            "row": { "gap": 36, "align": "center" },
+            "children": [
+              { "id": "dot", "kind": "rect", "w": 24, "h": 24, "radius": 12, "fill": "accent" },
+              { "id": "text", "kind": "text", "w": "fill", "field": "text", "style": "body" }
+            ]
+          }
+        }
+      ]
+    },
+    "recording": {
+      "formats": ["wide"],
+      "elements": [
+        { "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "ink" },
+        { "id": "recording", "kind": "clip", "x": 0, "y": 0, "w": 1920, "h": 1080 }
+      ]
+    },
+    "blank": {
+      "formats": ["wide"],
+      "elements": [{ "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "paper" }]
+    }
+  }
+}
