@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Context, Result};
 use std::io::Read;
@@ -63,6 +63,8 @@ impl<T: Clone> Kept<T> {
 /// Bytes that the frames of all videos may take together, and one run of frames read ahead.
 const FRAMES: usize = 512 << 20;
 const AHEAD: usize = 120 << 20;
+/// How long a program that is far enough ahead waits for more to be wanted, before it is stopped.
+const REST: Duration = Duration::from_secs(5);
 /// Frames read before the wanted one when somebody goes backwards.
 const BACK: usize = 20;
 
@@ -108,6 +110,13 @@ where
     let clock = all.clock;
     all.failed.remove(&reel);
     let before = all.asked.insert(reel.clone(), n);
+    // Somebody who plays the film asks for one frame after the other, and the same program goes on.
+    if let Some(reader) = all.readers.get_mut(&reel).filter(|reader| (reader.next..=reader.end).contains(&n) || n < reader.next) {
+        if n + ahead > reader.end && n + ahead >= reader.next {
+            reader.end = n + ahead;
+            told.notify_all();
+        }
+    }
     loop {
         if let Some((frame, used)) = all.kept.get_mut(&(reel.clone(), n)) {
             *used = clock;
@@ -147,7 +156,7 @@ fn read(reel: &Reel, number: u64, mut child: Child, mut pipe: ChildStdout, size:
         let Some(reader) = all.readers.get_mut(reel).filter(|reader| reader.number == number) else { break };
         let at = reader.next;
         reader.next += 1;
-        let is_last = reader.next >= reader.end || done.is_err();
+        let is_last = done.is_err();
         match done {
             Ok(()) => {
                 all.clock += 1;
@@ -166,6 +175,12 @@ fn read(reel: &Reel, number: u64, mut child: Child, mut pipe: ChildStdout, size:
         }
         told.notify_all();
         if is_last {
+            break;
+        }
+        let is_ahead = |all: &mut Frames| all.readers.get(reel).is_some_and(|reader| reader.number == number && reader.next >= reader.end);
+        let (mut all, rest) = told.wait_timeout_while(all, REST, is_ahead).unwrap();
+        if rest.timed_out() {
+            all.readers.retain(|_, reader| reader.number != number);
             break;
         }
     }

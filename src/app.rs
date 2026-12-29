@@ -21,7 +21,7 @@ use crate::project::layout::Placed;
 use crate::project::ops::{apply, Op};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, listen, review, subtitles, Project};
+use crate::project::{cutting, listen, review, sound, subtitles, Project};
 use crate::video;
 
 pub const GUIDE: &str = include_str!("project/guide.md");
@@ -346,6 +346,26 @@ pub fn receive(dir: &Path, name: &str, content: impl std::io::Read) -> Result<Va
 pub fn assets(dir: &Path) -> Result<Value> {
     Store::open(dir)?;
     Ok(json!({ "assets": files::list(dir) }))
+}
+
+/// The sound of the whole film as it is now, as a path from its folder. None if nothing can be heard.
+pub fn sound(dir: &Path, output: Option<&str>) -> Result<Value> {
+    let p = open(dir)?;
+    let output = film::output(&p, output)?;
+    let (compiled, found) = film::compiled(&p, &output);
+    let compiled = compiled.ok_or(Refused(found))?;
+    let (script, _) = p.typed(&output).map_err(Refused)?;
+    let (src, _) = sound::mix(&p, &script, &compiled)?;
+    Ok(json!({ "revision": p.revision(), "output": output.name, "src": src }))
+}
+
+/// The file of one of the film's fonts, by its name in the template or by its path there.
+pub fn font(dir: &Path, name: &str) -> Result<Vec<u8>> {
+    let p = open(dir)?;
+    let fonts = p.template["tokens"]["fonts"].as_object();
+    let mut fonts = fonts.into_iter().flatten().filter_map(|(name, font)| Some((name, font.as_str().or(font["src"].as_str())?)));
+    let (_, src) = fonts.find(|(known, src)| *known == name || *src == name).with_context(|| format!("there is no font \"{name}\""))?;
+    std::fs::read(p.dir.join(src)).with_context(|| src.to_string())
 }
 
 /// An element of a scene or of the film, with its place among the others and its moves.

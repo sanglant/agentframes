@@ -22,7 +22,7 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js"
     "cuts.js" "many.js" "outs.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
@@ -174,6 +174,17 @@ impl Editor {
             ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
             ("GET", "/api/assets") => app::assets(dir)?,
             ("GET", "/api/peaks") => app::peaks(dir, word("src").context("`src` is missing")?, number("n").unwrap_or(1000.0) as usize)?,
+            ("GET", "/api/font") => {
+                let body = app::font(dir, word("name").or(word("src")).context("`name` is missing")?)?;
+                let kind = if body.starts_with(b"OTTO") { "font/otf" } else { "font/ttf" };
+                return Ok(Answer { status: "200 OK", kind, body });
+            }
+            ("GET", "/api/sound") => {
+                let mut told = app::sound(dir, word("output"))?;
+                let name = told["src"].as_str().and_then(|src| src.rsplit('/').next()).map(|name| format!("/films/sound/{name}"));
+                told["src"] = json!(name);
+                told
+            }
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
             ("GET", "/api/speech") => app::programs(Some(dir))?,
             ("GET", "/api/thumb") => {
@@ -287,9 +298,10 @@ impl Editor {
         let folder = match folder {
             "preview" => PREVIEWS,
             "out" => "out",
+            "sound" => ".agentframes/cache/sound",
             _ => return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))),
         };
-        let is_plain = file.ends_with(".mp4") && !file.contains(['/', '\\']);
+        let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']);
         let opened = std::fs::File::open(self.dir.join(folder).join(file)).ok().filter(|_| is_plain);
         let Some(mut file) = opened else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
         let length = file.metadata()?.len();
@@ -307,11 +319,12 @@ impl Editor {
             );
             return Ok(stream.write_all(head.as_bytes())?);
         }
+        let kind = if name.ends_with(".wav") { "audio/wav" } else { "video/mp4" };
         let status = if asked.is_some() { "206 Partial Content" } else { "200 OK" };
         let size = last - first + 1;
         write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{length}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{length}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         )?;
         file.seek(SeekFrom::Start(first))?;
         std::io::copy(&mut file.take(size), stream)?;

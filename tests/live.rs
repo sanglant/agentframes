@@ -13,8 +13,7 @@ fn film(dir: &TempDir) {
     let args = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
     for (name, picture) in [("a.mp4", "testsrc2=s=640x360:r=30:d=4"), ("b.mp4", "testsrc=s=320x240:r=30:d=4")] {
         let file = dir.join(name);
-        let all = [&["-f", "lavfi", "-i", picture, "-vf", "scale=out_color_matrix=bt709"][..], &args, &[file.to_str().unwrap()]]
-            .concat();
+        let all = [&["-f", "lavfi", "-i", picture, "-vf", "scale=out_color_matrix=bt709"][..], &args, &[file.to_str().unwrap()]].concat();
         ffmpeg(&all);
     }
     let tokens = json!({ "colors": { "ink": "#14182b" }, "fonts": { "f": "Jost.ttf" }, "text": { "t": { "font": "f", "size": 60, "color": "ink" } } });
@@ -104,4 +103,20 @@ fn a_replaced_file_is_seen() {
     std::fs::rename(dir.join("quick.jpg"), &old).unwrap();
     ffmpeg(&["-f", "lavfi", "-i", "color=red:s=640x360:r=30:d=4", "-pix_fmt", "yuv420p", dir.join("a.mp4").to_str().unwrap()]);
     assert!(likeness(&old, &quick(&dir, 1.0, json!([]))) < 20.0);
+}
+
+#[test]
+fn a_film_plays_frame_by_frame() {
+    let dir = TempDir::new();
+    film(&dir);
+    let begun = std::time::Instant::now();
+    for n in 0..90 {
+        app::draft(dir.path(), None, f64::from(n) / 30.0, 320, json!([])).unwrap();
+    }
+    // A new program for every run of frames would take several times as long; this leaves room for a busy machine.
+    assert!(begun.elapsed().as_secs_f64() < 30.0);
+    assert_eq!(app::sound(dir.path(), None).unwrap()["src"], Value::Null);
+    let font = app::font(dir.path(), "f").unwrap();
+    assert_eq!(font, std::fs::read(dir.join("Jost.ttf")).unwrap());
+    assert!(app::font(dir.path(), "../script.json").is_err());
 }
