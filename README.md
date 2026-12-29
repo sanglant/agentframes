@@ -4,7 +4,7 @@ AgentFrames makes videos from data. A film is a folder with two JSON files, one 
 
 It exists because exporting with HyperFrames, which captures HTML frame by frame in Chrome, is slow.
 
-**Status: early.** Films with one clip at a time, voice, captions, music and hard cuts work. Transitions, several clips at once and editing on the picture do not exist yet.
+**Status: early.** Films with several videos over each other, voice, captions, music and hard cuts work. Transitions between scenes do not exist yet.
 
 ## Requirements
 
@@ -33,7 +33,7 @@ For Claude Code, in the folder where you keep the film:
 claude mcp add agentframes -- /path/to/agentframes mcp /path/to/my-film
 ```
 
-Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
+Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `assets`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 
@@ -93,6 +93,5 @@ The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 
 ## Limits
 
 - HyperFrames HTML is not converted. The test film was transcribed by hand, and that is the main cost of using the engine.
-- One video clip is visible at a time, opaque and inside the picture. In a `film.json` it must also have the exact size of its box and an even position.
 - MPEG transport streams (`.ts`) and `.mpg` files have to be converted to MP4 first.
 - ARM and other physical CPUs are untested.

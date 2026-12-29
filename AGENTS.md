@@ -1,12 +1,13 @@
 # AgentFrames — agent guide
 
-Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out, with no browser in the export. Agents edit it over MCP or the command line, a person in a local editor. It exists because exporting with HyperFrames (HTML captured frame by frame in Chrome) is slow. Status: early; phase 1 of `docs/superpowers/specs/2026-12-28-film-editor-design.md` without its two test films, plus MCP and a first editor.
+Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out, with no browser in the export. Agents edit it over MCP or the command line, a person in a local editor. It exists because exporting with HyperFrames (HTML captured frame by frame in Chrome) is slow. Status: early. Of `docs/superpowers/specs/2026-12-28-film-editor-design.md`, phase 1 is done without its two test films, phase 2 without transitions, and MCP and an editor exist.
 
 ## Goal and requirements
 
 - **Faster than HyperFrames at the same picture.** Target set by the user: the 59 s test film in 4K, encoded with **x264**, in 12 s. Met on a quiet Ryzen 7 8845HS (16 threads).
 - **One binary for any x86-64 CPU.** Hot loops choose AVX-512, AVX2 or SSE4.1 at run time through `#[multiversion]`; keep `target-cpu` out of the build flags.
 - **Agents write the film.** The project's JSON is the interface for them; `src/project/guide.md` (`agentframes schema`) explains it and has to stay complete.
+- **The editor is an editing room** with many layers over time, direct work on the picture, and a script view to plan a film first. The user asked for this; a form for texts is not enough.
 - **One set of actions.** Whatever the editor can change, MCP and the command line can change too, and the other way round: all three call `src/app.rs`.
 
 ## Setup
@@ -27,8 +28,9 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 
 1. `project/history.rs` is the only writer of `script.json` and `template.json`: operations against a revision, conflicts, undo.
 2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
-3. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
-4. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. `editor/index.html` is compiled into the program, so rebuild after changing it.
+3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
+4. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
+5. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. `editor/index.html` is compiled into the program, so rebuild after changing it.
 
 Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
 
@@ -69,6 +71,9 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **Sideways upscaling sums are halved** before they go into `i16`: the bicubic overshoot on white overflowed and left black dots on sharp edges.
 - **Clip times get 1 ms of tolerance** in `media::filters`, because MKV, WebM and some MP4 files round to milliseconds; less makes every third frame disappear. Formats without an index (`.ts`, `.mpg`) are refused: ffmpeg's seek lands on wrong frames.
 - **A baked zoom works on a copy exactly 1 or 2 times the box**, so that at rest it matches the clip without a zoom.
+- **Videos among the elements are converted in pieces of 20 s and in their own shape** (`media::reel`); the engine picks the frames and the part shown. Otherwise every cut or resize in the editor would convert again.
+- **Probes are kept in memory by size and time of change** (`video::look`), because the editor asks for the same files with every picture.
+- **The server reads a refused request to its end** (`server::finish`); closed with unread data, the browser loses the answer.
 - **`write_png` needs `accurate_rnd+full_chroma_int`**; without them ffmpeg makes stills 2 levels darker than the video.
 - **Fades are at most half of a sound**, or the usual 0.8 s fade out would swallow short effects.
 - **The server checks `Host`, `Origin` and the content type**, so that other pages in the same browser cannot read or change a film.
@@ -78,15 +83,15 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 ## Limits
 
-- The recording has to sit at an even position, unscaled relative to the film, opaque, and with one recording per scene.
+- In a `film.json`, a scene's `video` has to sit at an even position, unscaled relative to the film and opaque.
 - Nothing converts HyperFrames HTML. The test film was transcribed by hand in 187 lines.
-- In a project: one clip at a time, hard cuts, no transparency. `check` says `unsupported` for the rest.
+- In a project: hard cuts between scenes only. `check` says `unsupported` for transitions.
 - The test recording is 1600x900, so in 4K it is enlarged; only text and graphics gain sharpness.
 - ARM and other physical CPUs are untested.
 
 ## Open questions for the user
 
-- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or transitions and several clips at once.
+- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or transitions.
 - Whether to link libx264 into the process. It would skip copying about 22 GB of frames through pipes per 4K export. It needs the `libx264-dev` headers, and distributing the program would then fall under the GPL.
 
 ## Knowledge
