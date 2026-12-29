@@ -7,6 +7,7 @@ const lineScene = id => S.line?.scenes.find(scene => scene.id === id);
 const lineSceneAt = t => S.line?.scenes.find(scene => t >= scene.from - 1e-6 && t < scene.to - 1e-6) ?? S.line?.scenes.at(-1);
 
 function choose(item, { isKept } = {}) {
+  if (!isSame(item, S.pick)) S.keys = new Set();
   S.pick = item;
   if (!isKept) S.inside = null;
   if (item?.scene) S.sel = item.scene;
@@ -16,7 +17,7 @@ function choose(item, { isKept } = {}) {
 
 /** When an element shows, in seconds of the film. A video ends with its file at the latest. */
 function timesOfItem(item) {
-  const scene = item.source === "film" ? null : lineScene(item.scene), start = scene?.from ?? 0, end = scene?.to ?? total();
+  const scene = item.source === "film" ? null : lineScene(item.scene), around = barsTo(item).at(-2), start = around?.from ?? scene?.from ?? 0, end = around?.to ?? scene?.to ?? total();
   const from = read(item, "from"), to = read(item, "to"), begin = start + (from ?? 0);
   const last = read(item, "kind") === "video" ? begin + leftIn(read(item, "src"), read(item, "in") ?? 0) : Infinity;
   return { start, end, from, to, begin, stop: Math.min(to != null ? start + to : end, last, end) };
@@ -98,6 +99,7 @@ function toFilm(item, { from, to, above } = {}) {
 }
 function toScene(item, scene, { from, to, above } = {}) {
   const now = timesOfItem(item), home = lineScene(scene), element = structuredClone(elementOf(item)), begin = Math.max(from ?? now.begin, home.from), stop = Math.min(to ?? now.stop, home.to);
+  if (begin > now.begin + 1e-3 && from == null && !isChoice(element.motion) && element.motion) element.motion = later(element.motion, begin - now.begin);
   if (begin > (from ?? now.begin) && element.kind === "video") element.in = ms((element.in ?? 0) + begin - (from ?? now.begin));
   if (begin - home.from > 1e-3) element.from = ms(begin - home.from); else delete element.from;
   if (home.to - stop > 1e-3) element.to = ms(stop - home.from); else delete element.to;
@@ -132,15 +134,20 @@ function split(item = S.pick, t = S.t) {
     if (first.kind === "video") second.in = ms((read(item, "in") ?? 0) + t - begin);
     const ops = [{ op: "set", path: `${base}/to`, value: ms(t - start) }];
     // What moves in stays with the first part, what moves out with the second.
-    const motion = list(first.motion);
+    const motion = list(pick(first.motion));
     if (motion.length) {
-      const [ins, outs] = [motion.filter(entry => !atEnd(entry)), motion.filter(atEnd)];
-      if (outs.length) ops.push(ins.length ? { op: "set", path: `${base}/motion`, value: ins } : { op: "remove", path: `${base}/motion` });
+      // Own keyframes go on in both parts; they are only counted from another start.
+      const isOwn = entry => entry.tracks && !atEnd(entry), ins = motion.filter(entry => !atEnd(entry)), outs = [...later(motion.filter(isOwn), t - begin), ...motion.filter(atEnd)];
+      if (ins.length < motion.length) ops.push(ins.length ? { op: "set", path: `${base}/motion`, value: ins } : { op: "remove", path: `${base}/motion` });
       if (outs.length) second.motion = structuredClone(outs); else delete second.motion;
     }
     return [...ops, ...insertAbove(item, second)];
   }, "Split", () => choose({ ...item, id }));
 }
+
+/** The same moves of something that starts this much later: they stay at their moments of the film. */
+const later = (motion, by) => motion.map(entry => !entry.tracks || entry.fit || isObject(entry.at) && !("start" in entry.at) ? entry
+  : { ...entry, tracks: Object.fromEntries(Object.entries(entry.tracks).map(([prop, keys]) => [prop, keys.map(([t, ...rest]) => [typeof t === "number" ? ms(t - by) : t, ...rest])])) });
 
 /** Adds a copy directly above the element it was made from. */
 function insertAbove(item, element) {
@@ -196,6 +203,7 @@ function cutElements(extras, cut) {
     if (from < cut) { const { to: _, ...rest } = element; first.push({ ...extra, element: to > cut ? rest : element }); }
     if (to > cut) {
       const { from: _, ...rest } = element, own = { ...rest, ...(from > cut && { from: ms(from - cut) }), ...(element.to != null && { to: ms(to - cut) }) };
+      if (from < cut && Array.isArray(own.motion)) own.motion = later(own.motion, cut - from);
       if (element.kind === "video" && from < cut) own.in = ms((element.in ?? 0) + cut - from);
       second.push({ ...extra, element: own });
     }
@@ -260,6 +268,7 @@ function copyItem(item = S.pick) {
 }
 
 function deleteItem(item = S.pick) {
+  if (item === S.pick && pickedKeys().size) return deleteKeys();
   if (!item) return S.sel && remove(S.sel);
   const undoable = text => seq => seq && toast(text, ["Undo", () => takeBack(steps().find(step => step.active.includes(seq)))], "info");
   const clear = () => { S.pick = null; };
@@ -392,17 +401,23 @@ function motionsFor(side) {
   const known = S.film.template.presets || {}, own = Object.entries(known).filter(([, preset]) => isOut(preset) === (side === "out"));
   return { ...Object.fromEntries(own), ...Object.fromEntries(Object.entries(MOTIONS[side]).filter(([name]) => !(name in known))) };
 }
-const motionOf = (item, side) => list(read(item, "motion")).find(entry => atEnd(entry) === (side === "out"));
+const isHandMade = entry => !!entry.tracks && /^keys(-\d+)?$/.test(entry.id);
+const motionOf = (item, side) => list(read(item, "motion")).find(entry => !isHandMade(entry) && atEnd(entry) === (side === "out"));
 const motionTime = entry => entry?.with?.time ?? S.film.template.presets?.[entry?.preset]?.params?.time;
 
 function setMotion(item, side, name, time) {
-  return act(() => {
+  return tryTo(() => {
     const all = list(read(item, "motion")), old = motionOf(item, side), i = all.indexOf(old), known = S.film.template.presets?.[name], preset = known ?? MOTIONS[side][name], rest = all.filter(entry => entry !== old), ops = [];
     if (name) {
       const usual = preset.params?.time, seconds = time ?? usual ?? 0.5, isOwn = usual != null && seconds !== usual;
       const entry = { id: old?.id ?? freeId(side, new Set(all.map(idOf))), at: side === "out" ? { end: ms(-seconds) } : typeof old?.at === "number" ? old.at : 0, preset: name, ...(isOwn && { with: { time: seconds } }) };
       rest.splice(i < 0 ? rest.length : i, 0, entry);
       if (!known) ops.push({ op: "set", path: `template/presets/${name}`, value: preset });
+    }
+    if (name) {
+      const model = motionModel(item, rest, { [name]: preset }), hand = model.entries.find(own => isHandMade(own.entry)), own = model.entries.find(own => own.preset === name && atEnd(own.entry) === (side === "out"));
+      const prop = hand && Object.keys(own.tracks).find(prop => hand.tracks[prop] && hand.tracks[prop][0].at < own.tracks[prop].at(-1).at - 1e-6 && hand.tracks[prop].at(-1).at > own.tracks[prop][0].at + 1e-6);
+      if (prop) throw new Error(`${nameOf(name)} changes the ${ROWS[rowOf(prop)][0].toLowerCase()} while your own keyframes do. Move or delete those first, or choose a motion without it.`);
     }
     return [...ops, ...writes(item, { motion: rest.length ? rest : undefined })];
   }, name ? "Change the motion" : "Remove the motion");

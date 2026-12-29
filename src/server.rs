@@ -22,7 +22,8 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js"
+    "cuts.js" "many.js" "outs.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;

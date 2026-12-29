@@ -107,6 +107,11 @@ const outerOf = box => { const parent = parentOf(box); return parent ? new DOMMa
 /** The turn and scale of an element by itself, without what is around it. */
 const ownTurn = box => outerOf(box).inverse().multiply(new DOMMatrix(box.matrix));
 
+/** What the motion of an element does to it at this moment, without the turn it has anyway. */
+const stateNow = box => ({ ...box.state, rotation: box.state.rotation - (read(itemOfBox(box), "rotation") ?? 0) });
+/** While Animate is on, a change on the picture belongs to the moment. */
+const tryKeys = (item, values) => { S.trial = { at: S.t, values, anchor: anchorFor(item) }; };
+
 /** Shows the change, and keeps it on the page until the server has drawn it. */
 function showChange(box, to, tip, guides = []) {
   S.ghost = { key: barKey(itemOfBox(box)), box, to, isText: box.kind === "text" };
@@ -116,25 +121,27 @@ function showChange(box, to, tip, guides = []) {
 }
 function dropChange(box, values, label, base) {
   S.move = null;
+  const isKeyed = !!S.trial;
   S.guides = [];
-  if (!values) { S.ghost = null; return render(); }
+  if (!values) { S.ghost = S.trial = null; return render(); }
   S.ghost.isDone = true;
   choose(itemOfBox(box), { isKept: true });
+  if (isKeyed) return keyValues(itemOfBox(box), values, label, base).then(seq => { S.trial = null; if (!seq) S.ghost = null; render(); });
   return tryTo(() => writes(itemOfBox(box), values), label, null, base);
 }
-const cancelChange = () => { S.ghost = S.move = null; S.guides = []; };
+const cancelChange = () => { S.ghost = S.move = S.trial = null; S.guides = []; };
 function tellFixed(box) {
   const parent = parentOf(box), item = itemOfBox(parent);
   toast(`${parent.id} places ${box.id} in a ${parent.kind === "repeat" ? "list" : read(item, "row") ? "row" : "column"}, so it cannot be moved by itself.`, [`Select ${parent.id}`, () => choose(item, { isKept: true })], "fixed");
 }
 
 function dragBox(box) {
-  const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, turn = outerOf(box).inverse(), lines = linesFor(box), bounds = boundsOf(cornersOf(start)), at0 = { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 };
+  const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, turn = outerOf(box).inverse(), lines = linesFor(box), bounds = boundsOf(cornersOf(start)), isKeyed = isAnimating(item), at0 = isKeyed ? { x: box.state.x, y: box.state.y } : { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 };
   let values = null;
   return {
     cancel: cancelChange,
     move: ({ dx, dy, e }) => {
-      if (!box.free) return;
+      if (!box.free && !isKeyed) return;
       const k = scaleOfFrame();
       let x = dx / k, y = dy / k;
       if (e.shiftKey) Math.abs(x) > Math.abs(y) ? y = 0 : x = 0;
@@ -145,17 +152,41 @@ function dragBox(box) {
         if (ny.line != null && !(e.shiftKey && y === 0)) { y += ny.by; guides.push({ y: ny.line }); }
       }
       const own = turnOnly(turn, x, y), next = { x: Math.round(at0.x + own.x), y: Math.round(at0.y + own.y) }, back = turnOnly(outerOf(box), next.x - at0.x, next.y - at0.y);
-      values = { ...(next.x !== at0.x && { x: next.x }), ...(next.y !== at0.y && { y: next.y }) };
-      showChange(box, { ...start, matrix: new DOMMatrix().translate(back.x, back.y).multiply(start.matrix) }, `x ${next.x}, y ${next.y}`, guides);
+      values = isKeyed ? next : { ...(next.x !== at0.x && { x: next.x }), ...(next.y !== at0.y && { y: next.y }) };
+      if (isKeyed) tryKeys(item, next);
+      showChange(box, { ...start, matrix: new DOMMatrix().translate(back.x, back.y).multiply(start.matrix) }, isKeyed ? `${signed(next.x)}, ${signed(next.y)} px at ${short(S.t)}` : `x ${next.x}, y ${next.y}`, guides);
     },
-    end: () => box.free ? dropChange(box, values && Object.keys(values).length ? values : null, "Move", base) : tellFixed(box),
+    end: () => box.free || isKeyed ? dropChange(box, values && Object.keys(values).length ? values : null, "Move", base) : tellFixed(box),
   };
+}
+
+const signed = n => n < 0 ? `−${-n}` : `+${n}`;
+
+/** While Animate is on, the handles change the scale at this moment, around the middle. */
+function dragScale(e, box, hx, hy) {
+  const item = itemOfBox(box), base = S.film.revision, state = stateNow(box), back = shapeOf(box).matrix.inverse(), origin = read(item, "origin") ?? [box.w / 2, box.h / 2], middle = { x: box.x + origin[0], y: box.y + origin[1] };
+  const c = { x: box.x + hx * box.w - middle.x, y: box.y + hy * box.h - middle.y }, grip = inFilm(e), corner = point(shapeOf(box).matrix, box.x + hx * box.w, box.y + hy * box.h), off = { x: corner.x - grip.x, y: corner.y - grip.y };
+  let values = null;
+  follow(e, {
+    cancel: cancelChange, click: () => {},
+    move: ({ e }) => {
+      const place = inFilm(e), p = point(back, place.x + off.x, place.y + off.y), d = { x: p.x - middle.x, y: p.y - middle.y }, isSide = hx === 0.5 || hy === 0.5, full = f => S.isSnapping && !e.altKey && Math.abs(f - 1) < 0.02 ? 1 : f;
+      const along = (d, c) => Math.max(0.02, Math.abs(c) < 1e-6 ? 1 : d / c);
+      if (isSide || e.shiftKey) values = { ...(hx !== 0.5 && { scaleX: tidy("scaleX", full(state.scaleX * along(d.x, c.x))) }), ...(hy !== 0.5 && { scaleY: tidy("scaleY", full(state.scaleY * along(d.y, c.y))) }) };
+      else values = { scale: tidy("scale", full(state.scale * along(d.x * c.x + d.y * c.y, c.x * c.x + c.y * c.y))) };
+      tryKeys(item, values);
+      const next = { ...state, ...values };
+      showChange(box, { ...shapeOf(box), matrix: matrixIn(box, next) }, `${isSide || e.shiftKey ? `${Math.round(next.scaleX * next.scale * 100)} × ${Math.round(next.scaleY * next.scale * 100)}%` : `${Math.round(next.scale * 100)}%`} at ${short(S.t)}`);
+    },
+    end: () => dropChange(box, values, "Scale", base),
+  });
 }
 
 const HANDLES = [["nw", 0, 0], ["n", 0.5, 0], ["ne", 1, 0], ["e", 1, 0.5], ["se", 1, 1], ["s", 0.5, 1], ["sw", 0, 1], ["w", 0, 0.5]];
 function dragHandle(e, box, [name, hx, hy]) {
   e.stopPropagation();
   e.preventDefault();
+  if (isAnimating(itemOfBox(box))) return dragScale(e, box, hx, hy);
   if (!box.free && ![typeof read(itemOfBox(box), "w"), typeof read(itemOfBox(box), "h")].includes("number")) return follow(e, { end: () => tellFixed(box), click: () => tellFixed(box) });
   const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, matrix = start.matrix, back = matrix.inverse(), own = ownTurn(box), outer = outerOf(box), lines = linesFor(box);
   const origin = read(item, "origin"), isTurned = Math.abs(matrix.b) > 1e-4 || Math.abs(matrix.c) > 1e-4, isKept = isPicture(box.kind), at0 = { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 };
@@ -205,21 +236,26 @@ function dragTurn(e, box) {
   e.stopPropagation();
   e.preventDefault();
   const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, origin = read(item, "origin") ?? [box.w / 2, box.h / 2], middle = point(start.matrix, box.x + origin[0], box.y + origin[1]);
-  const angle = e => { const p = inFilm(e); return Math.atan2(p.y - middle.y, p.x - middle.x) * 180 / Math.PI; }, from = angle(e), was = read(item, "rotation") ?? 0;
-  let value = was;
+  const angle = e => { const p = inFilm(e); return Math.atan2(p.y - middle.y, p.x - middle.x) * 180 / Math.PI; }, isKeyed = isAnimating(item), own = read(item, "rotation") ?? 0, was = isKeyed ? box.state.rotation : own;
+  let value = was, last = angle(e), turned = 0;
   follow(e, {
     cancel: cancelChange,
     click: () => {},
     move: ({ e }) => {
-      let next = was + angle(e) - from;
-      next = ((next + 180) % 360 + 360) % 360 - 180;
+      // Counted on over half a turn, so that a move can go round more than once.
+      const now = angle(e);
+      turned += ((now - last + 180) % 360 + 360) % 360 - 180;
+      last = now;
+      let next = was + turned;
+      if (!isKeyed) next = ((next + 180) % 360 + 360) % 360 - 180;
       const right = Math.round(next / 90) * 90;
       if (e.shiftKey) next = Math.round(next / 15) * 15; else if (S.isSnapping && !e.altKey && Math.abs(next - right) < 3) next = right;
       value = Math.round(next * 10) / 10;
       const by = new DOMMatrix().translate(middle.x, middle.y).rotate(value - was).translate(-middle.x, -middle.y);
-      showChange(box, { ...start, matrix: by.multiply(start.matrix) }, `${value}°`);
+      showChange(box, { ...start, matrix: by.multiply(start.matrix) }, isKeyed ? `${value}° at ${short(S.t)}` : `${value}°`);
+      if (isKeyed) tryKeys(item, { rotation: value - own });
     },
-    end: () => dropChange(box, value !== was ? { rotation: value === 0 && !homeOf(item).over ? undefined : value } : null, "Turn", base),
+    end: () => isKeyed ? dropChange(box, value !== was ? { rotation: value - own } : null, "Turn", base) : dropChange(box, value !== was ? { rotation: value === 0 && !homeOf(item).over ? undefined : value } : null, "Turn", base),
   });
 }
 
@@ -228,14 +264,15 @@ let nudging = null;
 function nudge(x, y) {
   const box = boxForPick();
   if (!box) return false;
-  if (!box.free) { tellFixed(box); return true; }
+  const item = itemOfBox(box), isKeyed = isAnimating(item);
+  if (!box.free && !isKeyed) { tellFixed(box); return true; }
   if (!nudging && S.busy) return true;
-  const item = itemOfBox(box);
-  nudging ??= { box, x: 0, y: 0, base: S.film.revision, at0: { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 } };
+  nudging ??= { box, x: 0, y: 0, base: S.film.revision, at0: isKeyed ? { x: Math.round(box.state.x), y: Math.round(box.state.y) } : { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 } };
   nudging.x += x;
   nudging.y += y;
   const { at0 } = nudging, start = shapeOf(nudging.box), by = turnOnly(outerOf(nudging.box), nudging.x, nudging.y), next = { x: at0.x + nudging.x, y: at0.y + nudging.y };
   showChange(nudging.box, { ...start, matrix: new DOMMatrix().translate(by.x, by.y).multiply(start.matrix) }, `x ${next.x}, y ${next.y}`);
+  if (isKeyed) tryKeys(item, next);
   clearTimeout(nudging.timer);
   nudging.timer = setTimeout(endNudge, 450);
   return true;
@@ -245,7 +282,7 @@ function endNudge() {
   const { box, x, y, at0, base, timer } = nudging;
   clearTimeout(timer);
   nudging = null;
-  dropChange(box, x || y ? { ...(x && { x: at0.x + x }), ...(y && { y: at0.y + y }) } : null, "Move", base);
+  dropChange(box, S.trial ? S.trial.values : x || y ? { ...(x && { x: at0.x + x }), ...(y && { y: at0.y + y }) } : null, "Move", base);
 }
 
 // ---------- Writing on the picture
@@ -303,18 +340,24 @@ const cursorFor = (hx, hy, matrix) => {
   return ["ew-resize", "nwse-resize", "ns-resize", "nesw-resize"][Math.round(angle / 45) % 4];
 };
 
+/** What the last picture shows of an element, put to another place. */
+function viewCutout(key, name, box, to, k, opacity) {
+  const from = shapeOf(box), frame = $("frame"), inner = cssOf(from, k).inverse(), fit = box.kind === "text" ? new DOMMatrix() : new DOMMatrix().scale(to.w / (from.w || 1), to.h / (from.h || 1));
+  const radius = (read(itemOfBox(box), "radius") ?? read(itemOfBox(box), "clip") ?? 0) * k;
+  return h("div", { key, class: name, style: `width:${to.w * k}px;height:${to.h * k}px;border-radius:${typeof radius === "number" ? radius : 0}px;transform:${cssOf(to, k)}${opacity == null ? "" : `;opacity:${opacity}`}` },
+    h("img", { src: stillUrl, alt: "", draggable: "false", style: `width:${frame.clientWidth}px;height:${frame.clientHeight}px;transform:${fit.multiply(inner)}` }));
+}
+
 function viewMarks() {
   if (!S.film || !total() || S.playing || S.mode !== "montage") return [];
   const k = scaleOfFrame(), box = boxForPick(), key = box && barKey(S.pick), ghost = S.ghost, shape = ghost && (!box || ghost.key === key) ? ghost.to : box && shapeOf(box), points = shape && cornersOf(shape);
   const hover = !S.isDragging && !ghost && S.hover && S.hover !== box && S.boxes.all.includes(S.hover) ? S.hover : null, open = S.inside && !ghost && S.boxes.all.find(one => one.id === S.inside), kids = [];
   if (ghost && stillUrl && !$("still").hidden) {
-    const from = shapeOf(ghost.box), frame = $("frame"), inner = cssOf(from, k).inverse(), fit = ghost.isText ? new DOMMatrix() : new DOMMatrix().scale(ghost.to.w / (from.w || 1), ghost.to.h / (from.h || 1));
-    const radius = (read(itemOfBox(ghost.box), "radius") ?? read(itemOfBox(ghost.box), "clip") ?? 0) * k;
-    kids.push(h("svg", { key: "was", class: "was" }, h("path", { d: pathOf(cornersOf(from), k) })),
-      h("div", { key: "ghost", class: "ghost", style: `width:${ghost.to.w * k}px;height:${ghost.to.h * k}px;border-radius:${typeof radius === "number" ? radius : 0}px;transform:${cssOf(ghost.to, k)}` },
-        h("img", { src: stillUrl, alt: "", draggable: "false", style: `width:${frame.clientWidth}px;height:${frame.clientHeight}px;transform:${fit.multiply(inner)}` })));
+    kids.push(h("svg", { key: "was", class: "was" }, h("path", { d: pathOf(cornersOf(shapeOf(ghost.box)), k) })), viewCutout("ghost", "ghost", ghost.box, ghost.to, k));
   }
-  kids.push(h("svg", { key: "lines", class: "lines", "aria-hidden": "true" },
+  const moves = viewMoves(k, box);
+  kids.push(...moves.kids);
+  kids.push(h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, moves.lines,
     hover && h("path", { key: "hover", class: "hover", d: pathOf(cornersOf(shapeOf(hover)), k) }),
     open && h("path", { key: "open", class: "open", d: pathOf(cornersOf(shapeOf(open)), k) }),
     points && h("path", { key: "on", class: box && !box.seen ? "on unseen" : "on", d: pathOf(points, k) }),
@@ -322,8 +365,9 @@ function viewMarks() {
   if (S.spot?.box) kids.push(h("div", { key: "drop", class: "dropbox", style: `left:${S.spot.box.x * k}px;top:${S.spot.box.y * k}px;width:${S.spot.box.w * k}px;height:${S.spot.box.h * k}px` }));
   if (points && box && !S.writing) {
     const middle = { x: (points[0].x + points[2].x) / 2, y: (points[0].y + points[2].y) / 2 }, bounds = boundsOf(points);
-    if (!S.move) kids.push(h("span", { key: "tag", class: "tag", translate: "no", style: `left:${clamp(bounds.l * k, 0, $("frame").clientWidth - 60)}px;top:${bounds.t * k < 26 ? bounds.t * k + 6 : bounds.t * k - 24}px` }, box.id, !box.free && h("em", null, " placed by its group")));
+    if (!S.move) kids.push(h("span", { key: "tag", class: "tag", translate: "no", style: `left:${clamp(bounds.l * k, 0, $("frame").clientWidth - 60)}px;top:${bounds.t * k < 26 ? bounds.t * k + 6 : bounds.t * k - 24}px` }, box.id, !box.free && !isAnimating(S.pick) && h("em", null, " placed by its group")));
     if (S.move) kids.push(h("span", { key: "size", class: "size num", style: `left:${middle.x * k}px;top:${bounds.b * k + 12}px` }, S.move.tip));
+    if (S.move?.isPath) return kids;
     const small = Math.min(shape.w, shape.h) * k < 30;
     if (!S.move) for (const handle of HANDLES) {
       const [name, hx, hy] = handle, p = point(shape.matrix, shape.x + hx * shape.w, shape.y + hy * shape.h);
@@ -365,7 +409,7 @@ function viewToolbar() {
   const item = S.pick, isLayout = item?.kind === "element" && homeOf(item).over, layout = isLayout && pick(sceneOf(item.scene)?.layout), users = layout ? scenes().filter(scene => pick(scene.layout) === layout).length : 0;
   return [
     h("div", { key: "add", class: "tools" }, h("button", { class: "bare", onclick: () => addText(), title: "Add a text at the playhead (T)" }, icon("text"), "Text"), h("button", { class: "bare", onclick: () => addRect(), title: "Add a rectangle at the playhead (R)" }, icon("rect"), "Rectangle"),
-      h("button", { class: "bare", onclick: addCaptions, title: "Add a line that shows what is spoken" }, icon("caption"), "Captions"), h("button", { class: "bare", onclick: () => { S.side = "media"; $("files").click(); render(); }, title: "Import pictures, videos and sounds (Ctrl+I)" }, icon("image"), "Media")),
+      h("button", { class: "bare", onclick: addCaptions, title: "Add a line that shows what is spoken" }, icon("caption"), "Captions"), h("button", { class: "bare", onclick: () => { S.side = "media"; $("files").click(); render(); }, title: "Import pictures, videos and sounds (Ctrl+I)" }, icon("image"), "Media"), h("i", { class: "split" }), h("button", { class: "bare animate", "aria-pressed": String(!!S.anim), title: S.anim ? "Stop writing keyframes (A)" : "Write a keyframe with every change on the picture (A)", onclick: toggleAnimate }, icon("key"), "Animate")),
     isLayout && h("div", { key: "scope", class: "tools right scope", role: "group", "aria-label": "Where changes go" }, h("span", { class: "soft" }, "Change in"),
       h("span", { class: "switch" }, h("button", { "aria-pressed": String(S.scope === "scene"), title: `Only scene ${item.scene} gets the change`, onclick: () => { S.scope = "scene"; render(); } }, "This scene"),
         h("button", { "aria-pressed": String(S.scope === "template"), title: `Changes the layout “${layout}”, used by ${plural(users, "scene")}`, onclick: () => { S.scope = "template"; render(); } }, `Whole template (${plural(users, "scene")})`))),

@@ -60,11 +60,13 @@ const S = {
   pick: null, inside: null, scope: "scene",
   boxes: { key: null, scene: null, all: [] },
   /** What a pointer is changing right now, or has just changed until the film with it has been read. */
-  live: null, move: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
+  live: null, move: null, trial: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
+  /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
+  keys: new Set(), anim: null, pop: null, clip: null,
   zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, w: 1000 },
   assets: null, imports: [], carry: null, isDropping: false,
   drafts: new Map(), clash: null, busy: 0, own: new Set(), fresh: new Map(), blocked: new Set(),
-  playing: false, wantPlay: false, tries: 0, hold: false, previews: {}, playError: null,
+  playing: false, wantPlay: false, loop: null, hold: false, previews: {}, playError: null,
   job: null, exportOf: "", scale: 1, exported: null, exportError: null, copied: false,
   picture: { key: null, error: null, slow: false }, thumbs: new Map(), toasts: [],
 };

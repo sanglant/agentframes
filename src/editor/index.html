@@ -42,6 +42,9 @@
   <symbol id="i-magnet" viewBox="0 0 16 16"><path d="M3 2.500h3V8a2 2 0 004 0V2.500h3V8A5 5 0 013 8zM3 5.500h3M10 5.500h3"/></symbol>
   <symbol id="i-turn" viewBox="0 0 16 16"><path d="M12.800 8A4.800 4.800 0 118 3.200h3M9 1l2.300 2.200L9 5.400"/></symbol>
   <symbol id="i-grip" viewBox="0 0 16 16"><path d="M6 4v.1M10 4v.1M6 8v.1M10 8v.1M6 12v.1M10 12v.1" stroke-width="2"/></symbol>
+  <symbol id="i-key" viewBox="0 0 16 16"><path d="M8 2.500L13.500 8 8 13.500 2.500 8z"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 16 16"><path d="M4 6V5.500A2.500 2.500 0 016.500 3H13M10.500 .8L12.800 3l-2.300 2.200M12 10v.5A2.500 2.500 0 019.500 13H3M5.500 10.800L3.200 13l2.300 2.200"/></symbol>
+  <symbol id="i-join" viewBox="0 0 16 16"><path d="M2.500 3.500v9L8 8zM13.500 3.500v9L8 8z"/></symbol>
   <symbol id="i-help" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M6.200 6.200a1.900 1.900 0 113 1.500c-.8.600-1.200.900-1.200 1.700M8 11.400v.1"/></symbol>
 </svg>
 <header id="bar"></header>
@@ -52,6 +55,7 @@
   <div id="view"><div id="frame">
     <img id="still" alt="" draggable="false" hidden>
     <video id="film" playsinline preload="auto" hidden></video>
+    <video id="film-next" playsinline preload="auto" hidden></video>
     <div id="marks"></div>
     <div id="over"></div>
   </div></div>
@@ -59,6 +63,7 @@
 <aside id="panel" aria-label="Properties"></aside>
 <footer id="time"></footer>
 <section id="script" aria-label="Script" hidden></section>
+<div id="pop" hidden></div>
 <div id="toasts" role="status"></div>
 <div id="curtain" hidden></div>
 <input id="files" type="file" multiple hidden accept="video/*,image/*,audio/*,.svg,.mkv,.webm,.ttf,.otf" aria-label="Files to import">
@@ -71,6 +76,10 @@
 <script src="/editor/items.js"></script>
 <script src="/editor/timeline.js"></script>
 <script src="/editor/canvas.js"></script>
+<script src="/editor/motion.js"></script>
+<script src="/editor/cuts.js"></script>
+<script src="/editor/many.js"></script>
+<script src="/editor/outs.js"></script>
 <script src="/editor/media.js"></script>
 <script src="/editor/script.js"></script>
 <script src="/editor/panel.js"></script>

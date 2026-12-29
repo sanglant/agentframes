@@ -220,7 +220,8 @@ function viewElement(item) {
       h("div", { class: "pair" }, choiceField("Text style", style, stylesOf().map(name => [name, name]), value => set({ style: value }, "Change the style")), colorField(item, "color", "Colour", styleColor),
         choiceField("Align", read(item, "align") ?? "left", [["left", "Left"], ["center", "Centre"], ["right", "Right"]], value => set({ align: value === "left" ? undefined : value }, "Align")),
         choiceField("In its box", read(item, "valign") ?? "top", [["top", "Top"], ["middle", "Middle"], ["bottom", "Bottom"]], value => set({ valign: value === "top" ? undefined : value }, "Align")))),
-    h("section", { key: "place" },
+    (S.anim || pickedKeys().size > 0) && viewMotionNow(item),
+    !S.anim && h("section", { key: "place" },
       !isFree && h("p", { class: "note" }, `${parentOf(box).id} places this one, so it has no position of its own. `, h("button", { class: "link", onclick: () => choose(itemOfBox(parentOf(box)), { isKept: true }) }, `Select ${parentOf(box).id}`)),
       h("div", { class: "pair" }, isFree && elementNumber(item, "x", "X", { hint: "0", isOptional: true }), isFree && elementNumber(item, "y", "Y", { hint: "0", isOptional: true }),
         elementNumber(item, "w", "Width", { words: sizes, hint: box ? String(Math.round(box.w)) : "", isOptional: true, step: 10 }), elementNumber(item, "h", "Height", { words: sizes, hint: box ? String(Math.round(box.h)) : "", isOptional: true, step: 10 }),
@@ -231,7 +232,7 @@ function viewElement(item) {
         kind === "video" && elementNumber(item, "in", "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 })),
       kind === "video" && soundFields("sound", read(item, "sound"), { ...own(item, "sound"), set: value => set({ sound: value }, "Change the sound") }, src),
       kind === "video" && focusField(src, read(item, "focus"), read(item, "in") ?? 0, value => set({ focus: value }, "Change the focus"))),
-    h("section", { key: "motion" }, h("h3", { class: "lab" }, "Motion"), h("div", { class: "pair" }, motionFields(item, "in"), motionFields(item, "out"))),
+    h("section", { key: "motion" }, h("h3", { class: "lab" }, "Motion"), h("div", { class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), !S.anim && !pickedKeys().size && viewMoveHint(item)),
     h("section", { key: "layer" }, h("h3", { class: "lab" }, "Layer"), i >= 0 && h("div", { class: "acts" },
       h("button", { disabled: i >= stack.length - 1, title: "Page up", onclick: () => shiftLayer(item, 1) }, icon("up"), "Forward"), h("button", { disabled: i <= 0, title: "Page down", onclick: () => shiftLayer(item, -1) }, icon("down"), "Backward")),
       h("div", { class: "acts" }, item.source === "film" ? h("button", { title: "Moves along with the scene, and is cut to its length", onclick: () => makeScene(item) }, "Put into a scene") : !over && h("button", { title: "Can then last over several scenes", onclick: () => makeFilm(item) }, "Show it over the film"),
@@ -254,6 +255,13 @@ function motionFields(item, side) {
       [["", "At once"], name === "*" && ["*", "Its own motion"], name && name !== "*" && !(name in known) && [name, nameOf(name)], ...Object.keys(known).map(name => [name, nameOf(name)])].filter(Boolean).map(([value, text]) => h("option", { key: value, value }, text))),
     entry?.preset && seconds != null && h("span", { class: "unit" }, h("input", { class: "num", inputmode: "decimal", "aria-label": `Seconds it takes to ${side === "in" ? "come in" : "go out"}`, value: String(seconds),
       onchange: e => { const next = Number(e.target.value.replace(",", ".")); next > 0 && next < 20 ? setMotion(item, side, entry.preset, next) : e.target.value = String(seconds); }, onkeydown: e => { if (e.key === "Enter") e.target.blur(); } }), "s"));
+}
+
+/** The way to own keyframes, for someone who looks for it here. */
+function viewMoveHint(item) {
+  const n = momentsOf({ entries: motionModel(item).entries.filter(own => !own.preset) }).length;
+  return h("div", { class: "acts" }, h("button", { title: "Changes on the picture become keyframes (A)", onclick: toggleAnimate }, icon("key"), n ? `Animate, ${plural(n, "keyframe")}` : "Animate by hand"),
+    momentsOf(motionModel(item)).length > 0 && h("button", { title: "Play it over and over (L)", onclick: loopMove }, icon("loop"), S.loop ? "Stop" : "Loop"));
 }
 
 function fileField(id, src, kinds, set) {

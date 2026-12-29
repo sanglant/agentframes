@@ -22,7 +22,7 @@ async function wantPicture() {
   const main = wantedPicture();
   const isMain = !S.playing && S.mode === "montage" && main.key !== S.picture.key;
   const small = isMain ? null : wantedThumbs().find(({ name, key }) => S.thumbs.get(name)?.key !== key);
-  if (!isMain && !small) return;
+  if (!isMain && !small) return prepare();
   isDrawing = true;
   const slow = isMain && setTimeout(() => { S.picture.slow = true; render(); }, 400);
   const revision = S.film.revision;
@@ -57,7 +57,12 @@ async function wantPicture() {
 
 // ---------- Time and playback
 
-const video = $("film");
+/** Two players take turns: while one shows a part of the film, the next part is loaded into the other. */
+let video = $("film"), spare = $("film-next");
+/** What the player holds: the whole preview, or a part of the film from `from` to `to`. */
+const WHOLE = { from: 0, to: Infinity };
+S.reel = WHOLE;
+const heldAt = () => S.reel.from + video.currentTime - 0.25 / fps();
 
 function seek(t, isKept) {
   const chosen = S.sel;
@@ -73,52 +78,132 @@ function seek(t, isKept) {
 
 const isCurrent = () => !!S.film && S.previews[S.out] === S.film.revision;
 
+// ---------- Parts of the film. A few seconds are ready at once, while the whole preview is rendered behind them.
+
+const PART = 5;
+let parts = [], partChain = Promise.resolve();
+const isFresh = part => part.revision === S.film.revision && part.out === S.out;
+const partAt = t => parts.find(part => isFresh(part) && !part.isLoop && part.from <= t + 1e-3 && part.to > t + 2 / fps());
+
+/** Renders some seconds and keeps them in memory, because the next part takes the place of the file. */
+function makePart(from, to, isLoop) {
+  const known = parts.find(part => isFresh(part) && part.from === from && part.to === to);
+  if (known) return Promise.resolve(known);
+  const out = S.out;
+  partChain = partChain.catch(() => {}).then(async () => {
+    const told = await api("/api/part", { output: out, from, to });
+    const answer = await fetch(`/films/preview/${encodeURIComponent(told.name)}?v=${told.revision}-${from}`);
+    if (!answer.ok) throw new Error("The part could not be read.");
+    const part = { from: told.from, to: told.to, revision: told.revision, out, isLoop, url: URL.createObjectURL(await answer.blob()) };
+    parts.push(part);
+    for (const old of parts.filter(part => !isFresh(part) && part !== S.reel).concat(parts.filter(isFresh).slice(0, -6)).filter(part => part !== S.reel)) { URL.revokeObjectURL(old.url); parts = parts.filter(part => part !== old); }
+    return part;
+  });
+  return partChain;
+}
+
+/** Gets a few seconds ready while nobody does anything, so that Play starts at once. */
+let restTimer = 0, restKey = null;
+function prepare() {
+  if (!S.film || !total()) return;
+  const key = [S.film.revision, S.out, Math.round(S.t * fps())].join("|");
+  if (key === restKey) return;
+  restKey = key;
+  clearTimeout(restTimer);
+  restTimer = setTimeout(() => {
+    if (S.playing || S.wantPlay || S.busy || S.isDragging || S.mode !== "montage" || document.hidden || isCurrent() || isExporting() || errorsIn(S.out).length || partAt(S.t) || S.t >= total() - 2 / fps()) return;
+    makePart(S.t, Math.min(total(), S.t + PART)).then(render, () => {});
+  }, 900);
+}
+
 async function play() {
   if (S.playing) return stop();
-  if (S.wantPlay) { S.wantPlay = false; return render(); }
-  Object.assign(S, { wantPlay: true, tries: 0, playError: null });
+  if (S.wantPlay) { S.wantPlay = false; S.loop = null; return render(); }
+  Object.assign(S, { wantPlay: true, playError: null, loop: null });
   render();
   await flush();
-  playSoon();
+  if (S.t >= total() - 1.5 / fps()) S.t = 0;
+  playOn(S.t);
 }
-function playSoon() {
+/** Plays from a moment on: the whole preview if it shows the present film, or else a part of it. */
+async function playOn(t) {
   if (!S.wantPlay) return;
-  if (isCurrent() || S.tries > 2) return start();
+  if (isCurrent()) return start({ ...WHOLE, url: `/films/preview/${encodeURIComponent(S.out)}.mp4?v=${S.previews[S.out]}` }, t);
   if (errorsIn(S.out).length) {
     S.wantPlay = false;
-    S.playError = `Fix ${plural(errorsIn(S.out).length, "error")} to render a new preview.`;
+    S.playError = `Fix ${plural(errorsIn(S.out).length, "error")} to see the film play.`;
     return render();
   }
-  S.tries++;
-  startRender({ export: false, output: S.out });
+  try {
+    const part = partAt(t) ?? await makePart(t, Math.min(total(), t + PART));
+    if (!S.wantPlay) return;
+    await start(part, t);
+  } catch (e) {
+    Object.assign(S, { wantPlay: false, playError: reason(e) });
+    return render();
+  }
+  if (S.playing && !S.job && !waiting.length) startRender({ export: false, output: S.out });
+  queueNext();
 }
-async function start() {
-  const src = `/films/preview/${encodeURIComponent(S.out)}.mp4?v=${S.previews[S.out]}`, isNew = video.getAttribute("src") !== src;
-  if (isNew) video.src = src;
+/** Loads what comes after the part that is playing. */
+async function queueNext() {
+  const now = S.reel;
+  if (!S.playing || now === WHOLE || S.loop || now.to === Infinity || now.to >= total() - 1.5 / fps() || now.next) return;
+  now.next = true;
+  try {
+    const part = partAt(now.to) ?? await makePart(now.to, Math.min(total(), now.to + PART + 2));
+    if (S.reel !== now) return;
+    now.next = part;
+    spare.src = part.url;
+  } catch { now.next = null; }
+}
+
+async function start(reel, t) {
+  if (video.getAttribute("src") !== reel.url) video.src = reel.url;
   try {
     if (video.readyState < 1) await new Promise((done, failed) => { video.onloadedmetadata = done; video.onerror = failed; });
     if (!S.wantPlay) return;
-    const from = S.t >= total() - 1.5 / fps() ? 0 : S.t;
     // A little inside the frame, or rounding shows the one before.
-    video.currentTime = from + 0.25 / fps();
-    await new Promise(done => { video.onseeked = done; setTimeout(done, 1500); });
+    video.currentTime = Math.max(0, t - reel.from) + 0.25 / fps();
+    const player = video;
+    await new Promise(done => { player.onseeked = done; setTimeout(done, 1500); });
     if (!S.wantPlay) return;
     await video.play();
   } catch (e) {
     S.wantPlay = false;
     video.removeAttribute("src");
     if (e?.name === "NotAllowedError") S.playError = "The browser did not let the film start by itself. Press Play again.";
-    else { delete S.previews[S.out]; remember(); S.playError = "The preview file could not be played. Press Play to render it again."; }
+    else { delete S.previews[S.out]; parts = []; remember(); S.playError = "The preview could not be played. Press Play to make it again."; }
     return render();
   }
-  Object.assign(S, { wantPlay: false, playing: true, hold: true });
+  const isRunning = S.playing;
+  Object.assign(S, { wantPlay: false, playing: true, hold: true, reel });
   render();
-  tick();
+  if (!isRunning) tick();
+}
+/** Goes on with the next part, or with the whole preview once it is there. */
+function goOn() {
+  const { to, next } = S.reel;
+  if (S.loop) { video.currentTime = 0.25 / fps(); video.play().catch(() => {}); return; }
+  if (S.reel.to === Infinity || to >= total() - 1.5 / fps() || !S.film) return stop();
+  if (next?.url && isFresh(next) && !isCurrent()) {
+    [video, spare] = [spare, video];
+    S.reel = next;
+    video.currentTime = Math.max(0, to - next.from) + 0.25 / fps();
+    video.play().catch(() => S.playing && stop());
+    render();
+    return queueNext();
+  }
+  S.wantPlay = true;
+  playOn(to);
 }
 function stop() {
   video.pause();
+  const back = S.loop?.back;
   S.playing = false;
-  S.t = snap(video.currentTime - 0.25 / fps());
+  S.t = snap(back ?? heldAt());
+  S.loop = null;
+  if (back != null) S.hold = false;
   if (!$("panel").contains(document.activeElement) && !S.pick) S.sel = sceneAt(S.t) ?? S.sel;
   render();
   wantPicture();
@@ -126,12 +211,36 @@ function stop() {
 function tick() {
   if (!S.playing) return;
   const before = sceneAt(S.t);
-  S.t = Math.min(video.currentTime, total());
+  if (!S.wantPlay) S.t = clamp(S.reel.from + video.currentTime, 0, total());
   if (sceneAt(S.t) !== before) render(); else paintTime();
   requestAnimationFrame(tick);
 }
-video.onended = () => { if (S.playing) stop(); };
-video.ontimeupdate = () => { if (S.playing && document.hidden) S.t = Math.min(video.currentTime, total()); };
+for (const player of [video, spare]) {
+  player.onended = () => { if (S.playing && player === video) goOn(); };
+  player.ontimeupdate = () => { if (S.playing && document.hidden && player === video) S.t = clamp(S.reel.from + video.currentTime, 0, total()); };
+}
+
+/** Plays some seconds over and over. A change of the film is taken up while it runs. */
+async function loopRange(from, to) {
+  const back = S.loop?.back ?? (S.playing ? heldAt() : S.t), own = { from: onFrame(clamp(from, 0, total())), back };
+  own.to = onFrame(Math.min(total(), to, own.from + 20));
+  if (S.playing) stop();
+  Object.assign(S, { wantPlay: true, playError: null, loop: own });
+  render();
+  await flush();
+  await loopAgain(own);
+}
+async function loopAgain(own = S.loop) {
+  if (!own || errorsIn(S.out).length) return;
+  try {
+    const part = await makePart(own.from, Math.min(own.to, total()), true);
+    if (S.loop !== own) return;
+    S.wantPlay = true;
+    await start(part, part.from);
+  } catch (e) {
+    if (S.loop === own) { Object.assign(S, { wantPlay: false, loop: S.playing ? own : null, playError: reason(e) }); render(); }
+  }
+}
 
 function paintTime() {
   keepInSight();
@@ -190,10 +299,7 @@ function finish(result, job) {
   } else {
     for (const film of list(result.films)) S.previews[film.output] = result.revision;
     remember();
-    if (job && S.wantPlay) {
-      if (result.error) Object.assign(S, { wantPlay: false, playError: result.error === "invalid_film" ? "The film has errors, so there is no new preview." : result.message });
-      else playSoon();
-    }
+    if (job && result.error && result.error !== "invalid_film") S.playError = result.message;
   }
   render();
 }

@@ -186,17 +186,18 @@ function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   return [{ op: "set", path: `${way.path}/${[...names, out.format].join("+")}`, value }];
 }
 
-/** Writes properties of an element: to itself, or for one of a layout to this scene's changes or to the whole template. */
-function writes(item, values) {
+/** Writes properties of an element: to itself, or for one of a layout to this scene's changes or to the whole template.
+ *  `placed` names more properties that differ by format. */
+function writes(item, values, placed = []) {
   const { base, over } = homeOf(item), isScene = over && S.scope === "scene", ops = [], rest = { ...(over && at(over)) };
   for (const [prop, given] of Object.entries(values)) {
-    const isPerFormat = PER_FORMAT.has(prop), isUnset = given === undefined;
+    const isPerFormat = PER_FORMAT.has(prop) || placed.includes(prop), isUnset = given === undefined;
     if (isScene) {
       if (isUnset && at(`${base}/${prop}`) === undefined) { delete rest[prop]; ops.push(...write(`${over}/${prop}`, undefined)); }
-      else ops.push(...write(`${over}/${prop}`, isUnset ? null : given, { isPerFormat, others: out => read(item, prop, out) }));
+      else ops.push(...write(`${over}/${prop}`, isUnset ? null : given, { isPerFormat, others: out => read(item, prop, out) ?? (prop === "motion" ? [] : undefined) }));
       continue;
     }
-    const others = out => read(item, prop, out) ?? (prop === "x" || prop === "y" ? 0 : "fill");
+    const others = out => read(item, prop, out) ?? (prop === "x" || prop === "y" ? 0 : prop === "motion" ? [] : "fill");
     ops.push(...write(`${base}/${prop}`, given, { isPerFormat, others }));
     // A change of the scene would hide what the template now says.
     if (over && rest[prop] !== undefined) { ops.push({ op: "remove", path: `${over}/${prop}` }); delete rest[prop]; }

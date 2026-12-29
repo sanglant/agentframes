@@ -17,6 +17,7 @@ function paint() {
     if (!S.film) return;
     patch($("marks"), viewMarks());
     if (S.mode === "montage") patch($("time"), viewTimeArea());
+    if (S.pop) drawPop();
     if (S.side === "media") patch($("side"), viewSide());
   });
 }
@@ -44,12 +45,15 @@ function draw() {
   patch($("toasts"), S.toasts.map(({ text, action, id }) => h("div", { key: id, class: "toast" }, h("span", null, text),
     action && h("button", { onclick: () => { S.toasts = S.toasts.filter(other => other.id !== id); action[1](); render(); } }, action[0]))));
   if ($("export").open) patch($("export"), viewExport());
+  drawPop();
+  $("frame").dataset.anim = !!S.anim && !isScript && !S.playing;
   patch($("curtain"), S.isDropping ? [h("p", null, icon("image"), S.spot ? "Drop to import and place it here" : "Drop to import into the film")] : []);
   $("curtain").hidden = !S.isDropping;
   const out = output();
   if (out?.w) { $("frame").style.setProperty("--ar", `${out.w} / ${out.h}`); $("frame").style.setProperty("--ar-n", out.w / out.h); }
   const isVideo = S.playing || (S.hold && video.readyState > 1);
   video.hidden = !isVideo;
+  spare.hidden = true;
   $("still").hidden = isVideo || !stillUrl || !scenes().length;
   $("still").alt = S.film ? `Picture at ${clock(S.t)}, scene ${sceneAt(S.t) ?? "none"}` : "";
   if (focused !== document.activeElement && focused?.isConnected && focused !== document.body) focused.focus();
@@ -57,6 +61,17 @@ function draw() {
   if (S.shownScene !== S.sel) { S.shownScene = S.sel; document.querySelector(".scene[data-on=true]")?.scrollIntoView({ block: "nearest" }); }
   if (!CSS.supports("field-sizing", "content")) for (const area of document.querySelectorAll("textarea")) { area.style.height = "auto"; area.style.height = `${area.scrollHeight + 2}px`; }
   if (S.film) { document.title = `${folder()} – AgentFrames`; keepPlace(); }
+}
+
+function drawPop() {
+  const view = S.pop && S.mode === "montage" ? viewPop() : null, own = $("pop");
+  if (S.pop && !view) S.pop = null;
+  own.hidden = !view;
+  patch(own, view ?? []);
+  if (!view) return;
+  own.dataset.kind = S.pop.kind;
+  own.style.left = `${clamp(S.pop.x - own.offsetWidth / 2, 8, innerWidth - own.offsetWidth - 8)}px`;
+  own.style.top = `${Math.max(8, S.pop.y - own.offsetHeight - 10)}px`;
 }
 
 const iconButton = (name, label, props) => h("button", { class: "icon bare", "aria-label": label, title: label, ...props }, icon(name));
@@ -209,12 +224,18 @@ function viewOver() {
   if (!scenes().length) return [h("div", { class: "blank" }, h("p", null, "Nothing to show yet. Add the first scene to begin."), h("button", { class: "main", onclick: () => { S.adding = true; render(); } }, "Add scene"))];
   const problem = !total() ? errorsIn(S.out)[0]?.message ?? "This output has no scenes." : S.picture.error;
   if (problem && !S.playing) return [h("div", { class: "blank" }, h("p", null, h("b", null, "There is no picture. "), bare(problem)), S.findings.length > 0 && h("button", { onclick: () => show("problems") }, "Show problems"))];
-  if (S.playing && !isCurrent()) return [h("span", { class: "badge", "data-kind": "warn" }, icon("warn"), "Outdated: the film has changed since")];
+  if (S.playing && !(S.reel.to === Infinity ? isCurrent() : isFresh(S.reel))) return [h("span", { class: "badge", "data-kind": "warn" }, icon("warn"), "Outdated: the film has changed since")];
   if (S.wantPlay) {
-    const share = shareOf(S.job), isOther = S.job?.export;
-    return [h("span", { class: "badge", role: "status" }, isOther ? "Plays when the export is done" : S.job ? share == null ? "Preparing the preview…" : `Rendering the preview, ${share}%` : "Getting the preview ready…")];
+    return [h("span", { class: "badge", role: "status" }, "Drawing the next seconds…")];
   }
-  return [viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
+  return [viewAnimating(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
+}
+
+/** Says all the time that changes become keyframes, and where. */
+function viewAnimating() {
+  if (!S.anim || S.playing) return null;
+  const item = S.pick?.kind === "element" ? S.pick : null;
+  return h("span", { key: "anim", class: "badge act anim" }, icon("key"), item ? h("span", null, "Animating ", h("b", { translate: "no" }, item.id), `: a change here becomes a keyframe at ${short(S.t)}`) : "Animate is on. Select what should move.", h("button", { onclick: toggleAnimate }, "Done"));
 }
 
 // Nothing is done while clips and sound are prepared.
@@ -268,6 +289,7 @@ function viewExport() {
 const KEYS = [
   ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"]]],
   ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
+  ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
   ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"]]],
   ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom in or out"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"]]],
 ];
@@ -289,6 +311,8 @@ document.onkeydown = e => {
   if (!mod && !e.altKey && (key === "1" || key === "2")) return done(() => setMode(key === "1" ? "script" : "montage"));
   if (S.mode === "script" || !total()) return;
   if (mod && key === "d") return done(() => copyItem());
+  if (mod && key === "c" && pickedKeys().size) return done(copyKeys);
+  if (mod && key === "v" && S.clip) return done(pasteKeys);
   if (mod || e.altKey) return;
   if (e.key === " " && !isControl) return done(play);
   if (e.target.closest("select, input")) return;
@@ -298,11 +322,11 @@ document.onkeydown = e => {
   if (e.repeat && !",.+-=".includes(e.key)) return;
   const does = {
     ",": () => seek(S.t - frame, !!S.pick), ".": () => seek(S.t + frame, !!S.pick), Home: () => seek(0, !!S.pick), End: () => seek(total(), !!S.pick),
-    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(),
+    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     "+": () => setZoom(zoom() * 1.5), "=": () => setZoom(zoom() * 1.5), "-": () => setZoom(zoom() / 1.5), "\\": () => { S.zoom = null; render(); },
-    Escape: () => { if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
+    Escape: () => { if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];
   if (work) done(work);
