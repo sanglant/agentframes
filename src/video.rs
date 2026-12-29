@@ -1,8 +1,11 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
 use multiversion::multiversion;
@@ -81,7 +84,25 @@ pub fn glance(path: &Path) -> Result<Media> {
     look(path, false)
 }
 
+/// The editor asks for the same files again with every picture, so what ffprobe said is kept until a file changes.
 fn look(path: &Path, counts: bool) -> Result<Media> {
+    type Known = HashMap<(PathBuf, bool), ((u64, SystemTime), Media)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let stamp = std::fs::metadata(path).and_then(|metadata| Ok((metadata.len(), metadata.modified()?)));
+    let key = (path.to_path_buf(), counts);
+    if let (Ok(stamp), Some((known, media))) = (&stamp, KNOWN.lock().unwrap().get(&key)) {
+        if known == stamp {
+            return Ok(media.clone());
+        }
+    }
+    let media = ask(path, counts)?;
+    if let Ok(stamp) = stamp {
+        KNOWN.lock().unwrap().insert(key, (stamp, media.clone()));
+    }
+    Ok(media)
+}
+
+fn ask(path: &Path, counts: bool) -> Result<Media> {
     let out = Command::new("ffprobe")
         .args(["-v", "error"])
         .args(counts.then_some("-count_packets"))
