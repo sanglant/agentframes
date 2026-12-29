@@ -63,6 +63,8 @@ const S = {
   live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
+  /** Open lanes by their layer, the graph, the work area, and the number that is dragged or typed. */
+  openLanes: new Map(), graph: null, graphNow: null, graphFixed: null, area: null, scrub: null, editing: null,
   /** Layers that cannot be taken on the picture, open groups in the tree, and what is being renamed or dragged there. */
   locked: new Set(), openLayers: new Set(), renaming: null, layerDrop: null,
   /** The camera on the picture, `null` while all of it fits, and where the pointer is. */

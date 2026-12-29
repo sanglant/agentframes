@@ -119,10 +119,13 @@ function tickRun(run) {
   const now = performance.now(), late = n - run.shown, hand = Math.max(-1, ...run.frames.keys()) - n;
   if (now - run.judged > 400) {
     run.judged = now;
-    if (late > run.step + 1 && hand < 2) run.step = Math.min(8, run.step + (late > 12 ? 2 : 1)); else if (hand > 9 && run.step > 1) run.step--;
+    // A smaller picture is quicker to draw; only if that is not enough frames are left out.
+    if (late > run.step + 1 && hand < 2) { if (run.wide > 640) run.wide = 640; else run.step = Math.min(8, run.step + (late > 12 ? 2 : 1)); }
+    else if (hand > 9) { if (run.step > 1) run.step--; else if (run.wide < liveWidth() && now - (run.calmSince ??= now) > 2000) { run.wide = Math.min(liveWidth(), Math.round(run.wide * 1.5 / 160) * 160); run.calmSince = now; } }
+    if (hand <= 9) run.calmSince = null;
   }
-  if (late < 45) run.lateSince = null; else run.lateSince ??= now;
-  if (run.lateSince && now - run.lateSince > 2500 && !S.busy) return tooSlow(run, t);
+  if (late < 90) run.lateSince = null; else run.lateSince ??= now;
+  if (run.lateSince && now - run.lateSince > 5000 && !S.busy) return tooSlow(run, t);
   S.t = clamp(t, 0, total());
   pump(run);
   if (sceneAt(S.t) !== before) render(); else paintTime();
@@ -184,6 +187,8 @@ async function play() {
     return render();
   }
   if (S.isSlow) return playOn(S.t);
+  const area = areaOf();
+  if (area) return playDrawn(S.t >= area.from - 1e-3 && S.t < area.to - 1.5 / fps() ? S.t : area.from, { ...area, isLoop: true });
   playDrawn(S.t);
 }
 /** Gets the sound ready while nobody does anything, so that Play starts at once. */

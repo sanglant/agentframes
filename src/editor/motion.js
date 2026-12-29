@@ -428,8 +428,8 @@ function viewPathShapes(item, ids, { isShort } = {}) {
 
 const curvePath = (name, w, height, from = 0, to = 1) => { const f = curve(name), at = p => height - (f(p) * (to - from) + from) * height; return Array.from({ length: 25 }, (_, i) => `${i ? "L" : "M"}${(i / 24 * w).toFixed(1)} ${at(i / 24).toFixed(1)}`).join(""); };
 
-function viewKeyRows(item) {
-  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || S.anim && row !== "cut");
+function viewKeyRows(item, isAll, depth = 1) {
+  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, isMine = isSame(item, S.pick), chosen = isMine ? S.keys : new Set(), rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || (isAll || S.anim && isMine) && row !== "cut");
   const x = at => (at * pps).toFixed(1);
   return rows.map((row, n) => {
     const [name, props] = ROWS[row], moments = momentsOf(model, row), here = moments.find(at => Math.abs(at - t) < near()), before = moments.findLast(at => at < t - near()), after = moments.find(at => at > t + near()), kids = [];
@@ -440,19 +440,20 @@ function viewKeyRows(item) {
       if (own.preset) {
         const moved = live?.preset?.id === own.id ? live.preset : null, from = times[0] + (moved && moved.edge !== "to" ? moved.by : 0), to = times.at(-1) + (moved && moved.edge !== "from" ? moved.by : 0), isOut = atEnd(own.entry), hasTime = motionTime(own.entry) != null;
         kids.push(h("div", { key: `p-${own.id}`, class: "kpreset", role: "button", tabindex: "0", "aria-label": `Motion ${nameOf(own.preset)}, ${short(from)} to ${short(to)}. Press Enter to change it.`, title: S.isDragging ? null : `${nameOf(own.preset)}: drag to move it, drag its end to make it longer, click for more`, style: `left:${x(from)}px;width:${Math.max(8, (to - from) * pps).toFixed(1)}px`,
-          onpointerdown: e => { e.stopPropagation(); dragPreset(e, item, own, e.target.dataset.edge); }, onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); openPop({ kind: "preset", id: own.id }, e.currentTarget.getBoundingClientRect()); } } },
+          onpointerdown: e => { e.stopPropagation(); if (e.button) return; if (!isMine) choose(item); dragPreset(e, item, own, e.target.dataset.edge); }, onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); openPop({ kind: "preset", id: own.id }, e.currentTarget.getBoundingClientRect()); } } },
           h("i", { class: "kend", style: "left:0" }), h("i", { class: "kend", style: "left:100%" }), (to - from) * pps > 56 && h("span", null, nameOf(own.preset)), hasTime && h("b", { class: `edge ${isOut ? "from" : "to"}`, "data-edge": isOut ? "from" : "to" })));
         continue;
       }
-      const ids = times.map(at => keyId(row, own, at)), put = i => times[i] + (live?.keys?.ids.has(ids[i]) ? live.keys.by : 0), prop = used[0];
+      const ids = times.map(at => keyId(row, own, at)), put = i => times[i] + (isMine && live?.keys?.ids.has(ids[i]) ? live.keys.by : 0), prop = used[0];
       for (let i = 1; i < times.length; i++) {
         const key = used.map(prop => own.tracks[prop].find(key => Math.abs(key.at - times[i]) < 1e-3)).find(Boolean), a = Math.min(put(i - 1), put(i)), wide = Math.abs(put(i) - put(i - 1)) * pps, isOn = S.pop?.kind === "ease" && S.pop.ids.includes(ids[i]);
         kids.push(h("button", { key: `s-${ids[i]}`, class: "kseg", "data-on": isOn, "aria-label": row === "place" ? `Path and speed to ${short(times[i])}: ${easeName(key.ease)}` : `${name}: ${easeName(key.ease)}. Change the curve.`, title: S.isDragging ? null : row === "place" ? `Click to bend the path or to change the speed (${easeName(key.ease).toLowerCase()})` : `${easeName(key.ease)}. Click to choose another curve.`, style: `left:${x(a)}px;width:${wide.toFixed(1)}px`,
-          onpointerdown: e => { e.stopPropagation(); }, onclick: e => openPop({ kind: "ease", ids: [ids[i]] }, e.currentTarget.getBoundingClientRect()) },
+          onpointerdown: e => { e.stopPropagation(); }, onclick: e => { const rect = e.currentTarget.getBoundingClientRect(); if (!isMine) choose(item); openPop({ kind: "ease", ids: [ids[i]] }, rect); } },
           h("svg", { viewBox: "0 0 100 16", preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: curvePath(key.ease, 100, 16, 0.18, 0.82) }))));
       }
-      times.forEach((at, i) => kids.push(h("b", { key: `k-${ids[i]}`, class: "kf", role: "button", tabindex: "0", "aria-pressed": String(S.keys.has(ids[i])), "data-here": Math.abs(at - t) < near(), "aria-label": `${name} keyframe at ${short(at)}${tellValue(model, row, at)}`, title: S.isDragging ? null : `${name} at ${short(at)}${tellValue(model, row, at)}`, style: `left:${x(put(i))}px`,
-        onpointerdown: e => { e.stopPropagation(); if (!e.button) dragKeys(e, item, ids[i], [ids[i]]); },
+      times.forEach((at, i) => kids.push(h("b", { key: `k-${ids[i]}`, class: "kf", role: "button", tabindex: "0", "aria-pressed": String(chosen.has(ids[i])), "data-here": Math.abs(at - t) < near(), "aria-label": `${name} keyframe at ${short(at)}${tellValue(model, row, at)}`, title: S.isDragging ? null : `${name} at ${short(at)}${tellValue(model, row, at)}`, style: `left:${x(put(i))}px`,
+        onpointerdown: e => { e.stopPropagation(); if (e.button) return; if (!isMine) choose(item); dragKeys(e, item, ids[i], [ids[i]]); },
+        oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isMine) choose(item); if (!S.keys.has(ids[i])) S.keys = new Set([ids[i]]); const rect = e.currentTarget.getBoundingClientRect(); openMenu([["Copy", copyKeys, "Ctrl C"], ["Paste at the playhead", pasteAny, "Ctrl V", !S.clip], ["Delete", deleteKeys, "Del"], null, ["Speed and path…", () => openPop({ kind: "ease", ids: [...S.keys] }, rect), null, times.indexOf(at) === 0], ["Go there", () => seek(at, true)], ["Play it in a loop", loopMove, "L"]], e.clientX, e.clientY); },
         onkeydown: e => {
           const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
           if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); S.keys = new Set(e.shiftKey ? [...S.keys, ids[i]] : [ids[i]]); seek(at, true); }
@@ -460,14 +461,14 @@ function viewKeyRows(item) {
         } })));
     }
     const step = (sign, label, to) => h("button", { class: "icon bare tiny", disabled: to == null, "aria-label": `${label} keyframe of ${name}`, title: `${label} keyframe`, onclick: () => seek(to, true) }, icon(sign));
-    return lane("keys", `keys-${row}`, ROW, [h("span", { class: "cut grow" }, name), step("back", "Previous", before),
+    return lane("keys", `keys-${barKey(item)}-${row}`, ROW, [row === "cut" ? h("i", { class: "twisty" }) : h("button", { class: "icon bare tiny watch", "data-on": moments.length > 0, "aria-pressed": String(moments.length > 0), "aria-label": moments.length ? `Take all keyframes of ${name} away` : `Start to animate ${name}`, title: moments.length ? "Takes the keyframes away and keeps this value" : "Keeps keyframes of this value from now on", onclick: () => toggleWatch(item, row) }, icon("watch")), h("span", { class: "cut grow" }, name), h("span", { class: "values" }, viewValues(item, row, model)), step("back", "Previous", before),
       h("button", { class: "icon bare tiny kadd", "data-on": here != null, "aria-label": here != null ? `Delete the ${name} keyframe here` : `Add a ${name} keyframe here`, title: here != null ? "Delete the keyframe at the playhead" : "Add a keyframe at the playhead", onclick: () => {
         if (here == null) return keyHere(item, row);
         const ids = new Set(model.entries.filter(own => !own.preset).map(own => keyId(row, own, here)));
         editKeys(item, "Delete the keyframe", model => dropKeys(model, ids));
       } }, icon("key")), step("next", "Next", after)],
-    [h("i", { key: "win", class: "kwin", style: `left:${x(model.win.from)}px;width:${((model.win.to - model.win.from) * pps).toFixed(1)}px` }), kids, !kids.length && t >= model.win.from && t < model.win.to && h("span", { key: "hint", class: "hint soft", style: `left:${Math.max(8, t * pps + 10).toFixed(0)}px` }, { place: "Move it on the picture", scale: "Drag a corner on the picture", rotation: "Turn it on the picture", opacity: "Change the opacity in the properties", blur: "Change the blur in the properties" }[row])],
-    { class: "lane moves", "data-last": n === rows.length - 1 });
+    [h("i", { key: "win", class: "kwin", style: `left:${x(model.win.from)}px;width:${((model.win.to - model.win.from) * pps).toFixed(1)}px` }), kids],
+    { class: "lane moves", style: `height:${ROW}px;--depth:${depth}`, "data-last": n === rows.length - 1 });
   });
 }
 function tellValue(model, row, at) {

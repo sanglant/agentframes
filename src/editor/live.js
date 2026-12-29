@@ -22,10 +22,10 @@ async function askLive() {
   const ops = wantedOps, round = liveRound, body = { output: S.out, t: S.t, ops }, send = more => fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, ...more }) });
   wantedOps = null;
   try {
-    const answer = await send({ w: liveWidth() });
+    const area = sharpArea(), answer = await send(area ? { w: area.px, area: areaText(area) } : { w: liveWidth() });
     if (answer.ok) {
       const url = URL.createObjectURL(await answer.blob());
-      if (round === liveRound) await showLive(url); else URL.revokeObjectURL(url);
+      if (round === liveRound) await (area ? showSharp(url, area) : showLive(url)); else URL.revokeObjectURL(url);
     }
     // A text changes its own height, and in a column the place of others.
     if (round === liveRound && (S.writing || S.ghost?.isText) && !S.trial) {
@@ -54,6 +54,7 @@ function endLive(isKept) {
   S.isLive = false;
   wantedOps = null;
   liveRound++;
+  if (S.isSharp) { hideSharp(); setTimeout(wantPicture); }
   if (stillUrl) $("still").src = stillUrl;
   if (liveUrl) { const old = liveUrl; liveUrl = null; setTimeout(URL.revokeObjectURL, 1000, old); }
 }

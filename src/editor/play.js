@@ -23,6 +23,20 @@ async function wantPicture() {
   const isMain = !S.playing && S.mode === "montage" && main.key !== S.picture.key;
   const small = isMain ? null : wantedThumbs().find(({ name, key }) => S.thumbs.get(name)?.key !== key);
   if (!isMain && (S.isLive || S.isDragging)) return;
+  const area = !isMain && !S.playing && S.mode === "montage" ? sharpArea() : null, sharp = area && `${S.film.revision}|${S.out}|${Math.round(S.t * fps())}|${areaText(area)}|${area.px}`;
+  if (sharp && S.sharpKey !== sharp) {
+    isDrawing = true;
+    try {
+      const answer = await fetch(`/api/frame?output=${encodeURIComponent(S.out)}&t=${S.t.toFixed(4)}&w=${area.px}&area=${areaText(area)}`);
+      // What has changed meanwhile is drawn in the next round.
+      const isMine = !S.isLive && !S.isDragging && wantedPicture().key === S.picture.key;
+      if (isMine || !answer.ok) S.sharpKey = sharp;
+      if (answer.ok && isMine) await showSharp(URL.createObjectURL(await answer.blob()), area);
+    } catch { S.sharpKey = sharp; }
+    isDrawing = false;
+    render();
+    return wantPicture();
+  }
   if (!isMain && !small) return prepare();
   isDrawing = true;
   const slow = isMain && setTimeout(() => { S.picture.slow = true; render(); }, 400);
@@ -48,6 +62,8 @@ async function wantPicture() {
       await $("still").decode().catch(() => {});
       if (old) URL.revokeObjectURL(old);
       closeLive();
+      // The sharp part belongs to the picture before.
+      if (S.isSharp) hideSharp();
     }
     Object.assign(S.picture, { key: main.key, error, slow: false });
     if (!S.playing && wantedPicture().key === main.key) S.hold = false;
@@ -314,8 +330,9 @@ const remember = () => {
 };
 function boot() {
   try { S.previews = JSON.parse(localStorage.getItem(memory())) || {}; } catch { S.previews = {}; }
+  try { S.area = JSON.parse(localStorage.getItem(`${memory()}:area`)); } catch { S.area = null; }
   try { S.locked = new Set(JSON.parse(localStorage.getItem(`${memory()}:locked`)) ?? []); } catch { S.locked = new Set(); }
-  try { Object.assign(S, JSON.parse(localStorage.getItem(ROOM))); } catch { /* the usual arrangement */ }
+  try { const room = JSON.parse(localStorage.getItem(ROOM)) ?? {}; Object.assign(S, room, { sized: room.height != null }); } catch { /* the usual arrangement */ }
   const place = new URLSearchParams(location.hash.slice(1));
   if (S.film.outputs.some(out => out.name === place.get("output"))) S.out = place.get("output");
   if (sceneOf(place.get("scene"))) S.sel = place.get("scene");

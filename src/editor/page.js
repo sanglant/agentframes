@@ -26,7 +26,7 @@ const viewTimeArea = () => [h("div", { key: "resize", class: "resize", role: "se
 function draw() {
   const focused = document.activeElement, isScript = S.mode === "script";
   document.body.dataset.mode = S.mode;
-  document.body.style.setProperty("--time", `${S.height}px`);
+  document.body.style.setProperty("--time", `${S.film ? fitHeight() : S.height}px`);
   // The page shows the change of a pointer until the server has drawn the film with it.
   if (S.ghosts?.isDone && !S.busy && S.film && S.picture.key === wantedPicture().key && S.boxes.key === wantedBoxes().key) S.ghosts = null;
   if (S.ghost?.isDone && !S.busy && S.film && S.picture.key === wantedPicture().key && S.boxes.key === wantedBoxes().key) S.ghost = null;
@@ -55,6 +55,7 @@ function draw() {
   const isDrawn = S.playing ? !!S.run : S.hold && S.wasDrawn, isVideo = isDrawn || S.playing || S.hold && video.readyState > 1;
   $("cine").hidden = !isDrawn;
   video.hidden = !isVideo || isDrawn;
+  $("sharp").hidden = isVideo || !S.isSharp || !scenes().length;
   spare.hidden = true;
   $("still").hidden = isVideo || !stillUrl || !scenes().length;
   $("still").alt = S.film ? `Picture at ${clock(S.t)}, scene ${sceneAt(S.t) ?? "none"}` : "";
@@ -293,9 +294,9 @@ function viewExport() {
 const KEYS = [
   ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"]]],
   ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
-  ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
+  ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["U", "Show only what moves"], ["G", "Values and speed as curves"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
   ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"], ["Ctrl G", "Group, with Shift take apart"], ["Ctrl Shift L H", "Lock, hide"]]],
-  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
+  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["I O", "Begin or end the work area here; playing goes round in it"], ["X", "Take the work area away"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
 ];
 function openHelp() {
   const close = () => $("help").close();
@@ -335,7 +336,7 @@ document.onkeydown = e => {
   if (e.repeat && !",.+-=".includes(e.key)) return;
   const does = {
     ",": () => seek(S.t - frame, !!S.pick), ".": () => seek(S.t + frame, !!S.pick), Home: () => seek(0, !!S.pick), End: () => seek(total(), !!S.pick),
-    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, m: addMarker, l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
+    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, m: addMarker, u: showMoves, g: toggleGraph, i: () => areaHere("from"), o: () => areaHere("to"), x: () => setArea(null), l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => e.shiftKey ? closeGap() : deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     // Zooms what the pointer is over.

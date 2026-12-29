@@ -60,6 +60,27 @@ function viewZoom() {
   ], e.clientX, e.clientY) }, `${Math.round(camera().k * 100)}%`);
 }
 
+/** The part of the film that is seen when it is shown larger than it is, to be drawn in the pixels of the screen. */
+function sharpArea() {
+  const out = output(), { k, x, y } = camera(), view = $("view");
+  if (!S.cam || !out?.w || k * devicePixelRatio <= 1.02) return null;
+  const l = clamp(Math.floor(-x / k), 0, out.w), t = clamp(Math.floor(-y / k), 0, out.h), right = clamp(Math.ceil((view.clientWidth - x) / k), 0, out.w), bottom = clamp(Math.ceil((view.clientHeight - y) / k), 0, out.h);
+  if (right - l < 2 || bottom - t < 2) return null;
+  return { x: l, y: t, w: right - l, h: bottom - t, px: Math.min(3840, Math.round((right - l) * k * devicePixelRatio)) };
+}
+const areaText = area => [area.x, area.y, area.w, area.h].join(",");
+/** Lays a sharp part over the whole picture. */
+async function showSharp(url, area) {
+  const img = $("sharp"), out = output(), old = img.getAttribute("src");
+  img.src = url;
+  await img.decode().catch(() => {});
+  Object.assign(img.style, { left: `${area.x / out.w * 100}%`, top: `${area.y / out.h * 100}%`, width: `${area.w / out.w * 100}%`, height: `${area.h / out.h * 100}%` });
+  S.isSharp = true;
+  img.hidden = S.playing;
+  if (old) URL.revokeObjectURL(old);
+}
+function hideSharp() { S.isSharp = false; S.sharpKey = null; $("sharp").hidden = true; }
+
 // ---------- What a group looks like: as large as what it shows
 
 const isLoose = kind => ["group", "repeat", "captions"].includes(kind);
