@@ -19,8 +19,9 @@ use crate::project::grow;
 use crate::project::history::{Author, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::ops::Op;
+use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
-use crate::project::{review, Project};
+use crate::project::{cutting, listen, review, subtitles, Project};
 use crate::video;
 
 pub const GUIDE: &str = include_str!("project/guide.md");
@@ -104,7 +105,7 @@ fn outline(p: &Project) -> Result<Value> {
     let mut films = Vec::new();
     let mut scenes: Vec<Map<String, Value>> = Vec::new();
     for scene in p.script["scenes"].as_array().into_iter().flatten() {
-        let keep = ["id", "layout", "length", "only", "note", "fields"];
+        let keep = ["id", "layout", "length", "only", "note", "chapter", "fields"];
         scenes.push(keep.iter().filter_map(|key| Some((key.to_string(), scene.get(*key)?.clone()))).collect());
     }
     for output in &outputs {
@@ -254,10 +255,26 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
         let (report, found) = film::export(&p, output, &file, how, &tell)?;
         let cached = report.scenes.iter().filter(|scene| scene.cached).count();
         let took = rounded(report.seconds);
-        films.push(json!({ "output": output.name, "file": file, "frames": report.frames, "took": took, "scenes": report.scenes.len(), "cached": cached }));
+        let mut film = json!({ "output": output.name, "file": file, "frames": report.frames, "took": took, "scenes": report.scenes.len(), "cached": cached });
+        for (kind, text) in beside(&p, output) {
+            let file = into.join(format!("{}.{kind}", output.name));
+            std::fs::write(&file, text).with_context(|| file.display().to_string())?;
+            film[if kind == "srt" { "subtitles" } else { "chapters" }] = json!(file);
+        }
+        films.push(film);
         later.extend(found.into_iter().filter(|finding| !later.contains(finding)).collect::<Vec<_>>());
     }
     Ok(json!({ "revision": p.revision(), "films": films, "findings": later }))
+}
+
+/// The texts that go beside a film, with the end of their file names.
+fn beside(p: &Project, output: &Output) -> Vec<(&'static str, String)> {
+    let (Some(compiled), Ok((script, _))) = (film::compiled(p, output).0, p.typed(output)) else { return Vec::new() };
+    let chapters = subtitles::chapter_list(&subtitles::chapters(&script, &compiled));
+    [("srt", subtitles::srt(&script, &compiled)), ("chapters.txt", chapters)]
+        .into_iter()
+        .filter_map(|(kind, text)| Some((kind, text?)))
+        .collect()
 }
 
 /// Seconds of a part that is rendered to be looked at. A longer one is what `render` is for.
@@ -429,7 +446,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                 "text": own.text.as_ref().unwrap_or(&voice.spoken.text) })
         });
         scenes.push(json!({
-            "id": scene.id, "layout": scene.layout, "note": scene.note, "from": rounded(begin), "to": rounded(begin + time.frames as f64 / fps),
+            "id": scene.id, "layout": scene.layout, "note": scene.note, "chapter": scene.chapter, "from": rounded(begin), "to": rounded(begin + time.frames as f64 / fps),
             "by_voice": matches!(scene.length, Length::Voice), "transition": scene.transition, "elements": bars, "clips": clips, "voice": voice,
         }));
     }
@@ -536,6 +553,109 @@ pub fn thumb(dir: &Path, src: &str, seconds: f64, width: usize) -> Result<Vec<u8
 
 pub fn peaks(dir: &Path, src: &str, count: usize) -> Result<Value> {
     Ok(json!({ "src": src, "peaks": files::peaks(&source(dir, src)?, count)? }))
+}
+
+/// What can be heard in a file: silence, the start of its main part, speech and the beat, all in seconds of the file.
+pub fn listen(dir: &Path, src: &str) -> Result<Value> {
+    let heard = listen::heard(&open(dir)?.dir, &source(dir, src)?)?;
+    let speech: Vec<_> = heard.speech.iter().map(|(from, to)| [rounded(*from), rounded(*to)]).collect();
+    let beats: Vec<f64> = heard.beats.iter().copied().map(rounded).collect();
+    Ok(json!({ "src": src, "seconds": rounded(heard.seconds), "first": rounded(heard.first), "last": rounded(heard.last),
+        "main": rounded(heard.main), "speech": speech, "tempo": heard.tempo().map(|bpm| (bpm * 10.0).round() / 10.0), "beats": beats }))
+}
+
+/// The longest pause that stays unless another is asked for.
+pub const PAUSE: f64 = 0.5;
+
+/// Cuts pauses longer than `pause` seconds out of a clip.
+pub fn tighten(dir: &Path, scene: &str, clip: &str, pause: f64, author: Author) -> Result<Value> {
+    let store = Store::open(dir)?;
+    let p = store.project()?;
+    let own = p.script["scenes"].as_array().into_iter().flatten().find(|item| item["id"] == scene);
+    let own = own.and_then(|scene| scene["clips"].as_array()?.iter().find(|item| item["id"] == clip));
+    let src = own.with_context(|| format!("there is no clip \"{clip}\" in the scene \"{scene}\""))?["src"].as_str();
+    let src = src.context("the file of the clip differs by variant; give it one value first")?;
+    let heard = listen::heard(&p.dir, &source(dir, src)?)?;
+    let output = film::output(&p, None)?;
+    let fps = p.typed(&output).map_err(Refused)?.0.fps;
+    let (ops, gone) = cutting::tighten(&p, scene, clip, &heard, pause, fps)?;
+    if ops.is_empty() {
+        return Ok(json!({ "revision": p.revision(), "removed": 0, "notice": "there is no pause that long" }));
+    }
+    let entry = store.edit(&p.revision(), author, ops).map_err(|e| refused_at(&store, e))?;
+    let mut told = after(&store, &entry)?;
+    told["removed"] = json!(rounded(gone));
+    told["notice"] = json!("what else is timed in this scene, such as elements, cues and effects, stays where it was: check it");
+    Ok(told)
+}
+
+/// Puts markers on the beat of a track, to cut at.
+pub fn beats(dir: &Path, track: &str, every: usize, output: Option<&str>, author: Author) -> Result<Value> {
+    let seen = timeline(dir, output)?;
+    let own = seen["audio"].as_array().into_iter().flatten().find(|item| item["id"] == track);
+    let own = own.with_context(|| format!("there is no track \"{track}\""))?;
+    let starts = own["from"].as_f64().context("the track does not play in this output")?;
+    let heard = listen::heard(dir, &source(dir, own["src"].as_str().unwrap_or_default())?)?;
+    let length = seen["seconds"].as_f64().unwrap_or(0.0);
+    grown(dir, author, |p| cutting::beats(p, track, &heard, every, starts, length))
+}
+
+/// The programs that write down speech, whether each is installed, and which one this film uses.
+pub fn programs(dir: Option<&Path>) -> Result<Value> {
+    let chosen =
+        dir.map(|dir| Ok::<_, anyhow::Error>(open(dir)?.script["speech"].as_str().unwrap_or(Program::default().key()).to_string()));
+    Ok(json!({ "chosen": chosen.transpose()?, "usual": Program::default().key(), "programs": speech::PROGRAMS.map(Program::state) }))
+}
+
+/// Writes down what is said in a file of the project, or in the voice of a scene, which then gets its word times.
+pub fn transcribe(dir: &Path, what: Spoken, language: Option<&str>, with: Option<&str>, author: Author) -> Result<Value> {
+    let store = Store::open(dir)?;
+    let p = store.project()?;
+    let first = || p.script["languages"][0].as_str().map(String::from).context("the film has no language");
+    let language = language.map_or_else(first, |language| Ok(language.into()))?;
+    let with = Program::named(with.or(p.script["speech"].as_str()).unwrap_or(Program::default().key()))?;
+    let voice = match what {
+        Spoken::File(_) => None,
+        Spoken::Scene(scene) => Some(cutting::voice(&p, scene, &language)?),
+    };
+    let src = match (&voice, what) {
+        (Some((_, voice)), _) => voice["src"].as_str().unwrap_or_default(),
+        (None, Spoken::File(src)) | (None, Spoken::Scene(src)) => src,
+    };
+    ensure!(!src.ends_with(".json"), "\"{src}\" is an ElevenLabs file, which has its word times already");
+    let said = speech::said(&p.dir, &source(dir, src)?, &language, with)?;
+    ensure!(!said.words.is_empty(), "no word was heard in \"{src}\"");
+    let known = voice.as_ref().and_then(|(_, voice)| cutting::aligned(cutting::known_text(voice)?, &said.words));
+    let timings = files::keep_timings(&p.dir, src, &said.language, known.as_ref().unwrap_or(&said.words))?;
+    let mut told = match voice {
+        None => json!({ "revision": p.revision() }),
+        Some((path, voice)) => {
+            let ops = cutting::timed(&path, voice, &timings, &said.text());
+            let entry = store.edit(&p.revision(), author, ops).map_err(|e| refused_at(&store, e))?;
+            after(&store, &entry)?
+        }
+    };
+    let own = json!({ "src": src, "program": said.program, "model": said.model, "language": said.language, "timings": timings, "text": said.text(),
+        "words": said.words, "seconds": rounded(said.seconds), "took": rounded(said.took), "memory": said.memory.map(f64::round) });
+    if let (Value::Object(told), Value::Object(own)) = (&mut told, own) {
+        told.extend(own);
+    }
+    Ok(told)
+}
+
+/// What to write down.
+#[derive(Clone, Copy)]
+pub enum Spoken<'a> {
+    File(&'a str),
+    Scene(&'a str),
+}
+
+pub fn spoken<'a>(file: Option<&'a str>, scene: Option<&'a str>) -> Result<Spoken<'a>> {
+    match (file, scene) {
+        (Some(file), None) => Ok(Spoken::File(file)),
+        (None, Some(scene)) => Ok(Spoken::Scene(scene)),
+        _ => bail!("either `file` or `scene` is needed"),
+    }
 }
 
 fn source(dir: &Path, src: &str) -> Result<PathBuf> {

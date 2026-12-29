@@ -11,6 +11,7 @@ use super::media::{clear_decoder, part_of};
 use crate::video::{self, literal};
 
 const FOLDER: &str = "assets";
+const TIMINGS: &str = "timings";
 const KINDS: [(&str, &[&str]); 5] = [
     ("video", &["mp4", "mov", "mkv", "webm", "m4v", "avi"]),
     ("image", &["png", "jpg", "jpeg", "webp"]),
@@ -87,6 +88,26 @@ pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
     })();
     let src = kept.inspect_err(|_: &anyhow::Error| drop(std::fs::remove_file(&part))).with_context(|| format!("importing \"{name}\""))?;
     describe(dir, src.clone()).with_context(|| format!("\"{src}\" is in the project, but cannot be read"))
+}
+
+/// Writes word times into the project under a name of their own; a file that someone corrected stays.
+pub fn keep_timings(dir: &Path, src: &str, language: &str, words: &[(f64, f64, String)]) -> Result<String> {
+    let stem = Path::new(src).file_stem().context("the file has no name")?.to_string_lossy().into_owned();
+    let lines: Vec<String> = words.iter().map(|word| serde_json::to_string(word)).collect::<Result<_, _>>()?;
+    let text = format!("[\n  {}\n]\n", lines.join(",\n  "));
+    let folder = dir.join(TIMINGS);
+    std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
+    let names = std::iter::once(format!("{stem}-{language}.json")).chain((2..).map(|n| format!("{stem}-{language}-{n}.json")));
+    for name in names {
+        let path = folder.join(&name);
+        match std::fs::read_to_string(&path) {
+            Ok(known) if known == text => {}
+            Ok(_) => continue,
+            Err(_) => std::fs::write(&path, &text).with_context(|| path.display().to_string())?,
+        }
+        return Ok(format!("{TIMINGS}/{name}"));
+    }
+    unreachable!("the names do not end")
 }
 
 /// Every file of the project that a film can use, by name.

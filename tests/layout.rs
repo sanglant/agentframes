@@ -526,6 +526,7 @@ fn spoken(text: &str) -> BTreeMap<String, Spoken> {
     let times = |from: usize| (from..from + count).map(|i| i as f64 / 10.0).collect();
     let spoken = Spoken {
         audio: Some("a.mp3".into()),
+        from: 0.0,
         seconds: count as f64 / 10.0,
         text: text.into(),
         starts: times(0),

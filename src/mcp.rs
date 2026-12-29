@@ -153,6 +153,43 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool("assets", "Every video, picture, sound and font the film's folder has.", json!({}), &[], true),
         tool(
+            "listen",
+            "What can be heard in a file: silence at its ends, where the main part of music begins, stretches of speech, and the beats, in seconds.",
+            json!({ "file": { "type": "string", "description": "Path in the film's folder, such as assets/track.mp3" } }),
+            &["file"],
+            true,
+        ),
+        tool(
+            "tighten",
+            "Cuts long pauses in speech out of a clip, which becomes several clips, and shortens the scene by as much.",
+            json!({ "scene": { "type": "string" }, "clip": { "type": "string" },
+                "pause": { "type": "number", "description": "Longest pause in seconds that stays; 0.5 without it" } }),
+            &["scene", "clip"],
+            false,
+        ),
+        tool(
+            "beats",
+            "Puts markers on the beat of a music track, to line cuts up with, in place of those made before.",
+            json!({ "track": { "type": "string" }, "every": { "type": "integer", "minimum": 1, "description": "4 marks every fourth beat" }, "output": output }),
+            &["track"],
+            false,
+        ),
+        tool(
+            "transcribe",
+            "Writes down what is said in a file, with the time of each word; with `scene`, in the voice of that scene, which then has exact captions and cues. Needs a program that a person installed: `speech_programs` tells which.",
+            json!({ "file": { "type": "string" }, "scene": { "type": "string" }, "language": { "type": "string", "description": "Such as pl; the first one of the film without it" },
+                "with": { "type": "string", "enum": ["tinyasr", "whisper", "kirinki"], "description": "The one in script/speech without it" } }),
+            &[],
+            false,
+        ),
+        tool(
+            "speech_programs",
+            "The programs that can write down speech, whether each is installed, and what has to be put where. Installing is for the person to decide.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
             "timeline",
             "Everything over time in seconds of the film: scenes with their elements, clips and voices, the film's own elements, and sound.",
             json!({ "output": output }),
@@ -215,6 +252,17 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             let side = |key: &str| arguments[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));
             app::add_format(&dir, word("name").context("`name` is missing")?, (side("w")?, side("h")?), word("from"), Author::Agent)?
         }
+        "listen" => app::listen(&dir, word("file").context("`file` is missing")?)?,
+        "tighten" => {
+            let (scene, clip) = (word("scene").context("`scene` is missing")?, word("clip").context("`clip` is missing")?);
+            app::tighten(&dir, scene, clip, arguments["pause"].as_f64().unwrap_or(app::PAUSE), Author::Agent)?
+        }
+        "beats" => {
+            let every = arguments["every"].as_u64().unwrap_or(1) as usize;
+            app::beats(&dir, word("track").context("`track` is missing")?, every, output, Author::Agent)?
+        }
+        "transcribe" => app::transcribe(&dir, app::spoken(word("file"), word("scene"))?, word("language"), word("with"), Author::Agent)?,
+        "speech_programs" => app::programs(Some(&dir))?,
         "timeline" => app::timeline(&dir, output)?,
         "frame" => {
             let picture = app::picture(&dir, output, arguments["at"].as_f64(), WIDTH)?;

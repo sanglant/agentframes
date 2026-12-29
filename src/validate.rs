@@ -8,7 +8,7 @@ use skia_safe::Path as SkPath;
 
 use crate::color;
 use crate::draw::{load_face, load_image, load_svg, LARGEST};
-use crate::model::{Fill, Film, Font, Node, Reel, Scene, Shadow, Shape};
+use crate::model::{Fill, Film, Font, Node, Reel, Scene, Shadow, Shape, Stroke};
 use crate::video::{self, Matrix, Media};
 
 struct Check<'a> {
@@ -51,6 +51,14 @@ impl<'a> Check<'a> {
         linear.stops.iter().for_each(|(_, c)| self.colour(at, c));
     }
 
+    fn outline(&mut self, at: &str, line: Option<&Stroke>) {
+        let Some(line) = line else { return };
+        self.colour(at, &line.color);
+        if !(0.0..=200.0).contains(&line.width) {
+            self.found.push(format!("{at}: outline width {} must be from 0 to 200", line.width));
+        }
+    }
+
     fn shadow(&mut self, at: &str, shadow: &Shadow) {
         self.colour(at, &shadow.color);
         if !(0.0..=LARGEST).contains(&shadow.blur) || !(-LARGEST..=LARGEST).contains(&shadow.dy) {
@@ -70,7 +78,7 @@ impl<'a> Check<'a> {
         self.alone(at, node);
         match &node.shape {
             Shape::Group { children } => children.iter().for_each(|c| self.node(at, c)),
-            Shape::Image { src } => self.source(at, "image", src, |base, src| load_image(base, src).map(drop)),
+            Shape::Image { src, .. } => self.source(at, "image", src, |base, src| load_image(base, src).map(drop)),
             Shape::Svg { src } => self.source(at, "svg", src, |base, src| load_svg(base, src).map(drop)),
             Shape::Video(reel) => self.reel(at, reel),
             _ => {}
@@ -110,7 +118,8 @@ impl<'a> Check<'a> {
             }
         }
         match &node.shape {
-            Shape::Group { .. } | Shape::Image { .. } | Shape::Svg { .. } => {}
+            Shape::Group { .. } | Shape::Svg { .. } => {}
+            Shape::Image { outline, .. } => self.outline(at, outline.as_ref()),
             Shape::Video(reel) => {
                 if !(reel.at.is_finite() && reel.seconds > 0.0 && reel.seconds.is_finite()) {
                     self.found.push(format!("{at}: a video needs a time and a length above 0 (at {}, {} s)", reel.at, reel.seconds));
@@ -150,7 +159,8 @@ impl<'a> Check<'a> {
                     self.found.push(format!("{at}: bad path data \"{d}\""));
                 }
             }
-            Shape::Text { font, size, spans, .. } => {
+            Shape::Text { font, size, spans, outline, .. } => {
+                self.outline(at, outline.as_ref());
                 if !self.fonts.contains_key(font) {
                     self.found.push(format!("{at}: font `{font}` is not listed in `fonts`"));
                 }

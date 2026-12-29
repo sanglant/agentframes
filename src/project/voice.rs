@@ -17,6 +17,8 @@ const PAUSE: f64 = 0.35;
 pub struct Spoken {
     /// None while the voice is only planned.
     pub audio: Option<PathBuf>,
+    /// Seconds of the audio at which the voice begins.
+    pub from: f64,
     /// Length of the audio, or a guess from the text.
     pub seconds: f64,
     pub text: String,
@@ -56,6 +58,27 @@ struct Alignment {
 
 /// Reads the voice of a scene; paths in `v` start at the project folder `dir`.
 pub fn load(dir: &Path, v: &Voice) -> Result<Spoken> {
+    let whole = read(dir, v)?;
+    let (from, to) = (v.r#in.unwrap_or(0.0), v.out.unwrap_or(whole.seconds).min(whole.seconds));
+    if whole.audio.is_none() || v.r#in.is_none() && v.out.is_none() {
+        return Ok(whole);
+    }
+    ensure!(from >= 0.0 && to > from, "a voice of {} s cannot be used from {from} to {to} s", whole.seconds);
+    // A word that is cut in two is left out.
+    let is_kept = |i: &usize| whole.starts[*i] >= from - 1e-6 && whole.ends[*i] <= to + 1e-6;
+    let kept: Vec<usize> = (0..whole.starts.len()).filter(is_kept).collect();
+    let text: Vec<char> = whole.text.chars().collect();
+    Ok(Spoken {
+        from,
+        seconds: to - from,
+        text: kept.iter().map(|i| text[*i]).collect(),
+        starts: kept.iter().map(|i| whole.starts[*i] - from).collect(),
+        ends: kept.iter().map(|i| whole.ends[*i] - from).collect(),
+        ..whole
+    })
+}
+
+fn read(dir: &Path, v: &Voice) -> Result<Spoken> {
     let Some(src) = &v.src else {
         let text = v.text.as_deref().filter(|text| !text.trim().is_empty());
         return Ok(planned(text.context("a voice needs `src`, or `text` while there is no audio yet")?));
@@ -89,6 +112,7 @@ pub fn load(dir: &Path, v: &Voice) -> Result<Spoken> {
     }
     Ok(Spoken {
         audio: Some(audio),
+        from: 0.0,
         seconds: media.seconds,
         text: letters.iter().map(|l| l.c).collect(),
         starts: letters.iter().map(|l| l.start).collect(),
@@ -116,7 +140,7 @@ fn planned(text: &str) -> Spoken {
         now += if matches!(c, '.' | '?' | '!') { PAUSE } else { 0.0 };
     }
     let seconds = ends.last().copied().unwrap_or_default();
-    Spoken { audio: None, seconds, text, starts, ends, is_guessed: false }
+    Spoken { audio: None, from: 0.0, seconds, text, starts, ends, is_guessed: false }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
@@ -229,7 +253,8 @@ fn without_tags(letters: Vec<Letter>) -> Vec<Letter> {
     kept
 }
 
-fn plain(text: &str) -> String {
+/// The text without direction tags.
+pub(super) fn plain(text: &str) -> String {
     without_tags(text.chars().map(|c| Letter { c, start: 0.0, end: 0.0 }).collect()).iter().map(|l| l.c).collect()
 }
 

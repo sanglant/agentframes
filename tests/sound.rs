@@ -113,7 +113,7 @@ fn in_point_fades_and_sides() {
 #[test]
 fn a_loop_has_no_gaps() {
     let dir = TempDir::new();
-    tone(&dir, "short.wav", "aevalsrc='0.3*sin(2*PI*500*t)*between(t,0.4,9.5)':d=10:s=48000");
+    tone(&dir, "short.wav", "aevalsrc='0.3*sin(2*PI*500*t)*between(t,0.25,9.5)':d=10:s=48000");
     let track = json!({ "id": "m", "src": "short.wav", "role": "music", "loop": true, "fade_out": 0 });
     let p = project(&dir, json!({ "scenes": [scene("a", json!(25))], "audio": [track], "master": null }));
     let [left, _] = heard(&p);

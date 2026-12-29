@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use agentframes::model::{Ease, Film, Prop, Scene, Tween, VideoLayer};
 use agentframes::project::check::{Finding, Severity};
 use agentframes::project::compile::{ClipJob, Compiled};
+use agentframes::project::format::Sound;
 use agentframes::project::media;
 use agentframes::render::{self, RenderOptions};
 use agentframes::video::{self, Matrix};
@@ -46,6 +47,7 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
         focus: (0.5, 0.5),
         scale: Vec::new(),
         sound: None,
+        look: None,
     }
 }
 
@@ -229,14 +231,14 @@ fn silent_clip() {
     let silent = job("mute.mp4", 0.0, 30, (160, 90));
     prepared(&dir, &silent, 30.0);
     assert_eq!(filled(&dir, &silent).1, []);
-    let loud = ClipJob { sound: Some(-6.0), ..silent };
+    let loud = ClipJob { sound: Some(Sound { volume: -6.0, role: None }), ..silent };
     let finding = refused(&dir, &loud, "clip-without-sound");
     assert!(finding.message.contains("mute.mp4"), "{}", finding.message);
     // The picture is there all the same.
     assert!(filled(&dir, &loud).0.scenes[0].video.is_some());
     let talking = dir.join("talking.mp4");
     ffmpeg(&["-i", dir.join("mute.mp4").to_str().unwrap(), "-f", "lavfi", "-i", "sine=d=1", "-c:v", "copy", talking.to_str().unwrap()]);
-    assert_eq!(filled(&dir, &ClipJob { sound: Some(-6.0), ..job("talking.mp4", 0.0, 30, (320, 180)) }).1, []);
+    assert_eq!(filled(&dir, &ClipJob { sound: Some(Sound { volume: -6.0, role: None }), ..job("talking.mp4", 0.0, 30, (320, 180)) }).1, []);
 }
 
 #[test]

@@ -9,7 +9,7 @@ A film is a folder with two JSON files. `script.json` says what the film tells: 
 3. `edit` applies operations made for that revision. The answer has the new revision and all findings.
 4. `check` lists what is wrong. Errors stop a render; warnings do not.
 5. `frame` draws pictures at given times, `--sheet` one per scene. Look at them: a film without findings can still look bad.
-6. `render` writes `out/<output>.mp4`. After a change it draws only what changed.
+6. `render` writes `out/<output>.mp4`, beside it the spoken lines as `.srt` and the chapters as `.chapters.txt`. After a change it draws only what changed.
 
 A person may have the same film open in the editor. If someone changed a value after your revision, `edit` answers with a conflict and the present value: read it, decide, and send the edit again with the new revision. Do not write the files directly while the film is open elsewhere; such a change is recorded, but it cannot be checked first.
 
@@ -24,6 +24,11 @@ agentframes import <project> <file>            copies a file into the film's ass
 agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
+agentframes listen <project> <file>           silence, main part, speech and beat of a sound
+agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
+agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
+agentframes speech [project]                 programs that write down speech
+agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME] --sheet FILE.png
@@ -89,6 +94,8 @@ template.json:
 | `master` | `{"lufs": -14, "peak": -1}` unless given; `null` leaves all levels as they are in the files |
 | `scenes` | In order |
 | `elements` | Elements over all scenes, bottom first, see Layers |
+| `look` | Colours of all clips and videos, see Looks |
+| `speech` | The program that writes down speech: `"tinyasr"` (unless given), `"whisper"` or `"kirinki"`, see Speech to text |
 | `markers` | Moments to cut at, such as the beats of the music: `[{"at": 3.2, "text": "drop"}]`. They show nothing |
 
 ### Scene
@@ -98,6 +105,7 @@ template.json:
 | `id` | Unique, without a slash |
 | `layout` | Name of a layout |
 | `note` | What happens here, for whoever makes the film |
+| `chapter` | Title of a chapter that begins here. YouTube shows them from 3 on, if the first scene has one and each lasts 10 s |
 | `length` | Seconds, or `"voice"`: lead + voice + tail. Rounded up to whole frames |
 | `fields` | Texts and picture paths for the layout, by name. A list of rows such as `[{"text": "one"}]` feeds a `repeat` |
 | `clips` | Videos, see Clips |
@@ -120,8 +128,14 @@ Any value may differ by variant. Write an object whose keys are variant names: `
 
 - `slot` is the id of the layout's element of the kind `clip`. A clip is scaled to cover that box; `focus` is the point that stays visible when the edges are cut off, as shares of width and height.
 - Clips in one slot follow each other. All but the last need `out`. The last one runs to the end of the scene.
-- A clip is silent unless `sound` gives its volume in dB (0 is as recorded).
+- A clip is silent unless `sound` gives its volume in dB (0 is as recorded), or what it is to the film: `"speech"` is brought to the level of a voice and music goes down under it, `"ambience"` (water, a market) stays below speech, `"background"` is barely there. `{"role": "speech", "volume": 3}` has both.
+- `look` gives this clip other colours than the film's.
+- `tighten` cuts the pauses out of a clip in which someone speaks: it becomes several clips, and the scene gets shorter by as much.
 - A clip element can move, turn, fade, have a radius and lie over others. One that only stands still or zooms in renders fastest.
+
+### Looks
+
+`"look": "subtle"` in the script changes the colours of all clips and videos, on a clip or `video` element only of that one. Pictures and graphics keep theirs. By name: `none`, `subtle`, `vivid`, `warm`, `cool`, `mono`. Or in numbers: `{"contrast": 0.12, "saturation": 1.07, "brightness": 0, "warmth": 0.06}`; `saturation` 1 is as recorded, the others go from -1 to 1 with 0 as recorded.
 
 ### Layers
 
@@ -160,7 +174,18 @@ For a morph give an element the same id in both scenes, also in different layout
 
 - `src` is an ElevenLabs file with timestamps, or a sound file, with `timings` for captions and spoken cues: a JSON list of `[start, end, "word"]`.
 - `text` is what should be said. If the audio says something else, `check` warns. For a sound file set `made_from` to the text at the time of the recording: only then a later change of `text` is noticed.
+- `in` and `out` use only a part of the audio, in seconds. The audio may also be that of a video: a talking head is a silent clip and a voice with the same `src`, `in` and `out`, and then has captions.
 - `captions` replaces the lines that are made from the speech. `lead` and `tail` replace the film's.
+
+### Speech to text
+
+`transcribe` with `--scene` writes down when each word of that scene's voice is said, and sets `timings`. A `text` that is there keeps its spelling and only gets the times; without one the scene gets what was heard. With a file it only answers. The programs are not part of this one, and nothing is ever downloaded: `speech` tells which are installed and what belongs where. Installing one is for the person to decide.
+
+| `speech` | Good to know |
+|---|---|
+| `tinyasr` | Small and fast, one model for each group of languages |
+| `whisper` | Larger and slower; its large models make the fewest mistakes |
+| `kirinki` | One small model for 12 languages; tells no word times, so they are near the words and not exact |
 
 ### Sound
 
@@ -168,11 +193,15 @@ For a morph give an element the same id in both scenes, also in different layout
 
 - `role` is `music` or `effect`. Music goes down by `under` dB while someone speaks and comes back in longer pauses. An effect keeps the level of its file.
 - `at` is seconds of the film or `{"scene": "bye", "offset": 0.2}`, which moves with the scene. `in` and `out` are seconds of the file.
+- An effect that goes on after its scene is told as `sound-over-cut`: `"carry": true` lets it, `"carry": false` ends it with the scene.
+- `listen` tells where a file is silent, where the main part of music begins, and its beat. `beats` puts markers on the beat; begin scenes and clips there.
 - With a `master`, speech is brought to -15 LUFS and music to -20 before `volume`, and the whole film to the master's level.
 
 ## Template
 
-`tokens` has `colors` (`#rgb`, `#rrggbb`, `#rrggbbaa`), `fonts` (a path, or `{"src": path, "wght": 700}` for a variable font) and `text` styles: `font`, `size`, `color`, and optionally `spacing` (pixels between letters), `line_height` (1.2) and `case` (`"upper"`). Everything else uses them by name.
+`tokens` has `colors` (`#rgb`, `#rrggbb`, `#rrggbbaa`), `fonts` (a path, or `{"src": path, "wght": 700}` for a variable font) and `text` styles: `font`, `size`, `color`, and optionally `spacing` (pixels between letters), `line_height` (1.2) `case` (`"upper"`) and `outline` (`{"width": 4, "color": "ink"}`, around the letters). Everything else uses them by name.
+
+`rules` are limits that `check` watches over, for films that belong together: `{"min_shot": 1, "max_shot": 6, "max_speech_shot": 10, "effects_per_minute": 6}`. A shot lasts from one cut to the next, in seconds; `max_speech_shot` is for those in which someone speaks.
 
 A layout has `formats`, the names it has been arranged for, and `elements`, bottom first. Using it in another format is the error `format-missing`: arrange it with variant values, then add the name.
 
@@ -184,9 +213,9 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 |---|---|
 | `rect` | `fill`, `radius`, `stroke` `{"width", "color"}`, and children |
 | `text` | `style`, and `field` or `content`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
-| `image`, `svg` | `src`, or `field` with a path |
+| `image`, `svg` | `src`, or `field` with a path. An `image` can have an `outline` `{"width", "color"}` around what is not see-through, as cut-out people have on thumbnails |
 | `clip` | The place for the scene's clips; `radius` |
-| `video` | `src` or `field`, `in`, `focus`, `sound`, `radius` |
+| `video` | `src` or `field`, `in`, `focus`, `sound`, `look`, `radius` |
 | `group` | `children` |
 | `path` | `d` (SVG path data, in pixels of its own box) and `fill` |
 | `radials` | `fill` and `layers`: `{"cx", "cy", "rx", "ry", "stops": [[0, colour], [1, colour]]}` |
@@ -272,4 +301,8 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `voice-missing` | Warning: the voice is only planned; make the audio and set `src` |
 | `timings-missing` | Warning: captions and spoken cues are spread evenly over the audio; add `timings` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
+| `slow-start` | Warning: the file begins with silence or a long build-up; set `in` to the second it names |
+| `sound-over-cut` | Warning: an effect is still heard in the next scene; set `carry` |
+| `shot-too-long`, `shot-too-short`, `too-many-effects` | Warning: outside the template's `rules` |
+| `chapters-unusable` | Warning: give the first scene a `chapter`, and have at least 3 of 10 s or more |
 | `field-unused`, `override-unused` | Warning: remove it, or correct the name |

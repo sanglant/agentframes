@@ -33,9 +33,29 @@ For Claude Code, in the folder where you keep the film:
 claude mcp add agentframes -- /path/to/agentframes mcp /path/to/my-film
 ```
 
-Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
+Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
+
+## Speech to text
+
+`agentframes transcribe` writes down what is said with the time of each word, for captions that fit. The recognizer is a program of its own that you install; AgentFrames downloads nothing. Choose one for a film with `"speech"` in `script.json`:
+
+| `speech` | Download | Word times | License |
+|---|---|---|---|
+| `tinyasr` (default) | about 35 MB for each group of languages | yes | GPL-3.0 |
+| `whisper` | 190 MB (`small-q5_1`) to 1.6 GB (`large-v3-turbo`) | yes | MIT |
+| `kirinki` | 133 MB for 12 languages | no, estimated | Apache-2.0 |
+
+`agentframes speech` shows which are installed and which files belong into which folder. All three are built from source:
+
+- **TinyASR:** in [its repository](https://github.com/dkaraush/tinyasr) run `cargo build --release --features c-api`, then `cc -O2 -Iinclude /path/to/agentframes/speech/tinyasr.c target/release/libtinyasr.a -lm -lpthread -ldl -o agentframes-tinyasr`. Unpack `silero_vad.onnx.gz` and the models of your languages, such as `pl-cs-sk.tzf.gz`, with `gunzip`.
+- **Whisper:** build `whisper-cli` in [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and download a [`ggml` model](https://huggingface.co/ggerganov/whisper.cpp).
+- **Kirinki:** build `kirinki_cli` in the `cpp` folder of [its repository](https://github.com/Feanor-Labs/kirinki) and unpack `portable/kirinki-global-v1.zip` from [its model page](https://huggingface.co/FeanorLabs/Kirinki-Global).
+
+The three connections were written from the documentation of these programs and tested with stand-ins, not with the programs themselves.
+
+`node compare-speech.mjs` runs all that are installed on narration whose words are known, and shows wrong words, how far the word times are off, speed and memory.
 
 ## The engine alone
 

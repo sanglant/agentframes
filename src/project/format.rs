@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::check::Finding;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
+use super::speech::Program;
 use super::variant::{check_only, Names};
 use crate::model::{Ease, Fill, Font, Linear, Prop, Radial, Shadow, Stroke};
 
@@ -24,7 +25,7 @@ macro_rules! loose {
     };
 }
 
-loose!(Length, Field, Cue, TrackAt, Size, Pad, Items, Anchor, Scalar, Keyframe);
+loose!(Length, Field, Cue, TrackAt, Size, Pad, Items, Anchor, Scalar, Keyframe, Sound, Look);
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -51,6 +52,12 @@ pub struct Script {
     /// Moments of the film to cut at or to line things up with. They show nothing.
     #[serde(default)]
     pub markers: Vec<Marker>,
+    /// Colours of all clips and videos; pictures and graphics keep theirs.
+    #[serde(default)]
+    pub look: Option<Look>,
+    /// The program that writes down what is said.
+    #[serde(default)]
+    pub speech: Program,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -126,6 +133,9 @@ pub struct Track {
     pub fade_out: f64,
     #[serde(default)]
     pub r#loop: bool,
+    /// Whether an effect may go on after the scene in which it starts; without an answer it does, and that is told.
+    #[serde(default)]
+    pub carry: Option<bool>,
 }
 
 fn under() -> f64 {
@@ -145,6 +155,124 @@ fn fade_out() -> f64 {
 pub enum Role {
     Music,
     Effect,
+}
+
+/// The own sound of a clip or video: how loud, and what it is to the film.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sound {
+    /// In dB, on top of the level that its role gives it.
+    pub volume: f64,
+    /// Without a role it plays as it was recorded.
+    pub role: Option<SoundRole>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SoundRole {
+    /// Someone speaks: as loud as a voice, and music goes down.
+    Speech,
+    /// Water, wind, a market: heard, but below speech.
+    Ambience,
+    /// Barely there.
+    Background,
+}
+
+impl<'de> Loose<'de> for Sound {
+    const EXPECTS: &'static str = "a volume in dB, \"speech\", \"ambience\", \"background\" or {\"role\": one of them, \"volume\": dB}";
+
+    fn number(n: f64) -> Option<Self> {
+        Some(Sound { volume: n, role: None })
+    }
+
+    fn text(s: &str) -> Option<Self> {
+        let role = serde_json::from_value(json!(s)).ok()?;
+        Some(Sound { volume: 0.0, role: Some(role) })
+    }
+
+    fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let SoundParts { role, volume } = SoundParts::deserialize(d)?;
+        Ok(Sound { volume, role })
+    }
+}
+
+impl Serialize for Sound {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.role {
+            None => s.serialize_f64(self.volume),
+            Some(role) => json!({ "role": role, "volume": self.volume }).serialize(s),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SoundParts {
+    #[serde(default)]
+    role: Option<SoundRole>,
+    #[serde(default)]
+    volume: f64,
+}
+
+/// How the colours of footage are changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// -1 to 1: flatter or stronger, without cutting off light and dark.
+    pub contrast: f64,
+    /// 0 is grey, 1 as recorded.
+    pub saturation: f64,
+    /// -1 to 1.
+    pub brightness: f64,
+    /// -1 is cold, 1 is warm.
+    pub warmth: f64,
+}
+
+/// Looks by name; `none` takes the film's look away from one clip.
+pub const LOOKS: [(&str, Look); 6] = [
+    ("none", Look { contrast: 0.0, saturation: 1.0, brightness: 0.0, warmth: 0.0 }),
+    ("subtle", Look { contrast: 0.12, saturation: 1.07, brightness: 0.0, warmth: 0.06 }),
+    ("vivid", Look { contrast: 0.28, saturation: 1.2, brightness: 0.0, warmth: 0.08 }),
+    ("warm", Look { contrast: 0.08, saturation: 1.05, brightness: 0.02, warmth: 0.35 }),
+    ("cool", Look { contrast: 0.08, saturation: 1.0, brightness: 0.0, warmth: -0.3 }),
+    ("mono", Look { contrast: 0.18, saturation: 0.0, brightness: 0.0, warmth: 0.0 }),
+];
+
+impl Look {
+    pub fn is_none(&self) -> bool {
+        *self == LOOKS[0].1
+    }
+}
+
+impl<'de> Loose<'de> for Look {
+    const EXPECTS: &'static str =
+        "\"none\", \"subtle\", \"vivid\", \"warm\", \"cool\", \"mono\" or {\"contrast\", \"saturation\", \"brightness\", \"warmth\"}";
+
+    fn text(s: &str) -> Option<Self> {
+        LOOKS.iter().find(|(name, _)| *name == s).map(|(_, look)| *look)
+    }
+
+    fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let LookParts { contrast, saturation, brightness, warmth } = LookParts::deserialize(d)?;
+        let is_fine = [contrast, brightness, warmth].iter().all(|n| (-1.0..=1.0).contains(n)) && (0.0..=3.0).contains(&saturation);
+        if !is_fine {
+            return Err(serde::de::Error::custom("contrast, brightness and warmth go from -1 to 1, saturation from 0 to 3"));
+        }
+        Ok(Look { contrast, saturation, brightness, warmth })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct LookParts {
+    contrast: f64,
+    saturation: f64,
+    brightness: f64,
+    warmth: f64,
+}
+
+impl Default for LookParts {
+    fn default() -> Self {
+        LookParts { contrast: 0.0, saturation: 1.0, brightness: 0.0, warmth: 0.0 }
+    }
 }
 
 /// Where a track starts: film seconds, or an offset from the start of a scene.
@@ -187,6 +315,9 @@ pub struct Scene {
     pub id: String,
     pub layout: String,
     pub length: Length,
+    /// Title of a chapter that begins here, for the list of chapters beside the film.
+    #[serde(default)]
+    pub chapter: Option<String>,
     /// What happens here, for the people and agents who make the film.
     #[serde(default)]
     pub note: Option<String>,
@@ -297,9 +428,12 @@ pub struct Clip {
     /// The point that stays visible when the picture is cropped, as shares of its width and height.
     #[serde(default = "centre")]
     pub focus: (f32, f32),
-    /// Volume in dB; without it the clip is silent.
+    /// Its own sound; without it the clip is silent.
     #[serde(default)]
-    pub sound: Option<f64>,
+    pub sound: Option<Sound>,
+    /// Colours of this clip instead of the film's.
+    #[serde(default)]
+    pub look: Option<Look>,
     /// How it replaces the clip before it in its slot.
     #[serde(default)]
     pub transition: Option<Transition>,
@@ -319,6 +453,11 @@ pub struct Voice {
     pub timings: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+    /// Seconds of the file between which it is used.
+    #[serde(default)]
+    pub r#in: Option<f64>,
+    #[serde(default)]
+    pub out: Option<f64>,
     /// The text the audio was made from.
     #[serde(default)]
     pub made_from: Option<String>,
@@ -380,6 +519,20 @@ pub struct Template {
     pub presets: BTreeMap<String, Preset>,
     #[serde(deserialize_with = "map")]
     pub layouts: BTreeMap<String, Layout>,
+    /// Limits that `check` watches over, for a series that should feel the same.
+    #[serde(default)]
+    pub rules: Rules,
+}
+
+/// Seconds, unless said otherwise. A limit that is not given is not checked.
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Rules {
+    /// Between two cuts, with and without someone speaking.
+    pub min_shot: Option<f64>,
+    pub max_shot: Option<f64>,
+    pub max_speech_shot: Option<f64>,
+    pub effects_per_minute: Option<f64>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -408,6 +561,9 @@ pub struct TextStyle {
     pub color: Fill,
     #[serde(default)]
     pub case: Option<Case>,
+    /// A line around the letters, below them.
+    #[serde(default)]
+    pub outline: Option<Stroke>,
 }
 
 fn line_height() -> f32 {
@@ -483,9 +639,10 @@ impl Kind {
             Kind::Radials => &["fill", "layers"],
             Kind::Path => &["d", "fill"],
             Kind::Text => &["field", "content", "style", "color", "align", "valign", "max_lines"],
-            Kind::Image | Kind::Svg => &["clip", "src", "field"],
+            Kind::Image => &["clip", "src", "field", "outline"],
+            Kind::Svg => &["clip", "src", "field"],
             Kind::Clip => &["radius"],
-            Kind::Video => &["src", "field", "in", "focus", "radius", "sound"],
+            Kind::Video => &["src", "field", "in", "focus", "radius", "sound", "look"],
             Kind::Captions => &["style", "color", "align", "valign", "max_lines", "max_chars", "item"],
             Kind::Repeat => &["item", "items", "where", "gap", "column", "states"],
         };
@@ -550,9 +707,15 @@ pub struct Element {
     /// The point of a video that stays visible when it is cropped, as shares of its width and height.
     #[serde(default)]
     pub focus: Option<(f32, f32)>,
-    /// Volume of a video's own sound in dB; without it the video is silent.
+    /// A video's own sound; without it the video is silent.
     #[serde(default)]
-    pub sound: Option<f64>,
+    pub sound: Option<Sound>,
+    /// Colours of a video instead of the film's.
+    #[serde(default)]
+    pub look: Option<Look>,
+    /// A line around what is seen of a picture, also of a cut-out one.
+    #[serde(default)]
+    pub outline: Option<Stroke>,
     /// Name of the scene's field with the text or the path.
     #[serde(default)]
     pub field: Option<String>,
@@ -625,7 +788,7 @@ macro_rules! changeable {
     };
 }
 
-changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d src r#in focus sound field style color align valign
+changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d src r#in focus sound look outline field style color align valign
     max_lines max_chars content row column items r#where gap states motion);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -973,6 +1136,9 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
     let words = words![
         Script,
         Marker,
+        SoundParts,
+        LookParts,
+        Rules,
         Format,
         Pads,
         Master,

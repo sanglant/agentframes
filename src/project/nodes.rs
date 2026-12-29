@@ -5,12 +5,12 @@ use std::path::Path;
 
 use super::check::Finding;
 use super::compile::Part;
-use super::format::{Kind, Template};
+use super::format::{Kind, Look as Colours, Sound, Template};
 use super::layout::{Placed, Rect};
 use super::motion::{self, Moments};
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg};
-use crate::model::{Ease, Fill, Node, Prop, Radial, Reel, Shadow, Shape, State, Tween};
+use crate::model::{Ease, Fill, Node, Prop, Radial, Reel, Shadow, Shape, State, Stroke, Tween};
 use crate::validate;
 use crate::video::Matrix;
 
@@ -46,7 +46,9 @@ pub struct Wanted {
     pub frames: usize,
     pub size: (usize, usize),
     pub focus: (f32, f32),
-    pub sound: Option<f64>,
+    pub sound: Option<Sound>,
+    /// Its own colours, instead of the film's.
+    pub look: Option<Colours>,
     /// It may end earlier, because nobody said how long it shows.
     pub is_loose: bool,
     /// Its last frame stays if the file ends earlier.
@@ -314,7 +316,7 @@ impl<'a> Painter<'a> {
                 if own.kind == Kind::Svg {
                     Shape::Svg { src }
                 } else {
-                    Shape::Image { src }
+                    Shape::Image { src, outline: own.outline.clone() }
                 }
             }
         };
@@ -323,9 +325,13 @@ impl<'a> Painter<'a> {
 
     fn lines(&mut self, placed: &Placed) -> Vec<Node> {
         let Some(style) = placed.element.style.as_ref().and_then(|name| self.template.tokens.text.get(name)) else { return Vec::new() };
+        let colors = &self.template.tokens.colors;
+        let named = |line: &Stroke| Stroke { color: colors.get(&line.color).unwrap_or(&line.color).clone(), ..line.clone() };
+        let outline = style.outline.as_ref().map(named);
         let mut nodes = Vec::new();
         for line in &placed.lines {
-            let shape = Shape::Text { font: style.font.clone(), size: style.size, ls: style.spacing, spans: line.spans.clone() };
+            let (font, spans, outline) = (style.font.clone(), line.spans.clone(), outline.clone());
+            let shape = Shape::Text { font, size: style.size, ls: style.spacing, spans, outline };
             nodes.extend(self.drawable(placed, node(shape, Rect { x: line.x, y: line.y, w: line.w, h: line.h })));
         }
         nodes
@@ -415,6 +421,7 @@ impl<'a> Painter<'a> {
                     size: (0, 0),
                     focus: old.clip.focus,
                     sound: None,
+                    look: old.clip.look,
                     is_loose: false,
                     is_held: true,
                     starts: false,
@@ -433,6 +440,7 @@ impl<'a> Painter<'a> {
                 size: (0, 0),
                 focus: part.clip.focus,
                 sound: part.clip.sound,
+                look: part.clip.look,
                 is_loose: false,
                 is_held: false,
                 starts: true,
@@ -466,6 +474,7 @@ impl<'a> Painter<'a> {
             size: (0, 0),
             focus: own.focus.unwrap_or((0.5, 0.5)),
             sound: own.sound,
+            look: own.look,
             is_loose: own.to.is_none(),
             is_held: false,
             starts: true,

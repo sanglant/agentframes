@@ -174,6 +174,8 @@ impl Editor {
             ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
             ("GET", "/api/assets") => app::assets(dir)?,
             ("GET", "/api/peaks") => app::peaks(dir, word("src").context("`src` is missing")?, number("n").unwrap_or(1000.0) as usize)?,
+            ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
+            ("GET", "/api/speech") => app::programs(Some(dir))?,
             ("GET", "/api/thumb") => {
                 let width = number("w").unwrap_or(320.0) as usize;
                 let body = app::thumb(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0), width)?;
@@ -196,6 +198,21 @@ impl Editor {
                 let body = body()?;
                 let time = |key: &str| body[key].as_f64().with_context(|| format!("`{key}` is missing: seconds of the film"));
                 app::part(dir, body["output"].as_str(), time("from")?, time("to")?)?
+            }
+            ("POST", "/api/tighten") => {
+                let body = body()?;
+                let name = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                app::tighten(dir, name("scene")?, name("clip")?, body["pause"].as_f64().unwrap_or(app::PAUSE), Author::Editor)?
+            }
+            ("POST", "/api/beats") => {
+                let body = body()?;
+                let every = body["every"].as_u64().unwrap_or(1) as usize;
+                app::beats(dir, body["track"].as_str().context("`track` is missing")?, every, body["output"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/transcribe") => {
+                let body = body()?;
+                let what = app::spoken(body["file"].as_str(), body["scene"].as_str())?;
+                app::transcribe(dir, what, body["language"].as_str(), body["with"].as_str(), Author::Editor)?
             }
             ("POST", "/api/language") => {
                 let body = body()?;

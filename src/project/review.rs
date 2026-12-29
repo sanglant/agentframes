@@ -1,17 +1,17 @@
 //! All checks of a film: what the compiler finds, and what would render but is probably not meant.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use skia_safe::Color;
 
 use super::accept::loose_ends;
 use super::check::{merged, rounded, Finding, Severity, Site};
 use super::compile::Compiled;
-use super::format::{Cue, Kind, Scene, Script, Template};
+use super::format::{Cue, Kind, Role, Rules, Scene, Script, Template};
 use super::layout::{Placed, Rect};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
-use super::{film, media, sound, voice, Project};
+use super::{film, media, sound, subtitles, voice, Project};
 use crate::color;
 use crate::model::Fill;
 
@@ -27,6 +27,7 @@ pub fn check(p: &Project, outputs: &[Output]) -> Vec<Finding> {
             own.extend(media::inspect(&p.dir, &compiled, script.fps));
             own.extend(sound::inspect(p, &script, &compiled));
             own.extend(scenes(&script, &template, &compiled, output));
+            own.extend(pace(&script, &template.rules, &compiled));
         }
         found.extend(own.into_iter().map(|finding| named(finding, output)));
     }
@@ -109,6 +110,61 @@ fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Ou
         let film = Rect { x: 0.0, y: 0.0, w: compiled.film.width as f32, h: compiled.film.height as f32 };
         outside(placed, film, site, &mut found);
         contrast(placed, template, site, &mut found);
+    }
+    found
+}
+
+/// The limits of the template on cuts and effects, and what YouTube asks of chapters.
+fn pace(script: &Script, rules: &Rules, compiled: &Compiled) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let mut note = |code, path: String, message: String, fix: &str| {
+        found.push(warning(Finding::error(code, &path, format!("{path}: {message}"), Some(fix.into()))));
+    };
+    let film = compiled.scenes.last().map_or(0.0, |last| (last.first + last.frames) as f64 / script.fps);
+    // A cut is where a scene or a clip begins.
+    let mut cuts: Vec<(f64, String)> = Vec::new();
+    for (scene, time) in script.scenes.iter().zip(&compiled.scenes) {
+        let begin = time.first as f64 / script.fps;
+        let end = begin + time.frames as f64 / script.fps;
+        cuts.push((begin, format!("script/scenes/{}", scene.id)));
+        let mut starts: BTreeMap<&str, f64> = BTreeMap::new();
+        for clip in &scene.clips {
+            let at = starts.get(clip.slot.as_str()).copied();
+            if let Some(at) = at.filter(|at| *at < end) {
+                cuts.push((at, format!("script/scenes/{}/clips/{}", scene.id, clip.id)));
+            }
+            starts.insert(&clip.slot, at.unwrap_or(begin) + clip.out.map_or(f64::MAX, |out| out - clip.r#in));
+        }
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (i, (from, path)) in cuts.iter().enumerate() {
+        let to = cuts.get(i + 1).map_or(film, |next| next.0);
+        let shot = to - from;
+        let spoken: f64 = compiled.talk.iter().map(|(a, b, _)| (b.min(to) - a.max(*from)).max(0.0)).sum();
+        let most = if spoken * 2.0 >= shot { rules.max_speech_shot.or(rules.max_shot) } else { rules.max_shot };
+        if let Some(most) = most.filter(|most| shot > most + 1e-6) {
+            let message = format!("nothing is cut for {:.1} s, longer than the {most} s of the template's `rules`", shot);
+            note("shot-too-long", path.clone(), message, "cut to something else, or shorten it");
+        }
+        // The last shot may be as short as its sound.
+        if let Some(least) = rules.min_shot.filter(|least| shot < least - 1e-6 && i + 1 < cuts.len()) {
+            let message = format!("it shows for {:.2} s, shorter than the {least} s of the template's `rules`", shot);
+            note("shot-too-short", path.clone(), message, "show it longer, or leave it out");
+        }
+    }
+    let effects = script.audio.iter().filter(|track| track.role == Role::Effect).count();
+    if let Some(most) = rules.effects_per_minute.filter(|most| film > 0.0 && effects as f64 * 60.0 / film.max(60.0) > *most) {
+        let message = format!("{effects} effects in {film:.0} s are more than the {most} a minute of the template's `rules`");
+        note("too-many-effects", "script/audio".into(), message, "keep the effects that carry something");
+    }
+    let chapters = subtitles::chapters(script, compiled);
+    let is_short = || {
+        chapters.windows(2).any(|pair| pair[1].0 - pair[0].0 < subtitles::CHAPTER)
+            || film - chapters[chapters.len() - 1].0 < subtitles::CHAPTER
+    };
+    if !chapters.is_empty() && (chapters[0].0 > 0.0 || chapters.len() < subtitles::CHAPTERS || is_short()) {
+        let message = "YouTube will not show these chapters".into();
+        note("chapters-unusable", "script/scenes".into(), message, "start one with the first scene, and have at least 3 of 10 s or more");
     }
     found
 }

@@ -339,8 +339,9 @@ impl<'a> Builder<'a> {
             *fill = self.paint(fill, id);
         }
         let stops = element.layers.iter_mut().flatten().flat_map(|layer| &mut layer.stops).map(|(_, color)| color);
-        let edges = [element.stroke.as_mut().map(|s| &mut s.color), element.shadow.as_mut().map(|s| &mut s.color)];
-        for color in edges.into_iter().flatten().chain(stops) {
+        let edges = [&mut element.stroke, &mut element.outline].map(|line| line.as_mut().map(|line| &mut line.color));
+        let edges = edges.into_iter().chain([element.shadow.as_mut().map(|s| &mut s.color)]);
+        for color in edges.flatten().chain(stops) {
             *color = self.color(color, id);
         }
     }

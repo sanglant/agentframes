@@ -140,9 +140,15 @@ pub enum Shape {
         #[serde(default)]
         ls: f32,
         spans: Vec<Span>,
+        /// Around the letters and below them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<Stroke>,
     },
     Image {
         src: String,
+        /// Around what is not see-through.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline: Option<Stroke>,
     },
     Svg {
         src: String,
@@ -490,7 +496,7 @@ impl Node {
     fn sources<'a>(&'a self, into: &mut Vec<&'a str>) {
         match &self.shape {
             Shape::Group { children } => children.iter().for_each(|c| c.sources(into)),
-            Shape::Image { src } | Shape::Svg { src } | Shape::Video(Reel { src, .. }) => into.push(src),
+            Shape::Image { src, .. } | Shape::Svg { src } | Shape::Video(Reel { src, .. }) => into.push(src),
             _ => {}
         }
     }

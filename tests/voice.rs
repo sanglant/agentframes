@@ -25,6 +25,7 @@ fn spoken(text: &str) -> Spoken {
     let count = text.chars().count();
     Spoken {
         audio: Some("voice.mp3".into()),
+        from: 0.0,
         seconds: count as f64 / 10.0,
         text: text.into(),
         starts: (0..count).map(|i| i as f64 / 10.0).collect(),

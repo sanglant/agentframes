@@ -30,7 +30,8 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
 3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
 4. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
-5. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
+5. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
+6. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
 
@@ -49,6 +50,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 - **Same pixels:** render with `--encoder lossless` before and after, and compare `ffmpeg -v error -i F.mp4 -map 0:v -f md5 -`. An optimisation keeps the hash.
 - **Changed pixels on purpose:** `node compare.mjs <film.mp4> <hyperframes.mp4>` prints PSNR per scene. The film scores about 40 dB in 1080p and 4K; the intro is lowest at about 36. Then look at decoded frames.
+- **Speech programs:** `node compare-speech.mjs` compares the installed ones on ElevenLabs narration, all of it English.
 - **Speed:** `./quiet-bench.sh 3 x264-quick` for 4K; `node bench.mjs 3` against HyperFrames in 1080p. Other programs on this machine often take a third of the CPU, so compare CPU seconds and the "other programs" column, not wall time alone.
 
 ## Measured (59 s film, Ryzen 7 8845HS)
@@ -75,6 +77,9 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **A baked zoom works on a copy exactly 1 or 2 times the box**, so that at rest it matches the clip without a zoom.
 - **Videos among the elements are converted in pieces of 20 s and in their own shape** (`media::reel`); the engine picks the frames and the part shown. Otherwise every cut or resize in the editor would convert again.
 - **Probes are kept in memory by size and time of change** (`video::look`), because the editor asks for the same files with every picture.
+- **Speech recognizers are separate programs**, found in `~/.local/share/agentframes/speech/<name>` (or `AGENTFRAMES_SPEECH`), and never downloaded by AgentFrames. TinyASR is under the GPL, so it must not be linked; `speech/tinyasr.c` is a program of its own. The user chose TinyASR as the default. The connections were written from documentation and tested only with stand-ins (`tests/kit.rs`).
+- **Kirinki has no word times** (its timestamp heads were removed), so `Work::kirinki` gives it each stretch of speech alone and spreads the words over it.
+- **A known text keeps its spelling** (`cutting::aligned`): a recognizer only gives it the times, or captions would show misheard names.
 - **The server reads a refused request to its end** (`server::finish`); closed with unread data, the browser loses the answer.
 - **`write_png` needs `accurate_rnd+full_chroma_int`**; without them ffmpeg makes stills 2 levels darker than the video.
 - **Fades are at most half of a sound**, or the usual 0.8 s fade out would swallow short effects.
@@ -92,7 +97,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 ## Open questions for the user
 
-- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or beat detection for cuts to music.
+- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or zooms that follow a face, which need a model to be downloaded.
 - Whether to link libx264 into the process. It would skip copying about 22 GB of frames through pipes per 4K export. It needs the `libx264-dev` headers, and distributing the program would then fall under the GPL.
 
 ## Knowledge

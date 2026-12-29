@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::check::{rounded, Finding, Site};
-use super::format::{Clip, Element, Kind, Length, Pads, Scene, Script, Template, TransitionKind};
+use super::format::{Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
 pub use super::nodes::Moves;
@@ -44,7 +44,7 @@ pub struct ClipSound {
     pub from: f64,
     pub at: f64,
     pub seconds: f64,
-    pub volume: f64,
+    pub sound: Sound,
     /// Whether the video starts and ends here, or only a scene does.
     pub starts: bool,
     pub ends: bool,
@@ -86,8 +86,10 @@ pub struct ClipJob {
     pub focus: (f32, f32),
     /// Times count from the first of these frames. It is 1 before the first tween, and empty if it is always 1.
     pub scale: Vec<Tween>,
-    /// Volume of the clip's own sound in dB; without it the clip is silent.
-    pub sound: Option<f64>,
+    /// The clip's own sound; without it the clip is silent.
+    pub sound: Option<Sound>,
+    /// How its colours are changed.
+    pub look: Option<Look>,
 }
 
 /// A scene of the project in frames of the film.
@@ -315,12 +317,12 @@ impl<'a> Compiler<'a> {
         self.found.append(&mut painted.found);
         self.compiled.moves.push(std::mem::take(&mut painted.moves));
         for heard in std::mem::take(&mut painted.heard) {
-            self.compiled.sounds.extend(heard.sound.map(|volume| ClipSound {
+            self.compiled.sounds.extend(heard.sound.map(|sound| ClipSound {
                 src: heard.src,
                 from: heard.from,
                 at: begin + heard.at,
                 seconds: heard.frames as f64 / fps,
-                volume,
+                sound,
                 starts: heard.starts,
                 ends: heard.ends,
             }));
@@ -433,8 +435,14 @@ impl<'a> Compiler<'a> {
                 focus: wanted.focus,
                 scale: Vec::new(),
                 sound: wanted.sound,
+                look: self.look(wanted.look),
             });
         }
+    }
+
+    /// The colours of a video: its own or the film's, unless they change nothing.
+    fn look(&self, own: Option<Look>) -> Option<Look> {
+        own.or(self.cx.script.look).filter(|look| !look.is_none())
     }
 
     fn pads(&self, scene: &Scene) -> Pads {
@@ -515,12 +523,12 @@ impl<'a> Compiler<'a> {
         for part in parts.iter().filter(|part| part.end > part.first) {
             let Clip { src, r#in, sound, .. } = part.clip;
             let at = part.first as f64 / fps;
-            self.compiled.sounds.extend(sound.map(|volume| ClipSound {
+            self.compiled.sounds.extend(sound.map(|sound| ClipSound {
                 src: src.clone(),
                 from: r#in + (at - part.start).max(0.0),
                 at: time.first.saturating_add(part.first) as f64 / fps,
                 seconds: (part.end - part.first) as f64 / fps,
-                volume,
+                sound,
                 starts: true,
                 ends: true,
             }));
@@ -557,7 +565,7 @@ impl<'a> Compiler<'a> {
         for (from, to, part) in pieces {
             let phase = from as f64 / fps;
             if let (Some(part), Some(shown)) = (part, shown) {
-                let Clip { id, src, r#in, focus, sound, .. } = part.clip;
+                let Clip { id, src, r#in, focus, sound, look, .. } = part.clip;
                 let source = r#in + (phase - part.start).max(0.0);
                 self.compiled.clips.push(ClipJob {
                     index: self.compiled.film.scenes.len(),
@@ -578,6 +586,7 @@ impl<'a> Compiler<'a> {
                     focus: *focus,
                     scale: scale_between(shown, phase, (to - 1) as f64 / fps),
                     sound: *sound,
+                    look: self.look(*look),
                 });
             }
             self.compiled.film.scenes.push(model::Scene {

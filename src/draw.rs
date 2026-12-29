@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{ensure, Context, Result};
 use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
 use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
+use skia_safe::paint::{Join as PaintJoin, Style as PaintStyle};
 use skia_safe::textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider};
 use skia_safe::{
-    gradient_shader, image_filters, surfaces, svg, Canvas, ClipOp, Color, CubicResampler, Data, FilterMode, FontArguments, FontMgr,
-    FourByteTag, IRect, Image, Matrix, MipmapMode, Paint, Path as SkPath, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode,
-    Typeface,
+    color_filters, gradient_shader, image_filters, surfaces, svg, BlendMode, Canvas, ClipOp, Color, CubicResampler, Data, FilterMode,
+    FontArguments, FontMgr, FourByteTag, IRect, Image, Matrix, MipmapMode, Paint, Path as SkPath, Point, RRect, Rect, RoundOut,
+    SamplingOptions, TileMode, Typeface,
 };
 
-use crate::model::{Fill, Font, Node, Reel, Shadow, Shape, Span, State};
+use crate::model::{Fill, Font, Node, Reel, Shadow, Shape, Span, State, Stroke};
 
 /// The longest side of a picture, a film or a surface drawn ahead.
 pub const LARGEST: f32 = 16384.0;
@@ -153,18 +154,19 @@ impl<'s> Assets<'s> {
     }
 
     /// `area` is the node's box, which a gradient spans.
-    fn paragraph(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect) -> std::rc::Rc<Paragraph> {
-        let key = format!("{font}|{size}|{ls}|{area:?}|{}", serde_json::to_string(spans).unwrap());
-        let build = || std::rc::Rc::new(self.build(font, size, ls, spans, area));
+    fn paragraph(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect, outline: Option<&Stroke>) -> std::rc::Rc<Paragraph> {
+        let key = format!("{font}|{size}|{ls}|{area:?}|{outline:?}|{}", serde_json::to_string(spans).unwrap());
+        let build = || std::rc::Rc::new(self.build(font, size, ls, spans, area, outline));
         self.paragraphs.borrow_mut().entry(key).or_insert_with(build).clone()
     }
 
-    fn build(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect) -> Paragraph {
+    fn build(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect, outline: Option<&Stroke>) -> Paragraph {
         let mut builder = ParagraphBuilder::new(&ParagraphStyle::new(), self.fonts.clone());
         for span in spans {
             let mut style = TextStyle::new();
             style.set_font_families(&[font]).set_font_size(size).set_letter_spacing(ls);
             match &span.color {
+                _ if outline.is_some() => style.set_foreground_paint(&around(outline.expect("just asked"))),
                 Fill::Solid(hex) => style.set_color(color(hex)),
                 gradient => style.set_foreground_paint(&filled(gradient, area)),
             };
@@ -178,7 +180,7 @@ impl<'s> Assets<'s> {
     /// The letters of `text` that the font cannot draw, each once.
     pub fn missing_letters(&self, font: &str, text: &str) -> String {
         let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
-        let missing = self.build(font, 16.0, 0.0, &[span], Rect::new_empty()).unresolved_codepoints();
+        let missing = self.build(font, 16.0, 0.0, &[span], Rect::new_empty(), None).unresolved_codepoints();
         // Skia draws a box for a control character without counting it.
         let is_missing = |c: &char| c.is_control() || missing.contains(&(*c as i32));
         let mut letters = String::new();
@@ -192,7 +194,7 @@ impl<'s> Assets<'s> {
 
     pub fn text_width(&self, font: &str, size: f32, ls: f32, text: &str) -> f32 {
         let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
-        self.paragraph(font, size, ls, &[span], Rect::new_empty()).max_intrinsic_width()
+        self.paragraph(font, size, ls, &[span], Rect::new_empty(), None).max_intrinsic_width()
     }
 
     fn image(&self, src: &str) -> Arc<Image> {
@@ -247,7 +249,11 @@ pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
     match &node.shape {
         Shape::Rect { shadow: Some(shadow), .. } => grow_for_shadow(&mut r, shadow),
         // Glyphs overshoot their line box.
-        Shape::Text { size, .. } => r.outset((size * 0.25, size * 0.35)),
+        Shape::Text { size, outline, .. } => {
+            let line = outline.as_ref().map_or(0.0, |line| line.width);
+            r.outset((size * 0.25 + line, size * 0.35 + line));
+        }
+        Shape::Image { outline: Some(line), .. } => r.outset((line.width, line.width)),
         _ => {}
     }
     if clips(node, &s) && !r.intersect(clip_rect(node, &s)) {
@@ -358,6 +364,32 @@ pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
     canvas.restore_to_count(depth);
 }
 
+/// The paint of a line around letters. Half of a stroke lies inside them, hidden by the letters themselves.
+fn around(line: &Stroke) -> Paint {
+    let mut paint = solid(&line.color);
+    paint.set_style(PaintStyle::Stroke).set_stroke_width(line.width * 2.0).set_stroke_join(PaintJoin::Round);
+    paint
+}
+
+/// A picture with a line around its shape: the shape in the line's colour, moved to every side, lies below it.
+fn outlined(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, line: &Stroke) {
+    const SIDES: usize = 32;
+    let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
+    let mut area = r;
+    area.outset((line.width, line.width));
+    resting(canvas, assets, &format!("{src} {} {}", line.width, line.color), area, area, |c| {
+        let image = assets.image(src);
+        let mut paint = Paint::default();
+        paint.set_color_filter(color_filters::blend(color(&line.color), BlendMode::SrcIn));
+        for side in 0..SIDES {
+            let (sin, cos) = (side as f32 / SIDES as f32 * std::f32::consts::TAU).sin_cos();
+            let moved = r.with_offset((cos * line.width, sin * line.width));
+            c.draw_image_rect_with_sampling_options(&*image, None, moved, sampling, &paint);
+        }
+        c.draw_image_rect_with_sampling_options(&*image, None, r, sampling, &Paint::default());
+    });
+}
+
 fn picture(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect) {
     let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
     resting(canvas, assets, src, r, shown, |c| {
@@ -405,7 +437,7 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
         Shape::Group { children } => {
             for c in children {
                 match &c.shape {
-                    Shape::Image { src } if node.clip.is_some() && c.is_static() && c.base == State::default() => {
+                    Shape::Image { src, outline: None } if node.clip.is_some() && c.is_static() && c.base == State::default() => {
                         picture(canvas, assets, src, Rect::from_xywh(c.x, c.y, c.w, c.h), r)
                     }
                     _ => draw(canvas, assets, c, t),
@@ -470,17 +502,22 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             canvas.translate((node.x, node.y));
             canvas.draw_path(&SkPath::from_svg(d).expect("path data"), &filled(fill, Rect::from_wh(node.w, node.h)));
         }
-        Shape::Text { font, size, ls, spans } => {
+        Shape::Text { font, size, ls, spans, outline } => {
             // The baseline as Chrome rounds it; Skia puts half of the letter spacing before the first glyph, CSS none.
-            let p = assets.paragraph(font, *size, *ls, spans, r);
+            let p = assets.paragraph(font, *size, *ls, spans, r, None);
             let line = &p.get_line_metrics()[0];
             let (ascent, descent) = (line.ascent.round() as f32, line.descent.round() as f32);
             let baseline = node.y + ((node.h - ascent - descent) / 2.0).floor() + ascent;
-            p.paint(canvas, (node.x - ls / 2.0, baseline - p.alphabetic_baseline()));
+            let at = (node.x - ls / 2.0, baseline - p.alphabetic_baseline());
+            if let Some(line) = outline.as_ref().filter(|line| line.width > 0.0) {
+                assets.paragraph(font, *size, *ls, spans, r, Some(line)).paint(canvas, at);
+            }
+            p.paint(canvas, at);
         }
-        Shape::Image { src } => {
-            picture(canvas, assets, src, r, r);
-        }
+        Shape::Image { src, outline } => match outline.as_ref().filter(|line| line.width > 0.0) {
+            Some(line) => outlined(canvas, assets, src, r, line),
+            None => picture(canvas, assets, src, r, r),
+        },
         Shape::Video(reel) => {
             let reels = assets.reels.borrow();
             let Some(image) = reels.get(&reel_key(reel)).filter(|_| reel.shows(t)) else { return };

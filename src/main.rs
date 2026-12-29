@@ -17,6 +17,11 @@ agentframes import <project> <file>
 agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
+agentframes listen <project> <file>
+agentframes tighten <project> <scene> <clip> [--pause 0.5]
+agentframes beats <project> <track> [--every 4] [--output NAME]
+agentframes speech [project]
+agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME] --sheet FILE.png
@@ -123,7 +128,10 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "add-language" => &["--from"],
         "add-format" => &["--from", "--size"],
         "open" => &["--port"],
-        "new" | "get" | "import" | "assets" | "mcp" | "schema" | "measure" => &[],
+        "tighten" => &["--pause"],
+        "beats" => &["--every", "--output"],
+        "transcribe" => &["--scene", "--language", "--with"],
+        "new" | "get" | "import" | "assets" | "listen" | "speech" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -142,6 +150,16 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             print!("{}", app::GUIDE);
             return Ok(true);
         }
+        "speech" => {
+            args.only(1)?;
+            let told = app::programs(args.plain.first().map(Path::new))?;
+            if args.json {
+                println!("{told:#}");
+            } else {
+                programs(&told);
+            }
+            return Ok(true);
+        }
         "mcp" => {
             args.only(1)?;
             return mcp::serve(args.plain.first().map(Path::new)).map(|()| true);
@@ -150,7 +168,11 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     }
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
-    args.only(if ["get", "edit", "import", "add-language", "add-format"].contains(&command) { 2 } else { 1 })?;
+    args.only(match command {
+        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "beats" | "transcribe" => 2,
+        "tighten" => 3,
+        _ => 1,
+    })?;
     let told = match command {
         "new" => app::create(dir)?,
         "get" => app::get(dir, args.plain.get(1).map(String::as_str))?,
@@ -161,6 +183,18 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "check" => app::check(dir, output)?,
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?))?,
         "assets" => app::assets(dir)?,
+        "listen" => app::listen(dir, args.nth(1, "the file")?)?,
+        "tighten" => {
+            let (scene, clip) = (args.nth(1, "the scene")?, args.nth(2, "the clip")?);
+            app::tighten(dir, scene, clip, args.number("--pause")?.unwrap_or(app::PAUSE), Author::Agent)?
+        }
+        "beats" => app::beats(dir, args.nth(1, "the track")?, args.number("--every")?.unwrap_or(1), output, Author::Agent)?,
+        "transcribe" => {
+            let Ok(what) = app::spoken(args.plain.get(1).map(String::as_str), args.get("--scene")) else {
+                return usage("transcribe needs either a file or --scene");
+            };
+            app::transcribe(dir, what, args.get("--language"), args.get("--with"), Author::Agent)?
+        }
         "add-language" => app::add_language(dir, args.nth(1, "the name of the language")?, args.get("--from"), Author::Agent)?,
         "add-format" => {
             let size = args.get("--size").and_then(|size| size.split_once('x'));
@@ -200,7 +234,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         _ => unreachable!("every command is handled"),
     };
     let is_fine = command != "check" || told["errors"] == 0;
-    if args.json || ["get", "assets", "timeline"].contains(&command) {
+    if args.json || ["get", "assets", "timeline", "listen"].contains(&command) {
         println!("{told:#}");
     } else {
         show(command, &told);
@@ -225,6 +259,8 @@ fn show(command: &str, told: &Value) {
         "new" => println!("{} is ready. Look at it with `agentframes open`, or change it with `agentframes edit`.", word(&told["dir"])),
         "edit" | "add-language" | "add-format" => println!("revision {}", word(&told["revision"])),
         "import" => println!("{}", word(&told["src"])),
+        "tighten" => println!("revision {}, {} s of pauses are gone", word(&told["revision"]), told["removed"]),
+        "transcribe" => println!("{}\nword times: {}", word(&told["text"]), word(&told["timings"])),
         "frame" => {
             let files = told["frames"].as_array().map_or_else(|| vec![&told["file"]], |frames| frames.iter().map(|f| &f["file"]).collect());
             files.into_iter().for_each(|file| println!("{}", word(file)));
@@ -232,6 +268,7 @@ fn show(command: &str, told: &Value) {
         "render" => {
             for film in told["films"].as_array().into_iter().flatten() {
                 println!("{}: {} frames in {} s", word(&film["file"]), film["frames"], film["took"]);
+                ["subtitles", "chapters"].iter().filter_map(|key| film[key].as_str()).for_each(|file| println!("{file}"));
             }
         }
         "history" if told.get("inverse").is_some() => println!("{told:#}"),
@@ -254,6 +291,17 @@ fn show(command: &str, told: &Value) {
     }
     if command == "check" {
         println!("{} errors, {} warnings", told["errors"], told["warnings"]);
+    }
+}
+
+fn programs(told: &Value) {
+    let word = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let used = if told["chosen"].is_null() { &told["usual"] } else { &told["chosen"] };
+    for program in told["programs"].as_array().into_iter().flatten() {
+        let state = if program["installed"] == true { "installed".into() } else { format!("not installed: {}", word(&program["missing"])) };
+        println!("{} {:<8} {state}", if program["id"] == *used { "*" } else { " " }, word(&program["id"]));
+        println!("    {}, {}, {}", word(&program["source"]), word(&program["license"]), word(&program["download"]));
+        println!("    put `{}` and {} into {}", word(&program["program"]), word(&program["needs"]), word(&program["folder"]));
     }
 }
 

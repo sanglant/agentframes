@@ -15,6 +15,7 @@ use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, Im
 
 use super::check::{rounded, Finding, Severity};
 use super::compile::{ClipJob, Compiled};
+use super::format::Look;
 use crate::model::{Node, Reel, Tween, VideoLayer};
 use crate::video::{self, Matrix, Media};
 
@@ -305,7 +306,8 @@ fn is_hdr(media: &Media) -> bool {
 /// Whether the engine can read the job's frames straight from the source.
 fn is_ready(media: &Media, job: &ClipJob, fps: f64) -> bool {
     let first = job.from * fps;
-    (media.w, media.h) == (job.w, job.h)
+    job.look.is_none()
+        && (media.w, media.h) == (job.w, job.h)
         && media.constant_fps
         && (media.fps - fps).abs() <= fps * 1e-4
         && media.pix_fmt == "yuv420p"
@@ -366,6 +368,9 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
     if media.alpha {
         filters = clear(media, (job.w, job.h), fps);
     }
+    if let Some(look) = &job.look {
+        filters += &format!(",{}", coloured(look));
+    }
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
     let what = format!("{RECIPE} {hash} {} {} {}x{} {scales:?} {filters}", job.from, job.frames, job.w, job.h);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
@@ -421,6 +426,18 @@ fn trouble(said: &str) -> Option<String> {
 /// How much the source is enlarged to cover the box.
 fn cover(media: &Media, (w, h): (usize, usize)) -> f64 {
     (w as f64 / (media.w as f64 * media.sar)).max(h as f64 / media.h as f64)
+}
+
+/// Changes the colours in limited-range YUV. The contrast is a curve through black, middle grey and white, so that nothing is cut
+/// off, and warmth moves the colours from blue to red.
+fn coloured(look: &Look) -> String {
+    let Look { contrast, saturation, brightness, warmth } = look;
+    let light = format!(
+        "st(0,clip((val-16)/219,0,1));st(1,ld(0)*ld(0)*(3-2*ld(0)));16+219*clip(ld(0)+{contrast}*(ld(1)-ld(0))+{}*ld(0)*(1-ld(0)),0,1)",
+        brightness * 2.0
+    );
+    let colour = |shift: f64| format!("clip(128+(val-128)*{saturation}+{shift},16,240)");
+    format!("lutyuv=y='{light}':u='{}':v='{}'", colour(-20.0 * warmth), colour(20.0 * warmth))
 }
 
 /// The film's rate, each frame holding what a player would show then; the last may be repeated once.
