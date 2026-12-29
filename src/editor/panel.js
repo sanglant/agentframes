@@ -233,7 +233,7 @@ function viewElement(item) {
         kind === "video" && elementNumber(item, "in", "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 })),
       kind === "video" && soundFields("sound", read(item, "sound"), { ...own(item, "sound"), set: value => set({ sound: value }, "Change the sound") }, src),
       kind === "video" && focusField(src, read(item, "focus"), read(item, "in") ?? 0, value => set({ focus: value }, "Change the focus"))),
-    h("section", { key: "motion" }, h("h3", { class: "lab" }, "Motion"), h("div", { class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), !S.anim && !pickedKeys().size && viewMoveHint(item)),
+    h("section", { key: "motion" }, h("h3", { class: "lab" }, "Motion"), h("div", { class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), !S.anim && !pickedKeys().size && [viewMoveHint(item), viewPathShapes(item)]),
     h("section", { key: "layer" }, h("h3", { class: "lab" }, "Layer"), i >= 0 && h("div", { class: "acts" },
       h("button", { disabled: i >= stack.length - 1, title: "Page up", onclick: () => shiftLayer(item, 1) }, icon("up"), "Forward"), h("button", { disabled: i <= 0, title: "Page down", onclick: () => shiftLayer(item, -1) }, icon("down"), "Backward")),
       h("div", { class: "acts" }, item.source === "film" ? h("button", { title: "Moves along with the scene, and is cut to its length", onclick: () => makeScene(item) }, "Put into a scene") : !over && h("button", { title: "Can then last over several scenes", onclick: () => makeFilm(item) }, "Show it over the film"),

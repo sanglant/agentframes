@@ -60,7 +60,7 @@ const S = {
   pick: null, inside: null, scope: "scene",
   boxes: { key: null, scene: null, all: [] },
   /** What a pointer is changing right now, or has just changed until the film with it has been read. */
-  live: null, move: null, trial: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
+  live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
   zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, w: 1000 },

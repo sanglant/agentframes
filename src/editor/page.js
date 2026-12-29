@@ -70,8 +70,10 @@ function drawPop() {
   patch(own, view ?? []);
   if (!view) return;
   own.dataset.kind = S.pop.kind;
-  own.style.left = `${clamp(S.pop.x - own.offsetWidth / 2, 8, innerWidth - own.offsetWidth - 8)}px`;
+  // The window for a path lies over the list of scenes, so that the path itself stays in sight.
+  own.style.left = S.pop.kind === "ease" ? "8px" : `${clamp(S.pop.x - own.offsetWidth / 2, 8, innerWidth - own.offsetWidth - 8)}px`;
   const above = S.pop.y - own.offsetHeight - 10;
+  if (S.pop.kind === "ease") { own.style.top = "48px"; return; }
   own.style.top = `${above >= 8 ? above : Math.min((S.pop.bottom ?? S.pop.y) + 10, Math.max(8, innerHeight - own.offsetHeight - 8))}px`;
 }
 

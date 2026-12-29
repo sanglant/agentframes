@@ -63,8 +63,11 @@ function pressPicture(e) {
   const held = inChosen ?? (box && !coversAll(box) ? box : null);
   follow(e, {
     click: () => {
-      const isAgain = S.lastPress && performance.now() - S.lastPress.at < 420 && Math.hypot(e.clientX - S.lastPress.x, e.clientY - S.lastPress.y) < 6;
-      S.lastPress = isAgain ? null : { at: performance.now(), x: e.clientX, y: e.clientY };
+      const isAgain = S.lastPress && e.timeStamp - S.lastPress.at < 500 && Math.hypot(e.clientX - S.lastPress.x, e.clientY - S.lastPress.y) < 6;
+      const way = isAgain && S.lastPress.way;
+      S.lastPress = isAgain ? null : { at: e.timeStamp, x: e.clientX, y: e.clientY };
+      if (way) return way();
+      if (e.altKey && cornerHere(place)) return;
       if (isAgain) return enter(place);
       if (!item) { S.pick = S.inside = null; return; }
       choose(item, { isKept: aroundOf(box).some(one => one.id === S.inside) });

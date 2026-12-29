@@ -14,8 +14,19 @@ const power = n => p => p ** n, turned = f => p => 1 - f(1 - p), both = f => p =
 const expo = p => 2 ** (10 * (p - 1)) * p + p ** 6 * (1 - p), sine = p => 1 - Math.cos(p * Math.PI / 2), backing = over => p => p * p * ((over + 1) * p - over);
 const CURVES = { none: p => p, expoIn: expo, expoOut: turned(expo), sineIn: sine, sineOut: turned(sine), sineInOut: p => (1 - Math.cos(p * Math.PI)) / 2, back2Out: turned(backing(2)) };
 for (const n of [1, 2, 3]) Object.assign(CURVES, { [`power${n}In`]: power(n + 1), [`power${n}Out`]: turned(power(n + 1)), [`power${n}InOut`]: both(power(n + 1)) });
+/** An own curve as in CSS, by its two handles. */
+function bezier([a, b, c, d]) {
+  const at = (u, first, second) => 3 * (1 - u) * (1 - u) * u * first + 3 * (1 - u) * u * u * second + u ** 3;
+  return p => { let low = 0, high = 1; for (let i = 0; i < 24; i++) { const middle = (low + high) / 2; if (at(middle, a, c) < p) low = middle; else high = middle; } return p <= 0 ? 0 : p >= 1 ? 1 : at((low + high) / 2, b, d); };
+}
+const handlesOf = name => /^bezier\((.+)\)$/.exec(name)?.[1].split(",").map(Number) ?? null;
+/** The handles that come closest to a curve of the list, to start an own one from. */
+const CLOSEST = { none: [0.33, 0.33, 0.67, 0.67], sineIn: [0.12, 0, 0.39, 0], sineOut: [0.61, 1, 0.88, 1], sineInOut: [0.37, 0, 0.63, 1], power1In: [0.11, 0, 0.5, 0], power1Out: [0.5, 1, 0.89, 1], power1InOut: [0.45, 0, 0.55, 1],
+  power2In: [0.32, 0, 0.67, 0], power2Out: [0.33, 1, 0.68, 1], power2InOut: [0.65, 0, 0.35, 1], power3In: [0.5, 0, 0.75, 0], power3Out: [0.25, 1, 0.5, 1], power3InOut: [0.76, 0, 0.24, 1], expoIn: [0.7, 0, 0.84, 0], expoOut: [0.16, 1, 0.3, 1] };
+const nearHandles = name => handlesOf(name) ?? CLOSEST[name] ?? (name.startsWith("backIn") ? [0.36, 0, 0.66, -0.56] : [0.34, 1.56, 0.64, 1]);
 function curve(name) {
   if (CURVES[name]) return CURVES[name];
+  if (name.startsWith("bezier")) return bezier(handlesOf(name));
   const [, way, over] = /^back(In|Out)\((.+)\)$/.exec(name) ?? [];
   return !way ? CURVES.power1Out : way === "In" ? backing(Number(over)) : turned(backing(Number(over)));
 }
@@ -25,7 +36,7 @@ const EASES = [
   ["Both", [["sineInOut", "Gently"], ["power1InOut", "Softly"], ["power2InOut", "Clearly"], ["power3InOut", "Strongly"]]],
   ["Other", [["none", "Even"], ["backOut(1.7)", "Overshoots"], ["backIn(1.7)", "Winds up"]]],
 ];
-const easeName = name => { const [group, own] = EASES.flatMap(([group, all]) => all.map(one => [group, one])).find(([, one]) => one[0] === name) ?? []; return !own ? name : group === "Other" ? own[1] : `${group === "Both" ? "Speeds up, slows down" : group} ${own[1].toLowerCase()}`; };
+const easeName = name => { if (name.startsWith("bezier")) return "Own curve"; const [group, own] = EASES.flatMap(([group, all]) => all.map(one => [group, one])).find(([, one]) => one[0] === name) ?? []; return !own ? name : group === "Other" ? own[1] : `${group === "Both" ? "Speeds up, slows down" : group} ${own[1].toLowerCase()}`; };
 /** What a new keyframe gets: things start and stop calmly. */
 const USUAL_EASE = "power1InOut";
 
@@ -43,7 +54,7 @@ function motionModel(item, given = read(item, "motion"), more) {
   const win = windowOf(item), presets = { ...S.film.template.presets, ...more }, scene = lineScene(item.scene ?? S.sel), cues = sceneOf(scene?.id)?.cues || {}, bar = barsTo(item).at(-1);
   const entries = list(given).map(entry => {
     const preset = entry.preset ? pick(presets[entry.preset]) : null, params = { ...preset?.params, ...entry.with }, number = value => typeof value === "string" ? Number(params[value.slice(1)]) : value;
-    const tracks = Object.entries(pick(preset ? preset.tracks : entry.tracks) || {}).map(([prop, keys]) => [prop, list(keys).map(([t, v, ease]) => ({ t: number(t), v: number(v), ease: ease ?? "power1Out" }))]).filter(([, keys]) => keys.length);
+    const tracks = Object.entries(pick(preset ? preset.tracks : entry.tracks) || {}).map(([prop, keys]) => [prop, list(keys).map(([t, v, ease, bend]) => ({ t: number(t), v: number(v), ease: ease ?? "power1Out", bend: bend ?? null }))]).filter(([, keys]) => keys.length);
     const start = () => {
       const at = entry.at ?? 0;
       if (typeof at === "number") return win.from + at;
@@ -57,7 +68,7 @@ function motionModel(item, given = read(item, "motion"), more) {
       return tween ? tween.start - a.t : null;
     };
     const from = start(), fit = preset ? preset.fit : entry.fit, stretch = fit === "end" ? Math.max(1e-3, win.to - from) : 1;
-    return { entry, id: entry.id, preset: entry.preset ?? null, from, fit, stretch, tracks: from == null ? {} : Object.fromEntries(tracks.map(([prop, keys]) => [prop, keys.map(({ t, v, ease }) => ({ at: from + t * stretch, v, ease }))])) };
+    return { entry, id: entry.id, preset: entry.preset ?? null, from, fit, stretch, tracks: from == null ? {} : Object.fromEntries(tracks.map(([prop, keys]) => [prop, keys.map(({ t, v, ease, bend }) => ({ at: from + t * stretch, v, ease, bend }))])) };
   });
   return { item, win, entries, told: [], props: new Set() };
 }
@@ -67,16 +78,73 @@ const tracksOf = (model, prop) => model.entries.filter(own => own.tracks[prop]?.
 function valueAt(model, prop, t) {
   const tracks = tracksOf(model, prop);
   let value = tracks[0]?.keys[0].v ?? usualOf(model.item, prop);
-  for (const { keys } of tracks) {
+  for (const { own, keys } of tracks) {
     if (t < keys[0].at - 1e-6) break;
     value = keys[0].v;
     for (let i = 1; i < keys.length && t >= keys[i - 1].at; i++) {
       const [a, b] = [keys[i - 1], keys[i]];
-      value = t >= b.at - 1e-6 ? b.v : a.v + (b.v - a.v) * curve(b.ease)((t - a.at) / (b.at - a.at));
+      if (t >= b.at - 1e-6) { value = b.v; continue; }
+      const share = curve(b.ease)((t - a.at) / (b.at - a.at)), through = throughOf(own, prop, i);
+      if (!through) { value = a.v + (b.v - a.v) * share; continue; }
+      const along = share * (through.length - 1), n = clamp(Math.floor(along), 0, through.length - 2);
+      value = through[n] + (through[n + 1] - through[n]) * (along - n);
     }
   }
   return value;
 }
+// ---------- Bent paths, laid out as the engine does (`curve` in project/motion.rs)
+
+const cubic = ([a, b, c, d], u) => { const v = 1 - u; return v ** 3 * a + 3 * v * v * u * b + 3 * v * u * u * c + u ** 3 * d; };
+const pathThrough = (a, b) => { const straight = (b.v - a.v) / 3, [out, into] = b.bend ?? [straight, -straight]; return [a.v, a.v + out, b.v + into, b.v]; };
+const measured = new Map();
+/** 65 values at equal distances along the way into a keyframe, or nothing for a straight one. */
+function throughOf(own, prop, i) {
+  const keys = own.tracks[prop], [a, b] = [keys[i - 1], keys[i]], other = { x: "y", y: "x" }[prop], theirs = other && list(own.tracks[other]), j = theirs ? theirs.findIndex((key, n) => n && Math.abs(key.at - b.at) < 1e-6 && Math.abs(theirs[n - 1].at - a.at) < 1e-6 && key.ease === b.ease) : -1;
+  if (!b.bend && !(j > 0 && theirs[j].bend)) return null;
+  const mine = pathThrough(a, b), pair = j > 0 ? pathThrough(theirs[j - 1], theirs[j]) : null, key = `${mine}|${pair}`;
+  if (measured.has(key)) return measured.get(key);
+  const lengths = [0], place = u => [cubic(mine, u), pair ? cubic(pair, u) : 0];
+  for (let n = 1; n <= 256; n++) { const p = place((n - 1) / 256), q = place(n / 256); lengths.push(lengths[n - 1] + Math.hypot(p[0] - q[0], p[1] - q[1])); }
+  const whole = lengths[256], found = whole > 0 ? [] : null;
+  for (let piece = 0, n = 1; found && piece <= 64; piece++) {
+    const wanted = whole * piece / 64;
+    while (n < 256 && lengths[n] < wanted) n++;
+    const step = lengths[n] - lengths[n - 1];
+    found.push(cubic(mine, (n - 1 + (step > 0 ? (wanted - lengths[n - 1]) / step : 0)) / 256));
+  }
+  if (measured.size > 400) measured.clear();
+  measured.set(key, found);
+  return found;
+}
+const keyAt = (keys, at) => list(keys).find(key => Math.abs(key.at - at) < near());
+/** Both sides of a position get the same moments and curves, or the engine does not take them for one path. */
+function pairUp(model, own) {
+  ownTracks(model, own);
+  model.props.add("x").add("y");
+  const times = [...list(own.tracks.x), ...list(own.tracks.y)].map(key => key.at);
+  for (const [prop, other] of [["x", "y"], ["y", "x"]]) {
+    const lacking = times.filter(at => !keyAt(own.tracks[prop], at)).map(at => ({ at, v: tidy(prop, valueAt(model, prop, at)), ease: keyAt(own.tracks[other], at).ease, bend: null }));
+    own.tracks[prop] = [...list(own.tracks[prop]), ...lacking.filter((key, i) => !lacking.slice(0, i).some(one => Math.abs(one.at - key.at) < near()))].sort((a, b) => a.at - b.at);
+  }
+  for (const key of own.tracks.y) { const twin = keyAt(own.tracks.x, key.at); key.at = twin.at; key.ease = twin.ease; }
+}
+/** Sets the handles of the way into a keyframe: `[out, in]` as points, or nothing for a straight way. */
+function setBend(model, own, at, handles) {
+  pairUp(model, own);
+  for (const prop of ["x", "y"]) keyAt(own.tracks[prop], at).bend = handles ? handles.map(p => Math.round(p[prop]) + 0) : null;
+}
+/** The pieces of a position's way, each with both ends and its handles as offsets. */
+function piecesOf(model, own) {
+  const times = [...new Set(["x", "y"].flatMap(prop => list(own.tracks[prop]).map(key => key.at)))].sort((a, b) => a - b).filter((at, i, all) => !i || at - all[i - 1] > 1e-4), spot = at => ({ at, x: valueAt(model, "x", at), y: valueAt(model, "y", at) });
+  return times.slice(1).map((at, i) => {
+    const a = spot(times[i]), b = spot(at), keys = { x: keyAt(own.tracks.x, at), y: keyAt(own.tracks.y, at) }, isBent = !!(keys.x?.bend || keys.y?.bend), side = n => ({ x: keys.x?.bend?.[n] ?? (n ? a.x - b.x : b.x - a.x) / 3, y: keys.y?.bend?.[n] ?? (n ? a.y - b.y : b.y - a.y) / 3 });
+    return { a, b, out: side(0), into: side(1), isBent, id: keyId("place", own, at) };
+  });
+}
+const isStraight = ({ a, b, out, into }) => { const d = { x: b.x - a.x, y: b.y - a.y }, off = p => Math.abs(p.x * d.y - p.y * d.x) / (Math.hypot(d.x, d.y) || 1); return off(out) < 1 && off(into) < 1; };
+/** Whether the way goes through a point without a corner. */
+const isSmooth = (before, after) => { if (!before || !after) return false; const p = before.into, q = after.out, m = Math.hypot(p.x, p.y), n = Math.hypot(q.x, q.y); return m > 0.5 && n > 0.5 && (before.isBent || after.isBent) && (p.x * q.x + p.y * q.y) / m / n < -0.9995; };
+
 const MOVES = Object.values(ROWS).flatMap(([, props]) => props);
 const stateAt = (model, t) => Object.fromEntries(MOVES.map(prop => [prop, valueAt(model, prop, t)]));
 
@@ -86,7 +154,7 @@ function motionJson(model) {
   return model.entries.filter(own => !own.isChanged || Object.values(own.tracks).some(keys => keys.length)).map(own => {
     if (!own.isChanged) return own.entry;
     const { preset, with: _, tracks: __, fit: ___, ...rest } = own.entry;
-    const tracks = MOVES.filter(prop => own.tracks[prop]?.length).map(prop => [prop, own.tracks[prop].map(({ at, v, ease }, i) => [ms((at - own.from) / own.stretch), v, ...(i && ease !== "power1Out" ? [ease] : [])])]);
+    const tracks = MOVES.filter(prop => own.tracks[prop]?.length).map(prop => [prop, own.tracks[prop].map(({ at, v, ease, bend }, i) => [ms((at - own.from) / own.stretch), v, ...(i && (ease !== "power1Out" || bend) ? [ease] : []), ...(i && bend ? [bend] : [])])]);
     return { ...rest, ...(own.fit && { fit: own.fit }), tracks: Object.fromEntries(tracks) };
   });
 }
@@ -155,7 +223,12 @@ function putKeys(model, t, values, { ease, anchor } = {}) {
       }
       const keys = own.tracks[prop], here = keys.find(key => Math.abs(key.at - t) < near());
       if (here) { here.v = v; if (ease) here.ease = ease; }
-      else { const i = keys.findIndex(key => key.at > t), next = keys[i]; keys.splice(i < 0 ? keys.length : i, 0, { at: t, v, ease: ease ?? next?.ease ?? USUAL_EASE }); }
+      else {
+        const i = keys.findIndex(key => key.at > t), next = keys[i], added = { at: t, v, ease: ease ?? next?.ease ?? USUAL_EASE, bend: null };
+        // A point on a bent way divides it: both halves keep their shape.
+        if (i > 0 && next.bend) { const [a, b, c, d] = pathThrough(keys[i - 1], next), u = curve(next.ease)((t - keys[i - 1].at) / (next.at - keys[i - 1].at)), mix = (p, q) => p + (q - p) * u, p = mix(a, b), q = mix(b, c), w = mix(c, d), m = mix(p, q), n = mix(q, w), at = mix(m, n); added.bend = [Math.round(p - a), Math.round(m - at)]; next.bend = [Math.round(n - at), Math.round(w - d)]; }
+        keys.splice(i < 0 ? keys.length : i, 0, added);
+      }
       untangle(model, own);
       return own;
     });
@@ -180,7 +253,12 @@ function shiftKeys(model, ids, by) {
   for (const own of changed) untangle(model, own);
   return found;
 }
-const dropKeys = (model, ids) => eachKey(model, ids, (own, prop, chosen) => { ownTracks(model, own); own.tracks[prop] = own.tracks[prop].filter(key => !chosen.includes(key)); });
+const dropKeys = (model, ids) => eachKey(model, ids, (own, prop, chosen) => {
+  ownTracks(model, own);
+  const keys = own.tracks[prop];
+  // The handles at the ends stay when a point between them goes.
+  for (const key of chosen) { const i = keys.indexOf(key), next = keys[i + 1]; if (i > 0 && next && (key.bend || next.bend)) next.bend = [pathThrough(keys[i - 1], key)[1] - keys[i - 1].v, pathThrough(key, next)[2] - next.v]; keys.splice(i, 1); }
+});
 
 /** Changes the keyframes of an element in one edit. */
 function editKeys(item, label, change, { after, base } = {}) {
@@ -321,10 +399,29 @@ const movedAnchor = (at, by) => !isObject(at) ? ms((at ?? 0) + by) : "end" in at
 /** Turns a preset into keyframes that can be changed one by one. It keeps what its times count from. */
 const freePreset = (item, id) => editKeys(item, "Turn into keyframes", model => { const own = model.entries.find(own => own.id === id); ownTracks(model, own); model.told = []; Object.keys(own.tracks).forEach(prop => model.props.add(prop)); model.props.delete("x"); model.props.delete("y"); }, { after: () => { S.pop = null; } });
 
+const giveEase = (model, ids, ease) => eachKey(model, ids, (own, prop, chosen) => { ownTracks(model, own); for (const key of chosen) key.ease = ease; });
+const setEase = (item, ids, ease) => editKeys(item, "Change the curve", model => giveEase(model, ids, ease));
+
+/** The shapes a stretch of the path can have, seen in the direction of the move. `side` says how far each handle bows to the left. */
+const SHAPES = [["Straight", null, "M4 15H44"], ["Arc left", [0.35, 0.35], "M4 22C16 2 32 2 44 22"], ["Arc right", [-0.35, -0.35], "M4 8C16 28 32 28 44 8"], ["S-curve", [0.45, -0.45], "M4 15C16 -8 32 38 44 15"]];
+const shapeHandles = ({ a, b }, side) => { const d = { x: b.x - a.x, y: b.y - a.y }, left = { x: d.y, y: -d.x }; return side && [{ x: d.x / 3 + left.x * side[0], y: d.y / 3 + left.y * side[0] }, { x: -d.x / 3 + left.x * side[1], y: -d.y / 3 + left.y * side[1] }]; };
+const hasShape = (piece, side) => side ? piece.isBent && shapeHandles(piece, side).every((p, i) => { const own = [piece.out, piece.into][i]; return Math.hypot(p.x - own.x, p.y - own.y) < 2; }) : !piece.isBent;
+/** The stretches of the path that these keyframes end, or all of them. */
+const stretches = (model, ids) => model.entries.flatMap(own => piecesOf(model, own).map(piece => ({ ...piece, own: own.id }))).filter(piece => !ids?.size || ids.has(piece.id));
+
+function viewPathShapes(item, ids, { isShort } = {}) {
+  const pieces = stretches(motionModel(item), ids);
+  if (!pieces.length) return null;
+  const set = side => editKeys(item, side ? "Bend the path" : "Straighten the path", model => { for (const piece of stretches(model, ids)) setBend(model, ownOf(model, piece.own), piece.b.at, shapeHandles(piece, side)); });
+  return h("div", { key: "path", class: "pathshapes", role: "group", "aria-label": "Path" }, h("h3", { class: "lab" }, "Path", h("span", { class: "soft" }, " the line it moves along")),
+    h("div", null, SHAPES.map(([name, side, d]) => h("button", { key: name, class: "shape", "aria-pressed": String(pieces.every(piece => hasShape(piece, side))), onclick: () => set(side) }, h("svg", { viewBox: "0 0 48 30", "aria-hidden": "true" }, h("path", { d }), h("circle", { cx: 4, cy: +/M4 (\d+)/.exec(d)[1], r: 2.5 }), h("circle", { cx: 44, cy: +/(\d+)$/.exec(d.replace("H44", "H44 15"))[1], r: 2.5 })), h("span", null, name)))),
+    !isShort && h("p", { class: "soft" }, "Or drag the round grip on the picture for any other shape.", pieces.length === 1 && [" ", h("button", { class: "link", title: "Double click on the point does the same", onclick: () => turnCorner(item, pieces[0].own, pieces[0].b.at) }, "Round or sharp corner at its end")]));
+}
+
 const curvePath = (name, w, height, from = 0, to = 1) => { const f = curve(name), at = p => height - (f(p) * (to - from) + from) * height; return Array.from({ length: 25 }, (_, i) => `${i ? "L" : "M"}${(i / 24 * w).toFixed(1)} ${at(i / 24).toFixed(1)}`).join(""); };
 
 function viewKeyRows(item) {
-  const model = motionModel(item), live = S.live, pps = zoom(), t = S.t, rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || S.anim && row !== "cut");
+  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || S.anim && row !== "cut");
   const x = at => (at * pps).toFixed(1);
   return rows.map((row, n) => {
     const [name, props] = ROWS[row], moments = momentsOf(model, row), here = moments.find(at => Math.abs(at - t) < near()), before = moments.findLast(at => at < t - near()), after = moments.find(at => at > t + near()), kids = [];
@@ -342,7 +439,7 @@ function viewKeyRows(item) {
       const ids = times.map(at => keyId(row, own, at)), put = i => times[i] + (live?.keys?.ids.has(ids[i]) ? live.keys.by : 0), prop = used[0];
       for (let i = 1; i < times.length; i++) {
         const key = used.map(prop => own.tracks[prop].find(key => Math.abs(key.at - times[i]) < 1e-3)).find(Boolean), a = Math.min(put(i - 1), put(i)), wide = Math.abs(put(i) - put(i - 1)) * pps, isOn = S.pop?.kind === "ease" && S.pop.ids.includes(ids[i]);
-        kids.push(h("button", { key: `s-${ids[i]}`, class: "kseg", "data-on": isOn, "aria-label": `${name}: ${easeName(key.ease)}. Change the curve.`, title: S.isDragging ? null : `${easeName(key.ease)}. Click to choose another curve.`, style: `left:${x(a)}px;width:${wide.toFixed(1)}px`,
+        kids.push(h("button", { key: `s-${ids[i]}`, class: "kseg", "data-on": isOn, "aria-label": row === "place" ? `Path and speed to ${short(times[i])}: ${easeName(key.ease)}` : `${name}: ${easeName(key.ease)}. Change the curve.`, title: S.isDragging ? null : row === "place" ? `Click to bend the path or to change the speed (${easeName(key.ease).toLowerCase()})` : `${easeName(key.ease)}. Click to choose another curve.`, style: `left:${x(a)}px;width:${wide.toFixed(1)}px`,
           onpointerdown: e => { e.stopPropagation(); }, onclick: e => openPop({ kind: "ease", ids: [ids[i]] }, e.currentTarget.getBoundingClientRect()) },
           h("svg", { viewBox: "0 0 100 16", preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: curvePath(key.ease, 100, 16, 0.18, 0.82) }))));
       }
@@ -385,17 +482,37 @@ $("pop").onkeydown = e => {
   next?.focus();
 };
 
-function viewEases(current, set) {
-  return EASES.map(([group, all]) => h("div", { key: group, class: "easerow", role: "group", "aria-label": group }, h("span", { class: "soft" }, group), h("div", null, all.map(([name, label]) => h("button", { key: name, class: "ease", "aria-pressed": String(name === current), "aria-label": easeName(name), title: easeName(name), onclick: () => set(name) },
-    h("svg", { viewBox: "-3 -7 46 34", "aria-hidden": "true" }, h("path", { class: "axis", d: "M0 20H40M0 0H40" }), h("path", { d: curvePath(name, 40, 20) })), h("span", null, label))))));
+function viewEases(current, set, tryIt) {
+  return [EASES.map(([group, all]) => h("div", { key: group, class: "easerow", role: "group", "aria-label": group }, h("span", { class: "soft" }, group), h("div", null, all.map(([name, label]) => h("button", { key: name, class: "ease", "aria-pressed": String(name === current), "aria-label": easeName(name), title: easeName(name), onclick: () => set(name) },
+    h("svg", { viewBox: "-3 -7 46 34", "aria-hidden": "true" }, h("path", { class: "axis", d: "M0 20H40M0 0H40" }), h("path", { d: curvePath(name, 40, 20) })), h("span", null, label))),
+    group === "Other" && h("button", { key: "own", class: "ease ownstart", "aria-pressed": String(!!handlesOf(current)), title: "Your own curve, starting from the one that is chosen", onclick: () => handlesOf(current) || set(`bezier(${nearHandles(current)})`) }, h("svg", { viewBox: "-3 -7 46 34", "aria-hidden": "true" }, h("path", { class: "axis", d: "M0 20H40M0 0H40" }), h("path", { d: "M0 20C22 20 14 0 40 0" }), h("path", { class: "arm", d: "M0 20H22M40 0H14" }), h("circle", { cx: 22, cy: 20, r: 3 }), h("circle", { cx: 14, cy: 0, r: 3 })), h("span", null, "Own"))))), viewOwnCurve(current, set, tryIt)];
+}
+/** An own curve: two handles on a graph of time and way. */
+function viewOwnCurve(current, set, tryIt = () => {}) {
+  const isOwn = !!handlesOf(current), W = 220, H = 96, low = -0.5, high = 1.5, x = v => v * W, y = v => (high - v) / (high - low) * H;
+  if (!isOwn) return null;
+  const now = S.curve ?? handlesOf(current), name = `bezier(${now})`;
+  const drag = (e, n) => {
+    e.preventDefault(); e.stopPropagation();
+    const box = e.currentTarget.closest("svg").getBoundingClientRect();
+    follow(e, { click: () => {}, cancel: () => { S.curve = null; tryIt(null); },
+      move: ({ e }) => { const next = [...now], round = v => Math.round(v * 100) / 100; next[n] = round(clamp((e.clientX - box.left) / box.width, 0, 1)); next[n + 1] = round(clamp(high - (e.clientY - box.top) / box.height * (high - low), low, high)); if (e.shiftKey) next[n + 1] = Math.round(next[n + 1]); S.curve = next; tryIt(`bezier(${next})`); render(); },
+      end: () => { const next = S.curve; Promise.resolve(next && set(`bezier(${next})`)).then(() => { S.curve = null; tryIt(null); render(); }); } });
+  };
+  const nudge = (e, n) => { const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key]; if (!by || S.busy) return; e.preventDefault(); e.stopPropagation(); const next = [...now]; next[n] = clamp(Math.round((next[n] + by[0] * 0.05) * 100) / 100, 0, 1); next[n + 1] = clamp(Math.round((next[n + 1] + by[1] * 0.05) * 100) / 100, low, high); set(`bezier(${next})`); };
+  const grip = (n, ax, ay) => [h("path", { key: `l${n}`, class: "arm", d: `M${x(ax)} ${y(ay)}L${x(now[n])} ${y(now[n + 1])}` }), h("circle", { key: `h${n}`, class: "armend", cx: x(now[n]), cy: y(now[n + 1]), r: 6, tabindex: "0", role: "slider", "aria-label": n ? "Handle at the end" : "Handle at the start", "aria-valuetext": `${now[n]}, ${now[n + 1]}`, onpointerdown: e => drag(e, n), onkeydown: e => nudge(e, n) })];
+  return h("div", { key: "own", class: "easerow own" }, h("span", { class: "soft" }, "Own curve"), h("svg", { class: "graph", viewBox: `-8 -8 ${W + 16} ${H + 16}` }, h("path", { class: "axis", d: `M0 ${y(0)}H${W}M0 ${y(1)}H${W}M0 0V${H}M${W} 0V${H}` }), h("path", { class: "shape", d: Array.from({ length: 61 }, (_, i) => `${i ? "L" : "M"}${x(i / 60).toFixed(1)} ${y(curve(name)(i / 60)).toFixed(1)}`).join("") }), grip(0, 0, 0), grip(2, 1, 1)),
+    h("p", { class: "soft num" }, `Across is time, up is the way. ${now.join(", ")}`));
 }
 function viewPop() {
   const { kind, item, ids, id } = S.pop, model = item?.kind === "element" && isThere(item) ? motionModel(item) : null;
   if (kind === "ease" && model) {
     const keys = chosenKeys(item, new Set(ids)), current = keys[0]?.ease;
     if (!keys.length) return null;
-    return [h("header", { key: "head", class: "pophead" }, h("b", null, "How it moves"), h("button", { class: "bare", title: "Play it over and over (L)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
-      viewEases(current, ease => editKeys(item, "Change the curve", model => eachKey(model, new Set(ids), (own, prop, chosen) => { ownTracks(model, own); for (const key of chosen) key.ease = ease; })))];
+    return [h("header", { key: "head", class: "pophead" }, h("b", null, keys[0].row === "place" ? "Path and speed" : "How it changes"), h("button", { class: "bare", title: "Play it over and over (L)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
+      keys[0].row === "place" && viewPathShapes(item, new Set(ids)),
+      h("h3", { key: "speed", class: "lab" }, "Speed", h("span", { class: "soft" }, " how fast it goes along the way")),
+      viewEases(current, ease => setEase(item, new Set(ids), ease), ease => { S.trialEase = ease && { ids: new Set(ids), ease }; })];
   }
   if (kind === "preset" && model) {
     const own = model.entries.find(own => own.id === id), side = own && atEnd(own.entry) ? "out" : "in";
@@ -423,10 +540,92 @@ function middleIn(box, state) {
   return point(outerOf(box), box.x + ox + state.x, box.y + oy + state.y);
 }
 /** The keyframes as they will be when the pointer lets go. */
-function trialModel(item) {
+function trialModel(item, isLane) {
   const model = motionModel(item);
-  if (S.trial) putKeys(model, S.trial.at, S.trial.values, { anchor: S.trial.anchor });
+  if (S.trialEase) giveEase(model, S.trialEase.ids, S.trialEase.ease);
+  if (S.trialBend) S.trialBend(model);
+  if (S.trial && !isLane) putKeys(model, S.trial.at, S.trial.values, { anchor: S.trial.anchor });
   return model;
+}
+
+// ---------- Bending the path, as with a pen tool
+
+const ownOf = (model, id) => model.entries.find(own => own.id === id);
+/** After a click on a point of the path, whatever lies there gets the second one of a double click. */
+function isSecondClick(e) {
+  const way = S.lastPress?.way && e.timeStamp - S.lastPress.at < 500 && Math.hypot(e.clientX - S.lastPress.x, e.clientY - S.lastPress.y) < 6 && S.lastPress.way;
+  if (!way) return false;
+  S.lastPress = null;
+  way();
+  return true;
+}
+/** Shows a change of the handles, and writes it when the pointer lets go. */
+function followBend(e, item, id, at, change) {
+  const base = S.film.revision, chosen = keyId("place", { id }, at);
+  e.stopPropagation();
+  e.preventDefault();
+  follow(e, {
+    click: last => { if (isSecondClick(e)) return; S.keys = new Set([chosen]); openPop({ kind: "ease", ids: [chosen] }, { left: last.clientX, width: 0, top: last.clientY - 8, bottom: last.clientY + 8 }); },
+    cancel: () => { S.trialBend = S.move = null; },
+    move: held => {
+      const make = change(held);
+      S.trialBend = model => make(model, ownOf(model, id));
+      S.move = { tip: "bends the path", isPath: true };
+      paint();
+    },
+    end: () => {
+      const make = S.trialBend;
+      S.move = null;
+      if (make) editKeys(item, "Bend the path", make, { base, after: () => { S.keys = new Set([chosen]); } }).then(() => { S.trialBend = null; render(); });
+    },
+  });
+}
+/** The line itself follows the pointer: both handles share the way, depending on where it was taken. */
+function dragWay(e, box, item, id, piece, rest) {
+  const start = inFilm(e);
+  // Close to the middle of the element a drag is meant for the element, unless the grip was taken.
+  if (e.button || rest && Math.hypot(start.x - rest.x, start.y - rest.y) * scaleOfFrame() < 24) return;
+  const back = outerOf(box).inverse(), film = middleIn(box, { x: 0, y: 0 }), here = turnOnly(back, start.x - film.x, start.y - film.y), way = prop => [piece.a[prop], piece.a[prop] + piece.out[prop], piece.b[prop] + piece.into[prop], piece.b[prop]];
+  const u = clamp(Array.from({ length: 101 }, (_, i) => i / 100).map(u => ({ u, far: Math.hypot(cubic(way("x"), u) - here.x, cubic(way("y"), u) - here.y) })).sort((a, b) => a.far - b.far)[0].u, 0.08, 0.92);
+  const share = u <= 1 / 6 ? 0 : u <= 0.5 ? ((6 * u - 1) / 2) ** 3 / 2 : u <= 5 / 6 ? (1 - ((6 * (1 - u) - 1) / 2) ** 3) / 2 + 0.5 : 1, first = (1 - share) / (3 * u * (1 - u) ** 2), second = share / (3 * u * u * (1 - u));
+  followBend(e, item, id, piece.b.at, ({ dx, dy }) => {
+    const k = scaleOfFrame(), by = turnOnly(back, dx / k, dy / k);
+    return (model, own) => setBend(model, own, piece.b.at, [{ x: piece.out.x + by.x * first, y: piece.out.y + by.y * first }, { x: piece.into.x + by.x * second, y: piece.into.y + by.y * second }]);
+  });
+}
+/** Moves one handle. On a round point the other side turns along, unless Alt is held. */
+function dragBend(e, box, item, id, at, side) {
+  const model = motionModel(item), pieces = piecesOf(model, ownOf(model, id)), i = pieces.findIndex(piece => Math.abs(piece.b.at - at) < near()), piece = pieces[i], other = side === "out" ? pieces[i - 1] : pieces[i + 1], isRound = side === "out" ? isSmooth(other, piece) : isSmooth(piece, other), back = outerOf(box).inverse();
+  followBend(e, item, id, at, ({ dx, dy, e }) => {
+    const k = scaleOfFrame(), by = turnOnly(back, dx / k, dy / k), moved = { x: piece[side].x + by.x, y: piece[side].y + by.y }, own = side === "out" ? [moved, piece.into] : [piece.out, moved];
+    return (model, entry) => {
+      setBend(model, entry, at, own);
+      if (!isRound || e.altKey) return;
+      const old = side === "out" ? other.into : other.out, long = Math.hypot(old.x, old.y), size = Math.hypot(moved.x, moved.y) || 1, turned = { x: -moved.x / size * long, y: -moved.y / size * long };
+      setBend(model, entry, other.b.at, side === "out" ? [other.out, turned] : [turned, other.into]);
+    };
+  });
+}
+/** Makes the way go round a point, or gives it a sharp corner. */
+function turnCorner(item, id, at) {
+  const label = "Change the corner";
+  return editKeys(item, label, model => {
+    const own = ownOf(model, id), pieces = piecesOf(model, own), i = pieces.findIndex(piece => Math.abs(piece.b.at - at) < near()), before = pieces[i], after = i < 0 ? pieces.find(piece => Math.abs(piece.a.at - at) < near()) : pieces[i + 1], isRound = isSmooth(before, after) || !(before && after) && (before ?? after)?.isBent && !isStraight(before ?? after);
+    const third = (p, q) => ({ x: (q.x - p.x) / 3, y: (q.y - p.y) / 3 }), line = before && after ? { x: after.b.x - before.a.x, y: after.b.y - before.a.y } : null, long = line ? Math.hypot(line.x, line.y) || 1 : 1, size = piece => Math.hypot(piece.b.x - piece.a.x, piece.b.y - piece.a.y) / 3;
+    const put = (piece, handles) => setBend(model, own, piece.b.at, isStraight({ ...piece, out: handles[0], into: handles[1] }) ? null : handles);
+    if (before) put(before, [before.out, isRound || !line ? third(before.b, before.a) : { x: -line.x / long * size(before), y: -line.y / long * size(before) }]);
+    if (after) put(after, [isRound || !line ? third(after.a, after.b) : { x: line.x / long * size(after), y: line.y / long * size(after) }, after.into]);
+    // At an end there is only one side: it bows out a little.
+    if (!line && !isRound) { const piece = before ?? after, d = { x: piece.b.x - piece.a.x, y: piece.b.y - piece.a.y }, up = { x: d.y / 4, y: -d.x / 4 }, one = before ? [piece.out, { x: -d.x / 3 + up.x, y: -d.y / 3 + up.y }] : [{ x: d.x / 3 + up.x, y: d.y / 3 + up.y }, piece.into]; setBend(model, own, piece.b.at, one); }
+  }, { after: () => { S.keys = new Set([keyId("place", { id }, at)]); } });
+}
+
+/** Alt and a click on the element where one of its points is: the corner there changes. */
+function cornerHere(place) {
+  const box = boxForPick(), item = S.pick, model = box && motionModel(item), own = model?.entries.find(own => !own.preset && ["x", "y"].some(prop => keyAt(own.tracks[prop], S.t))), middle = own && middleIn(box, stateNow(box));
+  if (!own || Math.hypot(place.x - middle.x, place.y - middle.y) * scaleOfFrame() > 24) return false;
+  turnCorner(item, own.id, S.t);
+  return true;
 }
 
 function dragPathKey(e, box, item, key) {
@@ -435,7 +634,13 @@ function dragPathKey(e, box, item, key) {
   const base = S.film.revision, turn = outerOf(box).inverse(), at0 = { x: valueAt(motionModel(item), "x", key.at), y: valueAt(motionModel(item), "y", key.at) };
   let values = null;
   follow(e, {
-    click: () => { S.keys = new Set([key.id]); seek(key.at, true); },
+    // The second click of two meets the element, which is at this point by then.
+    click: () => {
+      if (isSecondClick(e)) return;
+      S.lastPress = { at: e.timeStamp, x: e.clientX, y: e.clientY, way: () => turnCorner(item, key.own, key.at) };
+      S.keys = new Set([key.id]);
+      seek(key.at, true);
+    },
     cancel: () => { S.trial = null; S.move = null; },
     move: ({ dx, dy, e }) => {
       const k = scaleOfFrame();
@@ -467,7 +672,24 @@ function viewMoves(k, box) {
     const n = clamp(Math.round((last - first) * fps()), 2, 240), dots = Array.from({ length: n + 1 }, (_, i) => spot(first + (last - first) * i / n));
     const long = dots.reduce((sum, p, i) => i ? sum + Math.hypot(p.x - dots[i - 1].x, p.y - dots[i - 1].y) : 0, 0) * k;
     if (long > 3) {
-      lines.push(h("path", { key: "way-under", class: "way under", d: `M${dots.map(to).join("L")}` }), h("path", { key: "way", class: "way", d: `M${dots.map(to).join("L")}` }));
+      const origin = middleIn(box, { x: 0, y: 0 }), outer = outerOf(box), film = p => { const by = turnOnly(outer, p.x, p.y); return { x: origin.x + by.x, y: origin.y + by.y }; }, plus = (p, q) => ({ x: p.x + q.x, y: p.y + q.y });
+      const all = model.entries.map(own => ({ own, pieces: piecesOf(model, own) })), way = all.flatMap(({ pieces }) => pieces.map((piece, i) => `${i ? "" : `M${to(film(piece.a))}`}${piece.isBent ? `C${to(film(plus(piece.a, piece.out)))} ${to(film(plus(piece.b, piece.into)))} ${to(film(piece.b))}` : `L${to(film(piece.b))}`}`)).join("");
+      lines.push(h("path", { key: "way-under", class: "way under", d: way }), h("path", { key: "way", class: "way", d: way }));
+      const isBentYet = all.some(({ pieces }) => pieces.some(piece => piece.isBent));
+      let isTold = isBentYet || !!S.trialBend;
+      for (const { own, pieces } of all) pieces.forEach((piece, i) => {
+        const from = film(piece.a), end = film(piece.b), p1 = film(plus(piece.a, piece.out)), p2 = film(plus(piece.b, piece.into)), smooth = { a: isSmooth(pieces[i - 1], piece), b: isSmooth(piece, pieces[i + 1]) };
+        lines.push(h("path", { key: `grab-${piece.id}`, class: "waygrab", d: `M${to(from)}C${to(p1)} ${to(p2)} ${to(end)}`, onpointerdown: e => dragWay(e, box, item, own.id, piece, rest) }));
+        // A grip in the middle of every stretch says that it can be bent; it keeps clear of the element itself.
+        const wayAt = u => ({ x: cubic([from.x, p1.x, p2.x, end.x], u), y: cubic([from.y, p1.y, p2.y, end.y], u) }), now = middleIn(box, stateNow(box)), far = p => Math.hypot(p.x - now.x, p.y - now.y) * k, u = [0.5, 0.35, 0.65, 0.2, 0.8].find(u => far(wayAt(u)) > 30), grip = u != null && wayAt(u);
+        if (grip && Math.hypot(end.x - from.x, end.y - from.y) * k > 48) {
+          kids.push(h("b", { key: `g-${piece.id}`, class: "waygrip", role: "button", tabindex: "0", "aria-label": `Bend the path before ${short(piece.b.at)}. Press Enter for the shapes.`, title: S.isDragging ? null : "Drag to bend the path", style: `left:${grip.x * k}px;top:${grip.y * k}px`, onpointerdown: e => dragWay(e, box, item, own.id, piece, null), onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); openPop({ kind: "ease", ids: [piece.id] }, e.currentTarget.getBoundingClientRect()); } } }));
+          if (!isTold && !S.isDragging) { isTold = true; kids.push(h("span", { key: "bend-hint", class: "wayhint", style: `left:${grip.x * k}px;top:${grip.y * k + 14}px` }, "Drag to bend the path")); }
+        }
+        if (!piece.isBent) return;
+        lines.push(h("path", { key: `arms-${piece.id}`, class: "wayarm", d: `M${to(from)}L${to(p1)}M${to(end)}L${to(p2)}` }));
+        for (const [side, p, isIt] of [["out", p1, smooth.a], ["into", p2, smooth.b]]) kids.push(h("b", { key: `h-${side}-${piece.id}`, class: "wayhandle", title: S.isDragging ? null : `Bends the path. ${isIt ? "Alt makes a corner." : ""}`, style: `left:${p.x * k}px;top:${p.y * k}px`, onpointerdown: e => dragBend(e, box, item, own.id, piece.b.at, side) }));
+      });
       // One dot per frame: far apart where it is fast.
       if (long / n > 4) lines.push(h("path", { key: "dots", class: "waydots", d: dots.map(p => `M${to(p)}h.01`).join("") }));
       for (const own of model.entries) {
@@ -476,7 +698,7 @@ function viewMoves(k, box) {
           // Where the element is right now, a drag is meant for the element.
           const p = spot(at), id = keyId("place", own, at), isHere = Math.abs(at - t) < near() || Math.hypot(p.x - rest.x, p.y - rest.y) * k < 24;
           if (own.preset) { kids.push(h("i", { key: `w-${id}`, class: "waykey fixed", style: `left:${p.x * k}px;top:${p.y * k}px` })); continue; }
-          kids.push(h("b", { key: `w-${id}`, class: "waykey", "data-here": isHere, "data-on": S.keys.has(id), title: S.isDragging ? null : `Keyframe at ${short(at)}. Drag to move it, click to go there.`, style: `left:${p.x * k}px;top:${p.y * k}px`, onpointerdown: isHere ? null : e => dragPathKey(e, box, item, { id, at }) }));
+          kids.push(h("b", { key: `w-${id}`, class: "waykey", "data-here": isHere, "data-on": S.keys.has(id), title: S.isDragging ? null : `Keyframe at ${short(at)}. Drag to move it, click to go there, double click for a round or a sharp corner.`, style: `left:${p.x * k}px;top:${p.y * k}px`, onpointerdown: isHere ? null : e => e.altKey ? (e.stopPropagation(), e.preventDefault(), turnCorner(item, own.id, at)) : dragPathKey(e, box, item, { id, at, own: own.id }) }));
         }
       }
     }
@@ -518,6 +740,6 @@ function viewMotionNow(item) {
       const now = () => valueAt(motionModel(item), prop, t);
       return numberField(label, { path: `keys/${barKey(item)}/${prop}/${frame}`, value: tidy(prop, now()), look: () => tidy(prop, now()), ops: value => { const model = motionModel(item); putKeys(model, t, { [prop]: value }, { anchor: anchorFor(item, t) }); return motionWrites(item, motionJson(model), prop === "x" || prop === "y"); }, ...rest });
     })),
-    last.length > 0 && h("div", { class: "f" }, h("span", { class: "lab" }, "How it gets there"), viewEases(last[0].ease, ease => editKeys(item, "Change the curve", model => eachKey(model, S.keys, (own, prop, all) => { ownTracks(model, own); for (const key of all) key.ease = ease; })))),
+    last.length > 0 && h("div", { class: "f" }, h("span", { class: "lab" }, "How it gets there"), last[0].row === "place" && viewPathShapes(item, S.keys), viewEases(last[0].ease, ease => setEase(item, S.keys, ease), ease => { S.trialEase = ease && { ids: S.keys, ease }; })),
     h("div", { class: "acts" }, h("button", { onclick: () => loopMove() }, icon("loop"), S.loop ? "Stop" : "Play in a loop"), chosen.length > 0 && h("button", { onclick: deleteKeys }, icon("bin"), "Delete")));
 }
