@@ -120,7 +120,7 @@ const tryKeys = (item, values) => { S.trial = { at: S.t, values, anchor: anchorF
 
 /** Shows the change, and keeps it on the page until the server has drawn it. */
 function showChange(box, to, tip, guides = [], make) {
-  if (make) tryLive(make);
+  if (make) showLiveAt([box], to, make);
   S.ghost = { key: barKey(itemOfBox(box)), box, to, isText: box.kind === "text" };
   S.guides = guides;
   S.move = { tip };

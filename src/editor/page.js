@@ -57,6 +57,7 @@ function draw() {
   if (out?.w) placeFrame();
   const isDrawn = S.playing ? !!S.run : S.hold && S.wasDrawn, isVideo = isDrawn || S.playing || S.hold && video.readyState > 1;
   $("cine").hidden = !isDrawn;
+  $("layers").hidden = !S.comp?.isShown || isVideo;
   video.hidden = !isVideo || isDrawn;
   $("sharp").hidden = isVideo || !S.isSharp || !scenes().length;
   spare.hidden = true;

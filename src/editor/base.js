@@ -149,6 +149,7 @@ function follow(e, { move, end, click, cancel, scroller }) {
     else if (["Shift", "Alt", "Control"].includes(e.key) && isMoving) { e.preventDefault(); last = { clientX: last.clientX, clientY: last.clientY, shiftKey: e.shiftKey, altKey: e.altKey, target: last.target }; move?.(held()); }
   };
   S.isDragging = true;
+  gesture++;
   document.documentElement.classList.add("dragging");
   addEventListener("pointermove", moved);
   addEventListener("pointerup", up);

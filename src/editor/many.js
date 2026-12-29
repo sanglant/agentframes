@@ -54,7 +54,7 @@ function dragMany(boxes) {
       }
       way = { x: Math.round(x), y: Math.round(y) };
       S.ghosts = { items: all.map(box => ({ box, to: { ...shapeOf(box), matrix: new DOMMatrix().translate(way.x, way.y).multiply(shapeOf(box).matrix) } })) };
-      tryLive(() => shiftBoxes(all, all.map(() => way)));
+      showLiveAt(all, S.ghosts.items[0].to, () => shiftBoxes(all, all.map(() => way)));
       S.guides = guides;
       S.move = { tip: `${signed(way.x)}, ${signed(way.y)}`, isMany: true };
       paint();

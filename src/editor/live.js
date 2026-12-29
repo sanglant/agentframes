@@ -51,6 +51,7 @@ function followBoxes(all) {
 /** Ends the trial: `isKept` leaves the picture until the server has drawn the film with the change. */
 function endLive(isKept) {
   if (!S.isLive || isKept) return;
+  endCompose();
   S.isLive = false;
   wantedOps = null;
   liveRound++;
@@ -60,6 +61,7 @@ function endLive(isKept) {
 }
 /** The picture of the written film has come. */
 function closeLive() {
+  endCompose();
   S.isLive = false;
   wantedOps = null;
   liveRound++;

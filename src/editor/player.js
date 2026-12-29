@@ -19,7 +19,7 @@ async function mixOf(out = S.out) {
 
 /** What is playing: `from` and `to` in seconds, the frames that wait for their moment, and the ones on their way. */
 function newRun(t, { from = 0, to = total(), isLoop = false } = {}) {
-  return { t, from, to, isLoop, revision: S.film.revision, out: S.out, frames: new Map(), files: new Map(), asked: new Set(), shown: -1, wide: liveWidth(), since: null, base: t, lateSince: null, isStill: true, step: 1, judged: 0 };
+  return { t, from, to, isLoop, revision: S.film.revision, out: S.out, frames: new Map(), files: new Map(), asked: new Set(), shown: -1, wide: liveWidth(), since: null, base: t, lateSince: null, isStill: true, step: 1, judged: 0, lag: 0 };
 }
 const frameOf = t => Math.floor(t * fps() + 0.01);
 const clockOf = run => run.isStill ? run.t : run.isMute ? run.base + (performance.now() - run.since) / 1000 : sound.currentTime;
@@ -65,7 +65,7 @@ function pump(run) {
   if (S.run !== run) return;
   const now = Math.max(frameOf(clockOf(run)), frameOf(run.from)), first = frameOf(run.from), end = Math.max(first + 1, Math.ceil(run.to * fps() - 0.01));
   // On a busy computer only every second or third frame is asked for, from a moment on that can still be reached.
-  const begin = run.isStill ? now : Math.ceil((now + (run.step > 1 ? run.step : 0)) / run.step) * run.step;
+  const begin = run.isStill ? now : Math.ceil((now + (run.step > 1 ? Math.min(run.lag * fps(), 90) : 0)) / run.step) * run.step;
   for (let i = 0; i < AHEAD && run.asked.size < AT_ONCE; i += run.step) {
     let n = begin + i;
     if (n >= end) { if (!run.isLoop) break; n = first + (n - end) % (end - first); }
@@ -75,7 +75,7 @@ function pump(run) {
   }
 }
 async function fetchFrame(run, n) {
-  const { revision } = run;
+  const { revision } = run, asked = performance.now();
   try {
     let file = run.files.get(n);
     if (!file) {
@@ -84,7 +84,8 @@ async function fetchFrame(run, n) {
       file = await answer.blob();
       if (run.isLoop && run.revision === revision) run.files.set(n, file);
     }
-    const picture = await createImageBitmap(file);
+    const picture = await createImageBitmap(file), took = (performance.now() - asked) / 1000;
+    run.lag = run.lag ? run.lag * 0.7 + took * 0.3 : took;
     if (S.run === run && run.revision === revision) { run.frames.get(n)?.close(); picture.revision = revision; run.frames.set(n, picture); } else picture.close();
   } catch (e) {
     // While an edit is written a frame can fail; a film that cannot be drawn at all ends the playing.
@@ -106,16 +107,16 @@ function tickRun(run) {
     if (!run.isMute) { sound.currentTime = t; sound.play().catch(() => {}); }
   }
   const n = frameOf(t), first = frameOf(run.from), before = sceneAt(S.t);
-  // The newest frame that is due; one that came late is left out.
+  // The newest frame that is due, also a late one: better than a picture that stands.
   let due = -1;
-  for (const key of run.frames.keys()) if (key <= n && key > due && n - key < AHEAD) due = key;
+  for (const key of run.frames.keys()) if (key <= n && key > due && (run.isLoop ? n - key < AHEAD : key > run.shown)) due = key;
   if (due >= 0 && due !== run.shown) {
     const picture = run.frames.get(due), canvas = cine.canvas;
     if (canvas.width !== picture.width || canvas.height !== picture.height) { canvas.width = picture.width; canvas.height = picture.height; }
     cine.drawImage(picture, 0, 0);
     run.shown = due;
   }
-  for (const [key, picture] of run.frames) if (key < Math.max(due, n - 1) && !(run.isLoop && key < first + AHEAD && n > first + AHEAD) || key > n + AHEAD && !run.isLoop) { picture.close(); run.frames.delete(key); }
+  for (const [key, picture] of run.frames) if (key < Math.max(due, n - 1) && !(run.isLoop && key < first + AHEAD && n > first + AHEAD) || key > n + 120 && !run.isLoop) { picture.close(); run.frames.delete(key); }
   const now = performance.now(), late = n - run.shown, hand = Math.max(-1, ...run.frames.keys()) - n;
   if (now - run.judged > 400) {
     run.judged = now;

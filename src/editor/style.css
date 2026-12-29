@@ -445,7 +445,8 @@ kbd { display: inline-block; min-width: 22px; padding: 1px 6px; margin-right: 3p
 
 #toasts { position: fixed; left: calc(var(--side, 248px) + 16px); max-width: calc(100vw - var(--side, 248px) - var(--panel-w, 308px) - 40px); bottom: calc(min(var(--time, 41vh), 62vh) + 54px); display: grid; gap: var(--s2); justify-items: start; pointer-events: none; z-index: 10; }
 body[data-mode=script] #toasts { left: var(--s5); bottom: var(--s5); }
-.toast { display: flex; align-items: center; gap: var(--s3); max-width: 100%; padding: 6px 6px 6px var(--s3); border-radius: var(--r); background: light-dark(#222, #f1f1ef); color: light-dark(#fff, #1b1b1a); pointer-events: auto; overflow-wrap: anywhere; }
+.toast { display: flex; align-items: center; gap: var(--s3); max-width: 100%; padding: 6px 6px 6px var(--s3); border-radius: var(--r); background: light-dark(#222, #f1f1ef); color: light-dark(#fff, #1b1b1a); overflow-wrap: anywhere; }
+.toast button { pointer-events: auto; }
 .toast button { background: none; border-color: transparent; color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .toast button:hover:not(:disabled) { background: light-dark(#444, #d8d8d5); }
 
