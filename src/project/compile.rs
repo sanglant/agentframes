@@ -621,7 +621,7 @@ fn scale_between(shown: &Shown, start: f64, last: f64) -> Vec<Tween> {
         }
     }
     if before != 1.0 && tweens.first().is_none_or(|tween| tween.at > 0.0) {
-        tweens.insert(0, Tween { prop: Prop::Scale, from: before, to: before, at: 0.0, dur: 0.0, ease: Ease::None });
+        tweens.insert(0, Tween { prop: Prop::Scale, from: before, to: before, at: 0.0, dur: 0.0, ease: Ease::None, through: Vec::new() });
     }
     tweens
 }

@@ -855,16 +855,18 @@ struct AnchorNames {
     offset: Option<f64>,
 }
 
-/// `[time, value, ease]`; the ease belongs to the way into this keyframe.
+/// `[time, value, ease, [out, in]]`; the ease belongs to the way into this keyframe. The last pair bends that way: `out` leads
+/// away from the value before, `in` arrives at this one.
 #[derive(Clone, Debug)]
 pub struct Keyframe {
     pub at: Scalar,
     pub value: Scalar,
     pub ease: Ease,
+    pub bend: Option<(f32, f32)>,
 }
 
 impl<'de> Loose<'de> for Keyframe {
-    const EXPECTS: &'static str = "[time, value] or [time, value, ease]";
+    const EXPECTS: &'static str = "[time, value], [time, value, ease] or [time, value, ease, [out, in]]";
 
     fn list<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Items;
@@ -879,7 +881,8 @@ impl<'de> Loose<'de> for Keyframe {
                 let missing = |n| serde::de::Error::invalid_length(n, &Keyframe::EXPECTS);
                 let at = seq.next_element()?.ok_or_else(|| missing(0))?;
                 let value = seq.next_element()?.ok_or_else(|| missing(1))?;
-                Ok(Keyframe { at, value, ease: seq.next_element()?.unwrap_or(Ease::Power1Out) })
+                let ease = seq.next_element()?.unwrap_or(Ease::Power1Out);
+                Ok(Keyframe { at, value, ease, bend: seq.next_element()? })
             }
         }
         d.deserialize_seq(Items)

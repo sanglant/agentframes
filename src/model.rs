@@ -201,6 +201,27 @@ pub struct Tween {
     pub at: f64,
     pub dur: f64,
     pub ease: Ease,
+    /// Values on the way, at equal distances along a bent path, both ends included. Without them the way is straight.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<f32>,
+}
+
+impl Tween {
+    /// The value at a time from the start on.
+    pub fn value(&self, t: f64) -> f32 {
+        let p = ((t - self.at) / self.dur).min(1.0) as f32;
+        if p >= 1.0 {
+            return self.to;
+        }
+        let share = self.ease.apply(p);
+        if self.through.len() < 2 {
+            return self.from + (self.to - self.from) * share;
+        }
+        // An ease that overshoots goes on in the direction of the first or last piece.
+        let along = share * (self.through.len() - 1) as f32;
+        let i = (along.max(0.0) as usize).min(self.through.len() - 2);
+        self.through[i] + (self.through[i + 1] - self.through[i]) * (along - i as f32)
+    }
 }
 
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug, Eq, PartialOrd, Ord)]
@@ -219,7 +240,7 @@ pub enum Prop {
 }
 
 /// Written as its GSAP name, such as `power2Out` or `backOut(1.7)`.
-#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
 #[serde(try_from = "String", into = "String")]
 pub enum Ease {
     None,
@@ -240,6 +261,8 @@ pub enum Ease {
     BackIn(f32),
     BackOut(f32),
     Back2Out,
+    /// The curve of CSS `cubic-bezier`, by its two handles.
+    Bezier(f32, f32, f32, f32),
 }
 
 /// Every ease without a number.
@@ -271,10 +294,18 @@ impl TryFrom<String> for Ease {
             let inside = name.strip_prefix(of)?.strip_prefix('(')?.strip_suffix(')')?;
             inside.parse::<f32>().ok().filter(|n| (0.0..=100.0).contains(n))
         };
+        let bezier = || {
+            let inside = name.strip_prefix("bezier(")?.strip_suffix(')')?;
+            let numbers: Vec<f32> = inside.split(',').map(|n| n.trim().parse().ok()).collect::<Option<_>>()?;
+            let [a, b, c, d] = numbers[..] else { return None };
+            // Time cannot run backwards, the value may overshoot.
+            let is_fine = [a, c].iter().all(|x| (0.0..=1.0).contains(x)) && [b, d].iter().all(|y| (-10.0..=10.0).contains(y));
+            is_fine.then_some(Ease::Bezier(a, b, c, d))
+        };
         let named = EASES.iter().find(|(known, _)| *known == name).map(|(_, ease)| *ease);
-        named.or_else(|| number("backIn").map(Ease::BackIn)).or_else(|| number("backOut").map(Ease::BackOut)).ok_or_else(|| {
+        named.or_else(bezier).or_else(|| number("backIn").map(Ease::BackIn)).or_else(|| number("backOut").map(Ease::BackOut)).ok_or_else(|| {
             let known: Vec<&str> = EASES.iter().map(|(known, _)| *known).collect();
-            format!("unknown ease \"{name}\"; known: {}, backIn(n), backOut(n) with n from 0 to 100", known.join(", "))
+            format!("unknown ease \"{name}\"; known: {}, backIn(n), backOut(n) with n from 0 to 100, bezier(x1,y1,x2,y2) with x from 0 to 1 and y from -10 to 10", known.join(", "))
         })
     }
 }
@@ -284,6 +315,7 @@ impl From<Ease> for String {
         match ease {
             Ease::BackIn(n) => format!("backIn({n})"),
             Ease::BackOut(n) => format!("backOut({n})"),
+            Ease::Bezier(a, b, c, d) => format!("bezier({a},{b},{c},{d})"),
             _ => {
                 let same = |(_, other): &&(&str, Ease)| std::mem::discriminant(other) == std::mem::discriminant(&ease);
                 EASES.iter().find(same).expect("every plain ease is listed").0.into()
@@ -320,6 +352,23 @@ impl Ease {
             Ease::BackIn(over) => back(p, over),
             Ease::BackOut(over) => (p - 1.0) * (p - 1.0) * ((over + 1.0) * (p - 1.0) + over) + 1.0,
             Ease::Back2Out => Ease::BackOut(2.0).apply(p),
+            Ease::Bezier(a, b, c, d) => {
+                let at = |u: f32, first: f32, second: f32| {
+                    let v = 1.0 - u;
+                    3.0 * v * v * u * first + 3.0 * v * u * u * second + u * u * u
+                };
+                // The time only grows along the curve, so halving finds its place.
+                let (mut low, mut high) = (0.0f32, 1.0f32);
+                for _ in 0..24 {
+                    let middle = (low + high) / 2.0;
+                    if at(middle, a, c) < p {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                at((low + high) / 2.0, b, d)
+            }
         }
     }
 }
@@ -403,9 +452,7 @@ impl Node {
     pub fn at(&self, t: f64) -> State {
         let mut s = self.base;
         for tween in self.tweens.iter().filter(|k| t >= k.at) {
-            let p = ((t - tween.at) / tween.dur).min(1.0) as f32;
-            let v = if p >= 1.0 { tween.to } else { tween.from + (tween.to - tween.from) * tween.ease.apply(p) };
-            *s.of(tween.prop) = v;
+            *s.of(tween.prop) = tween.value(t);
         }
         s
     }

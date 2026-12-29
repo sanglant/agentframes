@@ -55,6 +55,7 @@ struct Key {
     at: f64,
     value: f32,
     ease: Ease,
+    bend: Option<(f32, f32)>,
 }
 
 /// One property's keyframes from one entry; there is at least one.
@@ -87,6 +88,8 @@ pub fn name(prop: Prop) -> &'static str {
 pub fn tweens(entries: &[Motion], cx: &Context) -> (State, Vec<Tween>, Vec<Finding>) {
     let (mut state, mut tweens, mut found) = (cx.own, Vec::new(), Vec::new());
     let mut by_prop: BTreeMap<Prop, Vec<Track>> = BTreeMap::new();
+    // The tweens that are bent, with their handles.
+    let mut bends: BTreeMap<usize, (f32, f32)> = BTreeMap::new();
     for entry in entries {
         match cx.tracks(entry) {
             Ok(tracks) => tracks.into_iter().for_each(|(prop, keys)| by_prop.entry(prop).or_default().push(Track { entry, keys })),
@@ -105,15 +108,74 @@ pub fn tweens(entries: &[Motion], cx: &Context) -> (State, Vec<Tween>, Vec<Findi
             if i == 0 {
                 *state.of(prop) = track.keys[0].value;
             } else if let [key] = &track.keys[..] {
-                tweens.push(Tween { prop, from: key.value, to: key.value, at: key.at, dur: 0.0, ease: Ease::None });
+                tweens.push(Tween { prop, from: key.value, to: key.value, at: key.at, dur: 0.0, ease: Ease::None, through: Vec::new() });
             }
-            tweens.extend(track.keys.windows(2).map(|pair| {
+            for pair in track.keys.windows(2) {
                 let [a, b] = pair else { unreachable!("windows of two") };
-                Tween { prop, from: a.value, to: b.value, at: a.at, dur: b.at - a.at, ease: b.ease }
-            }));
+                bends.extend(b.bend.map(|bend| (tweens.len(), bend)));
+                tweens.push(Tween { prop, from: a.value, to: b.value, at: a.at, dur: b.at - a.at, ease: b.ease, through: Vec::new() });
+            }
         }
     }
+    curve(&mut tweens, &bends);
     (state, tweens, found)
+}
+
+/// How finely a bent path is measured, and how many pieces it keeps.
+const MEASURED: usize = 256;
+const PIECES: usize = 64;
+
+/// Lays the values of bent tweens along their path. Across and down belong together if they run at the same time: only then
+/// the ease means the distance along the curve, and nothing speeds up or slows down in the bends.
+fn curve(tweens: &mut [Tween], bends: &BTreeMap<usize, (f32, f32)>) {
+    let mut done = Vec::new();
+    for &i in bends.keys() {
+        if done.contains(&i) {
+            continue;
+        }
+        let own = &tweens[i];
+        let other = match own.prop {
+            Prop::X => Some(Prop::Y),
+            Prop::Y => Some(Prop::X),
+            _ => None,
+        };
+        let goes_along = |t: &Tween| Some(t.prop) == other && (t.at, t.dur, t.ease) == (own.at, own.dur, own.ease);
+        let pair = tweens.iter().position(goes_along);
+        let handles = |i: usize| {
+            let tween = &tweens[i];
+            let straight = (tween.to - tween.from) / 3.0;
+            let (out, into) = bends.get(&i).copied().unwrap_or((straight, -straight));
+            [tween.from, tween.from + out, tween.to + into, tween.to]
+        };
+        let paths: Vec<(usize, [f32; 4])> = [Some(i), pair].into_iter().flatten().map(|i| (i, handles(i))).collect();
+        let at = |[a, b, c, d]: [f32; 4], u: f32| {
+            let v = 1.0 - u;
+            v * v * v * a + 3.0 * v * v * u * b + 3.0 * v * u * u * c + u * u * u * d
+        };
+        let place = |n: usize| paths.iter().map(|(_, path)| at(*path, n as f32 / MEASURED as f32)).collect::<Vec<_>>();
+        let mut lengths = vec![0.0f32];
+        for n in 1..=MEASURED {
+            let step = place(n - 1).iter().zip(place(n)).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+            lengths.push(lengths[n - 1] + step);
+        }
+        let whole = lengths[MEASURED];
+        done.extend(paths.iter().map(|(i, _)| *i));
+        if whole <= 0.0 {
+            continue;
+        }
+        let shares: Vec<f32> = (0..=PIECES)
+            .map(|piece| {
+                let wanted = whole * piece as f32 / PIECES as f32;
+                let n = lengths.partition_point(|length| *length < wanted).clamp(1, MEASURED);
+                let step = lengths[n] - lengths[n - 1];
+                let part = if step > 0.0 { (wanted - lengths[n - 1]) / step } else { 0.0 };
+                (n as f32 - 1.0 + part) / MEASURED as f32
+            })
+            .collect();
+        for (i, path) in paths.clone() {
+            tweens[i].through = shares.iter().map(|share| at(path, *share)).collect();
+        }
+    }
 }
 
 impl Context<'_> {
@@ -190,8 +252,11 @@ impl Context<'_> {
                 let message = format!("the track `{}` runs backwards in time, from {last} to {at}", name(prop));
                 return invalid(message, "put the keyframes in the order of their times");
             }
+            if key.bend.is_some_and(|(out, into)| [out, into].iter().any(|n| f64::from(n.abs()) > LARGEST)) {
+                return invalid(format!("a bend in the track `{}` is out of range", name(prop)), "use numbers from -1000000 to 1000000");
+            }
             last = at;
-            read.push(Key { at: self.moments.on_frame(start + at * stretch), value: own + value as f32, ease: key.ease });
+            read.push(Key { at: self.moments.on_frame(start + at * stretch), value: own + value as f32, ease: key.ease, bend: key.bend });
         }
         Ok(read)
     }

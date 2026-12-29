@@ -32,7 +32,7 @@ impl Join {
 
     fn tween(&self, prop: Prop, from: f32, to: f32) -> Tween {
         // A little early, because the first frame and this time may differ by a rounding error.
-        Tween { prop, from, to, at: self.at - 1e-9, dur: self.seconds, ease: self.ease }
+        Tween { prop, from, to, at: self.at - 1e-9, dur: self.seconds, ease: self.ease, through: Vec::new() }
     }
 
     /// Both sides over each other. `area` is what they fill.

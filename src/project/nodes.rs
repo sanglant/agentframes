@@ -259,7 +259,15 @@ impl<'a> Painter<'a> {
     fn in_its_time(&self, placed: &Placed, node: Node, window: Window) -> Node {
         let is_timed = placed.element.from.is_some() || placed.element.to.is_some();
         let Some((start, end)) = placed.item.or(is_timed.then_some(window)) else { return node };
-        let jump = |from, to, at| Tween { prop: Prop::Opacity, from, to, at: self.moments.on_frame(at), dur: 0.0, ease: Ease::None };
+        let jump = |from, to, at| Tween {
+            prop: Prop::Opacity,
+            from,
+            to,
+            at: self.moments.on_frame(at),
+            dur: 0.0,
+            ease: Ease::None,
+            through: Vec::new(),
+        };
         let base = State { opacity: 0.0, ..State::default() };
         // The box of the node inside: that of a text may be larger than the engine takes, and its lines fine.
         let rect = Rect { x: node.x, y: node.y, w: node.w, h: node.h };

@@ -322,14 +322,7 @@ fn is_ready(media: &Media, job: &ClipJob, fps: f64) -> bool {
 
 /// The scale at `t`, read as `model::Node::at` reads it.
 fn scale_at(tweens: &[Tween], t: f64) -> f32 {
-    tweens.iter().filter(|tween| t >= tween.at).fold(1.0, |_, tween| {
-        let p = ((t - tween.at) / tween.dur).min(1.0) as f32;
-        if p >= 1.0 {
-            tween.to
-        } else {
-            tween.from + (tween.to - tween.from) * tween.ease.apply(p)
-        }
-    })
+    tweens.iter().filter(|tween| t >= tween.at).fold(1.0, |_, tween| tween.value(t))
 }
 
 /// A part file of its own for every writer, so several processes can make the same result.

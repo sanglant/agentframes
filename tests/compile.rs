@@ -2,7 +2,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use agentframes::model::{Node, Prop, Reel, Shape, State, Tween};
+use agentframes::model::{Ease, Node, Prop, Reel, Shape, State, Tween};
 use agentframes::project::check::Finding;
 use agentframes::project::compile::{self, ClipJob, Compiled, SceneTime};
 use agentframes::project::{variant, Project};
@@ -1138,4 +1138,42 @@ fn same_project_same_film() {
         serde_json::to_string(&c.film).unwrap()
     };
     assert_eq!(make(), make());
+}
+
+#[test]
+fn a_bent_path_has_an_even_speed() {
+    let tracks = |bend: Value| json!({"x": [[0, 0], [2, 600, "none", bend[0]]], "y": [[0, 0], [2, 400, "none", bend[1]]]});
+    let c = compiled(json!([rect("dot", moved(tracks(json!([[300, 0], [0, -300]]))))]), json!({}));
+    let node = &under(&c)[0];
+    let at = |t: f64| (node.at(t).x, node.at(t).y);
+    assert!(at(0.0).0.abs() < 1e-3 && at(0.0).1.abs() < 1e-3 && at(2.0) == (600.0, 400.0), "{:?} {:?}", at(0.0), at(2.0));
+    // It leaves to the right and arrives from above.
+    let (first, last) = (at(0.05), at(1.95));
+    assert!(first.1 < first.0 / 10.0 && 600.0 - last.0 < (400.0 - last.1) / 10.0, "{first:?} {last:?}");
+    let steps: Vec<f32> =
+        (0..60).map(|n| (at(f64::from(n) / 30.0), at(f64::from(n + 1) / 30.0))).map(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1)).collect();
+    let (slow, fast) = (steps.iter().copied().fold(f32::MAX, f32::min), steps.iter().copied().fold(0.0, f32::max));
+    assert!(fast / slow < 1.03, "{slow} to {fast} px per frame");
+    // The straight way is as it was, and a bend of one property alone changes only its own values.
+    let straight = compiled(json!([rect("dot", moved(json!({"x": [[0, 0], [2, 600, "none"]]})))]), json!({}));
+    assert!(under(&straight)[0].tweens[0].through.is_empty() && under(&straight)[0].at(0.5).x == 150.0);
+    let turn = compiled(json!([rect("dot", moved(json!({"rotation": [[0, 0], [1, 90, "none", [60, 0]]]})))]), json!({}));
+    assert!((under(&turn)[0].at(0.5).rotation - 45.0).abs() < 1.0);
+}
+
+#[test]
+fn an_ease_of_ones_own() {
+    let value =
+        |ease: &str, t: f64| under(&compiled(json!([rect("dot", moved(json!({"x": [[0, 0], [1, 100, ease]]})))]), json!({})))[0].at(t).x;
+    // Values of CSS `ease` and of a straight line.
+    for (t, want) in [(0.25, 40.9), (0.5, 80.2), (0.75, 96.0)] {
+        assert!((value("bezier(0.25, 0.1, 0.25, 1)", t) - want).abs() < 0.3, "at {t}: {}", value("bezier(0.25, 0.1, 0.25, 1)", t));
+    }
+    assert!((value("bezier(0,0,1,1)", 0.3) - 30.0).abs() < 0.1);
+    assert!(value("bezier(0.3,1.8,0.6,1)", 0.5) > 100.0, "it may overshoot");
+    assert_eq!(String::from(Ease::Bezier(0.25, 0.1, 0.25, 1.0)), "bezier(0.25,0.1,0.25,1)");
+    for wrong in ["bezier(1.2,0,1,1)", "bezier(0,0,1)", "bezier(0,0,1,99)", "bezier"] {
+        let found = found(json!([rect("dot", moved(json!({"x": [[0, 0], [1, 100, wrong]]})))]), json!({}));
+        assert!(found[0].message.contains("bezier(x1,y1,x2,y2)"), "{found:#?}");
+    }
 }

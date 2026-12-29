@@ -386,7 +386,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         let inside: Vec<Value> = inside.map(|other| bar(all, other, begin, source)).collect();
         let tweens = laid.moves.tweens.iter().map(|tween| {
             let (start, end) = (rounded(begin + tween.at), rounded(begin + tween.at + tween.dur));
-            json!({ "prop": tween.prop, "from": tween.from, "to": tween.to, "start": start, "end": end, "ease": tween.ease })
+            json!({ "prop": tween.prop, "from": tween.from, "to": tween.to, "start": start, "end": end, "ease": tween.ease, "through": tween.through })
         });
         let tweens: Vec<Value> = tweens.collect();
         let source = source(laid.placed.id.as_str());
