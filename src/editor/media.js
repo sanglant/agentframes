@@ -83,7 +83,7 @@ function landing(asset, spot) {
   if (asset?.kind === "sound") return spot.section === "voice" ? { bar: { from: home.from, to: Math.min(home.to, home.from + asset.seconds) }, label: `The voice of ${home.id}` } : { bar: { from: t, to: Math.min(total(), t + (asset.seconds ?? 1)) }, label: `${asset.seconds > 20 ? "Music" : "An effect"} from ${short(t)}` };
   if (spot.section === "scenes" && (!asset || asset.kind === "video")) return { bar: { from: home.from, to: home.to }, label: `The recording of ${home.id}` };
   if (spot.section === "clips" && asset?.kind === "video") return { bar: { from: t, to: to(home.to) }, label: `A clip in ${home.id}` };
-  if (["voice", "audio", "clips"].includes(spot.section)) return { label: "Drop it on the layers above" };
+  if (["voice", "audio", "clips"].includes(spot.section) && asset?.kind !== "thing") return { label: "Drop it on the layers above" };
   const end = isFilm ? asset?.seconds != null ? to(total()) : Math.min(total(), t + 4) : to(home.to);
   return { scene: home.id, bar: { from: t, to: end }, label: `${isFilm ? "Over the film" : `In scene ${home.id}`}, ${span(t, end)}` };
 }
@@ -95,7 +95,7 @@ function dropPlace(e, asset) {
   const frame = $("frame").getBoundingClientRect();
   if (e.clientX >= frame.left && e.clientX <= frame.right && e.clientY >= frame.top && e.clientY <= frame.bottom) {
     if (asset?.kind === "sound") return { t: S.t };
-    const { x, y } = inFilm(e), [w0, h0] = asset?.size ?? [16, 9], out = output(), scale = Math.min(out.w * 0.5 / w0, out.h * 0.6 / h0, asset?.size && asset.kind !== "svg" ? 1 : Infinity);
+    const { x, y } = inFilm(e), [w0, h0] = asset?.size ?? [16, 9], out = output(), scale = asset?.kind === "thing" ? 1 : Math.min(out.w * 0.5 / w0, out.h * 0.6 / h0, asset?.size && asset.kind !== "svg" ? 1 : Infinity);
     return { t: S.t, x, y, box: { x: x - w0 * scale / 2, y: y - h0 * scale / 2, w: w0 * scale, h: h0 * scale }, at: { x: e.clientX, y: e.clientY }, label: asset?.kind === "video" && isWaiting(sceneAt(S.t)) ? `The recording of ${sceneAt(S.t)}` : `In scene ${sceneAt(S.t)}, from ${short(S.t)}` };
   }
   const under = spotAt(e.clientX, e.clientY);
@@ -120,6 +120,7 @@ document.addEventListener("drop", e => {
   const asset = S.carry, spot = dropPlace(e, asset), files = [...e.dataTransfer.files];
   endCarry();
   if (asset?.kind === "join") return spot ? setJoin(spot.cut, asset.join) : toast("Drop it on a cut: the mark between two scenes, or between two clips.");
+  if (asset?.kind === "thing") return spot && insertThing(asset.thing, spot);
   if (asset) return spot && addAsset(asset, spot);
   if (files.length) importFiles(files, spot);
 });

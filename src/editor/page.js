@@ -18,7 +18,7 @@ function paint() {
     patch($("marks"), viewMarks());
     if (S.mode === "montage") patch($("time"), viewTimeArea());
     if (S.pop) drawPop();
-    if (S.side === "media") patch($("side"), viewSide());
+    if (["media", "insert"].includes(S.side)) patch($("side"), viewSide());
   });
 }
 const viewTimeArea = () => [h("div", { key: "resize", class: "resize", role: "separator", "aria-orientation": "horizontal", title: "Drag to resize the timeline", onpointerdown: dragHeight }), h("div", { key: "transport", id: "transport" }, viewTransport()), ...viewTime()];
@@ -43,10 +43,11 @@ function draw() {
     patch($("panel"), viewPanel());
     patch($("time"), viewTimeArea());
   }
+  patch($("toolbar"), isScript ? [] : viewToolbar_());
   patch($("grips"), isScript ? [] : viewGrips());
   if ($("find").open) patch($("find"), viewFind());
   patch($("toasts"), S.toasts.map(({ text, action, id }) => h("div", { key: id, class: "toast" }, h("span", null, text),
-    action && h("button", { onclick: () => { S.toasts = S.toasts.filter(other => other.id !== id); action[1](); render(); } }, action[0]))));
+    (Array.isArray(action?.[0]) ? action : action ? [action] : []).map(([name, work]) => h("button", { key: name, onclick: () => { S.toasts = S.toasts.filter(other => other.id !== id); work(); render(); } }, name)))));
   if ($("export").open) patch($("export"), viewExport());
   drawPop();
   $("frame").dataset.anim = !!S.anim && !isScript && !S.playing;
@@ -167,8 +168,8 @@ function viewSide() {
   if (!S.film) return [];
   const all = scenes();
   return [
-    h("div", { key: "tabs", class: "tabs", role: "tablist" }, [["scenes", "Scenes"], ["layers", "Layers"], ["media", "Media"], ["joins", "Transitions"]].map(([id, name]) => h("button", { key: id, role: "tab", "aria-selected": String(S.side === id), onclick: () => { S.side = id; remember(); render(); } }, name))),
-    ...(S.side === "media" ? viewMedia() : S.side === "joins" ? viewJoinSide() : S.side === "layers" ? viewLayers() : viewScenes()),
+    h("div", { key: "tabs", class: "tabs", role: "tablist" }, [["scenes", "Scenes"], ["layers", "Layers"], ["insert", "Insert"], ["media", "Media"]].map(([id, name]) => h("button", { key: id, role: "tab", "aria-selected": String(S.side === id), onclick: () => { S.side = id; remember(); render(); } }, name))),
+    ...(S.side === "media" ? viewMedia() : S.side === "insert" ? viewInsert() : S.side === "layers" ? viewLayers() : viewScenes()),
   ];
 }
 
@@ -250,56 +251,14 @@ const shareOf = job => job?.total && job.done ? Math.min(100, Math.floor(job.don
 
 // ---------- Export
 
-function openExport() {
-  if (!S.film) return;
-  S.exportOf ||= S.out;
-  $("export").showModal();
-  render();
-}
-const isExporting = () => S.job?.export || waiting.some(job => job.export);
-
-function viewExport() {
-  const outs = S.film.outputs, wanted = outs.filter(out => S.exportOf === "all" || out.name === S.exportOf), errors = errorsIn(S.exportOf === "all" ? null : S.exportOf);
-  const big = wanted.find(out => out.w), unsaved = [...S.drafts.values()].filter(draft => draft.state === "clash" || draft.problem).length;
-  const close = () => $("export").close(), size = scale => big ? `${big.w * scale} × ${big.h * scale}` : `${scale} ×`;
-  const head = h("div", { key: "top", class: "top" }, h("h2", null, "Export"), iconButton("x", "Close", { onclick: close }));
-  if (isExporting()) {
-    const share = shareOf(S.job), isWaiting = S.job && !S.job.export;
-    return [h("div", { class: "sheet" }, head,
-      h("div", { key: "busy", class: "f", role: "status" }, h("p", null, isWaiting ? "Waiting for the preview to finish…" : `${share == null ? "Preparing" : "Rendering"} ${S.job?.output && S.job.output !== "all" ? S.job.output : "the film"}${share == null ? "…" : `, ${share}%`}`),
-        h("progress", { max: "100", value: share ?? undefined, "aria-label": "Export progress", ...(share == null && { key: "open" }) }),
-        S.job?.export && h("p", { class: "soft num" }, `${Math.round((Date.now() - S.job.since) / 1000)} s so far. You can close this and keep editing; the export stays as it was when it started.`)))];
-  }
-  return [h("div", { class: "sheet" }, head,
-    S.exported && h("div", { key: "done", class: "f" }, h("b", null, "Exported"),
-      S.exported.films.map(film => h("div", { key: film.file, class: "f" }, h("p", { class: "path mono" }, film.file),
-        h("div", { class: "acts" },
-          h("button", { onclick: () => navigator.clipboard.writeText(film.file).then(() => { S.copied = film.file; render(); }, () => toast("The browser did not allow copying")) }, S.copied === film.file ? [icon("ok"), "Copied"] : "Copy path"),
-          h("button", { onclick: () => open(`/films/out/${encodeURIComponent(film.output)}.mp4`, "_blank") }, icon("play"), "Watch")))),
-      S.exported.revision !== S.film.revision && h("p", { style: "color:var(--warn)" }, "The film has changed since this export.")),
-    S.exportError && h("div", { key: "failed", class: "f", role: "alert" }, h("b", { class: "fault" }, "The export did not work"),
-      h("p", null, S.exportError.error === "invalid_film" ? plural(list(S.exportError.details).filter(finding => finding.severity === "error").length, "error") + " in the film." : S.exportError.message)),
-    outs.length > 1 && h("div", { key: "which", class: "f" }, h("label", { for: "which" }, "Output"),
-      h("select", { id: "which", value: S.exportOf, onchange: e => { S.exportOf = e.target.value; render(); } }, h("option", { key: "", value: "all" }, `All ${outs.length} outputs`), outs.map(out => h("option", { key: out.name, value: out.name }, out.name)))),
-    h("fieldset", { key: "size" }, h("legend", null, "Size"), [1, 2].map(scale => h("label", { key: scale, class: "choice" },
-      h("input", { type: "radio", name: "scale", checked: S.scale === scale, onchange: () => { S.scale = scale; render(); } }), h("span", { class: "num" }, size(scale)), scale === 2 && h("span", { class: "soft" }, "double, takes longer")))),
-    errors.length > 0 && h("div", { key: "errors", class: "f" }, h("p", { class: "fault" }, `Fix ${plural(errors.length, "error")} before exporting.`)),
-    voiceSums().missing + voiceSums().unchecked + voiceSums().near > 0 && h("div", { key: "voices", class: "f" }, h("b", null, "Voices and captions"), viewVoiceSums()),
-    unsaved > 0 && h("p", { key: "unsaved", style: "color:var(--warn)" }, `${plural(unsaved, "change")} not saved yet will not be in the film.`),
-    h("div", { key: "acts", class: "acts" },
-      errors.length ? h("button", { class: "main", onclick: () => { close(); show("problems"); } }, "Show problems")
-        : h("button", { class: "main", onclick: async () => { await flush(); Object.assign(S, { exported: null, exportError: null }); startRender({ export: true, output: S.exportOf, scale: S.scale }); } }, S.exported ? "Export again" : "Export"),
-      h("button", { onclick: close }, "Close")))];
-}
-
 // ---------- Keys and start
 
 const KEYS = [
   ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"], ["Ctrl K", "Search for anything"], ["Ctrl \\", "Hide or show the panels"]]],
   ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Ctrl Alt C V", "Copy how a layer looks, give it to others"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
-  ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["U", "Show only what moves"], ["G", "Values and speed as curves"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
-  ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"], ["Ctrl G", "Group, with Shift take apart"], ["Ctrl Shift L H", "Lock, hide"]]],
-  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["I O", "Begin or end the work area here; playing goes round in it"], ["X", "Take the work area away"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
+  ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["Shift Space", "Play the selected move or cut over and over"], ["U", "Show only what moves"], ["G", "Values and speed as curves"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
+  ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["V H", "Select things, or move the view"], ["T R O", "Draw a text, a rectangle, an ellipse"], ["L", "Draw a line, with Shift an arrow"], ["P", "Draw with the pen; Enter ends it"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"], ["Ctrl G", "Group, with Shift take apart"], ["Ctrl Shift L H", "Lock, hide"]]],
+  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["Shift I O", "Begin or end the work area here; playing goes round in it"], ["X", "Take the work area away"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
 ];
 function openHelp() {
   const close = () => $("help").close();
@@ -333,6 +292,7 @@ document.onkeydown = e => {
   if (mod && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return done(() => toMarker(e.key === "ArrowLeft" ? -1 : 1));
   if (mod || e.altKey) return;
   // Space plays when it is let go, unless it was held to drag the view.
+  if (e.key === " " && e.shiftKey && !isControl) return done(loopMove);
   if (e.key === " " && !isControl) return done(() => { if (e.repeat || S.space) return; S.space = { isUsed: false }; document.documentElement.classList.add("spaced"); });
   if (e.target.closest("select, input")) return;
   const frame = 1 / fps(), arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
@@ -342,12 +302,12 @@ document.onkeydown = e => {
   if (e.repeat && !",.+-=".includes(e.key)) return;
   const does = {
     ",": () => seek(S.t - frame, !!S.pick), ".": () => seek(S.t + frame, !!S.pick), Home: () => seek(0, !!S.pick), End: () => seek(total(), !!S.pick),
-    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, m: addMarker, u: showMoves, g: toggleGraph, i: () => areaHere("from"), o: () => areaHere("to"), x: () => setArea(null), l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
+    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, v: () => setTool("select"), h: () => setTool("hand"), t: () => setTool("text"), r: () => setTool("rect"), o: () => e.shiftKey ? areaHere("to") : HAS_SHAPES && setTool("ellipse"), l: () => HAS_SHAPES && setTool(e.shiftKey ? "arrow" : "line"), p: () => HAS_SHAPES && setTool("pen"), a: toggleAnimate, m: addMarker, u: showMoves, g: toggleGraph, i: () => e.shiftKey && areaHere("from"), x: () => setArea(null), Enter: () => S.pen && endPen(true), k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => e.shiftKey ? closeGap() : deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     // Zooms what the pointer is over.
     ...Object.fromEntries([["+", 1.5], ["=", 1.5], ["-", 1 / 1.5]].map(([key, by]) => [key, () => S.over === "view" ? zoomView(camera().k * by) : setZoom(zoom() * by)])), "\\": () => { S.zoom = null; render(); },
-    Escape: () => { if (S.pop) closePop(); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
+    Escape: () => { if (S.pop) closePop(); else if (S.tool !== "select") setTool("select"); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];
   if (work) done(work);

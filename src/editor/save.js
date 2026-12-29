@@ -138,9 +138,11 @@ async function saving(path, isRetry) {
   render();
   try {
     const ops = draft.ops ? draft.ops(sent) : [sent === undefined ? { op: "remove", path } : { op: "set", path, value: sent }];
-    if (ops.length) S.own.add((await api("/api/edit", { base: S.film.revision, ops })).seq);
+    const told = ops.length ? await api("/api/edit", { base: S.film.revision, ops }) : null;
+    if (told) S.own.add(told.seq);
     Object.assign(draft, { was: sent, state: "typing" });
     await load();
+    tellSlipped(told?.slipped);
     if (S.drafts.has(path) && draft.state === "typing" && !draft.problem) draft.timer = setTimeout(save, 500, path);
   } catch (e) {
     if (e.isOffline) { S.offline = true; draft.state = "typing"; }
@@ -199,6 +201,7 @@ async function act(make, label, after, base) {
       S.clash = null;
       S.landing = after;
       await load();
+      tellSlipped(told.slipped);
       return told.seq;
     } catch (e) {
       if (e.isOffline) S.offline = true;

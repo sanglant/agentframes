@@ -103,6 +103,20 @@ function viewOutline(key, get, make) {
   return h("div", { key: "outline", class: "pair" }, numberField("Outline", { path: `${key}#width`, value: value?.width, look: () => get()?.width, ops: width => make(width ? { width, color: get()?.color ?? oneOf(colorsOf().filter(name => name === "ink"), ["ink"], "#000000") } : undefined), hint: "0", least: 0, isOptional: true }), value && colorButton("Outline colour", { short: "Colour", get: () => get()?.color, make: color => make({ ...get(), color }) }));
 }
 
+/** The line of a shape: its width, colour, dashes and tips. */
+const TIPS = [["none", "None"], ["arrow", "Arrow"], ["dot", "Dot"], ["bar", "Bar"]];
+function viewStroke(item, base, kind) {
+  const get = () => read(item, "stroke"), value = get(), line = read(item, "line") ?? {}, setLine = (change, label) => act(() => { const next = Object.fromEntries(Object.entries({ ...read(item, "line"), ...change }).filter(([, one]) => one != null && one !== "none")); return writes(item, { line: Object.keys(next).length ? next : undefined }); }, label), width = value?.width ?? 4;
+  return h("div", { key: "stroke", class: "pair" }, numberField("Line", { path: `${base}/stroke#width`, value: value?.width, look: () => get()?.width, ops: n => writes(item, { stroke: n ? { color: accent(), ...get(), width: n } : undefined }), hint: "0", least: 0, isOptional: true }), value && colorButton("Line colour", { short: "Colour", get: () => get()?.color, make: color => writes(item, { stroke: { ...get(), color } }) }),
+    kind === "path" && value && [choiceField("Start", line.start ?? "none", TIPS, tip => setLine({ start: tip }, "Change the tip")), choiceField("End", line.end ?? "none", TIPS, tip => setLine({ end: tip }, "Change the tip"))],
+    kind === "path" && value && choiceField("Dashes", line.dash ? "yes" : "no", [["no", "None"], ["yes", "Dashed"]], kind => setLine({ dash: kind === "yes" ? [width * 2.5, width * 2] : null }, "Change the dashes")));
+}
+/** A number that runs. */
+function viewCount(item, base) {
+  const get = () => read(item, "count") ?? {}, put = (key, label, rest = {}) => numberField(label, { path: `${base}/count#${key}`, value: get()[key], look: () => get()[key], ops: value => { const next = { ...get(), [key]: value }; if (value === undefined) delete next[key]; return writes(item, { count: next }); }, isOptional: key !== "to", ...rest }), say = (key, label, hint) => h("div", { key, class: "f inline" }, h("label", { for: `count-${key}` }, label), h("input", { id: `count-${key}`, "aria-label": label, value: get()[key] ?? "", placeholder: hint, onchange: e => { const value = e.target.value; act(() => { const next = { ...get(), [key]: value }; if (!value) delete next[key]; return writes(item, { count: next }); }, "Change the counter"); }, onkeydown: e => { if (e.key === "Enter") e.target.blur(); } }));
+  return h("div", { key: "count", class: "pair" }, put("from", "From", { hint: "0" }), put("to", "To"), put("at", "Begins at", { hint: "0", unit: "s", least: 0, step: 0.1 }), put("time", "Takes", { hint: "1.5", unit: "s", least: 0.1, step: 0.1 }), put("decimals", "Decimals", { hint: "0", least: 0, most: 6 }), say("separator", "Thousands", "none"), say("prefix", "Before", "$"), say("suffix", "After", " km"));
+}
+
 // ---------- Pauses, beats, chapters
 
 function askPauses(item, rect) { openPop({ kind: "pauses", clip: item, pause: 0.5 }, rect); }

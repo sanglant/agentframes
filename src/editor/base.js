@@ -65,6 +65,8 @@ const S = {
   live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
+  /** The tool in the hand, what is being drawn with it, and the points of the pen. */
+  tool: "select", drawing: null, pen: null,
   /** Widths that somebody gave the panels, whether they are hidden, and the search. */
   widths: null, isBare: false, find: null,
   /** Closed sections of the properties, and the look and moves that were copied. */

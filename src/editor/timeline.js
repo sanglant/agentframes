@@ -4,7 +4,7 @@
 
 let LABEL = 244;
 const RULER = 24, TALL = 36, LOW = 24;
-const KIND_ICON = { text: "text", image: "image", svg: "image", video: "video", rect: "rect", clip: "video", group: "group", repeat: "group", captions: "caption", path: "rect", radials: "rect" };
+const KIND_ICON = { text: "text", image: "image", svg: "image", video: "video", rect: "rect", clip: "video", group: "group", repeat: "group", captions: "caption", path: "shape", radials: "rect", ellipse: "ellipse", cover: "cover" };
 
 const room = () => Math.max(200, S.view.w - LABEL);
 const fitZoom = () => (room() - 28) / Math.max(total(), 0.1);
@@ -55,7 +55,7 @@ function shownLine() {
 
 // ---------- Small pictures and waves. The newest wish first, a few at a time.
 
-const small = new Map(), wishes = [];
+const small = new Map(), tries = new Map(), wishes = [];
 let running = 0;
 function wish(key, get) {
   if (small.has(key)) return small.get(key).value;
@@ -69,7 +69,9 @@ function grant() {
   while (running < 3 && wishes.length) {
     const { key, get } = wishes.pop();
     running++;
-    get().then(value => small.set(key, { value }), () => small.set(key, { value: null })).finally(() => { running--; paint(); grant(); });
+    // What could not be made is asked for again, a few times.
+    const failed = () => { const n = (tries.get(key) ?? 0) + 1; tries.set(key, n); small.set(key, { value: null }); if (n < 4) setTimeout(() => { small.delete(key); render(); }, 1500 * n); };
+    get().then(value => value == null ? failed() : small.set(key, { value }), failed).finally(() => { running--; paint(); grant(); });
   }
 }
 const thumbOf = (src, t = 0, w = 160) => {
@@ -589,7 +591,7 @@ function viewTransport() {
       iconButton("back", "One frame back (,)", { disabled: isOff, onclick: () => seek(S.t - frame, true) }),
       h("button", { class: "main play", disabled: isOff, title: "Play (Space)", onclick: () => play() }, icon(S.playing ? "pause" : S.wantPlay ? "x" : "play"), S.playing ? "Pause" : S.wantPlay ? "Cancel" : "Play"),
       iconButton("next", "One frame on (.)", { disabled: isOff, onclick: () => seek(S.t + frame, true) }),
-      iconButton("loop", S.loop ? "Stop the loop (L)" : "Play the selected move over and over (L)", { "aria-pressed": String(!!S.loop), disabled: isOff, onclick: loopMove }),
+      iconButton("loop", S.loop ? "Stop the loop (Shift Space)" : "Play the selected move over and over (Shift Space)", { "aria-pressed": String(!!S.loop), disabled: isOff, onclick: loopMove }),
       h("span", { class: "clock" }, h("b", null, clock(S.t)), h("span", null, ` / ${clock(total())}`))),
     h("div", { key: "zoom", class: "tools right" },
       h("span", { class: "preview soft cut", "data-kind": preview[0], role: "status", title: preview[1] }, preview[0] && icon("warn"), h("span", { class: "cut" }, preview[1])),

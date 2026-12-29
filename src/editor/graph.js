@@ -57,14 +57,14 @@ function valueOps(item, row, values) {
   const model = motionModel(item), own = Object.fromEntries(Object.entries(values).map(([prop, value]) => [prop, prop === "x" || prop === "y" ? value - (read(item, prop) ?? 0) : prop === "rotation" ? value - (read(item, "rotation") ?? 0) : value]));
   if (S.anim || isMoving(model, row)) { putKeys(model, S.t, row === "place" ? { x: valueAt(model, "x", S.t), y: valueAt(model, "y", S.t), ...own } : own, { anchor: S.anim ? anchorFor(item) : undefined }); return motionWrites(item, motionJson(model), row === "place"); }
   // Blur is only known as a move, so one keyframe holds it for all the time.
-  if (row === "blur") { putKeys(model, model.win.from, own); return motionWrites(item, motionJson(model), false); }
+  if (row === "blur" || row === "drawn") { putKeys(model, model.win.from, own); return motionWrites(item, motionJson(model), false); }
   return writes(item, Object.fromEntries(Object.entries(values).map(([prop, value]) => [prop, tidy(prop, value)])));
 }
-const VALUES = { place: [["x", "", 0, 1], ["y", "", 0, 1]], scale: [["scale", "%", 0, 1, 100]], rotation: [["rotation", "°", 1, 1]], opacity: [["opacity", "%", 0, 1, 100]], blur: [["blur", "", 1, 0.5]] };
+const VALUES = { place: [["x", "", 0, 1], ["y", "", 0, 1]], scale: [["scale", "%", 0, 1, 100]], rotation: [["rotation", "°", 1, 1]], opacity: [["opacity", "%", 0, 1, 100]], blur: [["blur", "", 1, 0.5]], drawn: [["drawn", "%", 0, 1, 100]] };
 function viewValues(item, row, model) {
   return list(VALUES[row]).map(([prop, unit, digits, step, factor = 1]) => {
     const value = shownAt(item, prop, model) * factor, make = next => () => valueOps(item, row, { [prop]: next / factor });
-    return viewNumber({ key: `v/${barKey(item)}/${prop}`, value: +value.toFixed(digits), unit, digits, step, label: prop === "x" || prop === "y" ? `Position ${prop}` : ROWS[row][0], ...(prop === "opacity" && { least: 0, most: 100 }), ...(["scale", "blur"].includes(prop) && { least: 0 }), live: next => tryLive(make(next)), set: next => tryTo(make(next), `Change the ${ROWS[row][0].toLowerCase()}`) });
+    return viewNumber({ key: `v/${barKey(item)}/${prop}`, value: +value.toFixed(digits), unit, digits, step, label: prop === "x" || prop === "y" ? `Position ${prop}` : ROWS[row][0], ...(["opacity", "drawn"].includes(prop) && { least: 0, most: 100 }), ...(["scale", "blur"].includes(prop) && { least: 0 }), live: next => tryLive(make(next)), set: next => tryTo(make(next), `Change the ${ROWS[row][0].toLowerCase()}`) });
   });
 }
 /** The stopwatch: starts to keep keyframes of a property, or takes them all away and keeps the present value. */
@@ -76,7 +76,7 @@ function toggleWatch(item, row) {
     const model = motionModel(item);
     for (const own of model.entries) for (const prop of props) if (own.tracks[prop]?.length) { ownTracks(model, own); own.tracks[prop] = []; }
     const motion = motionJson(model);
-    return [...motionWrites(item, motion.length ? motion : undefined, row === "place"), ...(row === "blur" || row === "cut" ? [] : writes(item, row === "place" && !isFreeItem(item) ? {} : values))];
+    return [...motionWrites(item, motion.length ? motion : undefined, row === "place"), ...(["blur", "cut", "drawn"].includes(row) ? [] : writes(item, row === "place" && !isFreeItem(item) ? {} : values))];
   }, "Take the keyframes away", () => S.keys.clear()).then(seq => seq && toast(`${ROWS[row][0]} of ${item.id} no longer moves. It keeps the value from ${short(S.t)}.`, undoStep(seq), "info"));
 }
 const isFreeItem = item => { const parent = barsTo(item).length > 1 && elementOf({ ...item, id: barsTo(item).at(-2).id }); return !(parent?.row || parent?.column); };
@@ -104,8 +104,8 @@ function showMoves() {
 
 // ---------- The graph: values or speed over time, with the handles of every curve
 
-const HUES = { x: "var(--g-x)", y: "var(--g-y)", scale: "var(--g-scale)", scaleX: "var(--g-scale)", scaleY: "var(--g-scale)", rotation: "var(--g-turn)", opacity: "var(--g-opacity)", blur: "var(--g-blur)", clipRight: "var(--soft)", clipBottom: "var(--soft)" };
-const PROP_NAME = { x: "Position x", y: "Position y", scale: "Scale", scaleX: "Width", scaleY: "Height", rotation: "Rotation", opacity: "Opacity", blur: "Blur", clipRight: "Cut right", clipBottom: "Cut bottom" };
+const HUES = { x: "var(--g-x)", y: "var(--g-y)", scale: "var(--g-scale)", scaleX: "var(--g-scale)", scaleY: "var(--g-scale)", rotation: "var(--g-turn)", opacity: "var(--g-opacity)", blur: "var(--g-blur)", drawn: "var(--move)", clipRight: "var(--soft)", clipBottom: "var(--soft)" };
+const PROP_NAME = { x: "Position x", y: "Position y", scale: "Scale", scaleX: "Width", scaleY: "Height", rotation: "Rotation", opacity: "Opacity", blur: "Blur", drawn: "Drawn", clipRight: "Cut right", clipBottom: "Cut bottom" };
 function toggleGraph() {
   if (!S.graph && S.pick?.kind !== "element") return toast("Select a layer that moves first. The graph shows its values over time.");
   if (S.graph) { S.zoom = S.graph.zoom; S.graph = null; return render(); }
@@ -274,7 +274,7 @@ function openedRows() {
   for (const [key, state] of S.openLanes) {
     const [scene, , ...rest] = key.split("/"), id = rest.join("/"), bars = scene ? lineScene(scene)?.elements : S.line.elements, item = scene ? ofScene(scene, id) : ofFilm(id);
     if (state === "shut" || !barsTo(item).length || !bars) continue;
-    if (state === "all") sum += 5 * ROW + list(barsTo(item).at(-1).inside).filter(kid => !kid.id.includes("/")).length * LOW;
+    if (state === "all") sum += (hasLine(item) ? 6 : 5) * ROW + list(barsTo(item).at(-1).inside).filter(kid => !kid.id.includes("/")).length * LOW;
     else if (state === "keys") sum += Object.values(ROWS).filter(([, props]) => barsTo(item).at(-1).tweens?.some(tween => props.includes(tween.prop))).length * ROW;
   }
   return sum;

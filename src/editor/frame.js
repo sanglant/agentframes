@@ -40,7 +40,7 @@ function toggleBare() {
 function commands() {
   const item = S.pick?.kind === "element" ? S.pick : null, isMontage = S.mode === "montage", all = [], add = (group, name, work, keys, isOn = true) => isOn && all.push({ group, name, work, keys });
   add("Film", S.playing ? "Pause" : "Play", play, "Space", isMontage);
-  add("Film", "Play the selected move in a loop", loopMove, "L", isMontage);
+  add("Film", "Play the selected move in a loop", loopMove, "Shift Space", isMontage);
   add("Film", "Write the script", () => setMode("script"), "1", !isMontage === false);
   add("Film", "Work on the montage", () => setMode("montage"), "2", !isMontage);
   add("Film", "Export the film", openExport);
@@ -53,6 +53,8 @@ function commands() {
   add("Add", "Captions", addCaptions, null, isMontage);
   add("Add", "Import files", () => { S.side = "media"; $("files").click(); render(); }, "Ctrl I");
   add("Add", "Marker at the playhead", addMarker, "M", isMontage);
+  for (const tool of TOOLS) if (tool && (HAS_SHAPES || ["select", "hand", "text", "rect"].includes(tool[0]))) add("Tool", tool[1], () => setTool(tool[0]), tool[2], isMontage);
+  for (const thing of THINGS()) add("Insert", thing.name, () => insertThing(thing), null, isMontage);
   for (const [kind, name] of SCENE_KINDS()) add("Add", `Scene: ${name}`, () => insertScene(S.sel ?? scenes().at(-1)?.id, kind));
   add("Edit", "Split at the playhead", () => split(), "S", isMontage);
   add("Edit", "Duplicate", () => copyItem(), "Ctrl D", isMontage);
@@ -67,8 +69,8 @@ function commands() {
   add("View", "Whole picture", zoomFit, "Shift 1", isMontage); add("View", "Zoom to the selection", zoomToPick, "Shift 2", isMontage && !!item); add("View", "Picture at 100%", zoomFull, "Shift 0", isMontage);
   add("View", S.graph ? "Close the graph" : "Graph of values and speed", toggleGraph, "G", isMontage); add("View", "Show only what moves", showMoves, "U", isMontage); add("View", "Whole film on the timeline", () => { S.zoom = null; render(); }, "\\", isMontage);
   add("View", S.isSnapping ? "Turn snapping off" : "Turn snapping on", () => { S.isSnapping = !S.isSnapping; remember(); render(); }, "N", isMontage); add("View", S.isBare ? "Show the panels" : "Hide the panels", toggleBare, "Ctrl \\", isMontage);
-  add("View", "Start the work area here", () => areaHere("from"), "I", isMontage); add("View", "End the work area here", () => areaHere("to"), "O", isMontage); add("View", "Take the work area away", () => setArea(null), "X", isMontage && !!S.area);
-  for (const [id, name] of [["scenes", "Scenes"], ["layers", "Layers"], ["media", "Media"], ["joins", "Transitions"]]) add("Open", name, () => { S.mode = "montage"; S.isBare = false; applyWidths(); S.side = id; remember(); });
+  add("View", "Start the work area here", () => areaHere("from"), "Shift I", isMontage); add("View", "End the work area here", () => areaHere("to"), "Shift O", isMontage); add("View", "Take the work area away", () => setArea(null), "X", isMontage && !!S.area);
+  for (const [id, name] of [["scenes", "Scenes"], ["layers", "Layers"], ["insert", "Insert"], ["media", "Media"]]) add("Open", name, () => { S.mode = "montage"; S.isBare = false; applyWidths(); S.side = id; remember(); });
   for (const [id, name] of TABS) add("Open", name, () => { S.mode = "montage"; S.isBare = false; applyWidths(); show(id); });
   add("Open", "Shortcuts", openHelp, "?");
   for (const scene of scenes()) add("Scene", scene.id, () => { S.mode = "montage"; select(scene.id, true); });

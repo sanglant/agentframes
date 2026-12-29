@@ -141,7 +141,7 @@ function lengthField(scene, base) {
 
 // ---------- Properties of one layer, clip or sound
 
-const KIND_NAME = { rect: "Rectangle", text: "Text", image: "Picture", svg: "Drawing", video: "Video", clip: "Place for clips", group: "Group", repeat: "List", captions: "Captions", path: "Shape", radials: "Glow" };
+const KIND_NAME = { rect: "Rectangle", text: "Text", image: "Picture", svg: "Drawing", video: "Video", clip: "Place for clips", group: "Group", repeat: "List", captions: "Captions", path: "Shape", radials: "Glow", ellipse: "Ellipse", cover: "Blurred cover" };
 
 function viewTitle(sign, id, about, path) {
   const renamed = e => { const next = e.target.value.trim(); if (!next || next === id) { e.target.value = id; return; } tryTo(() => [{ op: "rename", path, id: next }], "Rename"); };
@@ -209,15 +209,15 @@ function viewElement(item) {
   const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), isFree = box?.free !== false;
   const about = `${KIND_NAME[kind] ?? kind}, ${item.source === "film" ? "over the whole film" : over ? `from the layout “${layout}”` : `only in scene ${item.scene}`}`, src = read(item, "src"), set = (values, label = "Change") => act(() => writes(item, values), label);
   const words = kind === "text" && wordsOf(item), stack = stackOf(item), i = stack.indexOf(item.id), isText = kind === "text" || kind === "captions", sizes = ["fill", "hug"], unitOf = item.source === "film" ? "Seconds of the film" : "Seconds of the scene";
-  const corner = kind === "image" || kind === "svg" || kind === "group" ? "clip" : ["rect", "video", "clip"].includes(kind) ? "radius" : null, style = read(item, "style"), styleColor = pick(S.film.template.tokens?.text?.[style]?.color);
+  const corner = kind === "image" || kind === "svg" || kind === "group" ? "clip" : ["rect", "video", "clip", "cover"].includes(kind) ? "radius" : null, style = read(item, "style"), styleColor = pick(S.film.template.tokens?.text?.[style]?.color);
   const isMine = isFree && box?.seen, own_ = (prop, usual) => ({ get: () => read(item, prop), make: value => writes(item, { [prop]: value }) });
   return h("div", { key: barKey(item), class: "body tight" },
     viewTitle(KIND_ICON[kind] ?? "rect", item.id, about, over ? null : base),
     over && h("p", { key: "scope", class: "scopeline" }, S.scope === "scene" ? `Changes stay in ${item.scene}. ` : `Changes go to all scenes with “${layout}”. `, h("button", { class: "link", onclick: () => { S.scope = S.scope === "scene" ? "template" : "scene"; render(); } }, S.scope === "scene" ? "Change the whole template" : "Change only this scene")),
     viewReach(item),
     (S.anim || pickedKeys().size > 0) && viewMotionNow(item),
-    isText && part("text", "Text", [
-      kind === "text" && (words ? h("div", { key: "words", class: "f" }, wordsField(item, words)) : h("p", { key: "words", class: "soft" }, read(item, "field") === "caption" ? "Shows what is spoken." : "Made of several parts. Ask your agent to change them.")),
+    isText && part("text", read(item, "count") ? "Counter" : "Text", [
+      kind === "text" && (read(item, "count") ? viewCount(item, base) : words ? h("div", { key: "words", class: "f" }, wordsField(item, words)) : h("p", { key: "words", class: "soft" }, read(item, "field") === "caption" ? "Shows what is spoken." : "Made of several parts. Ask your agent to change them.")),
       h("div", { key: "style", class: "pair" }, choiceField("Text style", style, stylesOf().map(name => [name, name]), value => set({ style: value }, "Change the style")), colorField(item, "color", "Colour", styleColor)),
       h("div", { key: "align", class: "row" }, iconChoice("Align", read(item, "align") ?? "left", SIDEWAYS, value => set({ align: value === "left" ? undefined : value }, "Align")), iconChoice("In its box", read(item, "valign") ?? "top", UPWARDS, value => set({ valign: value === "top" ? undefined : value }, "Align")))]),
     part("place", "Place and size", [
@@ -228,7 +228,9 @@ function viewElement(item) {
         corner && elementNumber(item, corner, "Corner radius", { hint: "0", least: 0, isOptional: true })),
       !S.anim && isMine && viewAlign(1)]),
     part("look", "Look", [
-      h("div", { key: "numbers", class: "pair" }, !S.anim && elementNumber(item, "opacity", "Opacity", { unit: "%", factor: 100, hint: "100", least: 0, most: 100, isOptional: true }), kind === "rect" && colorField(item, "fill", "Fill")),
+      h("div", { key: "numbers", class: "pair" }, !S.anim && elementNumber(item, "opacity", "Opacity", { unit: "%", factor: 100, hint: "100", least: 0, most: 100, isOptional: true }), ["rect", "ellipse", "path"].includes(kind) && colorButton("Fill", { get: () => read(item, "fill"), make: value => writes(item, { fill: value }), usual: "None" })),
+      ["rect", "ellipse", "path"].includes(kind) && viewStroke(item, base, kind),
+      kind === "cover" && h("div", { key: "cover", class: "pair" }, elementNumber(item, "amount", "Blur", { hint: "24", least: 0, isOptional: true })),
       kind === "image" && viewOutline(`${base}/outline`, () => read(item, "outline"), value => writes(item, { outline: value })),
       kind === "video" && viewLook(() => read(item, "look"), value => writes(item, { look: value })),
       kind === "video" && focusField(src, read(item, "focus"), read(item, "in") ?? 0, value => set({ focus: value }, "Change the focus"))]),
@@ -265,7 +267,7 @@ function motionFields(item, side) {
 function viewMoveHint(item) {
   const n = momentsOf({ entries: motionModel(item).entries.filter(own => !own.preset) }).length;
   return h("div", { class: "acts" }, h("button", { title: "Changes on the picture become keyframes (A)", onclick: toggleAnimate }, icon("key"), n ? `Animate, ${plural(n, "keyframe")}` : "Animate by hand"),
-    momentsOf(motionModel(item)).length > 0 && h("button", { title: "Play it over and over (L)", onclick: loopMove }, icon("loop"), S.loop ? "Stop" : "Loop"));
+    momentsOf(motionModel(item)).length > 0 && h("button", { title: "Play it over and over (Shift Space)", onclick: loopMove }, icon("loop"), S.loop ? "Stop" : "Loop"));
 }
 
 function fileField(id, src, kinds, set) {

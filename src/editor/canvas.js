@@ -49,7 +49,7 @@ function isWithin(box, { x, y }) {
   return p.x >= box.x - more && p.x <= box.x + box.w + more && p.y >= box.y - more && p.y <= box.y + box.h + more;
 }
 /** The uppermost thing at a place; a group is only met through what it shows. */
-const hitAt = place => S.boxes.all.findLast(box => box.seen && !isLocked(itemOfBox(box)) && !["group", "repeat", "captions"].includes(box.kind) && isWithin(box, place));
+const hitAt = place => S.boxes.all.findLast(box => box.seen && !isLocked(itemOfBox(box)) && !["group", "repeat", "captions"].includes(box.kind) && isWithin(box, place) && meetsShape(box, point(new DOMMatrix(box.matrix).inverse(), place.x, place.y)));
 /** What a click there selects: the outermost element, or a part of the group that is open. */
 function pickAt(place) {
   const box = hitAt(place);
@@ -366,12 +366,13 @@ function viewMarks() {
   if (!S.film || !total() || S.playing || S.mode !== "montage") return [];
   const k = scaleOfFrame(), box = boxForPick(), key = box && barKey(S.pick), ghost = S.ghost, isBending = box && (S.trialBend || S.trialEase || S.trial && !ghost), shape = isBending ? { ...shapeOf(box), matrix: matrixIn(box, stateAt(trialModel(S.pick), S.t)) } : ghost && (!box || ghost.key === key) ? lookNow(ghost.box, ghost.to) : box && lookOf(box), points = shape && cornersOf(shape);
   const hover = !S.isDragging && !ghost && S.hover && S.hover !== box && S.boxes.all.includes(S.hover) ? S.hover : null, open = S.inside && !ghost && S.boxes.all.find(one => one.id === S.inside), kids = [];
+  if (S.drawing || S.pen) return [viewDrawing(k), h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, viewGuides(k).lines)].flat();
   const guides = viewGuides(k), moves = viewMoves(k, box);
   kids.push(...moves.kids);
   kids.push(h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, moves.lines,
     hover && h("path", { key: "hover", class: "hover", d: pathOf(cornersOf(lookOf(hover)), k) }),
     open && h("path", { key: "open", class: "open", d: pathOf(cornersOf(lookOf(open)), k) }),
-    points && h("path", { key: "on", class: box && !box.seen ? "on unseen" : "on", d: pathOf(points, k) }), guides.lines), guides.kids);
+    points && !(box && !ghost && lineEnds(S.pick)) && h("path", { key: "on", class: box && !box.seen ? "on unseen" : "on", d: pathOf(points, k) }), guides.lines), guides.kids);
   if (S.more.length || S.ghosts || S.band) {
     const shapes = S.ghosts ? S.ghosts.items.map(one => lookNow(one.box, one.to)) : allPicked().map(item => item.source === "film" || item.scene === S.boxes.scene ? boxOf(item) : null).filter(one => one && one !== box).map(lookOf), band = S.band;
     kids.push(h("svg", { key: "more", class: "lines", "aria-hidden": "true" }, shapes.map((shape, i) => h("path", { key: i, class: "on", d: pathOf(cornersOf(shape), k) })), band && h("path", { key: "band", class: "band", d: `M${band.l * k} ${band.t * k}H${band.r * k}V${band.b * k}H${band.l * k}Z` })));
@@ -384,6 +385,9 @@ function viewMarks() {
     if (S.move) kids.push(h("span", { key: "size", class: "size num", style: `left:${middle.x * k}px;top:${bounds.b * k + 12}px` }, S.move.tip));
     if (S.move?.isPath) return kids;
     if (S.more.length) return kids;
+    // A straight line is taken by its two ends.
+    const ends = !S.move && !isAnimating(S.pick) && lineEnds(S.pick);
+    if (ends) return [...kids, ...ends.map((p, n) => { const q = point(shape.matrix, box.x + p.x, box.y + p.y); return h("b", { key: `end-${n}`, class: "handle round", title: S.isDragging ? null : "Drag this end. Shift keeps to 45°.", style: `left:${q.x * k}px;top:${q.y * k}px;cursor:move`, onpointerdown: e => e.button || dragLineEnd(e, box, S.pick, n) }); })];
     // On something small the handles stand outside, so that it can still be taken in the middle. A text as high as its lines
     // has only one for the height, further out.
     const item = S.pick, isAuto = box.kind === "text" && !isAnimating(item) && typeof read(item, "h") !== "number", along = turnOnly(shape.matrix, 1, 0), down = turnOnly(shape.matrix, 0, 1), size = [shape.w * Math.hypot(along.x, along.y) * k, shape.h * Math.hypot(down.x, down.y) * k], unit = p => { const long = Math.hypot(p.x, p.y) || 1; return { x: p.x / long, y: p.y / long }; }, out = size.map(n => n < 64 ? 9 : 0);
@@ -427,8 +431,7 @@ function viewToolbar() {
   if (!S.film || !scenes().length) return [];
   const item = S.pick, isLayout = item?.kind === "element" && homeOf(item).over, layout = isLayout && pick(sceneOf(item.scene)?.layout), users = layout ? scenes().filter(scene => pick(scene.layout) === layout).length : 0;
   return [
-    h("div", { key: "add", class: "tools" }, h("button", { class: "bare", onclick: () => addText(), title: "Add a text at the playhead (T)" }, icon("text"), "Text"), h("button", { class: "bare", onclick: () => addRect(), title: "Add a rectangle at the playhead (R)" }, icon("rect"), "Rectangle"),
-      h("button", { class: "bare", onclick: addCaptions, title: "Add a line that shows what is spoken" }, icon("caption"), "Captions"), h("button", { class: "bare", onclick: () => { S.side = "media"; $("files").click(); render(); }, title: "Import pictures, videos and sounds (Ctrl+I)" }, icon("image"), "Media"), h("i", { class: "split" }), h("button", { class: "bare animate", "aria-pressed": String(!!S.anim), title: S.anim ? "Stop writing keyframes (A)" : "Write a keyframe with every change on the picture (A)", onclick: toggleAnimate }, icon("key"), "Animate")),
+    h("div", { key: "add", class: "tools" }, h("button", { class: "bare", onclick: addCaptions, title: "Add a line that shows what is spoken" }, icon("caption"), "Captions"), h("button", { class: "bare", onclick: () => { S.side = "media"; $("files").click(); render(); }, title: "Import pictures, videos and sounds (Ctrl+I)" }, icon("image"), "Media"), h("i", { class: "split" }), h("button", { class: "bare animate", "aria-pressed": String(!!S.anim), title: S.anim ? "Stop writing keyframes (A)" : "Write a keyframe with every change on the picture (A)", onclick: toggleAnimate }, icon("key"), "Animate")),
     isLayout && h("div", { key: "scope", class: "tools right scope", role: "group", "aria-label": "Where changes go" }, h("span", { class: "soft" }, "Change in"),
       h("span", { class: "switch" }, h("button", { "aria-pressed": String(S.scope === "scene"), title: `Only scene ${item.scene} gets the change`, onclick: () => { S.scope = "scene"; render(); } }, "This scene"),
         h("button", { "aria-pressed": String(S.scope === "template"), title: `Changes the layout “${layout}”, used by ${plural(users, "scene")}`, onclick: () => { S.scope = "template"; render(); } }, `Whole template (${plural(users, "scene")})`))),

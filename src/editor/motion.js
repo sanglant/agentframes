@@ -5,7 +5,7 @@
 /** The rows below a layer. Both sides of a position are one row, because one drag on the picture changes them together. */
 const ROWS = {
   place: ["Position", ["x", "y"]], scale: ["Scale", ["scale", "scaleX", "scaleY"]], rotation: ["Rotation", ["rotation"]],
-  opacity: ["Opacity", ["opacity"]], blur: ["Blur", ["blur"]], cut: ["Cut off", ["clipRight", "clipBottom"]],
+  opacity: ["Opacity", ["opacity"]], blur: ["Blur", ["blur"]], drawn: ["Drawn", ["drawn"]], cut: ["Cut off", ["clipRight", "clipBottom"]],
 };
 const rowOf = prop => Object.keys(ROWS).find(row => ROWS[row][1].includes(prop));
 
@@ -72,7 +72,9 @@ function motionModel(item, given = read(item, "motion"), more) {
   });
   return { item, win, entries, told: [], props: new Set() };
 }
-const usualOf = (item, prop) => prop === "opacity" || prop === "scale" ? read(item, prop) ?? 1 : prop.startsWith("scale") ? 1 : 0;
+const usualOf = (item, prop) => prop === "opacity" || prop === "scale" ? read(item, prop) ?? 1 : prop.startsWith("scale") || prop === "drawn" ? 1 : 0;
+/** Only a line can draw itself. */
+const hasLine = item => ["path", "rect", "ellipse"].includes(read(item, "kind")) && read(item, "stroke") != null;
 const tracksOf = (model, prop) => model.entries.filter(own => own.tracks[prop]?.length).map(own => ({ own, keys: own.tracks[prop] })).sort((a, b) => a.keys[0].at - b.keys[0].at || a.keys.at(-1).at - b.keys.at(-1).at);
 
 function valueAt(model, prop, t) {
@@ -148,7 +150,7 @@ const isSmooth = (before, after) => { if (!before || !after) return false; const
 const MOVES = Object.values(ROWS).flatMap(([, props]) => props);
 const stateAt = (model, t) => Object.fromEntries(MOVES.map(prop => [prop, valueAt(model, prop, t)]));
 
-const DIGITS = { x: 0, y: 0, rotation: 1, blur: 1, opacity: 3, scale: 3, scaleX: 3, scaleY: 3, clipRight: 0, clipBottom: 0 };
+const DIGITS = { drawn: 3, x: 0, y: 0, rotation: 1, blur: 1, opacity: 3, scale: 3, scaleX: 3, scaleY: 3, clipRight: 0, clipBottom: 0 };
 const tidy = (prop, value) => { const by = 10 ** (DIGITS[prop] ?? 3); return Math.round(value * by) / by + 0; };
 function motionJson(model) {
   return model.entries.filter(own => !own.isChanged || Object.values(own.tracks).some(keys => keys.length)).map(own => {
@@ -429,7 +431,7 @@ function viewPathShapes(item, ids, { isShort } = {}) {
 const curvePath = (name, w, height, from = 0, to = 1) => { const f = curve(name), at = p => height - (f(p) * (to - from) + from) * height; return Array.from({ length: 25 }, (_, i) => `${i ? "L" : "M"}${(i / 24 * w).toFixed(1)} ${at(i / 24).toFixed(1)}`).join(""); };
 
 function viewKeyRows(item, isAll, depth = 1) {
-  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, isMine = isSame(item, S.pick), chosen = isMine ? S.keys : new Set(), rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || (isAll || S.anim && isMine) && row !== "cut");
+  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, isMine = isSame(item, S.pick), chosen = isMine ? S.keys : new Set(), rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || (isAll || S.anim && isMine) && row !== "cut" && (row !== "drawn" || hasLine(item)));
   const x = at => (at * pps).toFixed(1);
   return rows.map((row, n) => {
     const [name, props] = ROWS[row], moments = momentsOf(model, row), here = moments.find(at => Math.abs(at - t) < near()), before = moments.findLast(at => at < t - near()), after = moments.find(at => at > t + near()), kids = [];
@@ -453,7 +455,7 @@ function viewKeyRows(item, isAll, depth = 1) {
       }
       times.forEach((at, i) => kids.push(h("b", { key: `k-${ids[i]}`, class: "kf", role: "button", tabindex: "0", "aria-pressed": String(chosen.has(ids[i])), "data-here": Math.abs(at - t) < near(), "aria-label": `${name} keyframe at ${short(at)}${tellValue(model, row, at)}`, title: S.isDragging ? null : `${name} at ${short(at)}${tellValue(model, row, at)}`, style: `left:${x(put(i))}px`,
         onpointerdown: e => { e.stopPropagation(); if (e.button) return; if (!isMine) choose(item); dragKeys(e, item, ids[i], [ids[i]]); },
-        oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isMine) choose(item); if (!S.keys.has(ids[i])) S.keys = new Set([ids[i]]); const rect = e.currentTarget.getBoundingClientRect(); openMenu([["Copy", copyKeys, "Ctrl C"], ["Paste at the playhead", pasteAny, "Ctrl V", !S.clip], ["Delete", deleteKeys, "Del"], null, ["Speed and path…", () => openPop({ kind: "ease", ids: [...S.keys] }, rect), null, times.indexOf(at) === 0], ["Go there", () => seek(at, true)], ["Play it in a loop", loopMove, "L"]], e.clientX, e.clientY); },
+        oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isMine) choose(item); if (!S.keys.has(ids[i])) S.keys = new Set([ids[i]]); const rect = e.currentTarget.getBoundingClientRect(); openMenu([["Copy", copyKeys, "Ctrl C"], ["Paste at the playhead", pasteAny, "Ctrl V", !S.clip], ["Delete", deleteKeys, "Del"], null, ["Speed and path…", () => openPop({ kind: "ease", ids: [...S.keys] }, rect), null, times.indexOf(at) === 0], ["Go there", () => seek(at, true)], ["Play it in a loop", loopMove, "Shift Space"]], e.clientX, e.clientY); },
         onkeydown: e => {
           const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
           if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); S.keys = new Set(e.shiftKey ? [...S.keys, ids[i]] : [ids[i]]); seek(at, true); }
@@ -473,7 +475,7 @@ function viewKeyRows(item, isAll, depth = 1) {
 }
 function tellValue(model, row, at) {
   const v = prop => valueAt(model, prop, at);
-  return `: ${{ place: () => `${tidy("x", v("x"))}, ${tidy("y", v("y"))} px`, scale: () => `${Math.round(v("scale") * v("scaleX") * 100)}%`, rotation: () => `${tidy("rotation", v("rotation"))}°`, opacity: () => `${Math.round(v("opacity") * 100)}%`, blur: () => `${tidy("blur", v("blur"))} px`, cut: () => `${v("clipRight")}, ${v("clipBottom")} px` }[row]()}`;
+  return `: ${{ place: () => `${tidy("x", v("x"))}, ${tidy("y", v("y"))} px`, scale: () => `${Math.round(v("scale") * v("scaleX") * 100)}%`, rotation: () => `${tidy("rotation", v("rotation"))}°`, opacity: () => `${Math.round(v("opacity") * 100)}%`, blur: () => `${tidy("blur", v("blur"))} px`, drawn: () => `${Math.round(v("drawn") * 100)}%`, cut: () => `${v("clipRight")}, ${v("clipBottom")} px` }[row]()}`;
 }
 
 // ---------- The small window for a choice at the pointer
@@ -518,7 +520,7 @@ function viewPop() {
   if (kind === "ease" && model) {
     const keys = chosenKeys(item, new Set(ids)), current = keys[0]?.ease;
     if (!keys.length) return null;
-    return [h("header", { key: "head", class: "pophead" }, h("b", null, keys[0].row === "place" ? "Path and speed" : "How it changes"), h("button", { class: "bare", title: "Play it over and over (L)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
+    return [h("header", { key: "head", class: "pophead" }, h("b", null, keys[0].row === "place" ? "Path and speed" : "How it changes"), h("button", { class: "bare", title: "Play it over and over (Shift Space)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
       keys[0].row === "place" && viewPathShapes(item, new Set(ids)),
       h("h3", { key: "speed", class: "lab" }, "Speed", h("span", { class: "soft" }, " how fast it goes along the way")),
       viewEases(current, ease => setEase(item, new Set(ids), ease), ease => tryEase(item, new Set(ids), ease))];
