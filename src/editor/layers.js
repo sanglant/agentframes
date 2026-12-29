@@ -189,9 +189,9 @@ function viewLayers() {
         h("button", { class: "tiny", tabindex: "-1", "data-on": node.isHidden, "aria-label": node.isHidden ? `Show ${item.id}` : `Hide ${item.id}`, title: node.isHidden ? "Show" : "Hide", onclick: () => toggleHidden(item) }, icon(node.isHidden ? "closed" : "eye"))]),
       isOpen && node.kids.toReversed().map(kid => row(kid, depth + 1))];
   };
-  return [h("div", { key: "tree", class: "scroll layers", role: "tree", "aria-label": "Layers" },
-    h("h3", { key: "hf" }, "Over the film"), film.length ? h("ul", { key: "film", role: "group" }, film.toReversed().map(node => row(node, 0))) : h("p", { key: "nof", class: "soft" }, "Nothing. Drag a layer here to show it across scenes."),
-    scene && h("h3", { key: "hs" }, "In ", h("span", { translate: "no" }, scene)), scene && h("ul", { key: "scene", role: "group" }, own.toReversed().map(node => row(node, 0))))];
+  return [h("div", { key: "tree", class: "scroll layers" },
+    h("h3", { key: "hf" }, "Over the film"), film.length ? h("ul", { key: "film", role: "tree", "aria-label": "Layers over the film" }, film.toReversed().map(node => row(node, 0))) : h("p", { key: "nof", class: "soft" }, "Nothing. Drag a layer here to show it across scenes."),
+    scene && h("h3", { key: "hs" }, "In ", h("span", { translate: "no" }, scene)), scene && h("ul", { key: "scene", role: "tree", "aria-label": `Layers in ${scene}` }, own.toReversed().map(node => row(node, 0))))];
 }
 function layerKeys(e, node, isOpen) {
   const all = [...document.querySelectorAll(".layer-row")], i = all.indexOf(e.currentTarget), go = next => { const own = next && S.layerRows.get(next.dataset.key); if (own) { choose(own.item, { isKept: true }); setTimeout(() => document.querySelector(`.layer-row[data-key="${CSS.escape(next.dataset.key)}"]`)?.focus()); } };

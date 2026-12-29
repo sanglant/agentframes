@@ -52,12 +52,15 @@
   <symbol id="i-unlock" viewBox="0 0 16 16"><path d="M4 7.500h8V13H4zM5.500 7.500V5a2.500 2.500 0 014.800-1"/></symbol>
   <symbol id="i-watch" viewBox="0 0 16 16"><circle cx="8" cy="9" r="5"/><path d="M8 9V6M6.500 1.500h3M8 1.500V4M12 4.500l1-1"/></symbol>
   <symbol id="i-graph" viewBox="0 0 16 16"><path d="M2.500 2v11.500H14M4.500 11c4 0 3-7 9-7"/></symbol>
+  <symbol id="i-dropper" viewBox="0 0 16 16"><path d="M10 2.500l3.500 3.500-1.500 1.500-3.500-3.500zM9 5L3 11v2h2l6-6"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.500"/><path d="M10.500 10.500L14 14"/></symbol>
   <symbol id="i-help" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M6.200 6.200a1.900 1.900 0 113 1.500c-.8.600-1.200.900-1.200 1.700M8 11.400v.1"/></symbol>
 </svg>
 <header id="bar"></header>
 <div id="notices" role="alert"></div>
 <nav id="side" aria-label="Scenes and media"></nav>
 <main id="stage">
+  <div id="grips"></div>
   <div id="tools"></div>
   <div id="view"><div id="frame">
     <img id="still" alt="" draggable="false" hidden>
@@ -78,6 +81,7 @@
 <div id="curtain" hidden></div>
 <input id="files" type="file" multiple hidden accept="video/*,image/*,audio/*,.svg,.mkv,.webm,.ttf,.otf" aria-label="Files to import">
 <dialog id="export" aria-label="Export"></dialog>
+<dialog id="find" aria-label="Search"></dialog>
 <dialog id="help" aria-label="Shortcuts"></dialog>
 <script src="/editor/base.js"></script>
 <script src="/editor/film.js"></script>
@@ -98,6 +102,8 @@
 <script src="/editor/media.js"></script>
 <script src="/editor/script.js"></script>
 <script src="/editor/panel.js"></script>
+<script src="/editor/props.js"></script>
+<script src="/editor/frame.js"></script>
 <script src="/editor/page.js"></script>
 </body>
 </html>

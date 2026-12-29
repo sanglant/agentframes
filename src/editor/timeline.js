@@ -2,7 +2,8 @@
 
 // ---------- Timeline: one lane per layer of the film, the layers of each scene in its stretch, then clips, voice and sounds.
 
-const LABEL = 244, RULER = 24, TALL = 36, LOW = 24;
+let LABEL = 244;
+const RULER = 24, TALL = 36, LOW = 24;
 const KIND_ICON = { text: "text", image: "image", svg: "image", video: "video", rect: "rect", clip: "video", group: "group", repeat: "group", captions: "caption", path: "rect", radials: "rect" };
 
 const room = () => Math.max(200, S.view.w - LABEL);
@@ -118,7 +119,7 @@ function viewTiles(src, kind, inAt, from, to, height) {
 
 /** The times that things stick to: the playhead, cuts between scenes, and the ends of all other bars. */
 function edges(except) {
-  const found = [0, S.t, total(), ...markers().map(marker => marker.at)];
+  const found = [0, S.t, total(), ...markers().map(marker => marker.at), ...beatEdges()];
   for (const scene of S.line.scenes) {
     if (except !== `scene/${scene.id}`) found.push(scene.to);
     for (const bar of scene.elements) if (barKey(ofScene(scene.id, bar.id)) !== except && bar.timed) found.push(bar.from, bar.to);
@@ -439,7 +440,7 @@ function barView(item, bar, { label, title, height, tiles, wave, onpointerdown, 
 function barEntries(item) {
   if (item.kind === "element") return layerEntries(item);
   if (item.kind === "voice") return [["Delete the voice", () => deleteItem(), "Del"]];
-  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"]];
+  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"]];
 }
 const sceneEntries = id => [["Split at the playhead", () => split(null), "S"], ["Duplicate", () => duplicate(id), "Ctrl D"], ["Delete the scene", () => remove(id), "Del"], null, ["Earlier", () => step(id, -1), "Alt ↑"], ["Later", () => step(id, 1), "Alt ↓"], null, ["Work area on this scene", () => { const time = timesOf(id); setArea(time.start, time.start + time.seconds); }], ["Zoom the timeline to it", () => { const time = timesOf(id); S.zoom = Math.min(LARGEST_ZOOM, (room() - 40) / time.seconds); draw(); $("lanes").scrollLeft = time.start * zoom() - 20; }]];
 
@@ -449,7 +450,7 @@ function viewElementBar(item, bar, height) {
   return barView(item, { ...bar, to }, {
     label: [bar.id, bar.text && h("em", null, ` ${bar.text}`)], height, title: `${bar.id} (${bar.kind}). ${from}. ${short(bar.from)} – ${short(to)}`,
     tiles: src && isPicture(bar.kind) && height > LOW && viewTiles(src, bar.kind, bar.in ?? 0, bar.from, to, inner),
-    wave: isVideo && bar.sound != null && viewWave(src, bar.in ?? 0, to - bar.from, false, bar.sound), onpointerdown: (e, edge) => dragElement(e, item, edge),
+    wave: isVideo && bar.sound != null && viewWave(src, bar.in ?? 0, to - bar.from, false, loudness(bar.sound)), onpointerdown: (e, edge) => dragElement(e, item, edge),
   });
 }
 
@@ -504,7 +505,7 @@ function viewTime() {
   };
     const isGraph = S.graph && !!chosen;
   const rows = [
-    lane(null, "ruler", RULER, [h("span", { class: "soft num grow" }, `${line.scenes.length} scenes`)],
+    lane(null, "ruler", RULER, [h("span", { class: "soft num grow" }, `${line.scenes.length} scenes`), h("div", gripProps("label", 1, "Width of the names"))],
       [Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => ms((first + i) * every)).map(t => h("span", { key: `t${t}`, class: "tick num", style: `left:${(t * pps).toFixed(1)}px` }, tick(t))),
         viewArea(pps), viewMarkers(pps), h("i", { key: "now", class: "now-top", style: `left:${(S.t * pps).toFixed(1)}px` })],
       { isStuck: true, top: 0, class: "lane stuck ruler" }),
@@ -537,7 +538,7 @@ function viewTime() {
       return clips.map(clip => {
         const lift = live?.liftClip?.id === clip.id ? live.liftClip.dx : 0;
         return barView({ kind: "clip", id: clip.id, scene: scene.id }, clip, { label: fileName(clip.src), title: `Clip ${clip.id} in “${slot}” of ${scene.id}: ${fileName(clip.src)}, ${clip.in.toFixed(2)} – ${(clip.in + clip.to - clip.from).toFixed(2)} s of the file`,
-          tiles: viewTiles(clip.src, "video", clip.in, clip.from, clip.to, TALL - 2), wave: clip.sound != null && viewWave(clip.src, clip.in, clip.to - clip.from, false, clip.sound), onpointerdown: (e, edge) => dragClip(e, scene.id, clip.id, edge), extra: lift ? { "data-lift": true, style: `left:${clip.from * pps + lift}px;width:${(clip.to - clip.from) * pps}px` } : {} });
+          tiles: viewTiles(clip.src, "video", clip.in, clip.from, clip.to, TALL - 2), wave: clip.sound != null && viewWave(clip.src, clip.in, clip.to - clip.from, false, loudness(clip.sound)), onpointerdown: (e, edge) => dragClip(e, scene.id, clip.id, edge), extra: lift ? { "data-lift": true, style: `left:${clip.from * pps + lift}px;width:${(clip.to - clip.from) * pps}px` } : {} });
       }).concat(live?.clips || live?.liftClip ? [] : clips.slice(1).map((clip, i) => viewJoin(clipCut(scene.id, clip.id), Math.min(clip.to - clip.from, clips[i].to - clips[i].from) * pps)));
     })], { "data-n": n, "data-first": n === 0, labelProps: { title: "Videos in the places that the layouts keep for them" } })),
     lane("voice", "voice", TALL - 6, [icon("voice"), "Voice"], [cuts, line.scenes.map(scene => scene.voice && barView({ kind: "voice", id: "voice", scene: scene.id }, scene.voice, {
@@ -545,7 +546,7 @@ function viewTime() {
       wave: !scene.voice.planned && !/\.json$/.test(scene.voice.src) && viewWave(scene.voice.src, 0, scene.voice.to - scene.voice.from), onpointerdown: e => dragVoice(e, scene.id), edges: [], extra: { "data-planned": scene.voice.planned },
     }))], { "data-first": true }),
     line.audio.length ? packBars(S.line.audio, true).map(all => all.map(own => line.audio.find(bar => bar.id === own.id))).map(bars => bars[0].from != null && lane("audio", `audio-${bars[0].id}`, TALL, [icon("sound"), h("span", { class: "cut grow", translate: "no" }, bars.map(bar => bar.id).join(", "))], [cuts, bars.map(bar => barView({ kind: "audio", id: bar.id }, bar, {
-      label: fileName(bar.src), title: `${bar.id}, ${bar.role}${bar.loop ? ", repeats" : ""}. ${short(bar.from)} – ${short(bar.to)}`, wave: viewWave(bar.src, bar.in, bar.to - bar.from, bar.loop, bar.volume), onpointerdown: (e, edge) => dragTrack(e, bar.id, edge), edges: bar.loop ? ["from"] : ["from", "to"],
+      label: fileName(bar.src), title: `${bar.id}, ${bar.role}${bar.loop ? ", repeats" : ""}. ${short(bar.from)} – ${short(bar.to)}`, wave: [viewWave(bar.src, bar.in, bar.to - bar.from, bar.loop, bar.volume), viewBeats(bar)], onpointerdown: (e, edge) => dragTrack(e, bar.id, edge), edges: bar.loop ? ["from"] : ["from", "to"],
     }))], { labelProps: { "data-on": bars.some(bar => isSame(S.pick, { kind: "audio", id: bar.id })), onclick: () => choose({ kind: "audio", id: bars[0].id }) } }))
       : lane("audio", "audio-none", LOW, [icon("sound"), h("span", { class: "soft" }, "Sound")], [cuts, h("span", { key: "hint", class: "hint soft" }, "Drag music or an effect here")]),
     ]),

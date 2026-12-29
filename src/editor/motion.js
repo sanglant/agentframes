@@ -535,6 +535,8 @@ function viewPop() {
   if (kind === "drop") return viewDropPop();
   if (kind === "output") return viewOutputPop();
   if (kind === "menu") return viewMenu();
+  if (kind === "color") return viewColorPop();
+  if (kind === "pauses") return viewPausePop();
   return null;
 }
 

@@ -157,13 +157,14 @@ const pasteAny = () => S.clip.kind === "keys" ? pasteKeys() : pasteElements();
 
 function viewMany() {
   const all = allPicked(), n = pickedBoxes().length;
-  return h("div", { key: "many", class: "body" }, viewTitle("layers", `${all.length} elements`, "Drag one of them to move all"),
+  return h("div", { key: "many", class: "body tight" }, viewTitle("layers", `${all.length} elements`, "Drag one of them to move all"),
     h("section", { key: "which" }, h("ul", { class: "picked" }, all.map(item => h("li", { key: barKey(item) }, icon(KIND_ICON[read(item, "kind")] ?? "rect"), h("span", { class: "grow cut", translate: "no" }, item.id), iconButton("x", `Leave out ${item.id}`, { onclick: () => toggleMore(item) }))))),
+    viewManyFields(),
     viewAlign(n),
     h("section", { key: "do" }, h("div", { class: "acts" }, h("button", { onclick: copyElements }, icon("copy"), "Copy"), h("button", { onclick: deleteMany }, icon("bin"), "Delete"))));
 }
 function viewAlign(n) {
-  return h("section", { key: "align" }, h("h3", { class: "lab" }, n > 1 ? "Align with each other" : "Align with the picture"),
+  return h("section", { key: "align", class: "alignpart", title: n > 1 ? "Align with each other" : "Align with the picture" },
     h("div", { class: "aligns" }, LINES.map(([line, name]) => h("button", { key: line, class: "icon", title: name, "aria-label": name, onclick: () => alignTo(line) }, h("svg", { class: "i", viewBox: "0 0 16 16", "aria-hidden": "true" }, h("path", { d: ALIGN[line] })))),
       n > 2 && [["x", true, "Same space side by side"], ["y", false, "Same space one above the other"]].map(([key, isAcross, name]) => h("button", { key: `s${key}`, class: "icon", title: name, "aria-label": name, onclick: () => spread(isAcross) }, h("svg", { class: "i", viewBox: "0 0 16 16", "aria-hidden": "true" }, h("path", { d: isAcross ? "M2 2v12M14 2v12M6.500 5h3v6h-3z" : "M2 2h12M2 14h12M5 6.500h6v3H5z" }))))));
 }
@@ -243,7 +244,7 @@ function viewMarkers(pps) {
 }
 function viewMarker(item) {
   const marker = markerAt(item.id);
-  return h("div", { key: "marker", class: "body" }, viewTitle("mark", `Marker at ${short(marker.at)}`, "A moment to cut at. It shows nothing in the film."),
+  return h("div", { key: "marker", class: "body tight" }, viewTitle("mark", `Marker at ${short(marker.at)}`, "A moment to cut at. It shows nothing in the film."),
     h("section", { key: "what" }, h("div", { class: "f" }, h("label", { for: "mark-text" }, "Name"), h("input", { id: "mark-text", value: marker.text ?? "", placeholder: "Such as: drop", onchange: e => { const text = e.target.value.trim(); setMarkers(all => all.map(one => String(one.at) === item.id ? { at: one.at, ...(text && { text }) } : one), "Name the marker"); }, onkeydown: e => { if (e.key === "Enter") e.target.blur(); } })),
       h("p", { class: "soft" }, "Bars, clips and cuts stick to markers while you drag them."),
       h("div", { class: "acts" }, h("button", { onclick: () => toMarker(-1) }, icon("back"), "Before"), h("button", { onclick: () => toMarker(1) }, "Next", icon("next")), h("button", { onclick: () => deleteMarker(item.id) }, icon("bin"), "Delete"))));

@@ -180,7 +180,7 @@ function viewMenu() {
 
 const layerEntries = item => {
   const { over } = homeOf(item), stack = stackOf(item), i = stack.indexOf(item.id), many = allPicked().length > 1, isIn = barsTo(item).length > 1;
-  return [["Copy", copyAny, "Ctrl C"], ["Duplicate", () => copyItem(), "Ctrl D", !!over && !many], [many ? "Delete them" : over && S.scope === "scene" ? "Hide in this scene" : "Delete", () => deleteItem(), "Del"], null,
+  return [["Copy", copyAny, "Ctrl C"], ["Duplicate", () => copyItem(), "Ctrl D", !!over && !many], ["Copy the look", () => copyLook(), "Ctrl Alt C", many], ["Paste the look", () => pasteLook(), "Ctrl Alt V", !S.copiedLook], !many && list(read(item, "motion")).length > 0 && ["Copy the moves", () => copyLook(true)], S.copiedMove && ["Paste the moves", () => pasteLook(true)], [many ? "Delete them" : over && S.scope === "scene" ? "Hide in this scene" : "Delete", () => deleteItem(), "Del"], null,
     !many && i >= 0 && ["Bring forward", () => shiftLayer(item, 1), "PgUp", i >= stack.length - 1], !many && i >= 0 && ["Send backward", () => shiftLayer(item, -1), "PgDn", i <= 0], null,
     ["Animate", () => { S.anim || toggleAnimate(); }, "A", many], !many && ["Add a keyframe here", () => keyHere(item), "K"], !many && momentsOf(motionModel(item)).length > 0 && ["Play the move in a loop", loopMove, "L"], null,
     !many && ["Split at the playhead", () => split(), "S", !!over || isIn], !many && item.source !== "film" && !over && !isIn && ["Show it over the film", () => makeFilm(item)], !many && item.source === "film" && ["Put it into a scene", () => makeScene(item)], !many && item.scene && S.line?.scenes.at(-1)?.id !== item.scene && ["Take to the next scene", () => takeAlong(item)], null,

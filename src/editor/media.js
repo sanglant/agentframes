@@ -40,7 +40,7 @@ function viewMedia() {
     h("div", { key: "do", class: "mediabar" }, h("button", { class: "main", onclick: () => $("files").click() }, icon("plus"), "Import files"), h("span", { class: "soft" }, "or drop them anywhere")),
     S.files.some(src => ["image", "svg", "video"].includes(assetOf(src)?.kind)) && viewFileActs(),
     S.imports.length > 0 && h("ul", { key: "coming", class: "coming", role: "status" }, S.imports.map(entry => h("li", { key: entry.id }, h("span", { class: "cut grow" }, entry.name), h("span", { class: "soft num" }, bytes(entry.size)), h("progress", { "aria-label": `Importing ${entry.name}` })))),
-    all && !usable.length && !S.imports.length ? h("div", { key: "none", class: "none" }, h("p", null, "No pictures, videos or sounds yet."), h("p", { class: "soft" }, "Files you import are copied into the film's assets folder."))
+    !all ? h("p", { key: "reading", class: "none soft", role: "status" }, "Reading the files…") : !usable.length && !S.imports.length ? h("div", { key: "none", class: "none" }, h("p", null, "No pictures, videos or sounds yet."), h("p", { class: "soft" }, "Files you import are copied into the film's assets folder."))
       : h("div", { key: "list", class: "scroll media" }, KINDS.map(([kind, title]) => {
         const files = usable.filter(asset => groupOf(asset) === kind);
         return files.length > 0 && h("section", { key: kind }, h("h3", null, title), h("ul", { role: "list", class: kind === "sound" ? "sounds" : "grid" }, files.map(asset => viewAsset(asset, text.includes(JSON.stringify(asset.src).slice(1, -1))))));

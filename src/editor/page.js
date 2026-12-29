@@ -43,6 +43,8 @@ function draw() {
     patch($("panel"), viewPanel());
     patch($("time"), viewTimeArea());
   }
+  patch($("grips"), isScript ? [] : viewGrips());
+  if ($("find").open) patch($("find"), viewFind());
   patch($("toasts"), S.toasts.map(({ text, action, id }) => h("div", { key: id, class: "toast" }, h("span", null, text),
     action && h("button", { onclick: () => { S.toasts = S.toasts.filter(other => other.id !== id); action[1](); render(); } }, action[0]))));
   if ($("export").open) patch($("export"), viewExport());
@@ -106,6 +108,7 @@ function viewBar() {
         S.film.outputs.map(out => h("option", { key: out.name, value: out.name }, out.w ? `${out.name}, ${out.w} × ${out.h}` : out.name)))),
     S.film.outputs.length > 1 && h("button", { class: "only", "aria-pressed": String(S.only), title: S.only ? `Changes stay in ${S.out}. Click to share them again.` : "Changes also reach outputs that share the value. Click to change only this one.", onclick: () => { S.only = !S.only; render(); } }, S.only ? `Only ${S.out}` : "Only this one"),
     h("button", { title: "Add a language or a format", onclick: e => openPop({ kind: "output" }, e.currentTarget.getBoundingClientRect()) }, icon("plus"), "Output"),
+    iconButton("search", "Search for anything (Ctrl K)", { onclick: openFind }),
     iconButton("help", "Shortcuts (?)", { onclick: openHelp }),
     h("button", { class: "main", onclick: openExport }, isExporting ? `Exporting${share == null ? "…" : ` ${share}%`}` : "Export"),
   ];
@@ -292,8 +295,8 @@ function viewExport() {
 // ---------- Keys and start
 
 const KEYS = [
-  ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"]]],
-  ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
+  ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"], ["Ctrl K", "Search for anything"], ["Ctrl \\", "Hide or show the panels"]]],
+  ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Ctrl Alt C V", "Copy how a layer looks, give it to others"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
   ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["U", "Show only what moves"], ["G", "Values and speed as curves"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
   ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"], ["Ctrl G", "Group, with Shift take apart"], ["Ctrl Shift L H", "Lock, hide"]]],
   ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["I O", "Begin or end the work area here; playing goes round in it"], ["X", "Take the work area away"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
@@ -308,7 +311,9 @@ function openHelp() {
 document.onkeydown = e => {
   const isTyping = e.target.closest("input:not([type=color], [type=radio], [type=checkbox], [type=range]), textarea"), isControl = !e.target.closest("#lanes") && e.target.closest("button, select, input, [role=tab], [role=button]");
   const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase(), done = work => { e.preventDefault(); work(); };
-  if (e.defaultPrevented || $("export").open || $("help").open || !S.film) return;
+  if (e.defaultPrevented || $("export").open || $("help").open || $("find").open || !S.film) return;
+  if (mod && key === "k") return done(openFind);
+  if (mod && e.key === "\\") return done(toggleBare);
   if (mod && key === "i" && !e.shiftKey) return done(() => { S.side = "media"; $("files").click(); render(); });
   if (mod && !isTyping && (key === "z" || key === "y")) return done(() => key === "y" || e.shiftKey ? redo() : undo());
   if (isTyping) return;
@@ -316,6 +321,7 @@ document.onkeydown = e => {
   if (!mod && !e.altKey && (key === "1" || key === "2")) return done(() => setMode(key === "1" ? "script" : "montage"));
   if (S.mode === "script" || !total()) return;
   if (mod && key === "d") return done(() => copyItem());
+  if (mod && e.altKey && ["c", "v"].includes(key)) return done(() => key === "c" ? copyLook() : pasteLook());
   if (mod && key === "a") return done(chooseAll);
   if (mod && key === "g") return done(e.shiftKey ? ungroupPicked : groupPicked);
   if (mod && e.shiftKey && key === "l" && allPicked().length) return done(() => toggleLock());

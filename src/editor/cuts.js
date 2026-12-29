@@ -181,7 +181,7 @@ function viewJoinPop() {
 function viewCut(item) {
   const join = joinOf(item), what = { scene: "Cut between two scenes", clip: `Cut between two clips in ${item.scene}`, layer: "Where one layer follows another" }[item.of];
   const spot = item.of !== "layer" && resolve(joinPath(item));
-  return h("div", { key: `cut-${item.id}`, class: "body" }, viewTitle("join", `${join.before} to ${item.id}`, what),
+  return h("div", { key: `cut-${item.id}`, class: "body tight" }, viewTitle("join", `${join.before} to ${item.id}`, what),
     h("section", { key: "kind" }, h("div", { class: "kinds small" }, kindsFor(item).map(one => viewTile(one, sidesOf(item), { way: one[0] === join.kind ? join.direction : null, isOn: one[0] === join.kind, onclick: () => setJoin(item, { kind: one[0] }) }))), viewWays(item, join),
       join.kind !== "cut" && h("div", { class: "pair" }, numberField("Length", { path: `join/${item.of}/${item.scene ?? ""}/${item.id}`, value: ms(join.length), look: () => ms(joinOf(item)?.length ?? 0), ops: value => joinOps(item, { length: value }), unit: "s", least: ms(1 / fps()), step: 0.1 })),
       join.kind !== "cut" && h("p", { class: "soft" }, item.of === "layer" ? `${join.before} goes on below for that time.` : "It starts at the cut and moves nothing in time: the scene, voice and music after it stay where they are."),

@@ -325,14 +325,14 @@ const remember = () => {
   try {
     localStorage.setItem(memory(), JSON.stringify(S.previews));
     localStorage.setItem(`${memory()}:locked`, JSON.stringify([...S.locked]));
-    localStorage.setItem(ROOM, JSON.stringify({ mode: S.mode, side: S.side, isSnapping: S.isSnapping, ...(S.sized && { height: S.height }) }));
+    localStorage.setItem(ROOM, JSON.stringify({ mode: S.mode, side: S.side, isSnapping: S.isSnapping, shut: [...S.shut], widths: S.widths, ...(S.sized && { height: S.height }) }));
   } catch { /* private window */ }
 };
 function boot() {
   try { S.previews = JSON.parse(localStorage.getItem(memory())) || {}; } catch { S.previews = {}; }
   try { S.area = JSON.parse(localStorage.getItem(`${memory()}:area`)); } catch { S.area = null; }
   try { S.locked = new Set(JSON.parse(localStorage.getItem(`${memory()}:locked`)) ?? []); } catch { S.locked = new Set(); }
-  try { const room = JSON.parse(localStorage.getItem(ROOM)) ?? {}; Object.assign(S, room, { sized: room.height != null }); } catch { /* the usual arrangement */ }
+  try { const room = JSON.parse(localStorage.getItem(ROOM)) ?? {}; Object.assign(S, room, { sized: room.height != null, shut: new Set(room.shut ?? S.shut) }); applyWidths(); } catch { /* the usual arrangement */ }
   const place = new URLSearchParams(location.hash.slice(1));
   if (S.film.outputs.some(out => out.name === place.get("output"))) S.out = place.get("output");
   if (sceneOf(place.get("scene"))) S.sel = place.get("scene");

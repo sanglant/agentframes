@@ -37,6 +37,8 @@ function patch(parent, all) {
       const value = kid.props[name];
       if (name === "key" || name === "raw") continue;
       if (name.startsWith("on")) node[name] = value || null;
+      // What somebody is typing stays, unless the page has a new value for the field.
+      else if (name === "value" && node === document.activeElement && value === node.props.value && node.kind !== "select") continue;
       // A choice that is being saved stays as the user made it.
       else if (LIVE.has(name)) { if (node[name] !== (value ?? "") && !(S.busy && value === node.props[name] && (node.kind === "select" || name === "checked"))) node[name] = value ?? ""; }
       else if (value === node.props[name]) continue;
@@ -63,6 +65,10 @@ const S = {
   live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
+  /** Widths that somebody gave the panels, whether they are hidden, and the search. */
+  widths: null, isBare: false, find: null,
+  /** Closed sections of the properties, and the look and moves that were copied. */
+  shut: new Set(["file"]), copiedLook: null, copiedMove: null, speech: undefined,
   /** Open lanes by their layer, the graph, the work area, and the number that is dragged or typed. */
   openLanes: new Map(), graph: null, graphNow: null, graphFixed: null, area: null, scrub: null, editing: null,
   /** Layers that cannot be taken on the picture, open groups in the tree, and what is being renamed or dragged there. */
