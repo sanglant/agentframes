@@ -30,7 +30,7 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
 3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
 4. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
-5. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. `editor/index.html` is compiled into the program, so rebuild after changing it.
+5. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
 

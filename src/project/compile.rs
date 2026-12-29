@@ -123,7 +123,14 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
         return (None, found);
     }
     let shared = Shared::default();
-    let assets = Assets::new(&p.dir, &template.tokens.fonts, &shared).expect("every font was loaded before");
+    let assets = match Assets::new(&p.dir, &template.tokens.fonts, &shared) {
+        Ok(assets) => assets,
+        // The file was there a moment ago.
+        Err(e) => {
+            let finding = Finding::error("missing-file", "template/tokens/fonts", format!("{e:#}"), Some("put the font file back".into()));
+            return (None, vec![Finding { outputs: vec![o.name.clone()], ..finding }]);
+        }
+    };
     let (spoken, found) = voices(&p.dir, &script.scenes, o);
     let context =
         layout::Context { script: &script, template: &template, output: o, assets: &assets, spoken: &spoken, format: (format.w, format.h) };
