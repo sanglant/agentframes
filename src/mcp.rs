@@ -130,6 +130,21 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool("check", "Everything that is wrong with the film. Errors stop a render.", json!({ "output": output }), &[], true),
         tool(
+            "import",
+            "Copies a video, picture, sound or font into the film's `assets` and answers with the path to write as `src`, its length and size.",
+            json!({ "file": { "type": "string", "description": "Path of the file on this computer" } }),
+            &["file"],
+            false,
+        ),
+        tool("assets", "Every video, picture, sound and font the film's folder has.", json!({}), &[], true),
+        tool(
+            "timeline",
+            "Everything over time in seconds of the film: scenes with their elements, clips and voices, the film's own elements, and sound.",
+            json!({ "output": output }),
+            &[],
+            true,
+        ),
+        tool(
             "frame",
             "A picture of the film at a time in seconds, or one of every scene without a time.",
             json!({ "output": output, "at": { "type": "number", "description": "Seconds from the start of the film" } }),
@@ -178,6 +193,9 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "get" => app::get(&dir, word("path"))?,
         "edit" => app::edit(&dir, word("base").context("`base` is missing")?, arguments["ops"].clone(), Author::Agent)?,
         "check" => app::check(&dir, output)?,
+        "import" => app::import(&dir, Path::new(word("file").context("`file` is missing")?))?,
+        "assets" => app::assets(&dir)?,
+        "timeline" => app::timeline(&dir, output)?,
         "frame" => {
             let picture = app::picture(&dir, output, arguments["at"].as_f64(), WIDTH)?;
             return Ok(vec![json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" })]);

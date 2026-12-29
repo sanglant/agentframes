@@ -20,6 +20,9 @@ agentframes new <folder>
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
+agentframes import <project> <file>            copies a file into the film's assets
+agentframes assets <project>
+agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME] --sheet FILE.png
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
@@ -83,6 +86,7 @@ template.json:
 | `audio` | Music and effects, see Sound |
 | `master` | `{"lufs": -14, "peak": -1}` unless given; `null` leaves all levels as they are in the files |
 | `scenes` | In order |
+| `elements` | Elements over all scenes, bottom first, see Layers |
 
 ### Scene
 
@@ -90,6 +94,7 @@ template.json:
 |---|---|
 | `id` | Unique, without a slash |
 | `layout` | Name of a layout |
+| `note` | What happens here, for whoever makes the film |
 | `length` | Seconds, or `"voice"`: lead + voice + tail. Rounded up to whole frames |
 | `fields` | Texts and picture paths for the layout, by name. A list of rows such as `[{"text": "one"}]` feeds a `repeat` |
 | `clips` | Videos, see Clips |
@@ -111,13 +116,30 @@ Any value may differ by variant. Write an object whose keys are variant names: `
 - `slot` is the id of the layout's element of the kind `clip`. A clip is scaled to cover that box; `focus` is the point that stays visible when the edges are cut off, as shares of width and height.
 - Clips in one slot follow each other. All but the last need `out`. The last one runs to the end of the scene.
 - A clip is silent unless `sound` gives its volume in dB (0 is as recorded).
-- One clip is visible at a time, opaque, inside the picture, without a radius, a shadow or motion other than `scale` of at least 1.
+- A clip element can move, turn, fade, have a radius and lie over others. One that only stands still or zooms in renders fastest.
+
+### Layers
+
+Any element can have a time, and the film can have elements of its own over all scenes:
+
+```json
+{ "id": "face", "kind": "video", "src": "assets/face.webm", "x": 1400, "y": 700, "w": 400, "h": 300, "radius": 24, "from": 2, "to": 9.5, "in": 4, "sound": 0 }
+```
+
+- `from` and `to` are seconds from the start of what is around the element: the scene, a group with a time of its own, or the film for `script/elements`. Without them it shows all the time. Its motion counts from there too, and `{"end": ...}` from its end.
+- The order in the list is the order of the layers: later ones lie above. Use `move` to change it.
+- In one scene put such an element into the scene's `elements`; over several scenes into the film's: `{"op": "insert", "path": "script/elements", "value": {...}}`.
+- A `video` element covers its box as a clip does, with `in`, `focus`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
+
+### Planning
+
+A scene can be planned before anything is recorded: `"note"` says what happens, and a `voice` with only `text` gets a likely length and captions. `check` reminds of it with `voice-missing` until the audio has its `src`.
 
 ### Voice
 
 `{"src": "vo/intro.json", "text": "What is said.", "captions": ["What is", "said."]}`
 
-- `src` is an ElevenLabs file with timestamps, or a sound file with `timings`: a JSON list of `[start, end, "word"]`.
+- `src` is an ElevenLabs file with timestamps, or a sound file, with `timings` for captions and spoken cues: a JSON list of `[start, end, "word"]`.
 - `text` is what should be said. If the audio says something else, `check` warns. `made_from` gives the text of the audio when the timings lack punctuation.
 - `captions` replaces the lines that are made from the speech. `lead` and `tail` replace the film's.
 
@@ -144,14 +166,15 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `rect` | `fill`, `radius`, `stroke` `{"width", "color"}`, and children |
 | `text` | `style`, and `field` or `content`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
 | `image`, `svg` | `src`, or `field` with a path |
-| `clip` | The place for the scene's clips |
+| `clip` | The place for the scene's clips; `radius` |
+| `video` | `src` or `field`, `in`, `focus`, `sound`, `radius` |
 | `group` | `children` |
 | `path` | `d` (SVG path data, in pixels of its own box) and `fill` |
 | `radials` | `fill` and `layers`: `{"cx", "cy", "rx", "ry", "stops": [[0, colour], [1, colour]]}` |
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
 
-All kinds: `x`, `y`, `w`, `h`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
+All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
 
 - `w` and `h` are pixels, `"hug"` (as large as the content) or `"fill"` (what is left of the box around). A text without `h` is as high as its lines.
 - `row` or `column` on a group or rect places its children one after the other: `{"gap": 24, "align": "center", "justify": "start", "pad": [16, 32]}`. `align` is across, `justify` along (`start` `center` `end`), `pad` is one number or `[top and bottom, left and right]`.

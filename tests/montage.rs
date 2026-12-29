@@ -1,7 +1,8 @@
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use agentframes::app;
 use agentframes::project::film::{self, Export};
 use agentframes::project::{review, variant, Project};
 use common::{ffmpeg, pixel, TempDir};
@@ -27,7 +28,7 @@ fn export(p: &Project) -> PathBuf {
     out
 }
 
-fn lumas(file: &PathBuf, x: usize, y: usize) -> Vec<f64> {
+fn lumas(file: &Path, x: usize, y: usize) -> Vec<f64> {
     let raw = ffmpeg(&["-i", file.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]);
     raw.chunks_exact(320 * 180 * 3 / 2).map(|frame| f64::from(frame[y * 320 + x])).collect()
 }
@@ -127,4 +128,48 @@ fn the_focus_and_what_can_be_seen_through() {
             assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 14), "focus {focus:?} at {y}: {got:?}, wanted {want:?}");
         }
     }
+}
+
+#[test]
+fn the_timeline_and_where_things_are() {
+    let dir = TempDir::new();
+    source(&dir, "in.mkv", 3.0);
+    let video = json!({"id": "v", "kind": "video", "src": "in.mkv", "x": 100, "y": 40, "w": 160, "h": 90, "from": 0.5, "to": 1.5, "rotation": 90,
+        "motion": [{"id": "m", "tracks": {"x": [[0, 0], [1, 60, "none"]]}}]});
+    let mut p = project(&dir, json!([video]));
+    p.script["audio"] =
+        json!([{"id": "hum", "src": "in.mkv", "role": "effect", "at": {"scene": "b", "offset": 0.25}, "in": 1, "out": 1.5}]);
+    p.script["scenes"][1]["voice"] = json!({"text": "A plan."});
+    p.script["scenes"][1]["elements"] =
+        json!([{"element": {"id": "dot", "kind": "rect", "x": 10, "y": 20, "w": 30, "h": 40, "fill": "#ffffff", "from": 0.5}}]);
+    common::write(&p, dir.path());
+    let told = app::timeline(dir.path(), None).unwrap();
+    assert_eq!((&told["seconds"], &told["w"], &told["scenes"][1]["from"]), (&json!(2.0), &json!(320), &json!(1.0)));
+    let v = &told["elements"][0];
+    assert_eq!([&v["id"], &v["from"], &v["to"], &v["source"]], [&json!("v"), &json!(0.5), &json!(1.5), &json!("film")]);
+    let bars = told["scenes"][1]["elements"].as_array().unwrap();
+    let bars: Vec<_> = bars.iter().map(|bar| (bar["id"].clone(), bar["source"].clone(), bar["from"].clone(), bar["to"].clone())).collect();
+    assert_eq!(bars, [(json!("back"), json!("layout"), json!(1.0), json!(2.0)), (json!("dot"), json!("scene"), json!(1.5), json!(2.0))]);
+    let hum = &told["audio"][0];
+    assert_eq!([&hum["from"], &hum["to"]], [&json!(1.25), &json!(1.75)]);
+    assert!((hum["seconds"].as_f64().unwrap() - 3.0).abs() < 0.05);
+    assert_eq!((&told["scenes"][1]["voice"]["planned"], &told["scenes"][1]["voice"]["from"]), (&json!(true), &json!(1.5)));
+
+    // Half way through its move the video is 30 px to the right, turned around its middle.
+    let told = app::boxes(dir.path(), None, 1.0).unwrap();
+    assert_eq!(told["scene"], "b");
+    let find = |id: &str| told["elements"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap().clone();
+    let m: Vec<f64> = find("v")["matrix"].as_array().unwrap().iter().map(|n| n.as_f64().unwrap()).collect();
+    let at = |x: f64, y: f64| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+    let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+    assert!(close(at(180.0, 85.0), (210.0, 85.0)) && close(at(100.0, 40.0), (255.0, 5.0)), "{m:?}");
+    assert_eq!(
+        (find("dot")["seen"].clone(), find("v")["seen"].clone(), find("dot")["source"].clone()),
+        (json!(false), json!(true), json!("scene"))
+    );
+
+    let peaks = app::peaks(dir.path(), "in.mkv", 10).unwrap();
+    assert!(peaks["peaks"].as_array().unwrap().iter().all(|peak| peak.as_f64().unwrap() > 0.08));
+    assert!(app::thumb(dir.path(), "in.mkv", 1.0, 100).unwrap().starts_with(&[0xff, 0xd8]));
+    assert!(app::thumb(dir.path(), "script.json", 0.0, 100).is_err());
 }

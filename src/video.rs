@@ -73,8 +73,19 @@ pub struct Media {
 }
 
 pub fn probe(path: &Path) -> Result<Media> {
+    look(path, true)
+}
+
+/// Like `probe`, but quick for long files, because it does not count the frames.
+pub fn glance(path: &Path) -> Result<Media> {
+    look(path, false)
+}
+
+fn look(path: &Path, counts: bool) -> Result<Media> {
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-count_packets", "-show_streams", "-show_format", "-of", "json"])
+        .args(["-v", "error"])
+        .args(counts.then_some("-count_packets"))
+        .args(["-show_streams", "-show_format", "-of", "json"])
         .arg(path)
         .output()
         .context("ffprobe")?;
@@ -229,7 +240,7 @@ impl Player {
         Ok(Player { child, pipe, size: reel.size })
     }
 
-    pub fn next(&mut self) -> Result<Image> {
+    pub fn frame(&mut self) -> Result<Image> {
         let (w, h) = self.size;
         let mut pixels = vec![0; w * h * 4];
         self.pipe.read_exact(&mut pixels).context("a video ended before the scene")?;

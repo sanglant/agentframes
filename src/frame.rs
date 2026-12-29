@@ -106,7 +106,7 @@ impl Playing<'_> {
             Some(player) => player,
             none => none.insert(Player::open(&self.file, self.reel, self.reel.frame(t, fps), fps)?),
         };
-        let image = player.next().with_context(|| self.reel.src.clone())?;
+        let image = player.frame().with_context(|| self.reel.src.clone())?;
         assets.reels.borrow_mut().insert(key, image);
         Ok(())
     }

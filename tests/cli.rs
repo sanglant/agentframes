@@ -185,7 +185,7 @@ fn mcp() {
     assert_eq!(hello["result"]["protocolVersion"], "2025-03-26");
     let tools = ask(2, "tools/list", json!({}));
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-    assert_eq!(names, ["guide", "new", "get", "edit", "check", "frame", "render", "history", "undo"]);
+    assert_eq!(names, ["guide", "new", "get", "edit", "check", "import", "assets", "timeline", "frame", "render", "history", "undo"]);
 
     let mut call = |id: u32, name: &str, arguments: Value| ask(id, "tools/call", json!({ "name": name, "arguments": arguments }));
     let read = |answer: &Value| -> Value { serde_json::from_str(answer["result"]["content"][0]["text"].as_str().unwrap()).unwrap() };
@@ -224,14 +224,22 @@ fn http(port: u16, method: &str, path: &str, head: &str, body: &str) -> (u16, Ve
 fn the_editor_server() {
     let dir = TempDir::new();
     let film = film(&dir);
-    let mut child = Command::new(PROGRAM)
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = Command::new(PROGRAM)
         .args(["open", &film, "--port", "0"])
         .env("AGENTFRAMES_NO_BROWSER", "1")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut child = Running(child);
     let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let port: u16 = line.split("127.0.0.1:").nth(1).unwrap().split('/').next().unwrap().parse().unwrap();
     let get = |path: &str| -> Value { serde_json::from_slice(&http(port, "GET", path, "", "").1).unwrap() };
     let json_head = "Content-Type: application/json\r\n";
@@ -249,9 +257,30 @@ fn the_editor_server() {
     let late = edit.replace("By hand", "Too late");
     assert_eq!(http(port, "POST", "/api/edit", json_head, &late).0, 409);
     assert_eq!(get("/api/history")["changes"].as_array().unwrap().last().unwrap()["author"], "editor");
-    let boxes = get("/api/boxes?output=en-wide&scene=opening");
+    let boxes = get("/api/boxes?output=en-wide&t=1");
     let title = boxes["elements"].as_array().unwrap().iter().find(|e| e["id"] == "title").unwrap().clone();
     assert_eq!((&title["text"], &title["field"]), (&json!("By hand"), &json!("title")));
+    // The column places it, so it has no free position of its own.
+    assert_eq!((&title["free"], &title["seen"], &title["matrix"]), (&json!(false), &json!(true), &json!([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+
+    // A file comes in as it is, twice under one name and once under a taken one.
+    let bytes = "raw text of a picture";
+    let send = |name: &str, body: &str, kind: &str| {
+        http(port, "POST", &format!("/api/import?name={name}"), &format!("Content-Type: {kind}\r\n"), body)
+    };
+    let raw = "application/octet-stream";
+    assert_eq!(send("a.svg", bytes, "text/plain").0, 403);
+    let src = |answer: (u16, Vec<u8>)| serde_json::from_slice::<Value>(&answer.1).unwrap()["src"].clone();
+    assert_eq!(src(send("a%20b.svg", bytes, raw)), "assets/a b.svg");
+    assert_eq!(src(send("..%2F..%2Fa%20b.svg", bytes, raw)), "assets/a b.svg");
+    assert_eq!(src(send("a%20b.svg", "another one", raw)), "assets/a b-2.svg");
+    // Refused before it was read, a large file still gets its answer.
+    for _ in 0..20 {
+        assert_eq!(send("a.exe", &"x".repeat(3_000_000), raw).0, 400);
+    }
+    let assets = get("/api/assets");
+    let names: Vec<&str> = assets["assets"].as_array().unwrap().iter().map(|a| a["src"].as_str().unwrap()).collect();
+    assert_eq!(names, ["assets/Jost.ttf", "assets/a b-2.svg", "assets/a b.svg"]);
     let (status, picture) = http(port, "GET", "/api/frame?output=en-wide&t=1&w=640", "", "");
     assert!(status == 200 && picture.starts_with(&[0xff, 0xd8]));
 
@@ -270,6 +299,4 @@ fn the_editor_server() {
     assert_eq!((status, &part[..]), (206, &b"ftyp"[..]));
     assert_eq!(http(port, "GET", "/films/preview/../../../script.json", "", "").0, 404);
     assert!(!Path::new(&film).join("out").exists(), "a preview is no export");
-    child.kill().unwrap();
-    child.wait().unwrap();
 }

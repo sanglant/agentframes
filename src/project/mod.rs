@@ -5,6 +5,7 @@ pub mod check;
 pub mod compile;
 mod content;
 mod diff;
+pub mod files;
 pub mod film;
 pub mod format;
 pub mod history;

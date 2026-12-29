@@ -202,10 +202,15 @@ impl<'s> Assets<'s> {
 }
 
 fn transform(node: &Node, s: &State) -> Matrix {
-    let mut m = Matrix::translate((s.x + node.origin.0, s.y + node.origin.1));
+    turned(node.origin, s)
+}
+
+/// Where a state puts what lies around this origin.
+pub fn turned(origin: (f32, f32), s: &State) -> Matrix {
+    let mut m = Matrix::translate((s.x + origin.0, s.y + origin.1));
     m.pre_rotate(s.rotation, None);
     m.pre_scale((s.scale * s.scale_x, s.scale), None);
-    m.pre_translate((-node.origin.0, -node.origin.1));
+    m.pre_translate((-origin.0, -origin.1));
     m
 }
 

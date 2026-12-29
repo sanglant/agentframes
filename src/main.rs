@@ -13,6 +13,9 @@ const USAGE: &str = "agentframes new <folder>
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
+agentframes import <project> <file>
+agentframes assets <project>
+agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME] --sheet FILE.png
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
@@ -111,12 +114,12 @@ fn main() {
 fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let known: &[&str] = match command {
         "edit" => &["--base"],
-        "check" => &["--output"],
+        "check" | "timeline" => &["--output"],
         "frame" => &["--output", "--at", "-o", "--sheet"],
         "render" => &["--output", "-o", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
         "history" => &["--since", "--undo"],
         "open" => &["--port"],
-        "new" | "get" | "mcp" | "schema" | "measure" => &[],
+        "new" | "get" | "import" | "assets" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -143,7 +146,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     }
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
-    args.only(if ["get", "edit"].contains(&command) { 2 } else { 1 })?;
+    args.only(if ["get", "edit", "import"].contains(&command) { 2 } else { 1 })?;
     let told = match command {
         "new" => app::create(dir)?,
         "get" => app::get(dir, args.plain.get(1).map(String::as_str))?,
@@ -152,6 +155,9 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             app::edit(dir, base, operations(args.nth(1, "the file with the operations, or -")?)?, Author::Agent)?
         }
         "check" => app::check(dir, output)?,
+        "import" => app::import(dir, Path::new(args.nth(1, "the file")?))?,
+        "assets" => app::assets(dir)?,
+        "timeline" => app::timeline(dir, output)?,
         "frame" => match (args.get("--sheet"), args.get("--at")) {
             (Some(file), None) => app::sheet(dir, output, Path::new(file))?,
             (None, Some(times)) => {
@@ -181,7 +187,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         _ => unreachable!("every command is handled"),
     };
     let is_fine = command != "check" || told["errors"] == 0;
-    if args.json || command == "get" {
+    if args.json || ["get", "assets", "timeline"].contains(&command) {
         println!("{told:#}");
     } else {
         show(command, &told);
@@ -205,6 +211,7 @@ fn show(command: &str, told: &Value) {
     match command {
         "new" => println!("{} is ready. Look at it with `agentframes open`, or change it with `agentframes edit`.", word(&told["dir"])),
         "edit" => println!("revision {}", word(&told["revision"])),
+        "import" => println!("{}", word(&told["src"])),
         "frame" => {
             let files = told["frames"].as_array().map_or_else(|| vec![&told["file"]], |frames| frames.iter().map(|f| &f["file"]).collect());
             files.into_iter().for_each(|file| println!("{}", word(file)));

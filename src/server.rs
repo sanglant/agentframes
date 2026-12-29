@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +19,7 @@ const PORT: u16 = 7878;
 const PAGE: &str = include_str!("editor/index.html");
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
+const LARGEST_REFUSED: u64 = 1 << 30;
 const PREVIEWS: &str = ".agentframes/cache/preview";
 
 /// What the last render came to. One runs at a time.
@@ -43,6 +44,8 @@ struct Request {
     path: String,
     query: BTreeMap<String, String>,
     head: BTreeMap<String, String>,
+    /// Length of the body, and the body unless it is a file.
+    length: usize,
     body: Vec<u8>,
 }
 
@@ -76,16 +79,17 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
         let editor = editor.clone();
         std::thread::spawn(move || {
             // The browser went away; there is nobody to tell.
-            let _ = editor.connection(stream);
+            let _ = editor.connection(&stream).and_then(|()| finish(stream));
         });
     }
     Ok(())
 }
 
 impl Editor {
-    fn connection(self: &Arc<Self>, mut stream: TcpStream) -> Result<()> {
+    fn connection(self: &Arc<Self>, mut stream: &TcpStream) -> Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let request = match read(&stream) {
+        let mut reader = BufReader::new(stream);
+        let request = match read(&mut reader) {
             Ok(request) => request,
             Err(e) => return send(&mut stream, json_answer("400 Bad Request", &app::failure(&e))),
         };
@@ -95,7 +99,11 @@ impl Editor {
         if let ("GET", Some(name)) = (request.method.as_str(), request.path.strip_prefix("/films/")) {
             return self.film(&mut stream, name, request.head.get("range").map(String::as_str));
         }
-        let answer = self.answer(&request).unwrap_or_else(|e| {
+        let answer = match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/import") => self.import(&request, &mut reader),
+            _ => self.answer(&request),
+        };
+        let answer = answer.unwrap_or_else(|e| {
             let is_conflict = matches!(e.downcast_ref::<EditError>(), Some(EditError::Conflict(_) | EditError::UnknownBase));
             json_answer(if is_conflict { "409 Conflict" } else { "400 Bad Request" }, &app::failure(&e))
         });
@@ -116,13 +124,26 @@ impl Editor {
             origin.is_none_or(|origin| names.iter().any(|name| *origin == format!("http://{name}"))),
             "this page may not change the film"
         );
-        ensure!(request.head.get("content-type").is_some_and(|kind| kind.starts_with("application/json")), "the body must be JSON");
+        // Neither kind can be sent by a form, so a browser asks this server first, which does not answer.
+        let wanted = if request.path == "/api/import" { "application/octet-stream" } else { "application/json" };
+        ensure!(request.head.get("content-type").is_some_and(|kind| kind.starts_with(wanted)), "the body must be {wanted}");
         Ok(())
+    }
+
+    /// Takes a file, which can be too large to hold, straight from the connection.
+    fn import(&self, request: &Request, content: &mut impl Read) -> Result<Answer> {
+        let name = request.query.get("name").context("`name` is missing")?;
+        let length = request.length as u64;
+        let mut content = content.take(length);
+        let told = app::receive(&self.dir, name, &mut content)?;
+        ensure!(content.limit() == 0, "the file did not arrive whole");
+        Ok(json_answer("200 OK", &told))
     }
 
     fn answer(self: &Arc<Self>, request: &Request) -> Result<Answer> {
         let dir = &self.dir;
         let word = |key: &str| request.query.get(key).map(String::as_str);
+        let number = |key: &str| word(key).and_then(|n| n.parse::<f64>().ok());
         let body = || serde_json::from_slice::<Value>(&request.body).context("the body is not JSON");
         let told = match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/") => return Ok(Answer { status: "200 OK", kind: "text/html; charset=utf-8", body: PAGE.into() }),
@@ -134,11 +155,19 @@ impl Editor {
                 told
             }
             ("GET", "/api/check") => app::check(dir, word("output"))?,
-            ("GET", "/api/boxes") => app::boxes(dir, word("output"), word("scene").context("`scene` is missing")?)?,
+            ("GET", "/api/boxes") => app::boxes(dir, word("output"), number("t").context("`t` is missing: seconds of the film")?)?,
+            ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
+            ("GET", "/api/assets") => app::assets(dir)?,
+            ("GET", "/api/peaks") => app::peaks(dir, word("src").context("`src` is missing")?, number("n").unwrap_or(1000.0) as usize)?,
+            ("GET", "/api/thumb") => {
+                let width = number("w").unwrap_or(320.0) as usize;
+                let body = app::thumb(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0), width)?;
+                return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
+            }
             ("GET", "/api/history") => app::history(dir, None)?,
             ("GET", "/api/frame") => {
-                let time = word("t").and_then(|t| t.parse().ok()).context("`t` is missing: seconds of the film")?;
-                let width = word("w").and_then(|w| w.parse().ok()).unwrap_or(1280);
+                let time = number("t").context("`t` is missing: seconds of the film")?;
+                let width = number("w").unwrap_or(1280.0) as usize;
                 let body = app::picture(dir, word("output"), Some(time), width)?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
@@ -194,7 +223,7 @@ impl Editor {
     }
 
     /// `preview/<output>.mp4` or `out/<output>.mp4`, whole or in part, as a player asks for it.
-    fn film(&self, stream: &mut TcpStream, name: &str, range: Option<&str>) -> Result<()> {
+    fn film(&self, stream: &mut &TcpStream, name: &str, range: Option<&str>) -> Result<()> {
         let (folder, file) = name.split_once('/').unwrap_or_default();
         let folder = match folder {
             "preview" => PREVIEWS,
@@ -231,13 +260,12 @@ impl Editor {
     }
 }
 
-fn read(stream: &TcpStream) -> Result<Request> {
-    let mut reader = BufReader::new(stream.take(LARGEST_HEAD + LARGEST_BODY as u64));
+fn read(reader: &mut impl BufRead) -> Result<Request> {
     let mut lines = Vec::new();
     let mut size = 0;
     loop {
         let mut line = String::new();
-        size += reader.read_line(&mut line)? as u64;
+        size += reader.by_ref().take(LARGEST_HEAD).read_line(&mut line)? as u64;
         ensure!(size <= LARGEST_HEAD && !line.is_empty(), "the request is not complete");
         if line.trim_end().is_empty() {
             break;
@@ -252,10 +280,13 @@ fn read(stream: &TcpStream) -> Result<Request> {
     let head: BTreeMap<String, String> =
         lines[1..].iter().filter_map(|line| line.split_once(':')).map(|(key, value)| (key.to_lowercase(), value.trim().into())).collect();
     let length = head.get("content-length").and_then(|length| length.parse().ok()).unwrap_or(0);
-    ensure!(length <= LARGEST_BODY, "the request is too large");
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    Ok(Request { method, path: decoded(path), query, head, body })
+    let mut body = Vec::new();
+    if path != "/api/import" {
+        ensure!(length <= LARGEST_BODY, "the request is too large");
+        body = vec![0; length];
+        reader.read_exact(&mut body)?;
+    }
+    Ok(Request { method, path: decoded(path), query, head, length, body })
 }
 
 /// Text from an address, where `%C4%85` stands for a letter.
@@ -277,7 +308,15 @@ fn decoded(text: &str) -> String {
     String::from_utf8_lossy(&all).into_owned()
 }
 
-fn send(stream: &mut TcpStream, answer: Answer) -> Result<()> {
+/// Reads what is left of a refused request. Closed with unread data, the connection would break before the answer arrives.
+fn finish(stream: TcpStream) -> Result<()> {
+    stream.shutdown(Shutdown::Write)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    std::io::copy(&mut (&stream).take(LARGEST_REFUSED), &mut std::io::sink())?;
+    Ok(())
+}
+
+fn send(stream: &mut &TcpStream, answer: Answer) -> Result<()> {
     let Answer { status, kind, body } = answer;
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",

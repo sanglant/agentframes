@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, Context, Result};
-use skia_safe::{surfaces, Color, Data, EncodedImageFormat, Font, FontMgr, Paint, Rect, SamplingOptions};
+use skia_safe::{
+    images, surfaces, AlphaType, Color, ColorType, Data, EncodedImageFormat, Font, FontMgr, Image, ImageInfo, Paint, Rect, SamplingOptions,
+};
 
 use super::check::Finding;
 use super::compile::{self, Compiled};
@@ -12,7 +14,7 @@ use super::review::has_errors;
 use super::variant::{self, Output};
 use super::{media, sound, Project};
 use crate::draw::load_image;
-use crate::model::AudioClip;
+use crate::model::{AudioClip, Film};
 use crate::render::{self, RenderOptions, RenderReport};
 
 /// Seconds. The sound of a film is mixed in memory, and a longer one is most likely a slip.
@@ -67,6 +69,12 @@ pub fn compiled(p: &Project, output: &Output) -> (Option<Compiled>, Vec<Finding>
 
 /// Writes the picture at this time. It also shows a film with errors, as far as it can.
 pub fn frame(p: &Project, output: &Output, seconds: f64, png: &Path) -> Result<()> {
+    let (film, at) = scene_at(p, output, seconds)?;
+    render::still(&film, &p.dir, at, png)
+}
+
+/// The film with only the scene of this time, ready to be drawn, and the time in it.
+fn scene_at(p: &Project, output: &Output, seconds: f64) -> Result<(Film, f64)> {
     let (compiled, found) = compiled(p, output);
     let Some(mut compiled) = compiled else { return Err(refused(found)) };
     let fps = compiled.film.fps;
@@ -94,22 +102,42 @@ pub fn frame(p: &Project, output: &Output, seconds: f64, png: &Path) -> Result<(
     compiled.clips.retain(|job| job.node.as_ref().map_or(job.index == i, |node| keys.contains(node)));
     compiled.clips.iter_mut().for_each(|job| job.index = 0);
     media::fill(&p.dir, &mut compiled, fps);
-    render::still(&compiled.film, &p.dir, at, png)
+    Ok((compiled.film, at))
 }
 
 /// The picture at this time as a JPEG, at most this wide: small enough to send.
 pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
-    let folder = p.dir.join(CACHE).join("frames");
-    std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
-    let part = media::part_of(&folder.join("frame"), ".png");
-    let drawn = frame(p, output, seconds, &part).and_then(|()| std::fs::read(&part).with_context(|| part.display().to_string()));
-    let _ = std::fs::remove_file(&part);
-    jpeg(&drawn?, width)
+    let (film, at) = scene_at(p, output, seconds)?;
+    let (w, h) = (film.width, film.height);
+    let yuv = render::shot(&film, &p.dir, at)?;
+    let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Opaque, None);
+    let pixels = Data::new_copy(&to_rgb(&yuv, w, h));
+    smaller(images::raster_from_data(&info, pixels, w * 4).context("the picture cannot be drawn")?, width)
+}
+
+/// BT.709 4:2:0 of limited range as BGRA.
+fn to_rgb(yuv: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let (luma, chroma) = yuv.split_at(w * h);
+    let (us, vs) = chroma.split_at(w * h / 4);
+    let mut pixels = vec![255; w * h * 4];
+    for (y, row) in pixels.chunks_exact_mut(w * 4).enumerate() {
+        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+            let c = y / 2 * (w / 2) + x / 2;
+            let light = (i32::from(luma[y * w + x]) - 16) * 76309;
+            let (u, v) = (i32::from(us[c]) - 128, i32::from(vs[c]) - 128);
+            let colour = |sum: i32| ((light + sum + 32768) >> 16).clamp(0, 255) as u8;
+            (pixel[0], pixel[1], pixel[2]) = (colour(138438 * u), colour(-13975 * u - 34925 * v), colour(117489 * v));
+        }
+    }
+    pixels
 }
 
 /// A picture file as a JPEG, at most this wide.
 pub fn jpeg(file: &[u8], width: usize) -> Result<Vec<u8>> {
-    let image = skia_safe::Image::from_encoded(Data::new_copy(file)).context("the picture cannot be read")?;
+    smaller(Image::from_encoded(Data::new_copy(file)).context("the picture cannot be read")?, width)
+}
+
+fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
     let share = (width as f32 / image.width() as f32).min(1.0);
     let size = ((image.width() as f32 * share).round() as i32, (image.height() as f32 * share).round() as i32);
     let mut surface = surfaces::raster_n32_premul(size).context("the picture is too large")?;

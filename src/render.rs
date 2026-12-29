@@ -240,8 +240,13 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
 
 /// One frame of the film as a PNG.
 pub fn still(film: &Film, base: &Path, seconds: f64, png: &Path) -> Result<()> {
-    checked(film, base)?;
     keeps_sources(film, base, png)?;
+    video::write_png(&shot(film, base, seconds)?, png, film.width, film.height)
+}
+
+/// The pixels of one frame in BT.709 4:2:0.
+pub fn shot(film: &Film, base: &Path, seconds: f64) -> Result<Vec<u8>> {
+    checked(film, base)?;
     let n = (seconds * film.fps).round();
     let found = film.scenes.iter().find(|s| n >= s.first as f64 && n < (s.first + s.frames) as f64);
     let (Some(scene), true) = (found, seconds >= 0.0) else {
@@ -252,7 +257,7 @@ pub fn still(film: &Film, base: &Path, seconds: f64, png: &Path) -> Result<()> {
     let shared = Shared::default();
     let mut renderer = SceneRenderer::new(film, scene, base, 1, i..i + 1, &shared)?;
     renderer.advance(i)?;
-    video::write_png(renderer.pixels(), png, film.width, film.height)
+    Ok(renderer.pixels().to_vec())
 }
 
 /// Text widths for the exporter, so layout needs no browser either. `fonts` is a JSON file with a `fonts` map.

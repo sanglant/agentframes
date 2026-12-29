@@ -1,0 +1,145 @@
+//! The files a film is made from: bringing them into the project, listing them, and small views of them.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{ensure, Context, Result};
+use serde::Serialize;
+
+use super::media::part_of;
+use crate::video::{self, literal};
+
+const FOLDER: &str = "assets";
+const KINDS: [(&str, &[&str]); 5] = [
+    ("video", &["mp4", "mov", "mkv", "webm", "m4v", "avi"]),
+    ("image", &["png", "jpg", "jpeg", "webp"]),
+    ("svg", &["svg"]),
+    ("sound", &["mp3", "wav", "m4a", "aac", "ogg", "flac"]),
+    ("font", &["ttf", "otf"]),
+];
+/// More than anyone looks through, and a guard against a folder that is no project.
+const MOST: usize = 1000;
+
+#[derive(Serialize, Debug)]
+pub struct Asset {
+    /// As it is written in the film: from the project folder.
+    pub src: String,
+    pub kind: &'static str,
+    pub bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<(usize, usize)>,
+    pub has_sound: bool,
+}
+
+pub fn kind_of(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_lowercase();
+    KINDS.iter().find(|(_, extensions)| extensions.contains(&extension.as_str())).map(|(kind, _)| *kind)
+}
+
+fn describe(dir: &Path, src: String) -> Result<Asset> {
+    let path = dir.join(&src);
+    let kind = kind_of(&path).context("a kind of file that a film cannot use")?;
+    let mut asset = Asset { src, kind, bytes: std::fs::metadata(&path)?.len(), seconds: None, size: None, has_sound: false };
+    if ["video", "image", "sound"].contains(&kind) {
+        let media = video::glance(&path)?;
+        asset.has_sound = media.channels > 0;
+        asset.size = (media.w > 0 && kind != "sound").then_some(((media.w as f64 * media.sar).round() as usize, media.h));
+        asset.seconds = (kind != "image").then_some(media.seconds);
+    }
+    Ok(asset)
+}
+
+/// Copies a file into the project. The same file again is not copied twice; another one of the same name gets a number.
+pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
+    let name: String = name.rsplit(['/', '\\']).next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+    let name = name.trim_start_matches('.');
+    let known = || KINDS.iter().flat_map(|(_, extensions)| extensions.iter().copied()).collect::<Vec<_>>().join(", ");
+    ensure!(kind_of(Path::new(name)).is_some(), "\"{name}\" cannot be used in a film; these can: {}", known());
+    let folder = dir.join(FOLDER);
+    std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
+    let part = part_of(&folder.join("import"), "");
+    let kept = (|| {
+        std::io::copy(&mut content, &mut std::fs::File::create(&part)?)?;
+        let hash = |path: &Path| -> Result<blake3::Hash> {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(std::fs::File::open(path)?)?;
+            Ok(hasher.finalize())
+        };
+        let own = hash(&part)?;
+        let (stem, extension) = name.rsplit_once('.').context("a name with an extension")?;
+        let names = std::iter::once(name.to_string()).chain((2..).map(|n| format!("{stem}-{n}.{extension}")));
+        for name in names {
+            let path = folder.join(&name);
+            if path.exists() {
+                if hash(&path)? != own {
+                    continue;
+                }
+                std::fs::remove_file(&part)?;
+            } else {
+                std::fs::rename(&part, &path)?;
+            }
+            return Ok(format!("{FOLDER}/{name}"));
+        }
+        unreachable!("the names do not end")
+    })();
+    let src = kept.inspect_err(|_: &anyhow::Error| drop(std::fs::remove_file(&part))).with_context(|| format!("importing \"{name}\""))?;
+    describe(dir, src.clone()).with_context(|| format!("\"{src}\" is in the project, but cannot be read"))
+}
+
+/// Every file of the project that a film can use, by name.
+pub fn list(dir: &Path) -> Vec<Asset> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let (path, name) = (entry.path(), entry.file_name());
+            let is_hidden = name.to_string_lossy().starts_with('.') || folder == dir && name == "out";
+            let Ok(kind) = entry.file_type() else { continue };
+            if is_hidden || paths.len() >= MOST {
+                continue;
+            }
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind_of(&path).is_some() {
+                paths.push(path);
+            }
+        }
+    }
+    paths.sort();
+    let names = paths.iter().filter_map(|path| path.strip_prefix(dir).ok()?.to_str().map(String::from));
+    names.filter_map(|src| describe(dir, src).ok()).collect()
+}
+
+/// How loud a file is over its length: the largest value, from 0 to 1, of each of `count` equal parts.
+pub fn peaks(path: &Path, count: usize) -> Result<Vec<f32>> {
+    ensure!((1..=20000).contains(&count), "the number of parts must be from 1 to 20000");
+    let mut c = video::ffmpeg();
+    c.arg("-i").arg(literal(path)).args(["-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]);
+    let out = output(c)?;
+    let samples: Vec<i32> = out.chunks_exact(2).map(|b| i32::from(i16::from_le_bytes([b[0], b[1]])).abs()).collect();
+    let part = |i: usize| samples.len() * i / count;
+    let loudest = |i: usize| samples[part(i)..part(i + 1).max(part(i))].iter().max().copied().unwrap_or(0);
+    Ok((0..count).map(|i| (loudest(i) as f32 / 32768.0 * 1000.0).round() / 1000.0).collect())
+}
+
+/// A small JPEG of a picture, or of a video at this time.
+pub fn thumb(path: &Path, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    let mut c = video::ffmpeg();
+    if kind_of(path) == Some("video") {
+        c.args(["-ss", &format!("{:.3}", seconds.max(0.0))]);
+    }
+    let size = format!("scale='min({},iw)':-2", width.clamp(16, 1920) / 2 * 2);
+    c.arg("-i").arg(literal(path)).args(["-frames:v", "1", "-vf", &size, "-q:v", "4", "-f", "mjpeg", "-"]);
+    let picture = output(c)?;
+    ensure!(!picture.is_empty(), "there is no picture at {seconds} s");
+    Ok(picture)
+}
+
+fn output(mut c: Command) -> Result<Vec<u8>> {
+    let out = c.stdin(Stdio::null()).output().context("ffmpeg")?;
+    ensure!(out.status.success(), "ffmpeg failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+    Ok(out.stdout)
+}
