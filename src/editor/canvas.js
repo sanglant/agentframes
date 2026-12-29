@@ -12,7 +12,7 @@ async function wantBoxes() {
   isAsking = true;
   try {
     const told = await api(url);
-    S.boxes = { key, scene: told.scene, all: told.elements };
+    S.boxes = { key, scene: told.scene, all: told.elements.map(box => markEnded(box, told.scene)) };
   } catch {
     S.boxes = { key, scene: null, all: [] };
   }
@@ -21,6 +21,12 @@ async function wantBoxes() {
   wantBoxes();
 }
 
+/** A video shows nothing once its file is over. */
+function markEnded(box, scene) {
+  if (box.kind !== "video" || !box.seen) return box;
+  const item = box.source === "film" ? ofFilm(box.id) : ofScene(scene, box.id, box.source);
+  return S.t < timesOfItem(item).stop - 1e-6 ? box : { ...box, seen: false };
+}
 const itemOfBox = box => box.source === "film" ? ofFilm(box.id) : ofScene(S.boxes.scene, box.id, box.source);
 const boxOf = item => item?.kind === "element" ? S.boxes.all.find(box => box.id === item.id && (box.source === "film") === (item.source === "film")) : null;
 const boxForPick = () => S.pick && (S.pick.source === "film" || S.pick.scene === S.boxes.scene) ? boxOf(S.pick) : null;
@@ -57,10 +63,10 @@ function pressPicture(e) {
   e.preventDefault();
   if (S.writing) return;
   document.activeElement?.blur?.();
-  const place = inFilm(e), box = pickAt(place), item = box && itemOfBox(box), chosen = boxForPick();
-  // What fills the whole picture is moved only once it is selected, or every slip would shift the background.
-  const inChosen = chosen?.seen && (box === chosen || !coversAll(chosen) && isWithin(chosen, place)) ? chosen : null;
-  const held = inChosen ?? (box && !coversAll(box) ? box : null), all = S.more.length ? pickedBoxes() : [], isMany = all.length > 1 && all.some(one => isWithin(one, place));
+  const place = inFilm(e), isDeep = e.ctrlKey || e.metaKey, box = isDeep ? hitAt(place) : pickAt(place), item = box && itemOfBox(box), chosen = boxForPick();
+  // What fills the whole picture is never moved by a drag, or every slip would shift the background.
+  const inChosen = chosen?.seen && !coversAll(chosen) && (box === chosen || !isDeep && isOn(lookOf(chosen), place)) ? chosen : null;
+  const held = inChosen ?? (box && !coversAll(box) ? box : null), all = S.more.length ? pickedBoxes() : [], isMany = all.length > 1 && all.some(one => isOn(lookOf(one), place));
   follow(e, {
     click: () => {
       const isAgain = S.lastPress && e.timeStamp - S.lastPress.at < 500 && Math.hypot(e.clientX - S.lastPress.x, e.clientY - S.lastPress.y) < 6;
@@ -71,6 +77,7 @@ function pressPicture(e) {
       if (isAgain) return enter(place);
       if (e.shiftKey && item && !coversAll(box)) return toggleMore(item);
       if (!item) { S.pick = S.inside = null; S.more = []; return; }
+      if (isDeep) S.inside = parentOf(box)?.id ?? null;
       choose(item, { isKept: aroundOf(box).some(one => one.id === S.inside) });
     },
     ...(isMany ? dragMany(all) : held && !(e.shiftKey && S.pick && !inChosen) ? dragBox(held) : dragFrame(e)),
@@ -91,13 +98,8 @@ function enter(place) {
 // ---------- Guides: the middle and the edges of the picture and of everything that shows
 
 function linesFor(box) {
-  const out = output(), xs = [0, out.w / 2, out.w], ys = [0, out.h / 2, out.h], own = new Set([box, ...aroundOf(box)]);
-  for (const other of S.boxes.all) {
-    if (!other.seen || own.has(other) || aroundOf(other).includes(box) || coversAll(other) || ["group", "repeat", "captions"].includes(other.kind)) continue;
-    const { l, r, t, b } = boundsOf(cornersOf(shapeOf(other)));
-    xs.push(l, (l + r) / 2, r);
-    ys.push(t, (t + b) / 2, b);
-  }
+  const out = output(), xs = [0, out.w / 2, out.w], ys = [0, out.h / 2, out.h];
+  for (const { l, r, t, b } of neighbours([box])) { xs.push(l, (l + r) / 2, r); ys.push(t, (t + b) / 2, b); }
   return { xs, ys };
 }
 function nearest(values, lines) {
@@ -141,7 +143,7 @@ function tellFixed(box) {
 }
 
 function dragBox(box) {
-  const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, turn = outerOf(box).inverse(), lines = linesFor(box), bounds = boundsOf(cornersOf(start)), isKeyed = isAnimating(item), at0 = isKeyed ? { x: box.state.x, y: box.state.y } : { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 };
+  const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, turn = outerOf(box).inverse(), others = neighbours([box]), bounds = boundsOf(cornersOf(lookOf(box))), isKeyed = isAnimating(item), at0 = isKeyed ? { x: box.state.x, y: box.state.y } : { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 };
   const told = alsoIn(item, isKeyed ? ["motion"] : ["x", "y"]);
   let values = null;
   return {
@@ -151,11 +153,12 @@ function dragBox(box) {
       const k = scaleOfFrame();
       let x = dx / k, y = dy / k;
       if (e.shiftKey) Math.abs(x) > Math.abs(y) ? y = 0 : x = 0;
-      const guides = [];
+      let guides = [];
       if (S.isSnapping && !e.altKey) {
-        const nx = nearest([bounds.l + x, (bounds.l + bounds.r) / 2 + x, bounds.r + x], lines.xs), ny = nearest([bounds.t + y, (bounds.t + bounds.b) / 2 + y, bounds.b + y], lines.ys);
-        if (nx.line != null && !(e.shiftKey && x === 0)) { x += nx.by; guides.push({ x: nx.line }); }
-        if (ny.line != null && !(e.shiftKey && y === 0)) { y += ny.by; guides.push({ y: ny.line }); }
+        const found = smart({ l: bounds.l + x, r: bounds.r + x, t: bounds.t + y, b: bounds.b + y }, others, { isX: !(e.shiftKey && x === 0), isY: !(e.shiftKey && y === 0) });
+        x += found.x;
+        y += found.y;
+        guides = found.marks;
       }
       const own = turnOnly(turn, x, y), next = { x: Math.round(at0.x + own.x), y: Math.round(at0.y + own.y) }, back = turnOnly(outerOf(box), next.x - at0.x, next.y - at0.y);
       values = isKeyed ? next : { ...(next.x !== at0.x && { x: next.x }), ...(next.y !== at0.y && { y: next.y }) };
@@ -361,24 +364,23 @@ function viewCutout(key, name, box, to, k, opacity) {
 
 function viewMarks() {
   if (!S.film || !total() || S.playing || S.mode !== "montage") return [];
-  const k = scaleOfFrame(), box = boxForPick(), key = box && barKey(S.pick), ghost = S.ghost, isBending = box && (S.trialBend || S.trialEase || S.trial && !ghost), shape = isBending ? { ...shapeOf(box), matrix: matrixIn(box, stateAt(trialModel(S.pick), S.t)) } : ghost && (!box || ghost.key === key) ? ghost.to : box && shapeOf(box), points = shape && cornersOf(shape);
+  const k = scaleOfFrame(), box = boxForPick(), key = box && barKey(S.pick), ghost = S.ghost, isBending = box && (S.trialBend || S.trialEase || S.trial && !ghost), shape = isBending ? { ...shapeOf(box), matrix: matrixIn(box, stateAt(trialModel(S.pick), S.t)) } : ghost && (!box || ghost.key === key) ? lookNow(ghost.box, ghost.to) : box && lookOf(box), points = shape && cornersOf(shape);
   const hover = !S.isDragging && !ghost && S.hover && S.hover !== box && S.boxes.all.includes(S.hover) ? S.hover : null, open = S.inside && !ghost && S.boxes.all.find(one => one.id === S.inside), kids = [];
-  const moves = viewMoves(k, box);
+  const guides = viewGuides(k), moves = viewMoves(k, box);
   kids.push(...moves.kids);
   kids.push(h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, moves.lines,
-    hover && h("path", { key: "hover", class: "hover", d: pathOf(cornersOf(shapeOf(hover)), k) }),
-    open && h("path", { key: "open", class: "open", d: pathOf(cornersOf(shapeOf(open)), k) }),
-    points && h("path", { key: "on", class: box && !box.seen ? "on unseen" : "on", d: pathOf(points, k) }),
-    S.guides.map(({ x, y }, i) => h("path", { key: `g${i}`, class: "guideline", d: x != null ? `M${x * k} -2000V4000` : `M-2000 ${y * k}H6000` }))));
+    hover && h("path", { key: "hover", class: "hover", d: pathOf(cornersOf(lookOf(hover)), k) }),
+    open && h("path", { key: "open", class: "open", d: pathOf(cornersOf(lookOf(open)), k) }),
+    points && h("path", { key: "on", class: box && !box.seen ? "on unseen" : "on", d: pathOf(points, k) }), guides.lines), guides.kids);
   if (S.more.length || S.ghosts || S.band) {
-    const shapes = S.ghosts ? S.ghosts.items.map(one => one.to) : allPicked().map(item => item.source === "film" || item.scene === S.boxes.scene ? boxOf(item) : null).filter(one => one && one !== box).map(shapeOf), band = S.band;
+    const shapes = S.ghosts ? S.ghosts.items.map(one => lookNow(one.box, one.to)) : allPicked().map(item => item.source === "film" || item.scene === S.boxes.scene ? boxOf(item) : null).filter(one => one && one !== box).map(lookOf), band = S.band;
     kids.push(h("svg", { key: "more", class: "lines", "aria-hidden": "true" }, shapes.map((shape, i) => h("path", { key: i, class: "on", d: pathOf(cornersOf(shape), k) })), band && h("path", { key: "band", class: "band", d: `M${band.l * k} ${band.t * k}H${band.r * k}V${band.b * k}H${band.l * k}Z` })));
     if (S.move?.isMany && S.ghosts) { const all = boundsOf(shapes.flatMap(cornersOf)); kids.push(h("span", { key: "size", class: "size num", style: `left:${(all.l + all.r) / 2 * k}px;top:${all.b * k + 12}px` }, S.move.tip)); return kids; }
   }
   if (S.spot?.box) kids.push(S.spot.label && h("span", { key: "droptip", class: "size", style: `left:${(S.spot.box.x + S.spot.box.w / 2) * k}px;top:${(S.spot.box.y + S.spot.box.h) * k + 8}px` }, S.spot.label), h("div", { key: "drop", class: "dropbox", style: `left:${S.spot.box.x * k}px;top:${S.spot.box.y * k}px;width:${S.spot.box.w * k}px;height:${S.spot.box.h * k}px` }));
   if (points && box && !S.writing) {
     const middle = { x: (points[0].x + points[2].x) / 2, y: (points[0].y + points[2].y) / 2 }, bounds = boundsOf(points);
-    if (!S.move) kids.push(h("span", { key: "tag", class: "tag", translate: "no", style: `left:${clamp(bounds.l * k, 0, $("frame").clientWidth - 60)}px;top:${bounds.t * k < 26 ? bounds.t * k + 6 : bounds.t * k - 24}px` }, box.id, !box.free && !isAnimating(S.pick) && h("em", null, " placed by its group")));
+    if (!S.move) kids.push(h("span", { key: "tag", class: "tag", translate: "no", style: `left:${bounds.l * k}px;top:${bounds.t * k + camera().y < 26 ? bounds.t * k + 6 : bounds.t * k - 24}px` }, box.id, !box.free && !isAnimating(S.pick) && h("em", null, " placed by its group")));
     if (S.move) kids.push(h("span", { key: "size", class: "size num", style: `left:${middle.x * k}px;top:${bounds.b * k + 12}px` }, S.move.tip));
     if (S.move?.isPath) return kids;
     if (S.more.length) return kids;
@@ -392,7 +394,7 @@ function viewMarks() {
       kids.push(h("b", { key: name, class: `handle${out[1] || out[0] ? " tight" : ""}`, "data-handle": name, "data-auto": isAuto && isHeight, title: isAuto && isHeight && !S.isDragging ? "Gives the text a fixed height" : null, "aria-hidden": "true", style: `left:${p.x * k}px;top:${p.y * k}px;cursor:${cursorFor(hx, hy, shape.matrix)}`, onpointerdown: e => dragHandle(e, box, handle) }));
     }
     if (!S.move) {
-      const top = point(shape.matrix, shape.x + shape.w / 2, shape.y), away = turnOnly(shape.matrix, 0, -1), long = Math.hypot(away.x, away.y) || 1, isTight = (top.y + away.y / long * 28 / k) * k < -14;
+      const top = point(shape.matrix, shape.x + shape.w / 2, shape.y), away = turnOnly(shape.matrix, 0, -1), long = Math.hypot(away.x, away.y) || 1, isTight = (top.y + away.y / long * 28 / k) * k + camera().y < 12;
       const base = isTight ? point(shape.matrix, shape.x + shape.w / 2, shape.y + shape.h) : top, sign = isTight ? -1 : 1;
       kids.push(h("b", { key: "turn", class: "turn", title: "Turn", "aria-hidden": "true", style: `left:${base.x * k + sign * away.x / long * 24}px;top:${base.y * k + sign * away.y / long * 24}px`, onpointerdown: e => dragTurn(e, box) }, icon("turn")));
     }

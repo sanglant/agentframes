@@ -1,0 +1,198 @@
+"use strict";
+
+// ---------- Playing without rendering: the server draws the frames in order while the finished sound tells the time
+
+const AHEAD = 20, AT_ONCE = 4;
+const sound = new Audio();
+sound.preload = "auto";
+const cine = $("cine").getContext("2d", { alpha: false });
+const mixes = new Map();
+/** The sound of the present film, or `null` if it has none. */
+async function mixOf(out = S.out) {
+  const key = `${out}|${S.film.revision}`;
+  if (!mixes.has(key)) {
+    if (mixes.size > 8) mixes.clear();
+    mixes.set(key, api(`/api/sound?output=${encodeURIComponent(out)}`).then(told => told.src).catch(e => { mixes.delete(key); throw e; }));
+  }
+  return mixes.get(key);
+}
+
+/** What is playing: `from` and `to` in seconds, the frames that wait for their moment, and the ones on their way. */
+function newRun(t, { from = 0, to = total(), isLoop = false } = {}) {
+  return { t, from, to, isLoop, revision: S.film.revision, out: S.out, frames: new Map(), files: new Map(), asked: new Set(), shown: -1, wide: liveWidth(), since: null, base: t, lateSince: null, isStill: true, step: 1, judged: 0 };
+}
+const frameOf = t => Math.floor(t * fps() + 0.01);
+const clockOf = run => run.isStill ? run.t : run.isMute ? run.base + (performance.now() - run.since) / 1000 : sound.currentTime;
+
+async function playDrawn(t, how) {
+  const run = newRun(t, how);
+  S.run = run;
+  S.wantPlay = true;
+  render();
+  try {
+    pump(run);
+    run.src = await mixOf(run.out);
+    if (S.run !== run) return;
+    run.isMute = !run.src;
+    if (run.src) await cueSound(run, t);
+    // A little in hand before it starts, but nobody waits long for it.
+    const first = frameOf(t), began = performance.now(), has = n => run.frames.has(first + n) || (first + n) / fps() >= run.to;
+    while (S.run === run && !run.error && !(has(0) && has(3)) && performance.now() - began < 12000) await pause(8);
+    if (S.run !== run) return;
+    if (run.error) throw new Error(run.error);
+    if (run.src) await sound.play();
+    if (S.run !== run) return sound.pause();
+    Object.assign(run, { isStill: false, since: performance.now(), base: t });
+    Object.assign(S, { wantPlay: false, playing: true, hold: true });
+    render();
+    requestAnimationFrame(() => tickRun(run));
+  } catch (e) {
+    if (S.run !== run) return;
+    endRun();
+    Object.assign(S, { wantPlay: false, playing: false, loop: null, playError: e?.name === "NotAllowedError" ? "The browser did not let the film start by itself. Press Play again." : reason(e) });
+    render();
+  }
+}
+async function cueSound(run, t) {
+  if (sound.getAttribute("src") !== run.src) sound.src = run.src;
+  if (sound.readyState < 1) await new Promise((done, failed) => { sound.onloadedmetadata = done; sound.onerror = () => failed(new Error("The sound could not be read.")); });
+  sound.currentTime = t;
+  await new Promise(done => { if (!sound.seeking && sound.readyState > 2) return done(); sound.oncanplay = done; setTimeout(done, 1500); });
+}
+
+/** Asks for the frames that come next, in order. In a loop the first ones follow the last ones. */
+function pump(run) {
+  if (S.run !== run) return;
+  const now = Math.max(frameOf(clockOf(run)), frameOf(run.from)), first = frameOf(run.from), end = Math.max(first + 1, Math.ceil(run.to * fps() - 0.01));
+  // On a busy computer only every second or third frame is asked for, from a moment on that can still be reached.
+  const begin = run.isStill ? now : Math.ceil((now + (run.step > 1 ? run.step : 0)) / run.step) * run.step;
+  for (let i = 0; i < AHEAD && run.asked.size < AT_ONCE; i += run.step) {
+    let n = begin + i;
+    if (n >= end) { if (!run.isLoop) break; n = first + (n - end) % (end - first); }
+    if (run.frames.get(n)?.revision === run.revision || run.asked.has(n) || n === run.shown) continue;
+    run.asked.add(n);
+    fetchFrame(run, n);
+  }
+}
+async function fetchFrame(run, n) {
+  const { revision } = run;
+  try {
+    let file = run.files.get(n);
+    if (!file) {
+      const answer = await fetch(`/api/frame?output=${encodeURIComponent(run.out)}&t=${((n + 0.01) / fps()).toFixed(4)}&w=${run.wide}`);
+      if (!answer.ok) throw new Error((await answer.json()).message);
+      file = await answer.blob();
+      if (run.isLoop && run.revision === revision) run.files.set(n, file);
+    }
+    const picture = await createImageBitmap(file);
+    if (S.run === run && run.revision === revision) { run.frames.get(n)?.close(); picture.revision = revision; run.frames.set(n, picture); } else picture.close();
+  } catch (e) {
+    // While an edit is written a frame can fail; a film that cannot be drawn at all ends the playing.
+    if (S.run === run && run.revision === revision && !S.busy) { run.fails = (run.fails ?? 0) + 1; if (run.fails > 6) run.error = bare(reason(e)); }
+  }
+  if (run.revision === revision) run.asked.delete(n);
+  pump(run);
+}
+
+function tickRun(run) {
+  if (S.run !== run || !S.playing) return;
+  if (run.error) { S.playError = run.error; return stop(); }
+  let t = clockOf(run);
+  const end = run.isMute ? run.to : Math.min(run.to, sound.duration || Infinity);
+  if (t >= end - 0.5 / fps() || !run.isMute && sound.ended) {
+    if (!run.isLoop) { S.t = total(); return stop(); }
+    t = run.from;
+    Object.assign(run, { base: t, since: performance.now(), shown: -1 });
+    if (!run.isMute) { sound.currentTime = t; sound.play().catch(() => {}); }
+  }
+  const n = frameOf(t), first = frameOf(run.from), before = sceneAt(S.t);
+  // The newest frame that is due; one that came late is left out.
+  let due = -1;
+  for (const key of run.frames.keys()) if (key <= n && key > due && n - key < AHEAD) due = key;
+  if (due >= 0 && due !== run.shown) {
+    const picture = run.frames.get(due), canvas = cine.canvas;
+    if (canvas.width !== picture.width || canvas.height !== picture.height) { canvas.width = picture.width; canvas.height = picture.height; }
+    cine.drawImage(picture, 0, 0);
+    run.shown = due;
+  }
+  for (const [key, picture] of run.frames) if (key < Math.max(due, n - 1) && !(run.isLoop && key < first + AHEAD && n > first + AHEAD) || key > n + AHEAD && !run.isLoop) { picture.close(); run.frames.delete(key); }
+  const now = performance.now(), late = n - run.shown, hand = Math.max(-1, ...run.frames.keys()) - n;
+  if (now - run.judged > 400) {
+    run.judged = now;
+    if (late > run.step + 1 && hand < 2) run.step = Math.min(8, run.step + (late > 12 ? 2 : 1)); else if (hand > 9 && run.step > 1) run.step--;
+  }
+  if (late < 45) run.lateSince = null; else run.lateSince ??= now;
+  if (run.lateSince && now - run.lateSince > 2500 && !S.busy) return tooSlow(run, t);
+  S.t = clamp(t, 0, total());
+  pump(run);
+  if (sceneAt(S.t) !== before) render(); else paintTime();
+  requestAnimationFrame(() => tickRun(run));
+}
+function endRun() {
+  const { run } = S;
+  if (!run) return;
+  S.run = null;
+  sound.pause();
+  for (const picture of run.frames.values()) picture.close();
+}
+/** The drawing cannot keep up: a rendered preview takes over. */
+function tooSlow(run, t) {
+  const { loop } = S;
+  endRun();
+  // For a minute; then it is tried again.
+  S.isSlow = true;
+  setTimeout(() => { S.isSlow = false; }, 60000);
+  S.playing = false;
+  toast("The computer is too busy to draw the film while it plays. A preview is rendered instead.", null, "slow");
+  if (loop) { S.wantPlay = true; render(); return loopAgain(loop); }
+  S.wantPlay = true;
+  render();
+  playOn(snap(t));
+}
+/** An edit while the film plays: the frames and the sound of the new film take over where it is. */
+async function refreshRun() {
+  const { run } = S;
+  if (!run || run.revision === S.film.revision && run.out === S.out) return;
+  Object.assign(run, { revision: S.film.revision, to: run.isLoop ? Math.min(run.to, total()) : total(), asked: new Set(), fails: 0 });
+  // The frames in hand are shown until the new ones are there, so that nothing stops.
+  run.files.clear();
+  pump(run);
+  const src = await mixOf(run.out).catch(() => run.src);
+  if (S.run !== run || src === run.src) return;
+  const t = clockOf(run);
+  run.src = src;
+  run.isMute = !src;
+  if (!src) { sound.pause(); Object.assign(run, { base: t, since: performance.now() }); return; }
+  Object.assign(run, { isMute: true, base: t, since: performance.now() });
+  await cueSound(run, t).catch(() => { run.src = null; });
+  if (S.run !== run || !run.src) return;
+  sound.currentTime = clockOf(run);
+  await sound.play().catch(() => {});
+  run.isMute = false;
+}
+
+async function play() {
+  if (S.playing) return stop();
+  if (S.wantPlay) { endRun(); Object.assign(S, { wantPlay: false, loop: null }); return render(); }
+  Object.assign(S, { wantPlay: true, playError: null, loop: null });
+  render();
+  await flush();
+  if (!S.wantPlay) return;
+  if (S.t >= total() - 1.5 / fps()) S.t = 0;
+  if (errorsIn(S.out).length) {
+    Object.assign(S, { wantPlay: false, playError: `Fix ${plural(errorsIn(S.out).length, "error")} to see the film play.` });
+    return render();
+  }
+  if (S.isSlow) return playOn(S.t);
+  playDrawn(S.t);
+}
+/** Gets the sound ready while nobody does anything, so that Play starts at once. */
+let restTimer = 0, restKey = null;
+function prepare() {
+  if (!S.film || !total() || S.isSlow) return;
+  const key = `${S.film.revision}|${S.out}`;
+  if (key === restKey) return;
+  restKey = key;
+  clearTimeout(restTimer);
+  restTimer = setTimeout(() => { if (!S.playing && !S.busy && !errorsIn(S.out).length) mixOf().then(src => { if (src && !S.playing && !S.wantPlay && sound.getAttribute("src") !== src) sound.src = src; }, () => {}); }, 500);
+}

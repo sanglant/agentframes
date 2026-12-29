@@ -105,7 +105,7 @@ function viewJoin(item, wide) {
     onpointerdown: e => { e.stopPropagation(); if (e.button) return; isOn ? dragJoin(e, item, key, join) : openJoin(e.currentTarget, item); },
     onkeydown: e => {
       const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); openJoin(e.currentTarget, item); }
+      if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); openJoin(e.currentTarget, item); }
       else if (by && isOn && !S.busy) { e.preventDefault(); e.stopPropagation(); setJoin(item, { length: join.length + by / fps() }); }
     } }, icon("join"), isOn && length * pps > 84 && h("span", { class: "cut" }, JOINS.find(([kind]) => kind === join.kind)[1]), isOn && h("b", { class: "edge to", "data-edge": "to" }));
 }

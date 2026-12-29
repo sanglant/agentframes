@@ -63,6 +63,8 @@ const S = {
   live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
+  /** The camera on the picture, `null` while all of it fits, and where the pointer is. */
+  cam: null, over: null, space: null, isAlt: false,
   zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, w: 1000 },
   assets: null, imports: [], carry: null, isDropping: false,
   drafts: new Map(), clash: null, busy: 0, own: new Set(), fresh: new Map(), blocked: new Set(),

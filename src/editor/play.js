@@ -64,7 +64,7 @@ let video = $("film"), spare = $("film-next");
 /** What the player holds: the whole preview, or a part of the film from `from` to `to`. */
 const WHOLE = { from: 0, to: Infinity };
 S.reel = WHOLE;
-const heldAt = () => S.reel.from + video.currentTime - 0.25 / fps();
+const heldAt = () => S.run ? S.t : S.reel.from + video.currentTime - 0.25 / fps();
 
 function seek(t, isKept) {
   const chosen = S.sel;
@@ -106,29 +106,6 @@ function makePart(from, to, isLoop) {
   return partChain;
 }
 
-/** Gets a few seconds ready while nobody does anything, so that Play starts at once. */
-let restTimer = 0, restKey = null;
-function prepare() {
-  if (!S.film || !total()) return;
-  const key = [S.film.revision, S.out, Math.round(S.t * fps())].join("|");
-  if (key === restKey) return;
-  restKey = key;
-  clearTimeout(restTimer);
-  restTimer = setTimeout(() => {
-    if (S.playing || S.wantPlay || S.busy || S.isLive || S.isDragging || S.mode !== "montage" || document.hidden || isCurrent() || isExporting() || errorsIn(S.out).length || partAt(S.t) || S.t >= total() - 2 / fps()) return;
-    makePart(S.t, Math.min(total(), S.t + PART)).then(render, () => {});
-  }, 900);
-}
-
-async function play() {
-  if (S.playing) return stop();
-  if (S.wantPlay) { S.wantPlay = false; S.loop = null; return render(); }
-  Object.assign(S, { wantPlay: true, playError: null, loop: null });
-  render();
-  await flush();
-  if (S.t >= total() - 1.5 / fps()) S.t = 0;
-  playOn(S.t);
-}
 /** Plays from a moment on: the whole preview if it shows the present film, or else a part of it. */
 async function playOn(t) {
   if (!S.wantPlay) return;
@@ -177,7 +154,14 @@ async function start(reel, t) {
     S.wantPlay = false;
     video.removeAttribute("src");
     if (e?.name === "NotAllowedError") S.playError = "The browser did not let the film start by itself. Press Play again.";
-    else { delete S.previews[S.out]; parts = []; remember(); S.playError = "The preview could not be played. Press Play to make it again."; }
+    else if (!S.isRetry && !S.loop) {
+      // A preview that cannot be read is made again once, without asking anybody.
+      delete S.previews[S.out];
+      parts = [];
+      S.isRetry = S.wantPlay = true;
+      render();
+      return playOn(t).finally(() => { S.isRetry = false; });
+    } else { delete S.previews[S.out]; parts = []; remember(); S.playError = "The preview could not be played. Press Play to make it again."; }
     return render();
   }
   const isRunning = S.playing;
@@ -202,12 +186,15 @@ function goOn() {
   playOn(to);
 }
 function stop() {
+  const isDrawn = !!S.run;
+  endRun();
   video.pause();
   spare.removeAttribute("src");
   if (S.reel !== WHOLE) S.reel.next = null;
   const back = S.loop?.back;
   S.playing = false;
-  S.t = snap(back ?? heldAt());
+  S.t = snap(back ?? (isDrawn ? S.t : heldAt()));
+  S.wasDrawn = isDrawn;
   S.loop = null;
   if (back != null) S.hold = false;
   writeTaps();
@@ -216,7 +203,7 @@ function stop() {
   wantPicture();
 }
 function tick() {
-  if (!S.playing) return;
+  if (!S.playing || S.run) return;
   const before = sceneAt(S.t);
   if (!S.wantPlay) S.t = clamp(S.reel.from + video.currentTime, 0, total());
   if (sceneAt(S.t) !== before) render(); else paintTime();
@@ -235,7 +222,10 @@ async function loopRange(from, to) {
   Object.assign(S, { wantPlay: true, playError: null, loop: own });
   render();
   await flush();
-  await loopAgain(own);
+  if (S.loop !== own) return;
+  if (errorsIn(S.out).length) { Object.assign(S, { wantPlay: false, loop: null, playError: `Fix ${plural(errorsIn(S.out).length, "error")} to see it play.` }); return render(); }
+  if (S.isSlow) return loopAgain(own);
+  playDrawn(own.from, { ...own, isLoop: true });
 }
 async function loopAgain(own = S.loop) {
   if (!own || errorsIn(S.out).length) return;

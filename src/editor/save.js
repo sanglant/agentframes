@@ -55,7 +55,7 @@ async function load() {
   // The picture stays at the same moment of the same scene when scenes before it change.
   if (!first && !S.playing && before && now && S.t >= before.start && S.t < before.start + before.seconds) S.t = now.start + Math.min(S.t - before.start, now.seconds);
   if (!S.playing) S.t = snap(S.t);
-  if (changed && S.loop && S.playing) loopAgain();
+  if (changed && S.run) refreshRun(); else if (changed && S.loop && S.playing) loopAgain();
   settle();
   tellOthers(news.filter(change => change.author !== "editor"));
   render();

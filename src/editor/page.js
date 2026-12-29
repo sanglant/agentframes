@@ -51,9 +51,10 @@ function draw() {
   patch($("curtain"), S.isDropping ? [h("p", null, icon("image"), S.spot ? "Drop to import and place it here" : "Drop to import into the film")] : []);
   $("curtain").hidden = !S.isDropping;
   const out = output();
-  if (out?.w) { $("frame").style.setProperty("--ar", `${out.w} / ${out.h}`); $("frame").style.setProperty("--ar-n", out.w / out.h); }
-  const isVideo = S.playing || (S.hold && video.readyState > 1);
-  video.hidden = !isVideo;
+  if (out?.w) placeFrame();
+  const isDrawn = S.playing ? !!S.run : S.hold && S.wasDrawn, isVideo = isDrawn || S.playing || S.hold && video.readyState > 1;
+  $("cine").hidden = !isDrawn;
+  video.hidden = !isVideo || isDrawn;
   spare.hidden = true;
   $("still").hidden = isVideo || !stillUrl || !scenes().length;
   $("still").alt = S.film ? `Picture at ${clock(S.t)}, scene ${sceneAt(S.t) ?? "none"}` : "";
@@ -74,6 +75,7 @@ function drawPop() {
   // The window for a path lies over the list of scenes, so that the path itself stays in sight.
   own.style.left = S.pop.kind === "ease" ? "8px" : `${clamp(S.pop.x - own.offsetWidth / 2, 8, innerWidth - own.offsetWidth - 8)}px`;
   const above = S.pop.y - own.offsetHeight - 10;
+  if (S.pop.kind === "menu") { own.style.left = `${Math.min(S.pop.x, innerWidth - own.offsetWidth - 8)}px`; own.style.top = `${Math.max(8, S.pop.y + own.offsetHeight > innerHeight - 8 ? S.pop.y - own.offsetHeight : S.pop.y)}px`; return; }
   if (S.pop.kind === "ease") { own.style.top = "48px"; return; }
   own.style.top = `${above >= 8 ? above : Math.min((S.pop.bottom ?? S.pop.y) + 10, Math.max(8, innerHeight - own.offsetHeight - 8))}px`;
 }
@@ -122,6 +124,7 @@ function switchOutput(name) {
   const inside = S.t - (timesOf(S.sel)?.start ?? 0);
   S.out = name;
   S.only = false;
+  S.cam = null;
   S.wantPlay = false;
   const time = timesOf(S.sel);
   S.t = snap(time ? time.start + Math.min(inside, time.seconds) : S.t);
@@ -224,11 +227,11 @@ function viewOver() {
   if (!scenes().length) return [h("div", { class: "blank" }, h("p", null, "Nothing to show yet. Add the first scene to begin."), h("button", { class: "main", onclick: () => { S.adding = true; render(); } }, "Add scene"))];
   const problem = !total() ? errorsIn(S.out)[0]?.message ?? "This output has no scenes." : S.picture.error;
   if (problem && !S.playing) return [h("div", { class: "blank" }, h("p", null, h("b", null, "There is no picture. "), bare(problem)), S.findings.length > 0 && h("button", { onclick: () => show("problems") }, "Show problems"))];
-  if (S.playing && !(S.reel.to === Infinity ? isCurrent() : isFresh(S.reel))) return [h("span", { class: "badge", "data-kind": "warn" }, icon("warn"), "Outdated: the film has changed since")];
-  if (S.wantPlay) {
-    return [h("span", { class: "badge", role: "status" }, "Drawing the next seconds…")];
+  if (S.playing && !S.run && !(S.reel.to === Infinity ? isCurrent() : isFresh(S.reel))) return [h("span", { class: "badge", "data-kind": "warn" }, icon("warn"), "Outdated: the film has changed since")];
+  if (S.wantPlay && S.isSlow) {
+    return [h("span", { class: "badge", role: "status" }, "Rendering the next seconds…")];
   }
-  return [viewAnimating(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
+  return [viewAnimating(), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
 }
 
 /** Says all the time that changes become keyframes, and where. */
@@ -291,8 +294,8 @@ const KEYS = [
   ["Film", [["Space", "Play or pause"], [", .", "One frame back or on"], ["← →", "The same, when nothing is selected"], ["Shift ← →", "One second back or on"], ["Home End", "Start or end of the film"], ["1 2", "Script or montage"]]],
   ["Editing", [["S", "Split at the playhead"], ["[ ]", "Start or end what is selected at the playhead"], ["Ctrl D", "Duplicate"], ["Del", "Delete"], ["Shift Del", "Delete and close the gap"], ["Ctrl C V", "Copy layers, paste them into the scene at the playhead"], ["Shift click", "Select several"], ["Ctrl Z", "Undo"], ["Ctrl Shift Z", "Redo"], ["Esc", "Leave a group, then select nothing"]]],
   ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["L", "Play the selected move or cut over and over"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
-  ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"]]],
-  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom in or out"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
+  ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["T R", "Add a text or a rectangle"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"]]],
+  ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
 ];
 function openHelp() {
   const close = () => $("help").close();
@@ -302,7 +305,7 @@ function openHelp() {
 }
 
 document.onkeydown = e => {
-  const isTyping = e.target.closest("input:not([type=color], [type=radio], [type=checkbox], [type=range]), textarea"), isControl = e.target.closest("button, select, input, [role=tab], [role=button]");
+  const isTyping = e.target.closest("input:not([type=color], [type=radio], [type=checkbox], [type=range]), textarea"), isControl = !e.target.closest("#lanes") && e.target.closest("button, select, input, [role=tab], [role=button]");
   const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase(), done = work => { e.preventDefault(); work(); };
   if (e.defaultPrevented || $("export").open || $("help").open || !S.film) return;
   if (mod && key === "i" && !e.shiftKey) return done(() => { S.side = "media"; $("files").click(); render(); });
@@ -312,11 +315,15 @@ document.onkeydown = e => {
   if (!mod && !e.altKey && (key === "1" || key === "2")) return done(() => setMode(key === "1" ? "script" : "montage"));
   if (S.mode === "script" || !total()) return;
   if (mod && key === "d") return done(() => copyItem());
+  if (mod && key === "a") return done(chooseAll);
+  if (mod && ["+", "=", "-"].includes(e.key)) return done(() => zoomView(camera().k * (e.key === "-" ? 1 / 1.4 : 1.4)));
+  if (e.shiftKey && !mod && !e.altKey && ["Digit0", "Digit1", "Digit2"].includes(e.code)) return done({ Digit0: zoomFull, Digit1: zoomFit, Digit2: zoomToPick }[e.code]);
   if (mod && key === "c" && !String(getSelection()) && S.pick) return done(copyAny);
   if (mod && key === "v" && S.clip) return done(pasteAny);
   if (mod && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return done(() => toMarker(e.key === "ArrowLeft" ? -1 : 1));
   if (mod || e.altKey) return;
-  if (e.key === " " && !isControl) return done(play);
+  // Space plays when it is let go, unless it was held to drag the view.
+  if (e.key === " " && !isControl) return done(() => { if (e.repeat || S.space) return; S.space = { isUsed: false }; document.documentElement.classList.add("spaced"); });
   if (e.target.closest("select, input")) return;
   const frame = 1 / fps(), arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
   if (arrow && allPicked().length > 1) return done(() => { const boxes = freeOnes(pickedBoxes()), by = arrow.map(n => n * (e.shiftKey ? 10 : 1)); if (!S.busy) tryTo(() => shiftBoxes(boxes, boxes.map(() => ({ x: by[0], y: by[1] }))), "Move"); });
@@ -328,23 +335,22 @@ document.onkeydown = e => {
     s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, t: () => addText(), r: () => addRect(), a: toggleAnimate, m: addMarker, l: loopMove, k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => e.shiftKey ? closeGap() : deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
-    "+": () => setZoom(zoom() * 1.5), "=": () => setZoom(zoom() * 1.5), "-": () => setZoom(zoom() / 1.5), "\\": () => { S.zoom = null; render(); },
+    // Zooms what the pointer is over.
+    ...Object.fromEntries([["+", 1.5], ["=", 1.5], ["-", 1 / 1.5]].map(([key, by]) => [key, () => S.over === "view" ? zoomView(camera().k * by) : setZoom(zoom() * by)])), "\\": () => { S.zoom = null; render(); },
     Escape: () => { if (S.pop) closePop(); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];
   if (work) done(work);
 };
+document.addEventListener("keyup", e => {
+  if (e.key !== " " || !S.space) return;
+  const { isUsed } = S.space;
+  S.space = null;
+  document.documentElement.classList.remove("spaced");
+  if (!isUsed) { e.preventDefault(); play(); }
+});
 addEventListener("beforeunload", e => { if (S.drafts.size || S.imports.length) e.preventDefault(); });
 
-$("marks").onpointerdown = pressPicture;
-$("marks").onpointermove = e => {
-  if (S.isDragging || S.playing || !S.film) return;
-  const next = pickAt(inFilm(e)) ?? null;
-  if (next !== S.hover) { S.hover = next; paint(); }
-};
-$("marks").onpointerleave = () => { if (S.hover) { S.hover = null; paint(); } };
-// A press beside the picture selects nothing.
-$("view").onpointerdown = e => { if (e.target === $("view") && S.pick) { S.pick = S.inside = null; render(); } };
 $("time").addEventListener("wheel", e => {
   if (!e.ctrlKey && !e.metaKey || !e.target.closest("#lanes")) return;
   e.preventDefault();

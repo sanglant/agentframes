@@ -440,7 +440,7 @@ function viewKeyRows(item) {
       if (own.preset) {
         const moved = live?.preset?.id === own.id ? live.preset : null, from = times[0] + (moved && moved.edge !== "to" ? moved.by : 0), to = times.at(-1) + (moved && moved.edge !== "from" ? moved.by : 0), isOut = atEnd(own.entry), hasTime = motionTime(own.entry) != null;
         kids.push(h("div", { key: `p-${own.id}`, class: "kpreset", role: "button", tabindex: "0", "aria-label": `Motion ${nameOf(own.preset)}, ${short(from)} to ${short(to)}. Press Enter to change it.`, title: S.isDragging ? null : `${nameOf(own.preset)}: drag to move it, drag its end to make it longer, click for more`, style: `left:${x(from)}px;width:${Math.max(8, (to - from) * pps).toFixed(1)}px`,
-          onpointerdown: e => { e.stopPropagation(); dragPreset(e, item, own, e.target.dataset.edge); }, onkeydown: e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); openPop({ kind: "preset", id: own.id }, e.currentTarget.getBoundingClientRect()); } } },
+          onpointerdown: e => { e.stopPropagation(); dragPreset(e, item, own, e.target.dataset.edge); }, onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); openPop({ kind: "preset", id: own.id }, e.currentTarget.getBoundingClientRect()); } } },
           h("i", { class: "kend", style: "left:0" }), h("i", { class: "kend", style: "left:100%" }), (to - from) * pps > 56 && h("span", null, nameOf(own.preset)), hasTime && h("b", { class: `edge ${isOut ? "from" : "to"}`, "data-edge": isOut ? "from" : "to" })));
         continue;
       }
@@ -455,7 +455,7 @@ function viewKeyRows(item) {
         onpointerdown: e => { e.stopPropagation(); if (!e.button) dragKeys(e, item, ids[i], [ids[i]]); },
         onkeydown: e => {
           const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); S.keys = new Set(e.shiftKey ? [...S.keys, ids[i]] : [ids[i]]); seek(at, true); }
+          if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); S.keys = new Set(e.shiftKey ? [...S.keys, ids[i]] : [ids[i]]); seek(at, true); }
           else if (by && !e.repeat && !S.busy) { e.preventDefault(); e.stopPropagation(); let found; editKeys(item, "Move the keyframe", model => { found = shiftKeys(model, new Set([ids[i]]), by / fps()); }, { after: () => { S.keys = found; } }).then(() => document.querySelector('.kf[aria-pressed="true"]')?.focus()); }
         } })));
     }
@@ -533,6 +533,7 @@ function viewPop() {
   if (kind === "scene") return [h("header", { key: "head", class: "pophead" }, h("b", null, S.pop.after ? `New scene after ${S.pop.after}` : "The first scene"), iconButton("x", "Close", { onclick: closePop })), h("ul", { key: "list", class: "layouts" }, viewSceneKinds(S.pop.after))];
   if (kind === "drop") return viewDropPop();
   if (kind === "output") return viewOutputPop();
+  if (kind === "menu") return viewMenu();
   return null;
 }
 

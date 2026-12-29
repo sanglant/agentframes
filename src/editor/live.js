@@ -44,7 +44,7 @@ async function showLive(url) {
   if ($("still").hidden) render();
 }
 function followBoxes(all) {
-  if (S.writing) { S.boxes = { ...S.boxes, all }; return render(); }
+  if (S.writing) { S.boxes = { ...S.boxes, all: all.map(box => markEnded(box, S.boxes.scene)) }; return render(); }
   const own = S.ghost && all.find(box => barKey(itemOfBox(box)) === S.ghost.key);
   if (own && !S.ghost.isDone) { S.ghost.to = { ...S.ghost.to, h: own.h }; paint(); }
 }
@@ -80,7 +80,7 @@ function fontFor(name) {
   const token = pick(S.film.template.tokens?.fonts?.[name]), src = typeof token === "string" ? token : token?.src, key = `${src}|${assetOf(src)?.bytes ?? ""}`;
   if (!src) return null;
   if (!fonts.has(key)) {
-    const family = `film-${fonts.size + 1}`, face = new FontFace(family, `url("/api/font?src=${encodeURIComponent(src)}")`, { weight: "1 1000" }), own = { family, state: "loading" };
+    const family = `film-${fonts.size + 1}`, face = new FontFace(family, `url("/api/font?name=${encodeURIComponent(name)}")`, { weight: "1 1000" }), own = { family, state: "loading" };
     fonts.set(key, own);
     face.load().then(() => { document.fonts.add(face); own.state = "ready"; render(); }, () => { own.state = "missing"; render(); });
   }

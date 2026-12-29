@@ -27,6 +27,7 @@ const ownKey = out => dimensions().filter(([, names]) => names.length > 1).map((
 function viewReach(item) {
   if (S.film.outputs.length < 2) return null;
   const all = reachOf(item, ["x", "y"]);
+  if (!all.length && !S.only) return null;
   return h("p", { key: "reach", class: "note", "data-kind": S.only ? "only" : null }, S.only ? `Changes stay in ${S.out}. ` : all.length ? `Moving it also moves it in ${all.join(", ")}. ` : `Its place is its own in ${S.out}. `,
     h("button", { class: "link", onclick: () => { S.only = !S.only; render(); } }, S.only ? "Share changes again" : `Change only ${S.out}`));
 }

@@ -36,21 +36,21 @@ function freeOnes(boxes) {
 }
 
 function dragMany(boxes) {
-  const base = S.film.revision, all = boxes.filter(box => box.free || isAnimating(itemOfBox(box))), corners = all.flatMap(box => cornersOf(shapeOf(box)));
+  const base = S.film.revision, all = boxes.filter(box => box.free || isAnimating(itemOfBox(box))), corners = all.flatMap(box => cornersOf(lookOf(box)));
   if (!all.length) return { end: () => freeOnes(boxes), move: () => {} };
-  const bounds = boundsOf(corners), out = output(), own = new Set(all), xs = [0, out.w / 2, out.w], ys = [0, out.h / 2, out.h];
-  for (const other of S.boxes.all) if (other.seen && !own.has(other) && !aroundOf(other).some(one => own.has(one)) && !coversAll(other) && !["group", "repeat", "captions"].includes(other.kind)) { const { l, r, t, b } = boundsOf(cornersOf(shapeOf(other))); xs.push(l, (l + r) / 2, r); ys.push(t, (t + b) / 2, b); }
+  const bounds = boundsOf(corners), others = neighbours(all);
   let way = null;
   return {
     cancel: () => { S.ghosts = null; cancelChange(); },
     move: ({ dx, dy, e }) => {
-      const k = scaleOfFrame(), guides = [];
-      let x = dx / k, y = dy / k;
+      const k = scaleOfFrame();
+      let x = dx / k, y = dy / k, guides = [];
       if (e.shiftKey) Math.abs(x) > Math.abs(y) ? y = 0 : x = 0;
       if (S.isSnapping && !e.altKey) {
-        const nx = nearest([bounds.l + x, (bounds.l + bounds.r) / 2 + x, bounds.r + x], xs), ny = nearest([bounds.t + y, (bounds.t + bounds.b) / 2 + y, bounds.b + y], ys);
-        if (nx.line != null && !(e.shiftKey && x === 0)) { x += nx.by; guides.push({ x: nx.line }); }
-        if (ny.line != null && !(e.shiftKey && y === 0)) { y += ny.by; guides.push({ y: ny.line }); }
+        const found = smart({ l: bounds.l + x, r: bounds.r + x, t: bounds.t + y, b: bounds.b + y }, others, { isX: !(e.shiftKey && x === 0), isY: !(e.shiftKey && y === 0) });
+        x += found.x;
+        y += found.y;
+        guides = found.marks;
       }
       way = { x: Math.round(x), y: Math.round(y) };
       S.ghosts = { items: all.map(box => ({ box, to: { ...shapeOf(box), matrix: new DOMMatrix().translate(way.x, way.y).multiply(shapeOf(box).matrix) } })) };
@@ -86,7 +86,7 @@ function dragFrame(e) {
       const inside = S.inside, touched = S.boxes.all.filter(box => {
         if (!box.seen || coversAll(box)) return false;
         const around = aroundOf(box), isTop = inside ? parentOf(box)?.id === inside : !around.length;
-        const own = boundsOf(["group", "repeat"].includes(box.kind) ? insidePoints(box) : cornersOf(shapeOf(box)));
+        const own = boundsOf(cornersOf(lookOf(box)));
         return isTop && own.l < r && own.r > l && own.t < b && own.b > t;
       }).map(itemOfBox);
       const all = [...before, ...touched.filter(item => !before.some(other => isSame(other, item)))];
@@ -97,22 +97,16 @@ function dragFrame(e) {
     },
   };
 }
-/** The corners of everything that a group shows, because its own box can be much larger. */
-function insidePoints(group) {
-  const all = S.boxes.all.filter(box => box.seen && aroundOf(box).includes(group) && !["group", "repeat", "captions"].includes(box.kind)).flatMap(box => cornersOf(shapeOf(box)));
-  return all.length ? all : cornersOf(shapeOf(group));
-}
-
 const LINES = [["l", "Left edges"], ["cx", "Centres, side by side"], ["r", "Right edges"], ["t", "Top edges"], ["cy", "Middles, one above the other"], ["b", "Bottom edges"]];
 function alignTo(line) {
-  const boxes = freeOnes(pickedBoxes()), each = boxes.map(box => boundsOf(cornersOf(shapeOf(box)))), out = output(), isAlone = boxes.length === 1;
+  const boxes = freeOnes(pickedBoxes()), each = boxes.map(box => boundsOf(cornersOf(lookOf(box)))), out = output(), isAlone = boxes.length === 1;
   const all = isAlone ? { l: 0, r: out.w, t: 0, b: out.h } : { l: Math.min(...each.map(own => own.l)), r: Math.max(...each.map(own => own.r)), t: Math.min(...each.map(own => own.t)), b: Math.max(...each.map(own => own.b)) };
   const at = (own, line) => line === "cx" ? (own.l + own.r) / 2 : line === "cy" ? (own.t + own.b) / 2 : own[line], isAcross = ["l", "cx", "r"].includes(line);
   tryTo(() => shiftBoxes(boxes, each.map(own => { const by = at(all, line) - at(own, line); return isAcross ? { x: by, y: 0 } : { x: 0, y: by }; })), "Align");
 }
 /** The same space between all of them; the outer two stay. */
 function spread(isAcross) {
-  const boxes = freeOnes(pickedBoxes()).map(box => ({ box, own: boundsOf(cornersOf(shapeOf(box))) })).sort((a, b) => isAcross ? a.own.l - b.own.l : a.own.t - b.own.t), size = ({ own }) => isAcross ? own.r - own.l : own.b - own.t;
+  const boxes = freeOnes(pickedBoxes()).map(box => ({ box, own: boundsOf(cornersOf(lookOf(box))) })).sort((a, b) => isAcross ? a.own.l - b.own.l : a.own.t - b.own.t), size = ({ own }) => isAcross ? own.r - own.l : own.b - own.t;
   if (boxes.length < 3) return toast("Select at least three elements to give them the same space.");
   const start = isAcross ? boxes[0].own.l : boxes[0].own.t, end = isAcross ? boxes.at(-1).own.r : boxes.at(-1).own.b, gap = (end - start - boxes.reduce((sum, one) => sum + size(one), 0)) / (boxes.length - 1);
   let at = start;
