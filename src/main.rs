@@ -24,8 +24,8 @@ agentframes speech [project]
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
-agentframes frame <project> [--output NAME] --sheet FILE.png
-agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
+agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png
+agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes open <project> [--port N]
 agentframes mcp [project]
@@ -123,7 +123,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "edit" => &["--base"],
         "check" | "timeline" => &["--output"],
         "frame" => &["--output", "--at", "-o", "--sheet"],
-        "render" => &["--output", "-o", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
+        "render" => &["--output", "-o", "--name", "--fps", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
         "history" => &["--since", "--undo", "--show"],
         "add-language" => &["--from"],
         "add-format" => &["--from", "--size"],
@@ -204,17 +204,22 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             app::add_format(dir, args.nth(1, "the name of the format")?, (w, h), args.get("--from"), Author::Agent)?
         }
         "timeline" => app::timeline(dir, output)?,
-        "frame" => match (args.get("--sheet"), args.get("--at")) {
-            (Some(file), None) => app::sheet(dir, output, Path::new(file))?,
-            (None, Some(times)) => {
-                let read = |time: &str| time.trim().parse::<f64>().or_else(|_| usage(format!("\"{time}\" is not a time in seconds")));
-                let times = times.split(',').map(read).collect::<Result<Vec<_>>>()?;
-                app::frames(dir, output, &times, &args.get("-o").map_or_else(|| dir.join("out"), PathBuf::from))?
+        "frame" => {
+            let read = |time: &str| time.trim().parse::<f64>().or_else(|_| usage(format!("\"{time}\" is not a time in seconds")));
+            let times = args.get("--at").map(|times| times.split(',').map(read).collect::<Result<Vec<_>>>()).transpose()?;
+            match (args.get("--sheet"), times) {
+                (Some(file), times) => app::sheet(dir, output, times.as_deref(), Path::new(file))?,
+                (None, Some(times)) => app::frames(dir, output, &times, &args.get("-o").map_or_else(|| dir.join("out"), PathBuf::from))?,
+                (None, None) => return usage("frame needs --at or --sheet"),
             }
-            _ => return usage("frame needs either --at or --sheet"),
-        },
+        }
         "render" => {
-            let how = Export { encoder: args.get("--encoder").unwrap_or("x264-quick").into(), scale: args.number("--scale")?.unwrap_or(1) };
+            let how = Export {
+                encoder: args.get("--encoder").unwrap_or("x264-quick").into(),
+                scale: args.number("--scale")?.unwrap_or(1),
+                fps: args.number("--fps")?,
+                name: args.get("--name").map(String::from),
+            };
             let last = std::sync::Mutex::new(String::new());
             let tell = |progress: app::Progress| {
                 let mut last = last.lock().unwrap();
@@ -282,6 +287,13 @@ fn show(command: &str, told: &Value) {
     }
     if let Some(notice) = told["notice"].as_str() {
         println!("note: {notice}");
+    }
+    for moved in told["slipped"].as_array().into_iter().flatten() {
+        println!("note: {}; to keep it there, set its time to {} s", word(&moved["message"]), moved["keep"]);
+    }
+    let errors = told["findings"].as_array().into_iter().flatten().filter(|finding| finding["severity"] == "error").count();
+    if errors > 0 && command != "check" {
+        println!("THE FILM CANNOT BE RENDERED until this is corrected:");
     }
     for finding in told["findings"].as_array().into_iter().flatten() {
         println!("{} {}: {}", word(&finding["severity"]), word(&finding["code"]), word(&finding["message"]));

@@ -81,7 +81,7 @@ A small `film.json`, two seconds long, in which a rounded box fades in:
 }
 ```
 
-Useful options: `--scale 2` renders this 1080p film in 4K, and `--cache DIR` re-renders only the scenes whose content changed. A project always uses its own cache. `agentframes frame film.json 1.5 out.png` saves the frame at 1.5 seconds as a picture.
+Useful options: `--fps 60` renders a project smoother than its own frame rate, `--scale 2` renders this 1080p film in 4K, and `--cache DIR` re-renders only the scenes whose content changed. A project always uses its own cache. `agentframes frame film.json 1.5 out.png` saves the frame at 1.5 seconds as a picture.
 
 ## Encoders
 

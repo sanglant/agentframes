@@ -209,6 +209,7 @@ impl Decoder {
         Ok(Decoder { source: None, raw, before: Vec::new(), frame: vec![0; size], w: layer.w, fresh: true, matrix: layer.matrix })
     }
 
+    /// Without a number of `frames` it is stopped at any moment, and what it says about that means nothing.
     fn start(src: &Path, first: usize, frames: Option<usize>, fps: f64) -> Result<(Child, ChildStdout)> {
         let mut c = ffmpeg();
         if first > 0 {
@@ -219,6 +220,9 @@ impl Decoder {
         c.args(["-threads", "1"]).arg("-i").arg(src);
         c.args(frames.into_iter().flat_map(|frames| ["-frames:v".into(), frames.to_string()]));
         c.args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]);
+        if frames.is_none() {
+            c.stderr(Stdio::null());
+        }
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         widen(&pipe);
@@ -262,7 +266,7 @@ pub struct Player {
 
 impl Player {
     pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
-        let (child, pipe) = Self::start(src, reel.matrix, first, fps)?;
+        let (child, pipe) = Self::start(src, reel.matrix, first, fps, false)?;
         Ok(Player { child, pipe, size: reel.size })
     }
 
@@ -270,10 +274,10 @@ impl Player {
     pub fn still(src: &Path, reel: &Reel, n: usize, fps: f64) -> Result<Image> {
         let (file, matrix, (w, h)) = (src.to_path_buf(), reel.matrix, reel.size);
         let how = format!("bgra {fps} {}", matrix == Matrix::Bt709);
-        picture(&live::frame(src, &how, n, w * h * 4, move |first| Self::start(&file, matrix, first, fps))?, (w, h))
+        picture(&live::frame(src, &how, n, w * h * 4, move |first| Self::start(&file, matrix, first, fps, true))?, (w, h))
     }
 
-    fn start(src: &Path, matrix: Matrix, first: usize, fps: f64) -> Result<(Child, ChildStdout)> {
+    fn start(src: &Path, matrix: Matrix, first: usize, fps: f64, is_live: bool) -> Result<(Child, ChildStdout)> {
         let mut c = ffmpeg();
         if first > 0 {
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
@@ -282,6 +286,9 @@ impl Player {
         let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
         let to_rgb = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgra");
         c.args(["-vf", &to_rgb, "-f", "rawvideo", "-"]);
+        if is_live {
+            c.stderr(Stdio::null());
+        }
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         widen(&pipe);

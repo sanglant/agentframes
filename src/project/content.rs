@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use super::check::{Finding, Site};
+use super::check::{Finding, Severity, Site};
 use super::format::{Case, Element, Extra, Field, Items, Kind, Overrides, Scene, TextStyle};
 use super::layout::Context;
 use super::lines::{cleaned, Broken};
@@ -185,6 +185,7 @@ impl<'a> Builder<'a> {
         let mut text = None;
         let mut children = Vec::new();
         match element.kind {
+            Kind::Text if element.count.is_some() => children = self.counted(&mut element, &id, around),
             Kind::Text => text = Some(self.text(&element, &id, around)?),
             Kind::Image | Kind::Svg | Kind::Video => {
                 if let Some(field) = &element.field {
@@ -246,8 +247,26 @@ impl<'a> Builder<'a> {
             Some(lines) => voice::hand_captions(spoken, lines).0,
             None => voice::captions(spoken, element.max_chars.unwrap_or(MAX_CHARS)),
         };
+        let lead = voice.lead.unwrap_or(self.cx.script.voice.lead);
+        let times = captions.into_iter().map(|line| (line.start + lead, line.end + lead, line.text)).collect();
+        self.one_by_one(element, id, around, times)
+    }
+
+    /// A number that counts: one text for each value, all in the same place.
+    fn counted(&mut self, element: &mut Element, id: &str, around: &Around) -> Vec<Node<'a>> {
+        let Some(count) = element.count.take() else { return Vec::new() };
+        if !(count.time >= 0.0 && count.time <= 60.0 && [count.from, count.to, count.at].iter().all(|n| n.is_finite())) {
+            self.note("out-of-range", Some(id), "`count` runs from 0 to 60 s".into(), "correct its `time`".into());
+            return Vec::new();
+        }
+        element.kind = Kind::Captions;
+        self.one_by_one(element, id, around, count.steps())
+    }
+
+    /// One node per text, each in its time.
+    fn one_by_one(&mut self, element: &mut Element, id: &str, around: &Around, texts: Vec<(f64, f64, String)>) -> Vec<Node<'a>> {
         let item = element.item.take();
-        let mut own = Element { kind: Kind::Text, x: None, y: None, field: Some("caption".into()), ..element.clone() };
+        let mut own = Element { kind: Kind::Text, x: None, y: None, field: Some("caption".into()), content: None, ..element.clone() };
         if item.is_none() {
             (element.opacity, element.rotation, element.scale, element.origin) = (None, None, None, None);
             (element.shadow, element.motion) = (None, Vec::new());
@@ -256,16 +275,15 @@ impl<'a> Builder<'a> {
             let Some(style) = self.style(&own, id) else { return Vec::new() };
             own.color = own.color.or_else(|| Some(self.paint(&style.color, id)));
         }
-        let lead = voice.lead.unwrap_or(self.cx.script.voice.lead);
         let mut nodes = Vec::new();
-        for (i, caption) in captions.iter().enumerate() {
+        for (i, (from, to, text)) in texts.iter().enumerate() {
             let prefix = format!("{id}/{}", i + 1);
-            let values = Values::Caption(&caption.text, &around.values);
+            let values = Values::Caption(text, &around.values);
             let node = match &item {
                 Some(item) => self.expand(item, &Around { prefix: prefix + "/", states: around.states.clone(), values }),
                 None => self.build(own.clone(), prefix, &Around { prefix: String::new(), states: Vec::new(), values }),
             };
-            nodes.extend(node.map(|node| Node { item: Some((caption.start + lead, caption.end + lead)), ..node }));
+            nodes.extend(node.map(|node| Node { item: Some((*from, *to)), ..node }));
         }
         nodes
     }
@@ -328,7 +346,12 @@ impl<'a> Builder<'a> {
     fn field<'v>(&mut self, name: &str, id: &str, around: &'v Around) -> Option<&'v str> {
         let text = around.values.text(name);
         if text.is_none() {
-            self.unknown(Some(id), "field with text", name, around.values.names(false));
+            let known = around.values.names(false);
+            let has = if known.is_empty() { "it has none".into() } else { format!("it has {}", known.join(", ")) };
+            let message = format!("the scene gives no \"{name}\", so this shows nothing; {has}");
+            let fix = format!("give the scene the field \"{name}\", or \"\" to leave it out");
+            let finding = self.site().error("field-missing", &place(Some(id)), Some(id), message, fix);
+            self.found.push(Finding { severity: Severity::Warning, ..finding });
         }
         text
     }

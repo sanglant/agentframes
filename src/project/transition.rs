@@ -176,7 +176,7 @@ impl Look {
 }
 
 fn is_box(placed: &Placed) -> bool {
-    matches!(placed.element.kind, Kind::Rect | Kind::Image | Kind::Video | Kind::Clip | Kind::Radials)
+    matches!(placed.element.kind, Kind::Rect | Kind::Ellipse | Kind::Image | Kind::Video | Kind::Clip | Kind::Radials)
 }
 
 fn is_same(a: &Placed, b: &Placed) -> bool {

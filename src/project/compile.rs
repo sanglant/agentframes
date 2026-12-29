@@ -8,7 +8,7 @@ use super::format::{Clip, Element, Kind, Length, Look, Pads, Scene, Script, Soun
 use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
 pub use super::nodes::Moves;
-use super::nodes::{Files, Painter, Pass, Shown, Sides, Wanted};
+use super::nodes::{covers, Files, Painter, Pass, Shown, Sides, Wanted};
 use super::transition::{carried, shift, units, Join};
 use super::variant::Output;
 use super::voice::{self, Spoken};
@@ -386,6 +386,7 @@ impl<'a> Compiler<'a> {
         let (language, spoken, lead) = (cx.output.language.as_str(), cx.spoken.get(&scene.id), self.pads(scene).lead);
         let moments = Moments { site, language, scene, spoken, lead, end, fps, clips };
         let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, slots, &mut self.files, pass);
+        painter.has_cover = covers(placed) || covers(over);
         let mut sides = Sides::default();
         let mut each = Vec::new();
         for element in placed {

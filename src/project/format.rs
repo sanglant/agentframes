@@ -9,7 +9,7 @@ use super::check::Finding;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::variant::{check_only, Names};
-use crate::model::{Ease, Fill, Font, Linear, Prop, Radial, Shadow, Stroke};
+use crate::model::{Ease, Fill, Font, Line, Linear, Prop, Radial, Shadow, Stroke};
 
 /// Changes to elements, by element id and property. The values stay JSON; `typed` has checked that each could be read.
 pub type Overrides = BTreeMap<String, Map<String, Value>>;
@@ -155,6 +155,80 @@ fn fade_out() -> f64 {
 pub enum Role {
     Music,
     Effect,
+}
+
+/// A number that runs from one value to another.
+#[derive(Deserialize, Serialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Count {
+    #[serde(default)]
+    pub from: f64,
+    pub to: f64,
+    /// Seconds of the scene at which it starts, and how long it runs.
+    #[serde(default)]
+    pub at: f64,
+    #[serde(default = "Count::usual")]
+    pub time: f64,
+    #[serde(default = "Count::ease")]
+    pub ease: Ease,
+    #[serde(default)]
+    pub decimals: usize,
+    /// Between thousands, such as a space or a comma.
+    #[serde(default)]
+    pub separator: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+}
+
+impl Count {
+    fn usual() -> f64 {
+        1.5
+    }
+
+    fn ease() -> Ease {
+        Ease::Power2Out
+    }
+
+    fn text(&self, value: f64) -> String {
+        let plain = format!("{:.*}", self.decimals.min(6), value.abs());
+        let (whole, part) = plain.split_once('.').unwrap_or((&plain, ""));
+        let mut grouped = String::new();
+        for (i, digit) in whole.chars().enumerate() {
+            if i > 0 && (whole.len() - i) % 3 == 0 {
+                grouped += &self.separator;
+            }
+            grouped.push(digit);
+        }
+        let is_zero = plain.chars().all(|c| matches!(c, '0' | '.'));
+        let sign = if value < 0.0 && !is_zero { "-" } else { "" };
+        let point = if part.is_empty() { "" } else { "." };
+        format!("{}{sign}{grouped}{point}{part}{}", self.prefix, self.suffix)
+    }
+
+    /// Every number it shows, with the seconds from and to which it does.
+    pub fn steps(&self) -> Vec<(f64, f64, String)> {
+        const RATE: f64 = 30.0;
+        const LONGEST: f64 = 3600.0;
+        let count = (self.time.clamp(0.0, 60.0) * RATE).ceil() as usize;
+        let mut all: Vec<(f64, f64, String)> = vec![(0.0, self.at.max(0.0), self.text(self.from))];
+        for i in 1..=count.max(1) {
+            let share = f64::from(self.ease.apply(i as f32 / count.max(1) as f32));
+            let text = self.text(if i >= count { self.to } else { self.from + (self.to - self.from) * share });
+            let at = self.at.max(0.0) + i as f64 / RATE;
+            let last = all.last_mut().expect("it starts with one");
+            let is_same = last.2 == text;
+            last.1 = if is_same { at } else { at - 1.0 / RATE };
+            let from = last.1;
+            if !is_same {
+                all.push((from, at, text));
+            }
+        }
+        all.last_mut().expect("it starts with one").1 = LONGEST;
+        all.retain(|(from, to, _)| to > from);
+        all
+    }
 }
 
 /// The own sound of a clip or video: how loud, and what it is to the film.
@@ -610,10 +684,12 @@ pub enum Kind {
     Captions,
     Repeat,
     Video,
+    Ellipse,
+    Cover,
 }
 
 impl Kind {
-    const ALL: [Kind; 11] = [
+    const ALL: [Kind; 13] = [
         Kind::Group,
         Kind::Rect,
         Kind::Radials,
@@ -625,6 +701,8 @@ impl Kind {
         Kind::Captions,
         Kind::Repeat,
         Kind::Video,
+        Kind::Ellipse,
+        Kind::Cover,
     ];
 
     pub fn name(self) -> &'static str {
@@ -637,8 +715,10 @@ impl Kind {
             Kind::Group => &["clip", "children", "row", "column"],
             Kind::Rect => &["clip", "fill", "stroke", "radius", "children", "row", "column"],
             Kind::Radials => &["fill", "layers"],
-            Kind::Path => &["d", "fill"],
-            Kind::Text => &["field", "content", "style", "color", "align", "valign", "max_lines"],
+            Kind::Path => &["d", "view", "fill", "stroke", "line"],
+            Kind::Ellipse => &["fill", "stroke"],
+            Kind::Cover => &["amount", "radius"],
+            Kind::Text => &["field", "content", "count", "style", "color", "align", "valign", "max_lines"],
             Kind::Image => &["clip", "src", "field", "outline"],
             Kind::Svg => &["clip", "src", "field"],
             Kind::Clip => &["radius"],
@@ -699,6 +779,18 @@ pub struct Element {
     pub layers: Option<Vec<Radial>>,
     #[serde(default)]
     pub d: Option<String>,
+    /// The size in which `d` is written: it is stretched to the box.
+    #[serde(default)]
+    pub view: Option<(f32, f32)>,
+    /// How the stroke of a path looks.
+    #[serde(default)]
+    pub line: Option<Line>,
+    /// How strongly a cover blurs, in pixels.
+    #[serde(default)]
+    pub amount: Option<f32>,
+    /// A number that counts, instead of a text.
+    #[serde(default)]
+    pub count: Option<Count>,
     #[serde(default)]
     pub src: Option<String>,
     /// Seconds of the video's file at its first frame.
@@ -788,7 +880,7 @@ macro_rules! changeable {
     };
 }
 
-changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d src r#in focus sound look outline field style color align valign
+changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in focus sound look outline field style color align valign
     max_lines max_chars content row column items r#where gap states motion);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1136,6 +1228,8 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
     let words = words![
         Script,
         Marker,
+        Count,
+        Line,
         SoundParts,
         LookParts,
         Rules,

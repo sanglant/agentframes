@@ -44,7 +44,7 @@ fn codes(dir: &TempDir) -> Vec<String> {
 
 /// The sound of the finished film, from its middle channel.
 fn heard(dir: &TempDir) -> Vec<f32> {
-    let how = agentframes::project::film::Export { encoder: "lossless".into(), scale: 1 };
+    let how = agentframes::project::film::Export { encoder: "lossless".into(), ..Default::default() };
     let told = app::render(dir.path(), None, None, &how, &|_| ()).unwrap();
     let raw = ffmpeg(&["-i", told["films"][0]["file"].as_str().unwrap(), "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]);
     raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()

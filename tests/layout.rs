@@ -426,7 +426,7 @@ fn repeat_over_rows() {
     assert_eq!(ids(&placed[0].children), ["list/1/name", "list/2/name"]);
     assert_eq!(lines(get(&placed, "list/2/name")), ["Go"]);
     is_at(get(&placed, "list/2/name"), [450.0, 0.0, 450.0, 50.0]);
-    assert_eq!(codes(&found), [("unknown-reference", Some("list/3/name"))], "a row has only its own fields");
+    assert_eq!(codes(&found), [("field-missing", Some("list/3/name"))], "a row has only its own fields");
 
     let (placed, found) = place(list, json!({"fields": {"games": "Chess"}}));
     assert!(placed[0].children.is_empty());
@@ -496,10 +496,14 @@ fn unknown_names_are_reported() {
     let shown = &get(&placed, "box").element;
     assert_eq!([hex(shown.fill.as_ref().unwrap()), &shown.stroke.as_ref().unwrap().color], ["#ff00ff"; 2]);
     assert_eq!(get(&placed, "photo").element.src.as_deref(), Some("assets/a.png"));
-    let unknown = ["style", "font", "field", "picture", "color", "box", "box"].map(|id| ("unknown-reference", Some(id)));
+    let mut unknown = ["style", "font", "field", "picture", "color", "box", "box"].map(|id| ("unknown-reference", Some(id)));
+    // The scene may leave out what a layout can show.
+    (unknown[2].0, unknown[3].0) = ("field-missing", "field-missing");
     assert_eq!(codes(&found)[..7], unknown);
     assert_eq!(codes(&found)[7..], [("invalid-value", Some("bare"))]);
-    assert!(found.iter().all(|f| f.severity == Severity::Error && f.fix.is_some() && f.scene.as_deref() == Some("a")));
+    assert!(found
+        .iter()
+        .all(|f| (f.severity == Severity::Error || f.code == "field-missing") && f.fix.is_some() && f.scene.as_deref() == Some("a")));
 
     let film = film(json!({"main": []}), json!([scene(json!({"layout": "nope"}))]));
     let (placed, found) = self::placed(&film, WIDE, "a");

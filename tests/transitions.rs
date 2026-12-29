@@ -23,7 +23,7 @@ fn export(p: &Project) -> PathBuf {
     let output = variant::outputs(&p.script).unwrap().remove(0);
     assert_eq!(review::check(p, std::slice::from_ref(&output)), []);
     let out = p.dir.join("out.mp4");
-    film::export(p, &output, &out, &Export { encoder: "lossless".into(), scale: 1 }, &|_| ()).unwrap();
+    film::export(p, &output, &out, &Export { encoder: "lossless".into(), ..Default::default() }, &|_| ()).unwrap();
     out
 }
 

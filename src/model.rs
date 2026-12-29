@@ -105,6 +105,26 @@ pub struct Stroke {
     pub color: String,
 }
 
+/// How the stroke of a path looks.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct Line {
+    /// Pixels drawn and pixels left out, by turns.
+    pub dash: Option<(f32, f32)>,
+    pub start: Tip,
+    pub end: Tip,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Tip {
+    #[default]
+    None,
+    Arrow,
+    Dot,
+    Bar,
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Span {
     pub text: String,
@@ -130,9 +150,28 @@ pub enum Shape {
         fill: String,
         layers: Vec<Radial>,
     },
+    Ellipse {
+        fill: Fill,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke: Option<Stroke>,
+    },
     Path {
         d: String,
         fill: Fill,
+        /// The size in which `d` is written, if it is not that of the box.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<(f32, f32)>,
+        /// Along the path, half on each side.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stroke: Option<Stroke>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<Line>,
+    },
+    /// Blurs what lies below it.
+    Cover {
+        amount: f32,
+        #[serde(default)]
+        radius: f32,
     },
     Text {
         font: String,
@@ -243,6 +282,8 @@ pub enum Prop {
     Blur,
     ClipRight,
     ClipBottom,
+    /// The share of a line that is drawn already, from 0 to 1.
+    Drawn,
 }
 
 /// Written as its GSAP name, such as `power2Out` or `backOut(1.7)`.
@@ -392,6 +433,12 @@ pub struct State {
     pub blur: f32,
     pub clip_right: f32,
     pub clip_bottom: f32,
+    #[serde(skip_serializing_if = "is_one")]
+    pub drawn: f32,
+}
+
+fn is_one(n: &f32) -> bool {
+    *n == 1.0
 }
 
 impl Default for State {
@@ -407,6 +454,7 @@ impl Default for State {
             blur: 0.0,
             clip_right: 0.0,
             clip_bottom: 0.0,
+            drawn: 1.0,
         }
     }
 }
@@ -424,6 +472,7 @@ impl State {
             Prop::Blur => &mut self.blur,
             Prop::ClipRight => &mut self.clip_right,
             Prop::ClipBottom => &mut self.clip_bottom,
+            Prop::Drawn => &mut self.drawn,
         }
     }
 }

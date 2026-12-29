@@ -8,7 +8,8 @@ A film is a folder with two JSON files. `script.json` says what the film tells: 
 2. `get` shows an outline with the `revision`, all scenes with their times, and the layouts with their element ids. `get` with a path shows one value in full.
 3. `edit` applies operations made for that revision. The answer has the new revision and all findings.
 4. `check` lists what is wrong. Errors stop a render; warnings do not.
-5. `frame` draws pictures at given times, `--sheet` one per scene. Look at them: a film without findings can still look bad.
+   An answer with errors means that the change was made and the film cannot be rendered until they are corrected. `slipped` names what has a time of the film, such as an element of `script/elements` or an effect, and lies over another moment than before, because a scene got another length or place; `keep` is the time that puts it back.
+5. `frame` draws pictures at given times, `--sheet` one per scene, or the times of `--at` together in one picture. Look at them: a film without findings can still look bad.
 6. `render` writes `out/<output>.mp4`, beside it the spoken lines as `.srt` and the chapters as `.chapters.txt`. After a change it draws only what changed.
 
 A person may have the same film open in the editor. If someone changed a value after your revision, `edit` answers with a conflict and the present value: read it, decide, and send the edit again with the new revision. Do not write the files directly while the film is open elsewhere; such a change is recorded, but it cannot be checked first.
@@ -31,15 +32,15 @@ agentframes speech [project]                 programs that write down speech
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
-agentframes frame <project> [--output NAME] --sheet FILE.png
-agentframes render <project> [--output NAME|all] [-o FOLDER] [--scale N] [--encoder E]
+agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png      several times in one picture
+agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes open <project> [--port N]        the editor in the browser
 agentframes mcp [project]                    the same actions as MCP tools
 agentframes schema                           this text
 ```
 
-With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi`, `lossless`.
+With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K, `--fps 60` with more frames a second than the film's own: nothing moves in time, motion only gets smoother, and a recording gains only if it has the frames. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi`, `lossless`.
 
 ## A complete film
 
@@ -107,7 +108,7 @@ template.json:
 | `note` | What happens here, for whoever makes the film |
 | `chapter` | Title of a chapter that begins here. YouTube shows them from 3 on, if the first scene has one and each lasts 10 s |
 | `length` | Seconds, or `"voice"`: lead + voice + tail. Rounded up to whole frames |
-| `fields` | Texts and picture paths for the layout, by name. A list of rows such as `[{"text": "one"}]` feeds a `repeat` |
+| `fields` | Texts and picture paths for the layout, by name; `get` lists what each layout shows, and `""` leaves a text out. A list of rows such as `[{"text": "one"}]` feeds a `repeat` |
 | `clips` | Videos, see Clips |
 | `voice` | See Voice |
 | `cues` | Named moments: seconds, a spoken phrase, or `{"phrase": "again", "nth": 2}` |
@@ -212,12 +213,14 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | Kind | Own properties |
 |---|---|
 | `rect` | `fill`, `radius`, `stroke` `{"width", "color"}`, and children |
-| `text` | `style`, and `field` or `content`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
+| `text` | `style`, and `field`, `content` or `count`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
 | `image`, `svg` | `src`, or `field` with a path. An `image` can have an `outline` `{"width", "color"}` around what is not see-through, as cut-out people have on thumbnails |
 | `clip` | The place for the scene's clips; `radius` |
 | `video` | `src` or `field`, `in`, `focus`, `sound`, `look`, `radius` |
 | `group` | `children` |
-| `path` | `d` (SVG path data, in pixels of its own box) and `fill` |
+| `ellipse` | `fill`, `stroke` |
+| `path` | `d` (SVG path data) with `fill`, `stroke` or both. `d` counts in pixels of its box, or in the size `view` `[w, h]`, and is then stretched to the box. The stroke lies on the path, half on each side; `line` `{"dash": [12, 8], "start": "dot", "end": "arrow"}` gives it gaps and ends (`none`, `arrow`, `dot`, `bar`) |
+| `cover` | Blurs what lies below its box, such as private data in a recording: `amount` (24), `radius` |
 | `radials` | `fill` and `layers`: `{"cx", "cy", "rx", "ry", "stops": [[0, colour], [1, colour]]}` |
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
@@ -228,6 +231,7 @@ All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `s
 - `row` or `column` on a group or rect places its children one after the other: `{"gap": 24, "align": "center", "justify": "start", "pad": [16, 32]}`. `align` is across, `justify` along (`start` `center` `end`), `pad` is one number or `[top and bottom, left and right]`.
 - `fill` and `color` take a colour name, a hex colour or `{"linear": {"angle": 180, "stops": [[0, "ink"], [1, "accent"]]}}`.
 - `content` mixes colours in one text: `[{"field": "title"}, {"text": ".", "color": "accent"}]`.
+- `count` shows a number that runs: `{"from": 0, "to": 12500, "at": 0.5, "time": 1.5, "ease": "power2Out", "decimals": 0, "separator": " ", "prefix": "$", "suffix": " km"}`. `at` is seconds of the scene; only `to` is needed. Give the text a width, so that it does not jump.
 - `states` of a repeat over scenes changes elements by position: `{"before": {...}, "current": {"label": {"opacity": 1}}, "after": {...}}`.
 
 Captions in a box, centred at the bottom. `captions` has no `row` or `column`; the group around it places the line:
@@ -250,7 +254,7 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 `"motion": [{"id": "in", "at": 0.2, "preset": "rise", "with": {"from": 64}}]`, or own `tracks` instead of a preset.
 
 - `tracks`: per property a list of `[time, value, ease]`. The ease belongs to the way into that keyframe; without one it is `power1Out`. Before the first keyframe its value holds, after the last one too.
-- Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `scaleY`, `rotation` (degrees), `blur` (pixels), `clipRight` and `clipBottom` (pixels cut off).
+- Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `scaleY`, `rotation` (degrees), `blur` (pixels), `drawn` (from 0 to 1: the line of a path, a rectangle or an ellipse draws itself), `clipRight` and `clipBottom` (pixels cut off).
 - A fourth entry bends the way into a keyframe: `[time, value, ease, [out, in]]`. `out` is a handle at the value before, `in` one at this value, both as offsets, like the handles of a pen tool. Give `x` and `y` the same times and eases and bend both: `"x": [[0, 0], [1, 600, "power2InOut", [300, 0]]], "y": [[0, 0], [1, 400, "power2InOut", [0, -300]]]` starts to the right and arrives from above. The ease then counts along the curve, so an even one keeps an even speed also in the bends.
 - Eases: `none`, `power1In` `power1Out` `power1InOut`, `power2In` `power2Out` `power2InOut`, `power3In` `power3Out` `power3InOut`, `expoIn` `expoOut`, `sineIn` `sineOut` `sineInOut`, `back2Out`, `backIn(1.7)`, `backOut(1.7)`, or your own curve as in CSS: `bezier(0.2,0.8,0.2,1)`.
 - `at` is seconds of the scene, `{"start": 0.2}`, `{"end": -0.5}` (from the end), `{"cue": "name", "offset": 0.1}`, `{"clip": "c1"}`, or inside captions `{"item": "start"}` and `{"item": "end"}`.
@@ -298,6 +302,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `text-overflow` | Warning: shorten the text or give it more room |
 | `off-picture` | Warning: move the element into the picture |
 | `low-contrast` | Warning: change the colour of the text or of what is below |
+| `field-missing` | Warning: the layout shows a field that the scene does not give; add it, or `""` to leave it out |
 | `voice-missing` | Warning: the voice is only planned; make the audio and set `src` |
 | `timings-missing` | Warning: captions and spoken cues are spread evenly over the audio; add `timings` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |

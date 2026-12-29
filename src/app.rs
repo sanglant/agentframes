@@ -128,7 +128,9 @@ fn outline(p: &Project) -> Result<Value> {
     for (name, layout) in p.template["layouts"].as_object().into_iter().flatten() {
         let mut ids = Vec::new();
         element_ids(&layout["elements"], &mut ids);
-        layouts.insert(name.clone(), json!({ "formats": layout["formats"], "elements": ids }));
+        let mut fields = Vec::new();
+        shown_fields(&layout["elements"], &mut fields);
+        layouts.insert(name.clone(), json!({ "formats": layout["formats"], "elements": ids, "fields": fields }));
     }
     let found = review::check(p, &outputs);
     let mut told = json!({ "revision": p.revision(), "dir": p.dir, "fps": p.script["fps"], "outputs": films, "scenes": scenes });
@@ -142,6 +144,25 @@ fn element_ids(elements: &Value, ids: &mut Vec<String>) {
     for element in elements.as_array().into_iter().flatten() {
         ids.extend(element["id"].as_str().map(String::from));
         element_ids(&element["children"], ids);
+    }
+}
+
+/// The fields that a scene can give this layout.
+fn shown_fields(value: &Value, fields: &mut Vec<String>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| shown_fields(item, fields)),
+        Value::Object(map) => {
+            for (key, inside) in map {
+                match inside.as_str().filter(|_| key == "field") {
+                    Some(name) if name != "caption" && !fields.iter().any(|known| known == name) => fields.push(name.into()),
+                    Some(_) => {}
+                    // What a repeat over rows reads belongs to the rows.
+                    None if key == "item" && map["items"]["field"].is_string() => {}
+                    None => shown_fields(inside, fields),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -159,8 +180,52 @@ pub fn edit(dir: &Path, base: &str, ops: Value, author: Author) -> Result<Value>
     let ops: Vec<Op> =
         serde_json::from_value(ops).context("the operations must be a list such as [{\"op\": \"set\", \"path\": ..., \"value\": ...}]")?;
     let store = Store::open(dir)?;
+    let before = store.project().map(|p| anchors(&p)).unwrap_or_default();
     let entry = store.edit(base, author, ops).map_err(|e| refused_at(&store, e))?;
-    after(&store, &entry)
+    let mut told = after(&store, &entry)?;
+    let moved = store.project().map(|p| slipped(&before, &anchors(&p))).unwrap_or_default();
+    if !moved.is_empty() {
+        told["slipped"] = json!(moved);
+    }
+    Ok(told)
+}
+
+/// In which scene each thing with a time of the film starts, and when.
+fn anchors(p: &Project) -> BTreeMap<String, (f64, String, f64)> {
+    let mut found = BTreeMap::new();
+    let Ok(output) = film::output(p, None) else { return found };
+    let (Some(compiled), _) = film::compiled(p, &output) else { return found };
+    let scene_at = |at: f64| {
+        let time = compiled.scenes.iter().rev().find(|time| time.first as f64 / compiled.film.fps <= at + 1e-6)?;
+        Some((time.id.clone(), at - time.first as f64 / compiled.film.fps))
+    };
+    let mut add = |path: String, at: &Value| {
+        let Some(at) = at.as_f64().filter(|at| *at > 0.0) else { return };
+        if let Some((scene, offset)) = scene_at(at) {
+            found.insert(path, (at, scene, offset));
+        }
+    };
+    let items = |key: &str| p.script[key].as_array().into_iter().flatten();
+    items("elements").for_each(|item| add(format!("script/elements/{}", item["id"].as_str().unwrap_or_default()), &item["from"]));
+    let effects = items("audio").filter(|track| track["role"] == "effect");
+    effects.for_each(|item| add(format!("script/audio/{}", item["id"].as_str().unwrap_or_default()), &item["at"]));
+    found
+}
+
+/// What stays at its second of the film although the scene below has moved: after a change of lengths it shows at another moment.
+fn slipped(before: &BTreeMap<String, (f64, String, f64)>, now: &BTreeMap<String, (f64, String, f64)>) -> Vec<Value> {
+    let mut moved = Vec::new();
+    for (path, (at, scene, offset)) in now {
+        let Some((old_at, old_scene, old_offset)) = before.get(path) else { continue };
+        if (at - old_at).abs() > 1e-6 || scene == old_scene && (offset - old_offset).abs() < 0.02 {
+            continue;
+        }
+        let was = format!("{} s into \"{old_scene}\"", rounded(*old_offset));
+        let is = format!("{} s into \"{scene}\"", rounded(*offset));
+        moved.push(json!({ "path": path, "at": at, "was": was, "is": is, "keep": rounded(at + old_offset - offset),
+            "message": format!("{path} starts at {} s of the film as before, but that was {was} and is now {is}", rounded(*at)) }));
+    }
+    moved
 }
 
 pub fn undo(dir: &Path, seq: u64, author: Author) -> Result<Value> {
@@ -204,11 +269,13 @@ pub fn frames(dir: &Path, output: Option<&str>, times: &[f64], into: &Path) -> R
     Ok(json!({ "revision": p.revision(), "output": output.name, "frames": files }))
 }
 
-pub fn sheet(dir: &Path, output: Option<&str>, png: &Path) -> Result<Value> {
+/// One picture with the scenes of an output, or with chosen times, of one output or of all.
+pub fn sheet(dir: &Path, output: Option<&str>, times: Option<&[f64]>, png: &Path) -> Result<Value> {
     let p = open(dir)?;
-    let output = film::output(&p, output)?;
-    film::sheet(&p, &output, png)?;
-    Ok(json!({ "revision": p.revision(), "output": output.name, "file": png }))
+    let outputs = if output == Some("all") { variant::outputs(&p.script)? } else { vec![film::output(&p, output)?] };
+    film::sheet(&p, &outputs, times, png)?;
+    let names: Vec<&str> = outputs.iter().map(|output| output.name.as_str()).collect();
+    Ok(json!({ "revision": p.revision(), "output": names.join(", "), "file": png }))
 }
 
 /// The picture at a time, or the contact sheet, as a JPEG for a reader that takes no files.
@@ -219,7 +286,8 @@ pub fn picture(dir: &Path, output: Option<&str>, time: Option<f64>, width: usize
         let folder = p.dir.join(".agentframes/cache/frames");
         std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
         let png = folder.join(format!("sheet-{}.png", std::process::id()));
-        let drawn = film::sheet(&p, &output, &png).and_then(|()| std::fs::read(&png).context("the contact sheet"));
+        let drawn =
+            film::sheet(&p, std::slice::from_ref(&output), None, &png).and_then(|()| std::fs::read(&png).context("the contact sheet"));
         let _ = std::fs::remove_file(&png);
         return film::jpeg(&drawn?, width);
     };
@@ -235,36 +303,110 @@ pub struct Progress<'a> {
 
 /// Renders one output or all of them. Nothing is written if one of them has an error.
 pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Export, told: &(dyn Fn(Progress) + Sync)) -> Result<Value> {
-    let p = open(dir)?;
+    let mut p = open(dir)?;
+    let revision = p.revision();
+    let own = film::output(&p, None).and_then(|output| Ok(p.typed(&output).map_err(Refused)?.0.fps))?;
+    let other_fps = how.fps.filter(|fps| (fps - own).abs() > 1e-6);
+    if let Some(fps) = other_fps {
+        ensure!((1.0..=240.0).contains(&fps), "{fps} frames per second are not from 1 to 240");
+        p.script["fps"] = json!(fps);
+    }
     let outputs = chosen(&p, output)?;
     let found = review::check(&p, &outputs);
     if review::has_errors(&found) {
         bail!(Refused(found));
     }
     let into: PathBuf = into.map_or_else(|| p.dir.join("out"), Path::to_path_buf);
+    let files = outputs.iter().map(|output| target(&p, &into, output, how, outputs.len() > 1, other_fps)).collect::<Result<Vec<_>>>()?;
     let mut films = Vec::new();
     let mut later: Vec<Finding> = Vec::new();
     let frames =
         |output: &Output| film::compiled(&p, output).0.map_or(0, |c| c.film.scenes.iter().map(|scene| scene.frames).sum::<usize>());
     let total = outputs.iter().map(frames).sum();
     let done = AtomicUsize::new(0);
-    for output in &outputs {
+    for (i, output) in outputs.iter().enumerate() {
         let tell = |more: usize| told(Progress { output: &output.name, done: done.fetch_add(more, Ordering::Relaxed) + more, total });
         tell(0);
-        let file = into.join(format!("{}.mp4", output.name));
+        let file = files[i].clone();
         let (report, found) = film::export(&p, output, &file, how, &tell)?;
         let cached = report.scenes.iter().filter(|scene| scene.cached).count();
         let took = rounded(report.seconds);
         let mut film = json!({ "output": output.name, "file": file, "frames": report.frames, "took": took, "scenes": report.scenes.len(), "cached": cached });
         for (kind, text) in beside(&p, output) {
-            let file = into.join(format!("{}.{kind}", output.name));
+            let file = file.with_file_name(format!("{}.{kind}", file.file_stem().unwrap_or_default().to_string_lossy()));
             std::fs::write(&file, text).with_context(|| file.display().to_string())?;
             film[if kind == "srt" { "subtitles" } else { "chapters" }] = json!(file);
         }
         films.push(film);
         later.extend(found.into_iter().filter(|finding| !later.contains(finding)).collect::<Vec<_>>());
     }
-    Ok(json!({ "revision": p.revision(), "films": films, "findings": later }))
+    Ok(json!({ "revision": revision, "fps": other_fps.unwrap_or(own), "films": films, "findings": later }))
+}
+
+/// The file for one output. It must not be one that the film is made of.
+fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_many: bool, fps: Option<f64>) -> Result<PathBuf> {
+    let name = match how.name.as_deref().map(|name| name.trim().trim_end_matches(".mp4").trim()) {
+        Some(name) => {
+            let is_plain = !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0']) && name.len() <= 200;
+            ensure!(is_plain, "\"{name}\" cannot be the name of a file");
+            if is_one_of_many {
+                format!("{name}-{}", output.name)
+            } else {
+                name.to_string()
+            }
+        }
+        None => fps.map_or_else(|| output.name.clone(), |fps| format!("{}-{fps}fps", output.name)),
+    };
+    let file = into.join(format!("{name}.mp4"));
+    let is_same = |src: &str| matches!((p.dir.join(src).canonicalize(), file.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let mut sources = Vec::new();
+    texts(&p.script, &mut sources);
+    texts(&p.template, &mut sources);
+    if let Some(src) = sources.into_iter().find(|src| is_same(src)) {
+        bail!("{} is \"{src}\", which the film uses; choose another name", file.display());
+    }
+    Ok(file)
+}
+
+fn texts<'a>(value: &'a Value, into: &mut Vec<&'a str>) {
+    match value {
+        Value::String(text) => into.push(text),
+        Value::Array(items) => items.iter().for_each(|item| texts(item, into)),
+        Value::Object(map) => map.values().for_each(|item| texts(item, into)),
+        _ => {}
+    }
+}
+
+/// The folders in a folder of this computer, to choose where a film goes. A path without a start begins at the film's folder.
+pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
+    let folder = place(dir, path.unwrap_or("out"));
+    // The one that is asked for may not be made yet.
+    let folder = folder.ancestors().find(|folder| folder.is_dir()).context("there is no such folder")?.canonicalize()?;
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .with_context(|| folder.display().to_string())?
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    let films: Vec<String> = std::fs::read_dir(&folder)?
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".mp4") && !name.starts_with('.'))
+        .collect();
+    let home = std::env::var("HOME").ok();
+    Ok(json!({ "path": folder, "parent": folder.parent(), "home": home, "folders": names, "films": films }))
+}
+
+/// A folder as a person writes it: `~` is home, and a path without a start begins at the film's folder.
+pub fn place(dir: &Path, path: &str) -> PathBuf {
+    let path = path.trim();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => dir.join(path),
+    }
 }
 
 /// The texts that go beside a film, with the end of their file names.
@@ -525,9 +667,17 @@ fn drafted(dir: &Path, ops: Value) -> Result<Project> {
 }
 
 /// The picture at a time as somebody who works on the film sees it, with changes that are not kept yet.
-pub fn draft(dir: &Path, output: Option<&str>, seconds: f64, width: usize, area: Option<[f32; 4]>, ops: Value) -> Result<Vec<u8>> {
+pub fn draft(
+    dir: &Path,
+    output: Option<&str>,
+    seconds: f64,
+    width: usize,
+    area: Option<[f32; 4]>,
+    is_clear: bool,
+    ops: Value,
+) -> Result<Vec<u8>> {
     let p = drafted(dir, ops)?;
-    film::quick(&p, &film::output(&p, output)?, seconds, width, area)
+    film::quick(&p, &film::output(&p, output)?, seconds, width, area, is_clear)
 }
 
 pub fn draft_boxes(dir: &Path, output: Option<&str>, seconds: f64, ops: Value) -> Result<Value> {

@@ -185,6 +185,8 @@ impl Editor {
                 told["src"] = json!(name);
                 told
             }
+            ("GET", "/api/folders") => app::folders(dir, word("path"))?,
+            ("POST", "/api/reveal") => self.reveal()?,
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
             ("GET", "/api/speech") => app::programs(Some(dir))?,
             ("GET", "/api/thumb") => {
@@ -197,7 +199,7 @@ impl Editor {
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;
-                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, json!([]))?;
+                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, false, json!([]))?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/edit") => {
@@ -212,8 +214,10 @@ impl Editor {
                     return Ok(json_answer("200 OK", &app::draft_boxes(dir, body["output"].as_str(), time, ops)?));
                 }
                 let width = body["w"].as_u64().unwrap_or(1280) as usize;
-                let body = app::draft(dir, body["output"].as_str(), time, width, body["area"].as_str().map(area).transpose()?, ops)?;
-                return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
+                let is_clear = body["clear"] == true;
+                let body =
+                    app::draft(dir, body["output"].as_str(), time, width, body["area"].as_str().map(area).transpose()?, is_clear, ops)?;
+                return Ok(Answer { status: "200 OK", kind: if is_clear { "image/png" } else { "image/jpeg" }, body });
             }
             ("POST", "/api/undo") => app::undo(dir, body()?["seq"].as_u64().context("`seq` is missing")?, Author::Editor)?,
             ("POST", "/api/part") => {
@@ -260,11 +264,36 @@ impl Editor {
         Ok(json_answer("200 OK", &told))
     }
 
+    /// Opens the folder of the last export in the file manager of this computer.
+    fn reveal(&self) -> Result<Value> {
+        let file = {
+            let job = self.job.lock().unwrap();
+            job.told["films"][0]["file"].as_str().map(PathBuf::from).filter(|_| job.told["export"] == true)
+        };
+        let file = file.context("nothing has been exported since the editor was started")?;
+        let folder = file.parent().context("the file has no folder")?;
+        Command::new("xdg-open")
+            .arg(folder)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("xdg-open")?;
+        Ok(json!({ "folder": folder }))
+    }
+
     /// Starts a render: a preview into the cache, or an export into the film's `out` folder.
     fn render(self: &Arc<Self>, asked: &Value) -> Result<Value> {
         let is_export = asked["export"] == true;
         let output = asked["output"].as_str().map(String::from);
-        let how = Export { scale: asked["scale"].as_u64().unwrap_or(1) as usize, ..Export::default() };
+        let text = |key: &str| asked[key].as_str().map(str::trim).filter(|text| !text.is_empty()).map(String::from);
+        let how = Export {
+            scale: asked["scale"].as_u64().unwrap_or(1) as usize,
+            fps: asked["fps"].as_f64(),
+            name: text("name").filter(|_| is_export),
+            encoder: text("encoder").unwrap_or_else(|| Export::default().encoder),
+        };
+        let into = if is_export { app::place(&self.dir, &text("folder").unwrap_or_else(|| "out".into())) } else { self.dir.join(PREVIEWS) };
         {
             let mut job = self.job.lock().unwrap();
             if job.is_running {
@@ -275,7 +304,6 @@ impl Editor {
         }
         let editor = self.clone();
         std::thread::spawn(move || {
-            let into = editor.dir.join(if is_export { "out" } else { PREVIEWS });
             let tell = |progress: app::Progress| {
                 let mut job = editor.job.lock().unwrap();
                 // Threads tell in any order.

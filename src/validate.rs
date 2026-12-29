@@ -55,7 +55,7 @@ impl<'a> Check<'a> {
         let Some(line) = line else { return };
         self.colour(at, &line.color);
         if !(0.0..=200.0).contains(&line.width) {
-            self.found.push(format!("{at}: outline width {} must be from 0 to 200", line.width));
+            self.found.push(format!("{at}: line width {} must be from 0 to 200", line.width));
         }
     }
 
@@ -153,7 +153,26 @@ impl<'a> Check<'a> {
                     layer.stops.iter().for_each(|(_, c)| self.colour(at, c));
                 }
             }
-            Shape::Path { d, fill } => {
+            Shape::Ellipse { fill, stroke } => {
+                self.fill(at, fill, node);
+                self.outline(at, stroke.as_ref());
+            }
+            Shape::Cover { amount, radius } => {
+                if !(*amount > 0.0 && *amount <= 200.0) {
+                    self.found.push(format!("{at}: a cover's amount {amount} must be above 0 and at most 200"));
+                }
+                if !(*radius >= 0.0) {
+                    self.found.push(format!("{at}: radius {radius} is below 0"));
+                }
+            }
+            Shape::Path { d, fill, view, stroke, line } => {
+                self.outline(at, stroke.as_ref());
+                if view.is_some_and(|(w, h)| !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite())) {
+                    self.found.push(format!("{at}: `view` needs a width and a height above 0"));
+                }
+                if line.and_then(|line| line.dash).is_some_and(|(on, off)| !(on > 0.0 && off > 0.0)) {
+                    self.found.push(format!("{at}: `dash` needs two lengths above 0"));
+                }
                 self.fill(at, fill, node);
                 if SkPath::from_svg(d).is_none() {
                     self.found.push(format!("{at}: bad path data \"{d}\""));

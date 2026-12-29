@@ -44,7 +44,7 @@ fn likeness(a: &Path, b: &Path) -> f64 {
 
 fn quick(dir: &TempDir, time: f64, ops: Value) -> std::path::PathBuf {
     let file = dir.join("quick.jpg");
-    std::fs::write(&file, app::draft(dir.path(), None, time, 640, None, ops).unwrap()).unwrap();
+    std::fs::write(&file, app::draft(dir.path(), None, time, 640, None, false, ops).unwrap()).unwrap();
     file
 }
 
@@ -74,7 +74,7 @@ fn a_draft_shows_changes_and_keeps_none() {
     let x = |told: &Value| told["elements"].as_array().unwrap().iter().find(|e| e["id"] == "title").unwrap()["x"].clone();
     assert_eq!(x(&app::draft_boxes(dir.path(), None, 1.0, ops).unwrap()), json!(200.0));
     assert_eq!(x(&app::boxes(dir.path(), None, 1.0).unwrap()), json!(60.0));
-    assert!(app::draft(dir.path(), None, 1.0, 640, None, json!([{ "op": "set", "path": "script/nothing/x", "value": 1 }])).is_err());
+    assert!(app::draft(dir.path(), None, 1.0, 640, None, false, json!([{ "op": "set", "path": "script/nothing/x", "value": 1 }])).is_err());
     assert_eq!(before, (app::get(dir.path(), None).unwrap()["revision"].clone(), std::fs::read(dir.join("script.json")).unwrap()));
 }
 
@@ -86,7 +86,7 @@ fn many_ask_at_once() {
         let ask = |i: usize| {
             scope.spawn({
                 let dir = &dir;
-                move || app::draft(dir.path(), None, (i * 37 % 90) as f64 / 30.0, 320, None, json!([])).unwrap().len()
+                move || app::draft(dir.path(), None, (i * 37 % 90) as f64 / 30.0, 320, None, false, json!([])).unwrap().len()
             })
         };
         let running: Vec<_> = (0..24).map(ask).collect();
@@ -111,7 +111,7 @@ fn a_film_plays_frame_by_frame() {
     film(&dir);
     let begun = std::time::Instant::now();
     for n in 0..90 {
-        app::draft(dir.path(), None, f64::from(n) / 30.0, 320, None, json!([])).unwrap();
+        app::draft(dir.path(), None, f64::from(n) / 30.0, 320, None, false, json!([])).unwrap();
     }
     // A new program for every run of frames would take several times as long; this leaves room for a busy machine.
     assert!(begun.elapsed().as_secs_f64() < 30.0);
@@ -129,10 +129,10 @@ fn a_part_of_the_picture_is_sharp() {
     let whole = quick(&dir, 1.0, json!([])).with_extension("cut.png");
     ffmpeg(&["-i", dir.join("quick.jpg").to_str().unwrap(), "-vf", "crop=320:180:40:100", whole.to_str().unwrap()]);
     let part = dir.join("part.jpg");
-    std::fs::write(&part, app::draft(dir.path(), None, 1.0, 320, Some([40.0, 100.0, 320.0, 180.0]), json!([])).unwrap()).unwrap();
+    std::fs::write(&part, app::draft(dir.path(), None, 1.0, 320, Some([40.0, 100.0, 320.0, 180.0]), false, json!([])).unwrap()).unwrap();
     assert!(likeness(&whole, &part) > 32.0, "{}", likeness(&whole, &part));
-    let large = app::draft(dir.path(), None, 1.0, 1920, Some([40.0, 100.0, 320.0, 180.0]), json!([])).unwrap();
+    let large = app::draft(dir.path(), None, 1.0, 1920, Some([40.0, 100.0, 320.0, 180.0]), false, json!([])).unwrap();
     std::fs::write(&part, large).unwrap();
     assert_eq!(agentframes::video::probe(&part).unwrap().w, 1920);
-    assert!(app::draft(dir.path(), None, 1.0, 320, Some([900.0, 0.0, 10.0, 10.0]), json!([])).is_err());
+    assert!(app::draft(dir.path(), None, 1.0, 320, Some([900.0, 0.0, 10.0, 10.0]), false, json!([])).is_err());
 }

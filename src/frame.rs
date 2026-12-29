@@ -7,7 +7,7 @@ use skia_safe::{
     surfaces, AlphaType, Color, ColorType, FilterMode, IRect, Image, ImageInfo, Matrix, MipmapMode, Paint, Rect, RoundOut, SamplingOptions,
 };
 
-use crate::draw::{bounds, damage, draw, reel_key, Assets, Shared};
+use crate::draw::{bounds, covers, damage, draw, reel_key, Assets, Shared};
 use crate::model::{Film, Node, Reel, Scene, VideoLayer};
 use crate::tiles::Tiles;
 use crate::video::{Decoder, Player};
@@ -59,6 +59,22 @@ impl<'a> Plate<'a> {
             None => dirty.push(screen),
             Some(b) => damage(self.moving, b, t, &self.ctm, &mut dirty),
         }
+        // What is blurred changes with everything that the blur reads.
+        let mut blurred = Vec::new();
+        covers(self.moving, t, &self.ctm, &mut blurred);
+        let mut is_more = !blurred.is_empty();
+        while is_more {
+            is_more = false;
+            blurred.retain(|(area, around)| {
+                let read = area.with_outset((*around, *around));
+                let is_met = dirty.iter().any(|r| Rect::from(*r).intersects(read));
+                if is_met {
+                    dirty.push(read.round_out());
+                    is_more = true;
+                }
+                !is_met
+            });
+        }
         let dirty = merge(dirty, screen);
         for r in &dirty {
             for y in r.top as usize..r.bottom as usize {
@@ -72,7 +88,16 @@ impl<'a> Plate<'a> {
 }
 
 /// Frame `i` of a scene, or only this area of it in pixels of the film, `width` pixels wide.
-pub fn quick(film: &Film, scene: &Scene, base: &Path, i: usize, width: usize, area: Rect, assets: &Assets) -> Result<Image> {
+pub fn quick(
+    film: &Film,
+    scene: &Scene,
+    base: &Path,
+    i: usize,
+    width: usize,
+    area: Rect,
+    is_clear: bool,
+    assets: &Assets,
+) -> Result<Image> {
     let t = scene.phase + i as f64 / film.fps;
     let mut reels: Vec<&Reel> = Vec::new();
     for node in scene.under.iter().chain(&scene.over) {
@@ -106,7 +131,7 @@ pub fn quick(film: &Film, scene: &Scene, base: &Path, i: usize, width: usize, ar
     let height = (area.height() * k).round().max(1.0) as i32;
     let mut surface = surfaces::raster_n32_premul((width as i32, height)).context("the picture is too large")?;
     let canvas = surface.canvas();
-    canvas.clear(Color::BLACK);
+    canvas.clear(if is_clear { Color::TRANSPARENT } else { Color::BLACK });
     canvas.scale((k, k));
     canvas.translate((-area.left, -area.top));
     scene.under.iter().for_each(|node| draw(canvas, assets, node, t));

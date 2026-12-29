@@ -8,16 +8,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{ensure, Context, Result};
 use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
 use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
-use skia_safe::paint::{Join as PaintJoin, Style as PaintStyle};
+use skia_safe::paint::{Cap as PaintCap, Join as PaintJoin, Style as PaintStyle};
 use skia_safe::textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider};
 use skia_safe::{
-    color_filters, gradient_shader, image_filters, surfaces, svg, BlendMode, Canvas, ClipOp, Color, CubicResampler, Data, FilterMode,
-    FontArguments, FontMgr, FourByteTag, IRect, Image, Matrix, MipmapMode, Paint, Path as SkPath, Point, RRect, Rect, RoundOut,
-    SamplingOptions, TileMode, Typeface,
+    color_filters, dash_path_effect, gradient_shader, image_filters, surfaces, svg, BlendMode, Canvas, ClipOp, Color, CubicResampler, Data,
+    FilterMode, FontArguments, FontMgr, FourByteTag, IRect, Image, Matrix, MipmapMode, Paint, Path as SkPath, PathMeasure, Point, RRect,
+    Rect, RoundOut, SamplingOptions, TileMode, Typeface,
 };
 
 use crate::live::Kept;
 use crate::model::{Fill, Font, Node, Reel, Shadow, Shape, Span, State, Stroke};
+use crate::model::{Line, Tip};
 
 /// The longest side of a picture, a film or a surface drawn ahead.
 pub const LARGEST: f32 = 16384.0;
@@ -278,6 +279,16 @@ pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
             r.outset((size * 0.25 + line, size * 0.35 + line));
         }
         Shape::Image { outline: Some(line), .. } => r.outset((line.width, line.width)),
+        Shape::Path { d, view, stroke, line, .. } => {
+            // A path may leave its box, and a tip is wider than its line.
+            if let Some(path) = SkPath::from_svg(d) {
+                r.join(scaled(path, *view, node).bounds().with_offset((node.x, node.y)));
+            }
+            let width = stroke.as_ref().map_or(0.0, |stroke| stroke.width);
+            let has_tips = line.is_some_and(|line| (line.start, line.end) != (Tip::None, Tip::None));
+            let around = if has_tips { width * TIP } else { width };
+            r.outset((around, around));
+        }
         _ => {}
     }
     if clips(node, &s) && !r.intersect(clip_rect(node, &s)) {
@@ -317,6 +328,97 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
             }
         }
     }
+}
+
+/// Where something is blurred that lies below, with how far the blur reads around it.
+pub fn covers(nodes: &[Node], t: f64, ctm: &Matrix, into: &mut Vec<(Rect, f32)>) {
+    for node in nodes {
+        let state = node.at(t);
+        if state.opacity <= 0.0 {
+            continue;
+        }
+        match &node.shape {
+            Shape::Cover { amount, .. } => {
+                let scale = ctm.map_radius(1.0).unwrap_or(1.0).max(1.0) * (state.scale * state.scale_x.max(state.scale_y)).max(1.0);
+                into.push((bounds(node, t, ctm), amount * 3.0 * scale + 2.0));
+            }
+            Shape::Group { children } => covers(children, t, &Matrix::concat(ctm, &transform(node, &state)), into),
+            _ => {}
+        }
+    }
+}
+
+/// Length and width of a tip in widths of its line.
+const TIP: f32 = 4.5;
+
+/// The path in the size of the node's box.
+fn scaled(path: SkPath, view: Option<(f32, f32)>, node: &Node) -> SkPath {
+    match view.filter(|(w, h)| *w > 0.0 && *h > 0.0) {
+        Some((w, h)) => path.with_transform(&Matrix::scale((node.w / w, node.h / h))),
+        None => path,
+    }
+}
+
+/// Draws `drawn` of the path as a line with its tips.
+fn stroked(canvas: &Canvas, path: &SkPath, stroke: &Stroke, line: Line, drawn: f32) {
+    let width = stroke.width;
+    let mut paint = solid(&stroke.color);
+    paint.set_style(PaintStyle::Stroke).set_stroke_width(width).set_stroke_join(PaintJoin::Round).set_stroke_cap(PaintCap::Round);
+    let dash = line.dash.filter(|(on, off)| *on > 0.0 && *off > 0.0).and_then(|(on, off)| dash_path_effect::new(&[on, off], 0.0));
+    if dash.is_some() {
+        paint.set_stroke_cap(PaintCap::Butt);
+    }
+    let mut measure = PathMeasure::new(path, false, None);
+    loop {
+        let length = measure.length();
+        // An arrow ends in a point, so the line has to end before it.
+        let short = |tip: Tip| if tip == Tip::Arrow { width * TIP * 0.7 } else { 0.0 };
+        let (from, to) = (short(line.start).min(length / 2.0), length * drawn);
+        if to > 0.0 && length > 0.0 {
+            let end = (to - short(line.end)).max(from);
+            if let Some(part) = measure.segment(from, end, true) {
+                paint.set_path_effect(dash.clone());
+                // A closed line has no ends as long as it is whole.
+                let is_whole = drawn >= 1.0 && measure.is_closed();
+                canvas.draw_path(if is_whole { path } else { &part }, &paint);
+                if is_whole {
+                    return;
+                }
+            }
+            for (tip, at, turned) in [(line.start, 0.0, true), (line.end, to, false)] {
+                if let Some((point, way)) = measure.pos_tan(at).filter(|_| tip != Tip::None) {
+                    let way = if turned { -way } else { way };
+                    put_tip(canvas, tip, point, way, width, &solid(&stroke.color));
+                }
+            }
+        }
+        if !measure.next_contour() {
+            return;
+        }
+    }
+}
+
+fn put_tip(canvas: &Canvas, tip: Tip, at: Point, way: Point, width: f32, paint: &Paint) {
+    let depth = canvas.save();
+    canvas.translate((at.x, at.y));
+    canvas.rotate(way.y.atan2(way.x).to_degrees(), None);
+    let half = width * TIP / 2.0;
+    match tip {
+        Tip::None => {}
+        Tip::Arrow => {
+            let back = -width * TIP * 0.9;
+            let points = [Point::new(0.0, 0.0), Point::new(back, -half), Point::new(back * 0.75, 0.0), Point::new(back, half)];
+            canvas.draw_path(&SkPath::polygon(&points, true, None, None), paint);
+        }
+        Tip::Dot => {
+            canvas.draw_circle((0.0, 0.0), half * 0.7, paint);
+        }
+        Tip::Bar => {
+            let bar = Rect::new(-width / 2.0, -half, width / 2.0, half);
+            canvas.draw_rrect(RRect::new_rect_xy(bar, width / 2.0, width / 2.0), paint);
+        }
+    }
+    canvas.restore_to_count(depth);
 }
 
 /// The scale of the film, without the animated scale: a shadow keeps one resolution while its node grows.
@@ -359,7 +461,8 @@ pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
     }
     let depth = canvas.save();
     canvas.concat(&transform(node, &s));
-    let layered = s.opacity < 1.0 || s.blur > 0.0;
+    // A layer of its own would have nothing below that could be blurred.
+    let layered = (s.opacity < 1.0 || s.blur > 0.0) && !matches!(node.shape, Shape::Cover { .. });
     if layered {
         let mut paint = Paint::default();
         paint.set_alpha_f(s.opacity);
@@ -501,7 +604,13 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
                 canvas.restore();
             }
             canvas.draw_rrect(body, &filled(fill, r));
-            if let Some(stroke) = stroke.as_ref().filter(|s| s.width > 0.0) {
+            let drawn = node.at(t).drawn;
+            if let Some(stroke) = stroke.as_ref().filter(|s| s.width > 0.0 && drawn < 1.0) {
+                let inset = stroke.width / 2.0;
+                let middle = (radius.min(node.w.min(node.h) / 2.0) - inset).max(0.0);
+                let line = RRect::new_rect_xy(r.with_inset((inset, inset)), middle, middle);
+                stroked(canvas, &SkPath::rrect(line, None), stroke, Line::default(), drawn);
+            } else if let Some(stroke) = stroke.as_ref().filter(|s| s.width > 0.0) {
                 let outer = radius.min(node.w.min(node.h) / 2.0);
                 let inner = (outer - stroke.width).max(0.0);
                 let hole = RRect::new_rect_xy(r.with_inset((stroke.width, stroke.width)), inner, inner);
@@ -522,9 +631,31 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
                 canvas.draw_rect(r, &paint);
             }
         }
-        Shape::Path { d, fill } => {
+        Shape::Ellipse { fill, stroke } => {
+            canvas.draw_oval(r, &filled(fill, r));
+            if let Some(stroke) = stroke.as_ref().filter(|s| s.width > 0.0) {
+                let line = r.with_inset((stroke.width / 2.0, stroke.width / 2.0));
+                if !line.is_empty() {
+                    stroked(canvas, &SkPath::oval(line, None), stroke, Line::default(), node.at(t).drawn);
+                }
+            }
+        }
+        Shape::Path { d, fill, view, stroke, line } => {
             canvas.translate((node.x, node.y));
-            canvas.draw_path(&SkPath::from_svg(d).expect("path data"), &filled(fill, Rect::from_wh(node.w, node.h)));
+            let path = scaled(SkPath::from_svg(d).expect("path data"), *view, node);
+            canvas.draw_path(&path, &filled(fill, Rect::from_wh(node.w, node.h)));
+            if let Some(stroke) = stroke.as_ref().filter(|s| s.width > 0.0) {
+                stroked(canvas, &path, stroke, line.unwrap_or_default(), node.at(t).drawn.clamp(0.0, 1.0));
+            }
+        }
+        Shape::Cover { amount, radius } => {
+            canvas.clip_rrect(RRect::new_rect_xy(r, *radius, *radius), ClipOp::Intersect, true);
+            let mut paint = Paint::default();
+            paint.set_alpha_f(node.at(t).opacity);
+            if let Some(blur) = image_filters::blur((*amount, *amount), TileMode::Mirror, None, None) {
+                canvas.save_layer(&SaveLayerRec::default().bounds(&r).paint(&paint).backdrop(&blur).backdrop_tile_mode(TileMode::Mirror));
+                canvas.restore();
+            }
         }
         Shape::Text { font, size, ls, spans, outline } => {
             // The baseline as Chrome rounds it; Skia puts half of the letter spacing before the first glyph, CSS none.

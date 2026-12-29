@@ -31,6 +31,14 @@ pub struct Shown {
     pub tweens: Vec<Tween>,
 }
 
+/// How strongly a cover blurs unless it says so: letters of usual size cannot be read any more.
+const COVER: f32 = 24.0;
+
+/// Whether one of the elements, however deep, blurs what lies below it.
+pub fn covers(placed: &[Placed]) -> bool {
+    placed.iter().any(|placed| placed.element.kind == Kind::Cover || covers(&placed.children))
+}
+
 /// A video that has to be prepared for a `Shape::Video`.
 #[derive(Clone)]
 pub struct Wanted {
@@ -95,6 +103,8 @@ pub struct Painter<'a> {
     /// The clips of every slot.
     pub slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
     pub pass: Pass<'a>,
+    /// Something blurs what lies below, so that must not be copied in afterwards.
+    pub has_cover: bool,
     pub shown: Option<Shown>,
     pub wanted: Vec<Wanted>,
     /// The videos with sound, for as long as the scene lasts, whatever the pass shows of them.
@@ -132,7 +142,23 @@ impl<'a> Painter<'a> {
     ) -> Self {
         let (parents, known) = (Vec::new(), BTreeSet::new());
         let (wanted, heard, moves, found) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        Painter { dir, template, format, moments, files, slots, pass, shown: None, wanted, heard, moves, found, parents, known }
+        Painter {
+            dir,
+            template,
+            format,
+            moments,
+            files,
+            slots,
+            pass,
+            has_cover: false,
+            shown: None,
+            wanted,
+            heard,
+            moves,
+            found,
+            parents,
+            known,
+        }
     }
 
     pub fn paint(&mut self, placed: &'a [Placed]) -> Sides {
@@ -298,10 +324,16 @@ impl<'a> Painter<'a> {
                 let moved = |layer: &Radial| Radial { cx: rect.x + layer.cx, cy: rect.y + layer.cy, ..layer.clone() };
                 Shape::Radials { fill, layers: own.layers.iter().flatten().map(moved).collect() }
             }
-            Kind::Path => match (own.d.clone(), own.fill.clone()) {
-                (Some(d), Some(fill)) => Shape::Path { d, fill },
-                _ => return self.lacks(placed, "a path needs `d` and `fill`", "add the one that is missing"),
+            Kind::Path => match own.d.clone().filter(|_| own.fill.is_some() || own.stroke.is_some()) {
+                Some(d) => {
+                    let fill = own.fill.clone().unwrap_or_else(clear);
+                    Shape::Path { d, fill, view: own.view, stroke: own.stroke.clone(), line: own.line }
+                }
+                None => return self.lacks(placed, "a path needs `d`, and `fill` or `stroke`", "add what is missing"),
             },
+            Kind::Ellipse if own.fill.is_none() && own.stroke.is_none() => return Vec::new(),
+            Kind::Ellipse => Shape::Ellipse { fill: own.fill.clone().unwrap_or_else(clear), stroke: own.stroke.clone() },
+            Kind::Cover => Shape::Cover { amount: own.amount.unwrap_or(COVER), radius: own.radius.unwrap_or_default() },
             Kind::Text => return self.lines(placed),
             Kind::Image | Kind::Svg => {
                 let Some(src) = own.src.clone() else {
@@ -394,7 +426,14 @@ impl<'a> Painter<'a> {
         let is_inside = x >= 0.0 && y >= 0.0 && x + w <= wide as f32 && y + h <= high as f32;
         let is_still = !turned.into_iter().any(is_moved);
         let has_joins = self.slots[own.id.as_str()].iter().any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps).is_some());
-        let is_alone = !self.pass.is_drawn && !has_joins && self.shown.is_none() && item.is_none() && !has_time && !has_look && !is_small;
+        let is_alone = !self.pass.is_drawn
+            && !self.has_cover
+            && !has_joins
+            && self.shown.is_none()
+            && item.is_none()
+            && !has_time
+            && !has_look
+            && !is_small;
         let mut path = self.parents.iter().skip(1).copied().chain([placed]);
         let is_free = self.parents.iter().all(|parent| !changes_clip(parent, path.next().expect("a child of every parent"), placed));
         is_alone && is_still && is_inside && is_free
@@ -555,7 +594,7 @@ fn changes_clip(parent: &Placed, child: &Placed, clip: &Placed) -> bool {
     let own = &parent.element;
     let draws = |placed: &Placed| match placed.element.kind {
         Kind::Rect => placed.element.fill.is_some(),
-        kind => matches!(kind, Kind::Text | Kind::Image | Kind::Svg | Kind::Path | Kind::Radials),
+        kind => matches!(kind, Kind::Text | Kind::Image | Kind::Svg | Kind::Path | Kind::Radials | Kind::Ellipse),
     };
     // The shadow of a rectangle is its own. That of a group is cast by what lies below the clip, if there is anything.
     let casts = own.kind != Kind::Rect && own.shadow.is_some();

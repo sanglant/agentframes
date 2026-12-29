@@ -209,6 +209,8 @@ fn tools(has_project: bool) -> Vec<Value> {
             json!({
                 "output": output,
                 "folder": { "type": "string", "description": "Where to; `out` in the film's folder without it" },
+                "name": { "type": "string", "description": "Name of the file; the name of the output without it" },
+                "fps": { "type": "number", "description": "Frames per second, such as 60; those of the film without it" },
                 "scale": { "type": "integer", "minimum": 1, "description": "2 turns 1920x1080 into 4K" },
                 "encoder": { "type": "string", "enum": ["x264-quick", "x264", "vaapi", "lossless"] },
             }),
@@ -270,7 +272,8 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         }
         "render" => {
             let scale = arguments["scale"].as_u64().unwrap_or(1) as usize;
-            let how = Export { encoder: word("encoder").unwrap_or("x264-quick").into(), scale };
+            let encoder = word("encoder").unwrap_or("x264-quick").into();
+            let how = Export { encoder, scale, fps: arguments["fps"].as_f64(), name: word("name").map(String::from) };
             app::render(&dir, output, word("folder").map(Path::new), &how, &|_| ())?
         }
         "history" if arguments["seq"].is_u64() => app::change(&dir, arguments["seq"].as_u64().unwrap_or_default())?,

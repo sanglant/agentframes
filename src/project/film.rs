@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use skia_safe::{
     images, surfaces, AlphaType, Color, ColorType, Data, EncodedImageFormat, Font, FontMgr, Image, ImageInfo, Paint, Rect, SamplingOptions,
 };
@@ -119,13 +119,23 @@ pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Resu
 
 /// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it. Of an `area` (x, y, w, h in
 /// pixels of the film) it can be sharper than the film.
-pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>) -> Result<Vec<u8>> {
+pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>, is_clear: bool) -> Result<Vec<u8>> {
     let (film, at) = scene_at(p, output, seconds)?;
     let most = if area.is_some() { SCREEN } else { film.width };
     let area = area.map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h));
-    let image = render::quick(&film, &p.dir, at, width.clamp(16, most), area)?;
-    let data = image.encode(None, EncodedImageFormat::JPEG, 90).context("the picture cannot be written")?;
+    let image = render::quick(&film, &p.dir, at, width.clamp(16, most), area, is_clear)?;
+    let data = if is_clear { png(&image) } else { image.encode(None, EncodedImageFormat::JPEG, 90) };
+    let data = data.context("the picture cannot be written")?;
     Ok(data.as_bytes().to_vec())
+}
+
+/// As a PNG that is made fast rather than small.
+fn png(image: &Image) -> Option<Data> {
+    let pixels = image.peek_pixels()?;
+    let mut options = skia_safe::png_encoder::Options::default();
+    options.z_lib_level = 1;
+    let mut bytes = Vec::new();
+    skia_safe::png_encoder::encode(&pixels, &mut bytes, &options).then(|| Data::new_copy(&bytes))
 }
 
 /// BT.709 4:2:0 of limited range as BGRA.
@@ -162,15 +172,28 @@ fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
 }
 
 /// One picture per scene, at its middle, with its id and time.
-pub fn sheet(p: &Project, output: &Output, png: &Path) -> Result<()> {
-    let (compiled, found) = compiled(p, output);
-    let Some(compiled) = compiled else { return Err(refused(found)) };
-    let fps = compiled.film.fps;
-    let across = compiled.scenes.len().clamp(1, 4);
+pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path) -> Result<()> {
+    let mut shown: Vec<(&Output, f64, String)> = Vec::new();
+    let mut shape = 0.0f32;
+    for output in outputs {
+        let (compiled, found) = compiled(p, output);
+        let Some(compiled) = compiled else { return Err(refused(found)) };
+        let fps = compiled.film.fps;
+        shape = shape.max(compiled.film.height as f32 / compiled.film.width as f32);
+        let end = |scene: &compile::SceneTime| (scene.first + scene.frames) as f64 / fps;
+        let middles = || compiled.scenes.iter().map(|scene| (scene.first + scene.frames / 2) as f64 / fps).collect();
+        for time in times.map_or_else(middles, <[f64]>::to_vec) {
+            let scene = compiled.scenes.iter().find(|scene| time < end(scene)).or(compiled.scenes.last()).map_or("", |scene| &scene.id);
+            let name = if outputs.len() > 1 { format!("{}, {scene}  {time:.1} s", output.name) } else { format!("{scene}  {time:.1} s") };
+            shown.push((output, time, name));
+        }
+    }
+    ensure!(!shown.is_empty() && shown.len() <= 64, "a contact sheet shows 1 to 64 pictures, not {}", shown.len());
+    let across = times.map_or(shown.len(), <[f64]>::len).clamp(1, 4);
     let (w, gap, label) = (480.0f32, 16.0f32, 40.0f32);
-    let h = (w * compiled.film.height as f32 / compiled.film.width as f32).round();
+    let h = (w * shape).round();
     let size = |count: usize, side: f32| (count as f32 * (side + gap) + gap) as i32;
-    let sheet = (size(across, w), size(compiled.scenes.len().div_ceil(across), h + label));
+    let sheet = (size(across, w), size(shown.len().div_ceil(across), h + label));
     let mut surface = surfaces::raster_n32_premul(sheet).context("the contact sheet is too large")?;
     let canvas = surface.canvas();
     canvas.clear(Color::from_rgb(24, 26, 31));
@@ -181,14 +204,16 @@ pub fn sheet(p: &Project, output: &Output, png: &Path) -> Result<()> {
     let folder = p.dir.join(CACHE).join("frames");
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     let part = media::part_of(&folder.join("sheet"), ".png");
-    for (i, scene) in compiled.scenes.iter().enumerate() {
-        let middle = (scene.first + scene.frames / 2) as f64 / fps;
-        frame(p, output, middle, &part)?;
+    for (i, (output, time, name)) in shown.iter().enumerate() {
+        frame(p, output, *time, &part)?;
         let picture = load_image(&folder, part.file_name().and_then(|name| name.to_str()).context("a plain name")?)?;
         let (x, y) = (gap + (i % across) as f32 * (w + gap), gap + (i / across) as f32 * (h + label + gap));
         let smooth = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
-        canvas.draw_image_rect_with_sampling_options(picture, None, Rect::from_xywh(x, y, w, h), smooth, &Paint::default());
-        canvas.draw_str(format!("{}  {middle:.1} s", scene.id), (x, y + h + 27.0), &font, &white);
+        // A high picture among wide ones keeps its shape.
+        let share = (h / picture.height() as f32).min(w / picture.width() as f32);
+        let own = Rect::from_xywh(x, y, picture.width() as f32 * share, picture.height() as f32 * share);
+        canvas.draw_image_rect_with_sampling_options(picture, None, own, smooth, &Paint::default());
+        canvas.draw_str(name, (x, y + h + 27.0), &font, &white);
     }
     let _ = std::fs::remove_file(&part);
     let data = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).context("the picture cannot be written")?;
@@ -198,11 +223,15 @@ pub fn sheet(p: &Project, output: &Output, png: &Path) -> Result<()> {
 pub struct Export {
     pub encoder: String,
     pub scale: usize,
+    /// Frames per second instead of the film's. Nothing moves in time; more frames make motion smoother.
+    pub fps: Option<f64>,
+    /// Name of the file, without its ending. With several outputs, each adds its own name.
+    pub name: Option<String>,
 }
 
 impl Default for Export {
     fn default() -> Self {
-        Export { encoder: "x264-quick".into(), scale: 1 }
+        Export { encoder: "x264-quick".into(), scale: 1, fps: None, name: None }
     }
 }
 
