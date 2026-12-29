@@ -1,15 +1,17 @@
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 
 use agentframes::project::film::Export;
 use agentframes::project::history::Author;
 use agentframes::render::{self, RenderOptions};
 use agentframes::{app, mcp, server};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::Value;
 
-const USAGE: &str = "agentframes new <folder>
+const USAGE: &str = "agentframes [folder] [--port N]          opens the film in this folder, or begins one there
+agentframes new <folder>
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
@@ -36,6 +38,31 @@ For the engine's own film.json:
 agentframes render <film.json> -o out.mp4 [--encoder x264|x264-quick|x264-<preset>|vaapi|lossless|null] [--scale N] [--jobs N] [--threads N] [--chunk FRAMES] [--cache DIR]
 agentframes frame <film.json> <seconds> out.png
 agentframes measure <film.json> '[{\"font\":..,\"size\":..,\"ls\":..,\"text\":..}]'";
+
+const COMMANDS: &[&str] = &[
+    "new",
+    "get",
+    "edit",
+    "check",
+    "import",
+    "add-language",
+    "add-format",
+    "assets",
+    "listen",
+    "tighten",
+    "beats",
+    "speech",
+    "transcribe",
+    "timeline",
+    "frame",
+    "render",
+    "history",
+    "open",
+    "mcp",
+    "schema",
+    "measure",
+    "help",
+];
 
 /// Used wrongly, as opposed to refused.
 #[derive(Debug)]
@@ -119,6 +146,11 @@ fn main() {
 
 /// `false` if everything ran, but errors were found.
 fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
+    let is_folder = command.is_empty() || command == "--port" || !COMMANDS.contains(&command) && Path::new(command).is_dir();
+    if is_folder {
+        let first = (!command.is_empty()).then(|| command.to_string());
+        return begin(&Args::parse(first.into_iter().chain(rest), &["--port"])?).map(|()| true);
+    }
     let known: &[&str] = match command {
         "edit" => &["--base"],
         "check" | "timeline" => &["--output"],
@@ -136,7 +168,6 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             println!("{USAGE}");
             return Ok(true);
         }
-        "" => return usage("a command is missing"),
         _ => return usage(format!("there is no command \"{command}\"")),
     };
     let args = Args::parse(rest, known)?;
@@ -162,7 +193,9 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         }
         "mcp" => {
             args.only(1)?;
-            return mcp::serve(args.plain.first().map(Path::new)).map(|()| true);
+            // An agent that works in the folder of a film means that one.
+            let here = std::env::current_dir().ok().filter(|here| app::has_film(here));
+            return mcp::serve(args.plain.first().map(Path::new).or(here.as_deref())).map(|()| true);
         }
         _ => {}
     }
@@ -245,6 +278,35 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         show(command, &told);
     }
     Ok(is_fine)
+}
+
+/// Opens the film of a folder in the editor. Where there is none it begins one, but among other files only if a person agrees.
+fn begin(args: &Args) -> Result<()> {
+    args.only(1)?;
+    let dir = Path::new(args.plain.first().map_or(".", String::as_str));
+    for program in ["ffmpeg", "ffprobe"] {
+        let answer = Command::new(program).arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        ensure!(answer.is_ok(), "{program} is missing; AgentFrames needs FFmpeg, for example `sudo apt install ffmpeg`");
+    }
+    if !app::has_film(dir) {
+        let whole = dir.canonicalize().with_context(|| dir.display().to_string())?;
+        if !app::is_empty(dir) {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "there is no film in {}; `agentframes new <folder>` makes one in a new folder",
+                whole.display()
+            );
+            eprint!("There is no film in {} yet. Begin one here, beside the files that are there? [y/N] ", whole.display());
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !["y", "yes", "t", "tak"].contains(&answer.trim().to_lowercase().as_str()) {
+                return Ok(());
+            }
+        }
+        app::begin(dir)?;
+        println!("A new film: script.json, template.json and assets/ in {}", whole.display());
+    }
+    server::serve(dir, args.number("--port")?)
 }
 
 fn operations(file: &str) -> Result<Value> {

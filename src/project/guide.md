@@ -17,6 +17,7 @@ A person may have the same film open in the editor. If someone changed a value a
 ## Commands
 
 ```
+agentframes [folder] [--port N]              opens the film of this folder in the editor, or begins one
 agentframes new <folder>
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION

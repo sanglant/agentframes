@@ -78,15 +78,35 @@ pub fn failure(e: &anyhow::Error) -> Value {
 
 /// Makes a small film to start from in an empty or new folder.
 pub fn create(dir: &Path) -> Result<Value> {
-    let is_free = std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none());
-    ensure!(is_free, "{}: the folder is not empty", dir.display());
+    ensure!(is_empty(dir), "{}: the folder is not empty", dir.display());
+    begin(dir)
+}
+
+/// Whether nothing lies in a folder, apart from what git and other tools keep there.
+pub fn is_empty(dir: &Path) -> bool {
+    let is_hidden = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with('.');
+    std::fs::read_dir(dir).map_or(true, |mut entries| entries.all(|entry| entry.is_ok_and(|entry| is_hidden(&entry))))
+}
+
+pub fn has_film(dir: &Path) -> bool {
+    dir.join("script.json").is_file() && dir.join("template.json").is_file()
+}
+
+/// Makes the small film in a folder that may hold other files, none of which it touches.
+pub fn begin(dir: &Path) -> Result<Value> {
+    for name in ["script.json", "template.json"] {
+        ensure!(!dir.join(name).exists(), "{}: there is a {name} already", dir.display());
+    }
     std::fs::create_dir_all(dir.join("assets")).with_context(|| dir.display().to_string())?;
     let license = include_bytes!("../tests/fixtures/fonts/OFL.txt");
     let files = STARTER.iter().map(|(name, text)| (*name, text.as_bytes()));
     for (name, content) in
         files.chain([("assets/Jost.ttf", JOST), ("assets/Jost-OFL.txt", license), (".gitignore", b".agentframes/\nout/\n")])
     {
-        std::fs::write(dir.join(name), content).with_context(|| dir.join(name).display().to_string())?;
+        let file = dir.join(name);
+        if !file.exists() {
+            std::fs::write(&file, content).with_context(|| file.display().to_string())?;
+        }
     }
     get(dir, None)
 }

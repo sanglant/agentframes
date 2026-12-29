@@ -1,5 +1,7 @@
 .agentframes/
 target/
+/npm/agentframes
+*.tgz
 /out/
 /film.json
 /fonts/

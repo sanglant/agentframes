@@ -68,7 +68,7 @@ fn edit_and_conflict() {
 
 #[test]
 fn wrong_usage() {
-    for args in [&["fly"][..], &["get"], &["edit", "x", "-"], &["check", "x", "--at", "1"], &["render", "x", "--scale", "big"], &[]] {
+    for args in [&["fly"][..], &["get"], &["edit", "x", "-"], &["check", "x", "--at", "1"], &["render", "x", "--scale", "big"]] {
         assert_eq!(run(args, "").status.code(), Some(2), "{args:?}");
     }
     assert_eq!(run(&["check", "/nowhere/at/all"], "").status.code(), Some(1));
@@ -372,4 +372,40 @@ fn another_language_and_format_in_one_step_each() {
     told(&["history", &film, "--undo", &last, "--json"], "", 0);
     assert_eq!(value("script/outputs"), json!(["en-wide", "pl-wide"]));
     assert_eq!(told(&["add-language", &film, "en", "--json"], "", 1)["error"], "failed");
+}
+
+#[test]
+fn a_folder_alone_begins_or_opens_a_film() {
+    let dir = TempDir::new();
+    let folder = |name: &str| {
+        let folder = dir.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    };
+    // The editor runs until it is stopped, so it is asked for once and then stopped.
+    let opens = |folder: &Path| {
+        let mut child = Command::new(PROGRAM)
+            .current_dir(folder)
+            .env("AGENTFRAMES_NO_BROWSER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let is_up = lines.by_ref().map_while(Result::ok).any(|line| line.contains("http://127.0.0.1:"));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        is_up
+    };
+    let empty = folder("empty");
+    std::fs::create_dir(empty.join(".git")).unwrap();
+    assert!(opens(&empty) && empty.join("script.json").is_file());
+    let before = std::fs::read(empty.join("script.json")).unwrap();
+    assert!(opens(&empty), "a film that is there is opened");
+    assert_eq!(std::fs::read(empty.join("script.json")).unwrap(), before);
+
+    let full = folder("full");
+    std::fs::write(full.join("notes.txt"), "mine").unwrap();
+    assert!(!opens(&full), "without a person to ask, nothing is put among other files");
+    assert_eq!(std::fs::read_dir(&full).unwrap().count(), 1);
 }

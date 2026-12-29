@@ -9,19 +9,28 @@ It exists because exporting with HyperFrames, which captures HTML frame by frame
 ## Requirements
 
 - Linux on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
-- A stable Rust toolchain.
+- A stable Rust toolchain, for building it.
 - `ffmpeg` with libx264, and `ffprobe`, on the `PATH`.
 
 ## Make a film
 
-```bash
-cargo build --release                         # the first build downloads a prebuilt Skia
-export PATH="$PWD/target/release:$PATH"
+Install it for your user account. This builds the program from source, which takes some minutes:
 
-agentframes new my-film                       # a small film to start from
-agentframes open my-film                      # the editor in your browser
-agentframes render my-film                    # writes my-film/out/en-wide.mp4
+```bash
+npm install -g --install-links github:sanglant/agentframes    # or: cargo install --locked --git https://github.com/sanglant/agentframes
 ```
+
+npm needs `--install-links` here: without it npm 10 links to a folder that it then deletes.
+
+Then, in any folder:
+
+```bash
+mkdir my-film && cd my-film
+agentframes                                   # opens the film of this folder, or begins one
+agentframes render .                          # writes out/en-wide.mp4
+```
+
+In an empty folder `agentframes` makes a small film to start from and opens the editor in your browser. Where a film lies already, it opens that. Beside other files, such as your recordings, it asks first and touches none of them.
 
 `agentframes schema` prints how a film is written, and `agentframes help` lists all commands.
 
@@ -30,10 +39,10 @@ agentframes render my-film                    # writes my-film/out/en-wide.mp4
 For Claude Code, in the folder where you keep the film:
 
 ```bash
-claude mcp add agentframes -- /path/to/agentframes mcp /path/to/my-film
+claude mcp add agentframes -- agentframes mcp
 ```
 
-Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 
