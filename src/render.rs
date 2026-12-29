@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::{bail, ensure, Context, Result};
 
-use skia_safe::Image;
+use skia_safe::{Image, Rect};
 
 use crate::draw::{Assets, Shared, LARGEST};
 use crate::frame::{self, SceneRenderer};
@@ -264,7 +264,7 @@ pub fn shot(film: &Film, base: &Path, seconds: f64) -> Result<Vec<u8>> {
 
 /// The picture at this time in a size of its own, for looking at while somebody works. It is drawn in RGB at once, so it differs from
 /// the film by the rounding of its colours.
-pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize) -> Result<Image> {
+pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize, area: Option<Rect>) -> Result<Image> {
     checked(film, base)?;
     let n = (seconds * film.fps).round();
     let found = film.scenes.iter().find(|s| n >= s.first as f64 && n < (s.first + s.frames) as f64);
@@ -272,7 +272,12 @@ pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize) -> Result<Ima
     let i = n as usize - scene.first;
     let shared = Shared::live();
     let assets = Assets::new(base, &film.fonts, &shared)?;
-    frame::quick(film, scene, base, i, width, &assets)
+    let whole = Rect::from_wh(film.width as f32, film.height as f32);
+    let area = area.map_or(Some(whole), |area| {
+        let mut seen = area;
+        (seen.intersect(whole) && seen.width() >= 1.0 && seen.height() >= 1.0).then_some(seen)
+    });
+    frame::quick(film, scene, base, i, width, area.context("the area lies outside the picture")?, &assets)
 }
 
 /// Text widths for the exporter, so layout needs no browser either. `fonts` is a JSON file with a `fonts` map.

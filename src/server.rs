@@ -197,7 +197,7 @@ impl Editor {
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;
-                let body = app::draft(dir, word("output"), time, width, json!([]))?;
+                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, json!([]))?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/edit") => {
@@ -212,7 +212,7 @@ impl Editor {
                     return Ok(json_answer("200 OK", &app::draft_boxes(dir, body["output"].as_str(), time, ops)?));
                 }
                 let width = body["w"].as_u64().unwrap_or(1280) as usize;
-                let body = app::draft(dir, body["output"].as_str(), time, width, ops)?;
+                let body = app::draft(dir, body["output"].as_str(), time, width, body["area"].as_str().map(area).transpose()?, ops)?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/undo") => app::undo(dir, body()?["seq"].as_u64().context("`seq` is missing")?, Author::Editor)?,
@@ -330,6 +330,12 @@ impl Editor {
         std::io::copy(&mut file.take(size), stream)?;
         Ok(())
     }
+}
+
+/// Four numbers such as `0,0,640,360`.
+fn area(text: &str) -> Result<[f32; 4]> {
+    let numbers: Vec<f32> = text.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+    numbers.try_into().ok().context("`area` must be x,y,w,h in pixels of the film")
 }
 
 fn read(reader: &mut impl BufRead) -> Result<Request> {

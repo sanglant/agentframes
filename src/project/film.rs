@@ -19,6 +19,8 @@ use crate::render::{self, RenderOptions, RenderReport};
 
 /// Seconds. The sound of a film is mixed in memory, and a longer one is most likely a slip.
 const LONGEST: f64 = 3600.0;
+/// The widest part of a picture that is drawn for a screen.
+const SCREEN: usize = 3840;
 const CACHE: &str = ".agentframes/cache";
 /// Unused files of the cache go after this time, and the oldest ones when all are larger than `LARGEST`.
 const UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -115,10 +117,13 @@ pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Resu
     smaller(images::raster_from_data(&info, pixels, w * 4).context("the picture cannot be drawn")?, width)
 }
 
-/// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it.
-pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
+/// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it. Of an `area` (x, y, w, h in
+/// pixels of the film) it can be sharper than the film.
+pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>) -> Result<Vec<u8>> {
     let (film, at) = scene_at(p, output, seconds)?;
-    let image = render::quick(&film, &p.dir, at, width.clamp(16, film.width))?;
+    let most = if area.is_some() { SCREEN } else { film.width };
+    let area = area.map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h));
+    let image = render::quick(&film, &p.dir, at, width.clamp(16, most), area)?;
     let data = image.encode(None, EncodedImageFormat::JPEG, 90).context("the picture cannot be written")?;
     Ok(data.as_bytes().to_vec())
 }

@@ -71,8 +71,8 @@ impl<'a> Plate<'a> {
     }
 }
 
-/// Frame `i` of a scene, `width` pixels wide.
-pub fn quick(film: &Film, scene: &Scene, base: &Path, i: usize, width: usize, assets: &Assets) -> Result<Image> {
+/// Frame `i` of a scene, or only this area of it in pixels of the film, `width` pixels wide.
+pub fn quick(film: &Film, scene: &Scene, base: &Path, i: usize, width: usize, area: Rect, assets: &Assets) -> Result<Image> {
     let t = scene.phase + i as f64 / film.fps;
     let mut reels: Vec<&Reel> = Vec::new();
     for node in scene.under.iter().chain(&scene.over) {
@@ -102,12 +102,13 @@ pub fn quick(film: &Film, scene: &Scene, base: &Path, i: usize, width: usize, as
     });
     assets.reels.borrow_mut().extend(shown?);
 
-    let k = width as f32 / film.width as f32;
-    let height = (film.height as f32 * k).round().max(1.0) as i32;
+    let k = width as f32 / area.width();
+    let height = (area.height() * k).round().max(1.0) as i32;
     let mut surface = surfaces::raster_n32_premul((width as i32, height)).context("the picture is too large")?;
     let canvas = surface.canvas();
     canvas.clear(Color::BLACK);
     canvas.scale((k, k));
+    canvas.translate((-area.left, -area.top));
     scene.under.iter().for_each(|node| draw(canvas, assets, node, t));
     if let (Some(image), Some(v)) = (below?, &scene.video) {
         let area = Rect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32);

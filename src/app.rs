@@ -525,9 +525,9 @@ fn drafted(dir: &Path, ops: Value) -> Result<Project> {
 }
 
 /// The picture at a time as somebody who works on the film sees it, with changes that are not kept yet.
-pub fn draft(dir: &Path, output: Option<&str>, seconds: f64, width: usize, ops: Value) -> Result<Vec<u8>> {
+pub fn draft(dir: &Path, output: Option<&str>, seconds: f64, width: usize, area: Option<[f32; 4]>, ops: Value) -> Result<Vec<u8>> {
     let p = drafted(dir, ops)?;
-    film::quick(&p, &film::output(&p, output)?, seconds, width)
+    film::quick(&p, &film::output(&p, output)?, seconds, width, area)
 }
 
 pub fn draft_boxes(dir: &Path, output: Option<&str>, seconds: f64, ops: Value) -> Result<Value> {
