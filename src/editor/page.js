@@ -64,14 +64,15 @@ function draw() {
 }
 
 function drawPop() {
-  const view = S.pop && S.mode === "montage" ? viewPop() : null, own = $("pop");
+  const view = S.pop ? viewPop() : null, own = $("pop");
   if (S.pop && !view) S.pop = null;
   own.hidden = !view;
   patch(own, view ?? []);
   if (!view) return;
   own.dataset.kind = S.pop.kind;
   own.style.left = `${clamp(S.pop.x - own.offsetWidth / 2, 8, innerWidth - own.offsetWidth - 8)}px`;
-  own.style.top = `${Math.max(8, S.pop.y - own.offsetHeight - 10)}px`;
+  const above = S.pop.y - own.offsetHeight - 10;
+  own.style.top = `${above >= 8 ? above : Math.min((S.pop.bottom ?? S.pop.y) + 10, Math.max(8, innerHeight - own.offsetHeight - 8))}px`;
 }
 
 const iconButton = (name, label, props) => h("button", { class: "icon bare", "aria-label": label, title: label, ...props }, icon(name));
@@ -153,8 +154,8 @@ function viewSide() {
   if (!S.film) return [];
   const all = scenes();
   return [
-    h("div", { key: "tabs", class: "tabs", role: "tablist" }, [["scenes", "Scenes", all.length], ["media", "Media", list(S.assets).filter(asset => asset.kind !== "font").length]].map(([id, name, n]) => h("button", { key: id, role: "tab", "aria-selected": String(S.side === id), onclick: () => { S.side = id; remember(); render(); } }, name, h("span", { class: "soft num" }, n)))),
-    ...(S.side === "media" ? viewMedia() : viewScenes()),
+    h("div", { key: "tabs", class: "tabs", role: "tablist" }, [["scenes", "Scenes", all.length], ["media", "Media", list(S.assets).filter(asset => asset.kind !== "font").length], ["joins", "Transitions"]].map(([id, name, n]) => h("button", { key: id, role: "tab", "aria-selected": String(S.side === id), onclick: () => { S.side = id; remember(); render(); } }, name, n != null && h("span", { class: "soft num" }, n)))),
+    ...(S.side === "media" ? viewMedia() : S.side === "joins" ? viewJoinSide() : viewScenes()),
   ];
 }
 
@@ -205,17 +206,10 @@ function viewScene(scene, i, all) {
 }
 
 function viewLayouts() {
-  const layouts = Object.entries(S.film.template.layouts || {}), close = () => { S.adding = false; render(); setTimeout(() => $("add")?.focus()); };
+  const close = () => { S.adding = false; render(); setTimeout(() => $("add")?.focus()); };
   return [
-    h("div", { key: "head", class: "head" }, h("h2", null, "Choose a layout"), iconButton("x", "Close", { onclick: close })),
-    layouts.length ? h("ul", { key: "layouts", class: "scroll layouts", onkeydown: e => { if (e.key === "Escape") close(); } }, layouts.map(([name, layout]) => {
-      const model = scenes().find(scene => scene.layout === name && S.thumbs.get(`${S.out}/${scene.id}`)?.url), url = model && S.thumbs.get(`${S.out}/${model.id}`).url;
-      const isReady = list(layout.formats).includes(output()?.format), fields = [...fieldsOf(name).keys()];
-      return h("li", { key: name }, h("button", { onclick: () => addScene(name) },
-        h("span", { class: "thumb", style: url ? `background-image:url(${url})` : null }),
-        h("span", { class: "grow" }, h("b", { translate: "no" }, name), h("br"),
-          h("span", { class: "soft" }, isReady ? fields.join(", ") || "no texts" : `not arranged for ${output()?.format}`))));
-    })) : h("div", { key: "none", class: "none" }, h("p", null, "The template has no layouts."), h("p", { class: "soft" }, "Ask your agent to add one to template.json.")),
+    h("div", { key: "head", class: "head" }, h("h2", null, `New scene${sceneOf(S.sel) ? ` after ${S.sel}` : ""}`), iconButton("x", "Close", { onclick: close })),
+    h("ul", { key: "layouts", class: "scroll layouts", onkeydown: e => { if (e.key === "Escape") { e.stopPropagation(); close(); } } }, viewSceneKinds(S.sel)),
   ];
 }
 
@@ -326,7 +320,7 @@ document.onkeydown = e => {
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     "+": () => setZoom(zoom() * 1.5), "=": () => setZoom(zoom() * 1.5), "-": () => setZoom(zoom() / 1.5), "\\": () => { S.zoom = null; render(); },
-    Escape: () => { if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
+    Escape: () => { if (S.pop) closePop(); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];
   if (work) done(work);

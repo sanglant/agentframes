@@ -68,6 +68,7 @@ function endCarry() { S.carry = S.spot = null; S.isDropping = false; render(); }
 /** What the pointer would drop onto. */
 function dropPlace(e, asset) {
   if (S.mode !== "montage" || !S.line) return null;
+  if (asset?.kind === "join") { const near = cutNear(e.clientX, e.clientY); return near && { cut: near.cut, guide: near.at }; }
   const frame = $("frame").getBoundingClientRect();
   if (e.clientX >= frame.left && e.clientX <= frame.right && e.clientY >= frame.top && e.clientY <= frame.bottom) {
     if (asset?.kind === "sound") return { t: S.t };
@@ -94,6 +95,7 @@ document.addEventListener("drop", e => {
   e.preventDefault();
   const asset = S.carry, spot = dropPlace(e, asset), files = [...e.dataTransfer.files];
   endCarry();
+  if (asset?.kind === "join") return spot ? setJoin(spot.cut, asset.join) : toast("Drop it on a cut: the mark between two scenes, or between two clips.");
   if (asset) return spot && addAsset(asset, spot);
   if (files.length) importFiles(files, spot);
 });

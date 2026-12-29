@@ -24,6 +24,7 @@ function viewPanel() {
 function viewProperties() {
   const item = S.pick && isThere(S.pick) ? S.pick : null;
   if (item?.kind === "element") return viewElement(item);
+  if (item?.kind === "cut") return viewCut(item);
   if (item?.kind === "clip") return viewClip(item);
   if (item?.kind === "audio") return viewTrack(item);
   if (item?.kind === "voice") return viewVoice(item);
@@ -35,7 +36,7 @@ function viewSceneProps() {
   if (!scene) return h("div", { class: "none" }, h("p", null, "No scene is selected."));
   const base = `script/scenes/${scene.id}`, fields = fieldsOf(scene.layout, scene), layouts = Object.keys(S.film.template.layouts || {});
   const unused = Object.keys(scene.fields || {}).filter(name => !fields.has(name)), changes = Object.entries(scene.overrides || {});
-  const note = plainField(`${base}/note`, "p-note", "What happens", { rows: "1", placeholder: "What the viewer sees" }), say = narrationField(scene, "p-say", { rows: "2", placeholder: "What is said" }), state = voiceState(scene);
+  const note = plainField(`${base}/note`, "p-note", "What happens", { rows: "1", placeholder: "What the viewer sees" }), say = narrationField(scene, "p-say", { rows: "2", placeholder: "What is said" });
   return h("div", { key: base, class: "body" },
     viewTitle("scenes", scene.id, `Scene ${scenes().indexOf(scene) + 1} of ${scenes().length}`, `${base}`),
     h("section", { key: "fields" },
@@ -47,7 +48,7 @@ function viewSceneProps() {
           [...new Set([scene.layout, ...layouts])].map(name => h("option", { key: name, value: name }, layouts.includes(name) ? name : `${name} (missing)`)))))),
     h("section", { key: "plan" }, h("div", { class: "f" }, h("label", { for: "p-note" }, "What happens"), h("textarea", note.own), underField(`${base}/note`, null, note.draft, "p-note")),
       h("div", { class: "f" }, h("label", { for: "p-say" }, "Narration"), h("textarea", say.own), underField(`${base}/voice/text`, null, say.draft, "p-say"),
-        state && h("p", { class: "mark", "data-kind": state[0] === "ok" ? "ok" : "warning" }, icon(state[0] === "ok" ? "ok" : "voice"), state[1]))),
+        viewVoiceStates(scene))),
     changes.length > 0 && h("section", { key: "changes" }, h("div", { class: "f" }, h("span", { class: "lab" }, "Changed in this scene only"), changes.map(([id, change]) => h("div", { key: id, class: "row" },
       h("p", { class: "grow" }, h("b", { translate: "no" }, id), " ", h("span", { class: "soft" }, pick(change?.hidden) === true ? "hidden" : Object.keys(change || {}).join(", "))),
       h("button", { class: "link", onclick: () => act(() => [{ op: "remove", path: `${base}/overrides/${id}` }], "Back to the template") }, "Back to template"))))),
@@ -236,7 +237,8 @@ function viewElement(item) {
     h("section", { key: "layer" }, h("h3", { class: "lab" }, "Layer"), i >= 0 && h("div", { class: "acts" },
       h("button", { disabled: i >= stack.length - 1, title: "Page up", onclick: () => shiftLayer(item, 1) }, icon("up"), "Forward"), h("button", { disabled: i <= 0, title: "Page down", onclick: () => shiftLayer(item, -1) }, icon("down"), "Backward")),
       h("div", { class: "acts" }, item.source === "film" ? h("button", { title: "Moves along with the scene, and is cut to its length", onclick: () => makeScene(item) }, "Put into a scene") : !over && h("button", { title: "Can then last over several scenes", onclick: () => makeFilm(item) }, "Show it over the film"),
-        h("button", { onclick: () => deleteItem(item) }, icon("bin"), over && S.scope === "scene" ? "Hide in this scene" : "Delete"))),
+        h("button", { onclick: () => deleteItem(item) }, icon("bin"), over && S.scope === "scene" ? "Hide in this scene" : "Delete"),
+        item.scene && S.line?.scenes.at(-1)?.id !== item.scene && !["repeat", "captions", "clip"].includes(kind) && h("button", { title: "Copies it with its name, so that a morph moves it from its place here to its place there", onclick: () => takeAlong(item) }, icon("next"), "Take to the next scene"))),
     src && h("section", { key: "file" }, fileField(item.id, src, KINDS_FOR[kind] ?? [], value => set({ src: value }, "Change the file"))),
     back(item.scene ?? S.sel));
 }
@@ -298,12 +300,11 @@ function viewTrack(item) {
 }
 
 function viewVoice(item) {
-  const base = `script/scenes/${item.scene}`, scene = sceneOf(item.scene), voice = pick(scene.voice), say = narrationField(scene, "v-say", { rows: "3" }), state = voiceState(scene), pads = S.film.script.voice || {}, sounds = list(S.assets).filter(asset => asset.kind === "sound");
+  const base = `script/scenes/${item.scene}`, scene = sceneOf(item.scene), voice = pick(scene.voice), say = narrationField(scene, "v-say", { rows: "3" }), pads = S.film.script.voice || {}, sounds = list(S.assets).filter(asset => asset.kind === "sound");
   return h("div", { key: barKey(item), class: "body" }, viewTitle("voice", "Voice", `Narration of scene ${item.scene}`),
     h("section", { key: "say" }, h("div", { class: "f" }, h("label", { for: "v-say" }, "What is said"), h("textarea", say.own), underField(`${base}/voice/text`, null, say.draft, "v-say")),
-      state && h("p", { class: "mark", "data-kind": state[0] === "ok" ? "ok" : "warning" }, icon(state[0] === "ok" ? "ok" : "voice"), state[1], state[2] != null && h("span", { class: "soft num" }, `${voice.src ? "" : "about "}${state[2].toFixed(1)} s`))),
-    h("section", { key: "file" }, choiceField("Recording", voice.src, [["", "Not recorded yet"], ...sounds.map(asset => [asset.src, fileName(asset.src)])], value => value ? setVoice(item.scene, assetOf(value)) : act(() => [{ op: "remove", path: `${resolve(`${base}/voice`).path}/src` }], "Remove the recording")),
-      voice.src && !voice.timings && !/\.json$/.test(voice.src) && h("p", { class: "soft" }, "Captions and spoken cues need the word times of this recording. Your agent can add them as “timings”.")),
+      viewVoiceStates(scene)),
+    h("section", { key: "file" }, choiceField("Recording", voice.src, [["", "Not recorded yet"], ...sounds.map(asset => [asset.src, fileName(asset.src)])], value => value ? setVoice(item.scene, assetOf(value)) : act(() => ["src", "made_from", "timings"].filter(key => voice[key] !== undefined).map(key => ({ op: "remove", path: `${resolve(`${base}/voice`).path}/${key}` })), "Remove the recording"))),
     h("section", { key: "pads" }, h("div", { class: "pair" }, plainNumber(`${base}/voice/lead`, "Silence before", { unit: "s", hint: String(pads.lead ?? 0.5), least: 0, isOptional: true, step: 0.1 }), plainNumber(`${base}/voice/tail`, "Silence after", { unit: "s", hint: String(pads.tail ?? 0.7), least: 0, isOptional: true, step: 0.1 })),
       h("div", { class: "acts" }, h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete"))),
     back(item.scene));

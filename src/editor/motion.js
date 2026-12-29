@@ -261,7 +261,7 @@ const momentsOf = (model, row) => [...new Set(model.entries.flatMap(own => Objec
 function loopMove() {
   if (S.loop) return stop();
   const item = S.pick;
-  if (item?.kind === "cut") return loopRange(item.at - 0.7, item.at + (joinOf(item)?.length ?? 0) + 0.7);
+  if (item?.kind === "cut") { const { at, length } = joinOf(item); return loopRange(at - 0.7, at + length + 0.7); }
   if (item?.kind !== "element") return toast("Select a layer that moves, or a cut. Then this plays it over and over.");
   const chosen = chosenKeys().map(key => key.at), model = motionModel(item), all = chosen.length > 1 ? chosen : momentsOf(model);
   if (!all.length) return loopRange(Math.max(model.win.from - 0.3, S.t - 1), Math.min(model.win.to + 0.3, S.t + 1.5));
@@ -344,7 +344,7 @@ function viewKeyRows(item) {
         const key = used.map(prop => own.tracks[prop].find(key => Math.abs(key.at - times[i]) < 1e-3)).find(Boolean), a = Math.min(put(i - 1), put(i)), wide = Math.abs(put(i) - put(i - 1)) * pps, isOn = S.pop?.kind === "ease" && S.pop.ids.includes(ids[i]);
         kids.push(h("button", { key: `s-${ids[i]}`, class: "kseg", "data-on": isOn, "aria-label": `${name}: ${easeName(key.ease)}. Change the curve.`, title: S.isDragging ? null : `${easeName(key.ease)}. Click to choose another curve.`, style: `left:${x(a)}px;width:${wide.toFixed(1)}px`,
           onpointerdown: e => { e.stopPropagation(); }, onclick: e => openPop({ kind: "ease", ids: [ids[i]] }, e.currentTarget.getBoundingClientRect()) },
-          h("svg", { viewBox: "0 0 100 16", preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: curvePath(key.ease, 100, 16) }))));
+          h("svg", { viewBox: "0 0 100 16", preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: curvePath(key.ease, 100, 16, 0.18, 0.82) }))));
       }
       times.forEach((at, i) => kids.push(h("b", { key: `k-${ids[i]}`, class: "kf", role: "button", tabindex: "0", "aria-pressed": String(S.keys.has(ids[i])), "data-here": Math.abs(at - t) < near(), "aria-label": `${name} keyframe at ${short(at)}${tellValue(model, row, at)}`, title: S.isDragging ? null : `${name} at ${short(at)}${tellValue(model, row, at)}`, style: `left:${x(put(i))}px`,
         onpointerdown: e => { e.stopPropagation(); if (!e.button) dragKeys(e, item, ids[i], [ids[i]]); },
@@ -372,7 +372,7 @@ function tellValue(model, row, at) {
 
 // ---------- The small window for a choice at the pointer
 
-function openPop(pop, rect) { S.pop = { ...pop, x: rect.left + rect.width / 2, y: rect.top, item: S.pick }; render(); setTimeout(() => ($("pop").querySelector("[aria-pressed=true], [aria-checked=true]") ?? $("pop").querySelector("button"))?.focus({ preventScroll: true })); }
+function openPop(pop, rect) { S.pop = { ...pop, x: rect.left + rect.width / 2, y: rect.top, bottom: rect.bottom, item: S.pick }; render(); setTimeout(() => ($("pop").querySelector("[aria-pressed=true], [aria-checked=true]") ?? $("pop").querySelector("button"))?.focus({ preventScroll: true })); }
 const closePop = () => { S.pop = null; render(); };
 addEventListener("pointerdown", e => { if (S.pop && !e.target.closest("#pop")) closePop(); }, true);
 $("pop").onkeydown = e => {
@@ -405,6 +405,8 @@ function viewPop() {
       h("div", { key: "acts", class: "acts" }, h("button", { class: "main", onclick: () => freePreset(item, id) }, icon("key"), "Turn into keyframes"), h("button", { onclick: () => { S.pop = null; act(() => writes(item, { motion: ((rest = list(read(item, "motion")).filter(entry => entry.id !== id)) => rest.length ? rest : undefined)() }), "Remove the motion"); } }, icon("bin"), "Remove"))];
   }
   if (kind === "join") return viewJoinPop();
+  if (kind === "scene") return [h("header", { key: "head", class: "pophead" }, h("b", null, S.pop.after ? `New scene after ${S.pop.after}` : "The first scene"), iconButton("x", "Close", { onclick: closePop })), h("ul", { key: "list", class: "layouts" }, viewSceneKinds(S.pop.after))];
+  if (kind === "drop") return viewDropPop();
   return null;
 }
 

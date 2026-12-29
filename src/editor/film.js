@@ -213,6 +213,7 @@ const isPicture = kind => ["image", "svg", "video", "clip"].includes(kind);
 
 /** Whether what is selected is still in the film. */
 function isThere(item) {
+  if (item.kind === "cut") return !!joinOf(item);
   if (item.kind === "audio") return !!at(`script/audio/${item.id}`);
   if (item.kind === "element" && item.source === "film") return !!elementOf(item);
   const scene = sceneOf(item.scene);

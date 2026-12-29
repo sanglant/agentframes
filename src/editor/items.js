@@ -121,7 +121,7 @@ const isInside = (t, from, to) => t > from + 0.5 / fps() && t < to - 0.5 / fps()
 const atEnd = entry => isObject(entry?.at) && "end" in entry.at;
 
 function split(item = S.pick, t = S.t) {
-  if (!item) return splitScene(S.sel, t);
+  if (!item || item.kind === "cut") return splitScene(S.sel, t);
   if (item.kind === "voice") return toast("A voice cannot be cut here. Split its text in the script view.");
   if (item.kind === "audio") return splitTrack(item, t);
   if (item.kind === "clip") return splitClip(item, t);
@@ -222,12 +222,12 @@ function splitScene(id, t, texts) {
     if (at != null) texts = [text.slice(0, at), text.slice(at).trim()];
   }
   if (voice?.src && time.voice && t < time.voice.to) return toast(`The recorded voice of ${id} runs over this moment and cannot be cut. Split after it, or split the recording first.`);
-  const next = freeId(id);
+  const next = freeId(id), isLed = texts && resolve(`script/scenes/${id}/length`).value === "voice";
   return tryTo(() => {
     const [clips, laterClips] = cutClips(scene.clips, cut), [elements, laterElements] = cutElements(scene.elements, cut);
     const kept = (value, key) => value.length ? { [key]: value } : {}, { clips: _, elements: __, ...rest } = structuredClone(scene);
-    const first = { ...rest, length: texts ? "voice" : cut, ...kept(clips, "clips"), ...kept(elements, "elements") };
-    const second = { ...structuredClone(rest), id: next, length: texts ? "voice" : ms(time.to - time.from - cut), ...kept(laterClips, "clips"), ...kept(laterElements, "elements") };
+    const first = { ...rest, length: isLed ? "voice" : cut, ...kept(clips, "clips"), ...kept(elements, "elements") };
+    const second = { ...structuredClone(rest), id: next, length: isLed ? "voice" : ms(time.to - time.from - cut), ...kept(laterClips, "clips"), ...kept(laterElements, "elements") };
     if (texts) { first.voice = { ...voice, text: texts[0] }; second.voice = { ...structuredClone(voice), text: texts[1] }; delete first.voice.captions; delete second.voice.captions; }
     else delete second.voice;
     const all = scenes(), before = all[all.findIndex(other => other.id === id) + 1]?.id;
@@ -239,7 +239,7 @@ function splitScene(id, t, texts) {
 
 function copyItem(item = S.pick) {
   if (!item) return S.sel && duplicate(S.sel);
-  if (item.kind === "voice") return;
+  if (["voice", "cut"].includes(item.kind)) return;
   if (item.kind === "audio") {
     const id = freeId(item.id, new Set(list(S.film.script.audio).map(idOf))), bar = S.line?.audio.find(track => track.id === item.id);
     return tryTo(() => {
@@ -270,6 +270,7 @@ function copyItem(item = S.pick) {
 function deleteItem(item = S.pick) {
   if (item === S.pick && pickedKeys().size) return deleteKeys();
   if (!item) return S.sel && remove(S.sel);
+  if (item.kind === "cut") return setJoin(item, { kind: "cut" });
   const undoable = text => seq => seq && toast(text, ["Undo", () => takeBack(steps().find(step => step.active.includes(seq)))], "info");
   const clear = () => { S.pick = null; };
   if (item.kind === "audio") return act(() => [{ op: "remove", path: `script/audio/${item.id}` }], "Delete the sound", clear).then(undoable(`Deleted ${item.id}`));
@@ -361,12 +362,13 @@ function addSound(asset, t) {
 }
 function setVoice(scene, asset) {
   const own = sceneOf(scene);
+  let isLonger = false;
   if (!own) return;
   return act(() => {
     const { src, timings, made_from, captions, ...kept } = pick(own.voice) || {}, voice = { src: asset.src, ...kept }, pads = S.film.script.voice || {};
     const needs = (voice.lead ?? pads.lead ?? 0.5) + asset.seconds + (voice.tail ?? pads.tail ?? 0.7), time = timesOf(scene);
-    return [{ op: "set", path: `script/scenes/${scene}/voice`, value: voice }, ...(resolve(`script/scenes/${scene}/length`).value !== "voice" && time && time.seconds < needs ? [{ op: "set", path: `script/scenes/${scene}/length`, value: "voice" }] : [])];
-  }, "Set the voice", () => choose({ kind: "voice", id: "voice", scene })).then(seq => seq && toast(`${fileName(asset.src)} is the voice of ${scene} now`, null, "info"));
+    return [{ op: "set", path: `script/scenes/${scene}/voice`, value: voice }, ...((isLonger = resolve(`script/scenes/${scene}/length`).value !== "voice" && !!time && time.seconds < needs - 0.02) ? [{ op: "set", path: resolve(`script/scenes/${scene}/length`).path, value: "voice" }] : [])];
+  }, "Set the voice", () => choose({ kind: "voice", id: "voice", scene })).then(seq => seq && toast(`${fileName(asset.src)} is the voice of ${scene} now.${isLonger ? ` It is longer than the scene, so ${scene} lasts ${timesOf(scene)?.seconds.toFixed(1)} s and follows it.` : ""}`, ["Undo", () => takeBack(steps().find(step => step.active.includes(seq)))], "info"));
 }
 function addClip(asset, { scene, slot, t }) {
   const path = `script/scenes/${scene}/clips`, all = list(at(path)), id = freeClip(all), home = lineScene(scene);

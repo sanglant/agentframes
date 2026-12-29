@@ -210,15 +210,6 @@ async function act(make, label, after, base) {
 
 // ---------- Scenes
 
-function addScene(layout) {
-  const id = freeId(layout), next = scenes()[scenes().findIndex(scene => scene.id === S.sel) + 1]?.id;
-  S.adding = false;
-  act(() => [{ op: "insert", path: "script/scenes", value: { id, layout, length: 3, fields: missingFields(layout) }, ...(next && { before: next }) }],
-    "Add scene", () => { S.sel = id; S.jump = true; }).then(done => {
-    land();
-    if (done) setTimeout(() => { const first = document.querySelector(S.mode === "script" ? `[data-row="${CSS.escape(S.sel)}"] textarea` : "#tab-body textarea"); first?.focus(); first?.select(); });
-  });
-}
 function duplicate(id) {
   const copy = freeId(id), all = scenes(), next = all[all.findIndex(scene => scene.id === id) + 1]?.id;
   act(() => [{ op: "insert", path: "script/scenes", value: { ...structuredClone(sceneOf(id)), id: copy }, ...(next && { before: next }) }],
