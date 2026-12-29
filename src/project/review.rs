@@ -7,7 +7,7 @@ use skia_safe::Color;
 use super::accept::loose_ends;
 use super::check::{merged, rounded, Finding, Severity, Site};
 use super::compile::Compiled;
-use super::format::{Kind, Scene, Script, Template};
+use super::format::{Cue, Kind, Scene, Script, Template};
 use super::layout::{Placed, Rect};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
@@ -63,7 +63,7 @@ fn claim(message: &str) -> String {
 
 fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Output) -> Vec<Finding> {
     let mut found = Vec::new();
-    for ((scene, time), placed) in script.scenes.iter().zip(&compiled.scenes).zip(&compiled.placed) {
+    for (((scene, time), placed), over) in script.scenes.iter().zip(&compiled.scenes).zip(&compiled.placed).zip(&compiled.over) {
         let site = Site { output: &output.name, scene: &scene.id };
         if let Some(layout) = template.layouts.get(&scene.layout).filter(|layout| !layout.formats.contains(&output.format)) {
             let message =
@@ -91,6 +91,13 @@ fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Ou
                 let message = "there is no audio yet; the length is a guess from `text`".into();
                 found.push(warning(site.error("voice-missing", "voice", None, message, "make the audio and set `src`".into())));
             }
+            let has_captions = |placed: &[Placed]| placed.iter().any(shows_captions);
+            let has_phrases = scene.cues.values().any(|cue| matches!(cue, Cue::Phrase { .. }));
+            if voice.spoken.is_guessed && (has_phrases || has_captions(placed) || has_captions(over)) {
+                let message = "the audio has no word times, so captions and spoken cues come only near their words".into();
+                let fix = "add `timings`, a JSON list of [start, end, \"word\"], or use an ElevenLabs file";
+                found.push(warning(site.error("timings-missing", "voice", None, message, fix.into())));
+            }
             if voice::outdated(own, &voice.spoken) {
                 let message = "the audio says something else than `text`".into();
                 let fix = "make the audio again, or correct `text`";
@@ -107,6 +114,10 @@ fn scenes(script: &Script, template: &Template, compiled: &Compiled, output: &Ou
         contrast(placed, template, site, &mut found);
     }
     found
+}
+
+fn shows_captions(placed: &Placed) -> bool {
+    placed.element.kind == Kind::Captions || placed.children.iter().any(shows_captions)
 }
 
 fn warning(finding: Finding) -> Finding {

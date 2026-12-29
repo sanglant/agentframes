@@ -52,11 +52,15 @@ fn edit_and_conflict() {
 
     let answer = told(&["edit", &film, "-", "--base", &base, "--json"], &set("Second"), 1);
     assert_eq!((&answer["error"], &answer["details"][0]["current"]), (&json!("conflict"), &json!("First")));
+    // With the present value and revision the next try needs no other question.
+    told(&["edit", &film, "-", "--base", answer["revision"].as_str().unwrap(), "--json"], &set("Second"), 0);
+    let base = revision(&film);
+    told(&["edit", &film, "-", "--base", &base, "--json"], &set("First"), 0);
     let changes = told(&["history", &film, "--json"], "", 0);
     let last = changes["changes"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["author"], "agent");
     told(&["history", &film, "--undo", &last["seq"].to_string(), "--json"], "", 0);
-    assert_eq!(told(&["get", &film, TITLE], "", 0)["value"], "Your film starts here");
+    assert_eq!(told(&["get", &film, TITLE], "", 0)["value"], "Second");
     // A new film does not go over an old one, and a wrong path names what is there.
     assert!(told(&["new", &film, "--json"], "", 1)["message"].as_str().unwrap().contains("not empty"));
     assert!(told(&["get", &film, "script/scenes/nope", "--json"], "", 1)["message"].as_str().unwrap().contains("opening"));

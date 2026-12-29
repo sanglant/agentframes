@@ -101,6 +101,17 @@
           }
         }
       ]
+    },
+    "recording": {
+      "formats": ["wide"],
+      "elements": [
+        { "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "ink" },
+        { "id": "recording", "kind": "clip", "x": 0, "y": 0, "w": 1920, "h": 1080 }
+      ]
+    },
+    "blank": {
+      "formats": ["wide"],
+      "elements": [{ "id": "background", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": "paper" }]
     }
   }
 }

@@ -29,6 +29,7 @@ fn spoken(text: &str) -> Spoken {
         text: text.into(),
         starts: (0..count).map(|i| i as f64 / 10.0).collect(),
         ends: (1..=count).map(|i| i as f64 / 10.0).collect(),
+        is_guessed: false,
     }
 }
 
@@ -205,7 +206,7 @@ fn audio_with_word_timings() {
 
     voice.timings = None;
     let silent = voice::load(dir.path(), &voice).unwrap();
-    assert_eq!((silent.text.as_str(), silent.seconds), ("", 2.0));
+    assert_eq!((silent.text.as_str(), silent.seconds), ("Add the filter", 2.0));
     assert!(voice::captions(&silent, 44).is_empty());
     assert!(!voice::outdated(&voice, &silent), "nothing to compare with");
     assert!(!dir.join(".agentframes").exists(), "only ElevenLabs audio is cached");
@@ -325,4 +326,16 @@ fn a_planned_voice() {
     assert_eq!((spoken.audio, spoken.text.as_str()), (None, "Zażółć gęślą jaźń. And one more."));
     assert!((2.0..3.5).contains(&spoken.seconds), "{}", spoken.seconds);
     assert!(voice::load(dir.path(), &voice_of(json!({}))).is_err() && voice::load(dir.path(), &voice_of(json!({ "text": " " }))).is_err());
+}
+
+#[test]
+fn audio_without_word_times() {
+    let dir = TempDir::new();
+    let wav = dir.join("vo.wav");
+    common::ffmpeg(&["-f", "lavfi", "-i", "sine=d=4", wav.to_str().unwrap()]);
+    let spoken = voice::load(dir.path(), &voice_of(json!({ "src": "vo.wav", "text": "One here. Two there." }))).unwrap();
+    assert!(spoken.is_guessed && spoken.seconds == 4.0 && (spoken.ends.last().unwrap() - 4.0).abs() < 0.2, "{:?}", spoken.ends.last());
+    let lines: Vec<String> = voice::captions(&spoken, 44).into_iter().map(|line| line.text).collect();
+    assert_eq!(lines, ["One here.", "Two there."]);
+    assert!(voice::load(dir.path(), &voice_of(json!({ "src": "vo.wav" }))).unwrap().text.is_empty());
 }

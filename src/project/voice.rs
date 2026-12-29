@@ -23,6 +23,8 @@ pub struct Spoken {
     /// One entry per character of `text`, in seconds from the start of the audio.
     pub starts: Vec<f64>,
     pub ends: Vec<f64>,
+    /// The times are spread over the audio, because nobody told when each word is said.
+    pub is_guessed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,13 +84,25 @@ pub fn load(dir: &Path, v: &Voice) -> Result<Spoken> {
     let timed = v.timings.as_ref().map_or_else(|| src.clone(), |t| dir.join(t));
     within(&letters, media.seconds).with_context(|| timed.display().to_string())?;
     let letters = without_tags(letters);
+    if let (true, Some(text)) = (letters.is_empty(), v.text.as_deref().filter(|text| !text.trim().is_empty())) {
+        return Ok(spread(text, audio, media.seconds));
+    }
     Ok(Spoken {
         audio: Some(audio),
         seconds: media.seconds,
         text: letters.iter().map(|l| l.c).collect(),
         starts: letters.iter().map(|l| l.start).collect(),
         ends: letters.iter().map(|l| l.end).collect(),
+        is_guessed: false,
     })
+}
+
+/// The text at an even pace over the whole audio: captions near their words are better than none.
+fn spread(text: &str, audio: PathBuf, seconds: f64) -> Spoken {
+    let mut spoken = planned(text);
+    let share = seconds / spoken.seconds.max(1e-6);
+    spoken.starts.iter_mut().chain(&mut spoken.ends).for_each(|time| *time *= share);
+    Spoken { audio: Some(audio), seconds, is_guessed: true, ..spoken }
 }
 
 /// Speech at a usual pace, so that a film can be planned before its voices are made.
@@ -102,7 +116,7 @@ fn planned(text: &str) -> Spoken {
         now += if matches!(c, '.' | '?' | '!') { PAUSE } else { 0.0 };
     }
     let seconds = ends.last().copied().unwrap_or_default();
-    Spoken { audio: None, seconds, text, starts, ends }
+    Spoken { audio: None, seconds, text, starts, ends, is_guessed: false }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {

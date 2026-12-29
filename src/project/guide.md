@@ -102,7 +102,7 @@ template.json:
 | `cues` | Named moments: seconds, a spoken phrase, or `{"phrase": "again", "nth": 2}` |
 | `elements` | Extra elements of this scene only: `{"after": "title", "element": {...}}`; without `after` on top |
 | `overrides` | Changes of single elements in this scene: `{"title": {"y": 300, "hidden": false}}`. `null` takes a property away. Elements inside a repeat have a path: `"points/2/text"` |
-| `transition` | Only `{"kind": "cut"}` works so far |
+| `transition` | How the scene comes, see Transitions |
 | `only` | The scene is only in outputs with these variants: `["social"]`, `["pl+tall"]` |
 
 ### Variants
@@ -135,12 +135,26 @@ Any element can have a time, and the film can have elements of its own over all 
 
 A scene can be planned before anything is recorded: `"note"` says what happens, and a `voice` with only `text` gets a likely length and captions. `check` reminds of it with `voice-missing` until the audio has its `src`.
 
+### Transitions
+
+`"transition": {"kind": "crossfade", "length": 0.5, "direction": "left", "ease": "power2InOut"}` on the scene or the clip that comes. The one before goes on below it for that time, so nothing in the film moves: no scene, voice or music starts at another moment. A clip needs that much more of its file; otherwise its last frame stays.
+
+| Kind | What happens |
+|---|---|
+| `cut` | Nothing, as without a transition |
+| `crossfade` | The new one fades in over the old one |
+| `slide` | Both move; `direction` says where to: `left` (usual), `right`, `up`, `down` |
+| `wipe` | An edge moves in the `direction` (usually `right`) and uncovers the new one |
+| `morph` | Between scenes only. An element that has the same id and kind in both goes from its old place, size, angle and colour to the new ones, all others fade |
+
+For a morph give an element the same id in both scenes, also in different layouts or groups. Its entrance in the new scene and its exit in the old one do not play, because it is there all the time.
+
 ### Voice
 
 `{"src": "vo/intro.json", "text": "What is said.", "captions": ["What is", "said."]}`
 
 - `src` is an ElevenLabs file with timestamps, or a sound file, with `timings` for captions and spoken cues: a JSON list of `[start, end, "word"]`.
-- `text` is what should be said. If the audio says something else, `check` warns. `made_from` gives the text of the audio when the timings lack punctuation.
+- `text` is what should be said. If the audio says something else, `check` warns. For a sound file set `made_from` to the text at the time of the recording: only then a later change of `text` is noticed.
 - `captions` replaces the lines that are made from the speech. `lead` and `tail` replace the film's.
 
 ### Sound
@@ -202,7 +216,7 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 `"motion": [{"id": "in", "at": 0.2, "preset": "rise", "with": {"from": 64}}]`, or own `tracks` instead of a preset.
 
 - `tracks`: per property a list of `[time, value, ease]`. The ease belongs to the way into that keyframe; without one it is `power1Out`. Before the first keyframe its value holds, after the last one too.
-- Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `rotation` (degrees), `blur` (pixels), `clipRight` and `clipBottom` (pixels cut off).
+- Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `scaleY`, `rotation` (degrees), `blur` (pixels), `clipRight` and `clipBottom` (pixels cut off).
 - Eases: `none`, `power1In` `power1Out` `power1InOut`, `power2In` `power2Out` `power2InOut`, `power3In` `power3Out` `power3InOut`, `expoIn` `expoOut`, `sineIn` `sineOut` `sineInOut`, `back2Out`, `backIn(1.7)`, `backOut(1.7)`.
 - `at` is seconds of the scene, `{"start": 0.2}`, `{"end": -0.5}` (from the end), `{"cue": "name", "offset": 0.1}`, `{"clip": "c1"}`, or inside captions `{"item": "start"}` and `{"item": "end"}`.
 - `"fit": "end"` makes the times shares of what is left of the scene: `[[0, 0], [1, 1, "none"]]` runs until its end.
@@ -221,6 +235,8 @@ A list; all are applied, or none.
 | `{"op": "rename", "path": P, "id": NEW}` | Changes an id or a name and everything that refers to it |
 
 Paths start with `script` or `template` and use ids, not numbers: `script/scenes/hello/fields/title`, `script/scenes/hello/clips/c1/in`, `template/layouts/title/elements/title/x`, `template/tokens/colors/ink`. An element is found by its id alone, however deep it lies. A value that has variants takes the variant as one more step: `script/scenes/hello/fields/title/pl`. For a plain value, set the whole: `{"*": "Hello", "pl": "Cześć"}`. A list without ids, such as `content` or a field with rows, is set as a whole.
+
+A refused edit answers with the `revision` that the film has now, and a conflict with the present values: decide with them, and send the edit again for that revision.
 
 Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base` (read the film again), `io`.
 
@@ -248,5 +264,6 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `off-picture` | Warning: move the element into the picture |
 | `low-contrast` | Warning: change the colour of the text or of what is below |
 | `voice-missing` | Warning: the voice is only planned; make the audio and set `src` |
+| `timings-missing` | Warning: captions and spoken cues are spread evenly over the audio; add `timings` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
 | `field-unused`, `override-unused` | Warning: remove it, or correct the name |

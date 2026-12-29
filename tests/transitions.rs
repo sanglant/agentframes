@@ -125,10 +125,10 @@ fn morph() {
     near(&all[39], (20, 160), [102, 102, 102]);
     near(&all[39], (300, 10), [153, 153, 153]);
     // Afterwards nothing jumps: the entrance does not play.
-    for n in 45..60 {
-        near(&all[n], (182, 62), BLUE);
-        near(&all[n], (298, 98), BLUE);
-        near(&all[n], (178, 80), [0, 0, 0]);
+    for frame in &all[45..60] {
+        near(frame, (182, 62), BLUE);
+        near(frame, (298, 98), BLUE);
+        near(frame, (178, 80), [0, 0, 0]);
     }
 }
 
@@ -155,12 +155,12 @@ fn a_clip_plays_on_under_the_next_scene_and_the_next_clip() {
         let mut p = project(&dir, [screen.clone(), json!([back("#000000")])], json!({"transition": transition}));
         p.script["scenes"][0]["clips"] = json!([{"id": "c", "slot": "screen", "src": src}]);
         let got = lumas(&export(&p));
-        for n in 0..45 {
+        for (n, got) in got.iter().enumerate().take(45) {
             // A file that is over keeps showing its last frame.
             let below = 40.0 + 2.0 * if plays_on || n < 30 { n as f64 } else { 29.0 };
             let share = (n as f64 - 30.0).max(0.0) / 15.0;
             let want = below + (16.0 - below) * share;
-            assert!((got[n] - want).abs() <= 2.5, "{src}, frame {n}: {}, wanted {want}", got[n]);
+            assert!((got - want).abs() <= 2.5, "{src}, frame {n}: {got}, wanted {want}");
         }
     }
     // Between two clips of one slot. The first is cut at 0.5 s and goes on from there while the second one comes.
@@ -170,10 +170,10 @@ fn a_clip_plays_on_under_the_next_scene_and_the_next_clip() {
         {"id": "c2", "slot": "screen", "src": "long.mp4", "in": 2, "transition": {"kind": "crossfade", "length": 0.2, "ease": "none"}},
     ]);
     let got = lumas(&export(&p));
-    for n in 0..30 {
+    for (n, got) in got.iter().enumerate().take(30) {
         let (old, new) = (40.0 + n as f64 * 2.0, 40.0 + (60.0 + n as f64 - 15.0) * 2.0);
         let share = ((n as f64 - 15.0) / 6.0).clamp(0.0, 1.0);
         let want = old + (new - old) * share;
-        assert!((got[n] - want).abs() <= 2.5, "frame {n}: {}, wanted {want}", got[n]);
+        assert!((got - want).abs() <= 2.5, "frame {n}: {got}, wanted {want}");
     }
 }

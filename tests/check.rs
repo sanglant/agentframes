@@ -130,6 +130,14 @@ fn a_voice_and_what_belongs_to_it() {
     let lines = json!({ "captions": ["Wrong words that nobody", "ever said in this place"] });
     only(&spoken(&dir, json!("voice"), lines), "captions-outdated", Severity::Warning);
     only(&spoken(&dir, json!("voice"), json!({ "lead": -1 })), "out-of-range", Severity::Error);
+    // Without word times the captions stay, spread over the audio, and that is told where captions are shown.
+    let plain = |extra: Value| {
+        let mut all = json!({ "timings": null, "text": "Hello there, everyone!" });
+        all.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        spoken(&dir, json!("voice"), all)
+    };
+    assert_eq!(plain(json!({})), []);
+    only(&plain(json!({ "made_from": "Hello you." })), "voice-outdated", Severity::Warning);
 }
 
 #[test]

@@ -147,6 +147,11 @@ fn the_timeline_and_where_things_are() {
     assert_eq!((&told["seconds"], &told["w"], &told["scenes"][1]["from"]), (&json!(2.0), &json!(320), &json!(1.0)));
     let v = &told["elements"][0];
     assert_eq!([&v["id"], &v["from"], &v["to"], &v["source"]], [&json!("v"), &json!(0.5), &json!(1.5), &json!("film")]);
+    let tween = &v["tweens"][0];
+    assert_eq!(
+        [&tween["prop"], &tween["to"], &tween["start"], &tween["end"], &tween["ease"]],
+        [&json!("x"), &json!(60.0), &json!(0.5), &json!(1.5), &json!("none")]
+    );
     let bars = told["scenes"][1]["elements"].as_array().unwrap();
     let bars: Vec<_> = bars.iter().map(|bar| (bar["id"].clone(), bar["source"].clone(), bar["from"].clone(), bar["to"].clone())).collect();
     assert_eq!(bars, [(json!("back"), json!("layout"), json!(1.0), json!(2.0)), (json!("dot"), json!("scene"), json!(1.5), json!(2.0))]);

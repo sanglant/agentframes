@@ -40,11 +40,32 @@ fn chosen(p: &Project, name: Option<&str>) -> Result<Vec<Output>> {
     }
 }
 
+/// The revision that the film has after a refused change, for the next try.
+#[derive(Debug)]
+struct Now(String);
+
+impl std::fmt::Display for Now {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the film is at revision {}", self.0)
+    }
+}
+
+fn refused_at(store: &Store, e: EditError) -> anyhow::Error {
+    let error = anyhow::Error::from(e);
+    match store.project() {
+        Ok(p) => error.context(Now(p.revision())),
+        Err(_) => error,
+    }
+}
+
 /// An error as an answer that a program can read.
 pub fn failure(e: &anyhow::Error) -> Value {
     if let Some(edit) = e.downcast_ref::<EditError>() {
         let mut told = serde_json::to_value(edit).unwrap_or_default();
         told["message"] = json!(edit.to_string());
+        if let Some(Now(revision)) = e.downcast_ref::<Now>() {
+            told["revision"] = json!(revision);
+        }
         return told;
     }
     if let Some(Refused(found)) = e.downcast_ref::<Refused>() {
@@ -136,13 +157,13 @@ pub fn edit(dir: &Path, base: &str, ops: Value, author: Author) -> Result<Value>
     let ops: Vec<Op> =
         serde_json::from_value(ops).context("the operations must be a list such as [{\"op\": \"set\", \"path\": ..., \"value\": ...}]")?;
     let store = Store::open(dir)?;
-    let entry = store.edit(base, author, ops)?;
+    let entry = store.edit(base, author, ops).map_err(|e| refused_at(&store, e))?;
     after(&store, &entry)
 }
 
 pub fn undo(dir: &Path, seq: u64, author: Author) -> Result<Value> {
     let store = Store::open(dir)?;
-    let entry = store.undo(seq, author)?;
+    let entry = store.undo(seq, author).map_err(|e| refused_at(&store, e))?;
     after(&store, &entry)
 }
 
@@ -324,23 +345,32 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
     let (script, _) = p.typed(&output).map_err(Refused)?;
     let fps = compiled.film.fps;
     let length = compiled.scenes.last().map_or(0.0, |last| (last.first + last.frames) as f64 / fps);
-    let bar = |laid: &Laid, begin: f64, source: &str| {
+    fn bar(all: &[Laid], i: usize, begin: f64, source: &dyn Fn(&str) -> &'static str) -> Value {
+        let laid = &all[i];
         let own = &laid.placed.element;
         let (from, to) = laid.moves.window;
+        let inside = (i + 1..all.len()).filter(|other| all[*other].parent == Some(i));
+        let inside: Vec<Value> = inside.map(|other| bar(all, other, begin, source)).collect();
+        let tweens = laid.moves.tweens.iter().map(|tween| {
+            let (start, end) = (rounded(begin + tween.at), rounded(begin + tween.at + tween.dur));
+            json!({ "prop": tween.prop, "from": tween.from, "to": tween.to, "start": start, "end": end, "ease": tween.ease })
+        });
+        let tweens: Vec<Value> = tweens.collect();
+        let source = source(laid.placed.id.as_str());
         json!({
             "id": laid.placed.id, "kind": own.kind.name(), "source": source, "from": rounded(begin + from), "to": rounded(begin + to),
             "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "sound": own.sound,
-            "children": laid.placed.children.len(), "moves": own.motion.len(),
+            "children": laid.placed.children.len(), "moves": own.motion.len(), "base": laid.moves.state, "tweens": tweens, "inside": inside,
         })
-    };
+    }
     let mut scenes = Vec::new();
     for (i, (time, scene)) in compiled.scenes.iter().zip(&script.scenes).enumerate() {
         let begin = time.first as f64 / fps;
         let own = ids(scene.elements.iter().map(|extra| &extra.element));
         let all = laid(&compiled.placed[i], &compiled.moves[i][0]);
-        let bars = all.iter().filter(|laid| laid.parent.is_none());
-        let bars: Vec<Value> =
-            bars.map(|laid| bar(laid, begin, if own.contains(laid.placed.id.as_str()) { "scene" } else { "layout" })).collect();
+        let source = |id: &str| if own.contains(id) { "scene" } else { "layout" };
+        let tops = (0..all.len()).filter(|i| all[*i].parent.is_none());
+        let bars: Vec<Value> = tops.map(|i| bar(&all, i, begin, &source)).collect();
         let mut starts: BTreeMap<&str, f64> = BTreeMap::new();
         let clips: Vec<Value> = scene
             .clips
@@ -349,7 +379,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                 let start = *starts.get(clip.slot.as_str()).unwrap_or(&0.0);
                 let end = clip.out.map_or(time.frames as f64 / fps, |out| start + (out - clip.r#in).max(0.0));
                 starts.insert(&clip.slot, end);
-                json!({ "id": clip.id, "slot": clip.slot, "src": clip.src, "in": clip.r#in, "out": clip.out, "sound": clip.sound,
+                json!({ "id": clip.id, "slot": clip.slot, "src": clip.src, "in": clip.r#in, "out": clip.out, "sound": clip.sound, "transition": clip.transition,
                     "from": rounded(begin + start), "to": rounded(begin + end) })
             })
             .collect();
@@ -360,7 +390,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         });
         scenes.push(json!({
             "id": scene.id, "layout": scene.layout, "note": scene.note, "from": rounded(begin), "to": rounded(begin + time.frames as f64 / fps),
-            "by_voice": matches!(scene.length, Length::Voice), "elements": bars, "clips": clips, "voice": voice,
+            "by_voice": matches!(scene.length, Length::Voice), "transition": scene.transition, "elements": bars, "clips": clips, "voice": voice,
         }));
     }
     // An element of the film is met in every scene during which it shows.
@@ -371,7 +401,8 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
             let met = compiled.over.iter().enumerate().find_map(|(i, placed)| {
                 let all = laid(placed, &compiled.moves[i][1]);
                 let begin = compiled.scenes[i].first as f64 / fps;
-                all.iter().find(|laid| laid.parent.is_none() && laid.placed.id == element.id).map(|laid| bar(laid, begin, "film"))
+                let top = all.iter().position(|laid| laid.parent.is_none() && laid.placed.id == element.id);
+                top.map(|i| bar(&all, i, begin, &|_| "film"))
             });
             let mut told = met.unwrap_or_else(|| json!({ "id": element.id, "kind": element.kind.name(), "source": "film", "src": element.src, "hidden": true, "timed": true }));
             (told["from"], told["to"]) = (json!(element.from.unwrap_or(0.0)), json!(element.to.unwrap_or(length)));
@@ -438,7 +469,7 @@ pub fn boxes(dir: &Path, output: Option<&str>, seconds: f64) -> Result<Value> {
             let id = placed.id.as_str();
             all.push(json!({
                 "id": id, "kind": element.kind.name(), "source": if is_film { "film" } else if own.contains(id) { "scene" } else { "layout" },
-                "parent": parent.map(|parent| parent + before), "x": r.x, "y": r.y, "w": r.w, "h": r.h, "seen": is_seen, "opacity": state.opacity,
+                "parent": parent.map(|parent| parent + before), "x": r.x, "y": r.y, "w": r.w, "h": r.h, "seen": is_seen, "opacity": state.opacity, "state": state,
                 "matrix": [m.scale_x(), m.skew_y(), m.skew_x(), m.scale_y(), m.translate_x(), m.translate_y()],
                 "free": parent.is_none_or(|parent| !arranges(&laid[parent].placed.element)), "rotation": element.rotation.unwrap_or(0.0),
                 "field": element.field, "style": element.style, "src": element.src, "text": words(placed),
