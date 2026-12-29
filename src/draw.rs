@@ -209,7 +209,7 @@ fn transform(node: &Node, s: &State) -> Matrix {
 pub fn turned(origin: (f32, f32), s: &State) -> Matrix {
     let mut m = Matrix::translate((s.x + origin.0, s.y + origin.1));
     m.pre_rotate(s.rotation, None);
-    m.pre_scale((s.scale * s.scale_x, s.scale), None);
+    m.pre_scale((s.scale * s.scale_x, s.scale * s.scale_y), None);
     m.pre_translate((-origin.0, -origin.1));
     m
 }

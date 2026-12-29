@@ -870,10 +870,27 @@ fn clip_anchor() {
 }
 
 #[test]
-fn transitions_are_not_there_yet() {
-    let transition = |kind: &str| found(json!([]), json!({"transition": {"kind": kind}}));
-    says(&only(transition("wipe"), "unsupported", None), &["wipe"]);
-    assert_eq!(transition("cut"), []);
+fn a_transition_changes_no_times() {
+    let film_with = |transition: Value| {
+        let second = with(json!({"id": "b", "clips": [clip("one", json!({"sound": 0}))]}), transition);
+        clean(&film(json!([slot(json!({}))]), json!([scene(json!({})), scene(second)])), "en-wide")
+    };
+    let (cut, faded) = (film_with(json!({})), film_with(json!({"transition": {"kind": "crossfade", "length": 1}})));
+    assert_eq!(cut.scenes, faded.scenes);
+    let spans = |c: &Compiled| c.film.scenes.iter().map(|s| (s.first, s.frames)).collect::<Vec<_>>();
+    assert_eq!((spans(&cut), spans(&faded)), (vec![(0, 120), (120, 120)], vec![(0, 120), (120, 30), (150, 90)]));
+    let sound = |c: &Compiled| (c.sounds.len(), c.sounds[0].at, c.sounds[0].from, c.sounds[0].seconds);
+    assert_eq!((sound(&cut), sound(&faded)), ((1, 4.0, 0.0, 4.0), (1, 4.0, 0.0, 4.0)));
+    // Drawn while it is mixed, and copied as fast as ever afterwards.
+    let jobs: Vec<_> = faded.clips.iter().map(|job| (job.node.is_some(), job.from, job.frames)).collect();
+    assert_eq!(jobs, [(true, 0.0, 30), (false, 1.0, 90)]);
+
+    // The first scene has nothing to come from, and a transition is not longer than its scene.
+    let first = json!({"transition": {"kind": "wipe"}});
+    assert_eq!(compiled(json!([]), first).film.scenes.len(), 1);
+    let long = json!({"id": "b", "transition": {"kind": "slide", "length": 5}});
+    let found = output(&film(json!([]), json!([scene(json!({})), scene(long)])), "en-wide").1;
+    assert_eq!(codes(&found), [("out-of-range", None)]);
 }
 
 #[test]

@@ -5,16 +5,16 @@ use std::path::Path;
 
 use super::check::{rounded, Finding, Site};
 use super::format::{Clip, Element, Kind, Length, Pads, Scene, Script, Template, TransitionKind};
-use super::layout::{self, Placed};
+use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
 pub use super::nodes::Moves;
-use super::nodes::{Files, Painter, Shown, Sides};
-use super::read::words_of;
+use super::nodes::{Files, Painter, Pass, Shown, Sides, Wanted};
+use super::transition::{carried, shift, units, Join};
 use super::variant::Output;
 use super::voice::{self, Spoken};
 use super::Project;
 use crate::draw::{load_face, Assets, Shared, LARGEST};
-use crate::model::{self, Ease, Film, Font, Prop, Tween};
+use crate::model::{self, Ease, Film, Font, Node, Prop, Tween};
 use crate::validate::is_side;
 
 /// Seconds that stand in for a voice that cannot be read.
@@ -66,6 +66,8 @@ pub struct ClipJob {
     pub node: Option<String>,
     /// It shows as long as the file lasts, if that is shorter.
     pub is_loose: bool,
+    /// If the file is shorter, its last frame stays.
+    pub is_held: bool,
     /// Where it is written in the project.
     pub path: String,
     /// Ids of the project's scene, its clip and the clip element.
@@ -97,6 +99,7 @@ pub struct SceneTime {
 }
 
 /// A clip in its slot.
+#[derive(Clone)]
 pub(super) struct Part<'a> {
     pub clip: &'a Clip,
     /// Seconds of the scene, and the frames `first..end` that show it.
@@ -151,7 +154,23 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
     let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found };
     let lengths: Vec<usize> = script.scenes.iter().map(|scene| compiler.frames(scene)).collect();
     let film = lengths.iter().fold(0usize, |sum, frames| sum.saturating_add(*frames)) as f64 / script.fps;
-    script.scenes.iter().zip(lengths).for_each(|(scene, frames)| compiler.scene(scene, frames, film));
+    let mut stages: Vec<Stage> = Vec::new();
+    for (scene, frames) in script.scenes.iter().zip(lengths) {
+        let first = stages.last().map_or(0, |before| before.first.saturating_add(before.frames));
+        stages.push(compiler.stage(scene, first, frames, film));
+    }
+    // The first scene has nothing to come from.
+    let joins: Vec<Option<Join>> = (0..stages.len()).map(|i| if i > 0 { compiler.join(&stages[i]) } else { None }).collect();
+    let morphs = |i: usize| joins.get(i).copied().flatten().is_some_and(|join| join.kind == TransitionKind::Morph);
+    let shared = |i: usize| if morphs(i) { carried(&stages[i - 1].placed, &stages[i].placed) } else { Vec::new() };
+    let shared: Vec<Vec<String>> = (0..=stages.len()).map(shared).collect();
+    for (i, stage) in stages.iter().enumerate() {
+        compiler.scene(stage, i.checked_sub(1).map(|before| &stages[before]), joins[i], [&shared[i], &shared[i + 1]]);
+    }
+    for stage in stages {
+        compiler.compiled.placed.push(stage.placed);
+        compiler.compiled.over.push(stage.over);
+    }
     (Some(compiler.compiled), compiler.found)
 }
 
@@ -211,6 +230,31 @@ fn voices(dir: &Path, scenes: &[Scene], o: &Output) -> (BTreeMap<String, Spoken>
     (spoken, found)
 }
 
+/// A scene with everything in its place, ready to be painted.
+struct Stage<'a> {
+    scene: &'a Scene,
+    first: usize,
+    frames: usize,
+    /// Length of the whole film in seconds.
+    film: f64,
+    slots: BTreeMap<&'a str, Vec<Part<'a>>>,
+    placed: Vec<Placed>,
+    /// The elements of the film that show during the scene.
+    over: Vec<Placed>,
+}
+
+struct Painted {
+    sides: Sides,
+    /// Instead of `sides` where every clip is drawn: the nodes of each element.
+    each: Vec<Vec<Node>>,
+    over: Sides,
+    shown: Option<Shown>,
+    found: Vec<Finding>,
+    moves: [Vec<Moves>; 2],
+    wanted: Vec<(bool, Wanted)>,
+    heard: Vec<Wanted>,
+}
+
 struct Compiler<'a> {
     dir: &'a Path,
     cx: &'a layout::Context<'a>,
@@ -220,64 +264,161 @@ struct Compiler<'a> {
 }
 
 impl<'a> Compiler<'a> {
-    /// `film` is the length of the whole film in seconds.
-    fn scene(&mut self, scene: &'a Scene, frames: usize, film: f64) {
+    /// Places everything of a scene. `film` is the length of the whole film in seconds.
+    fn stage(&mut self, scene: &'a Scene, first: usize, frames: usize, film: f64) -> Stage<'a> {
         let cx = self.cx;
-        let (fps, spoken) = (cx.script.fps, cx.spoken.get(&scene.id));
+        let fps = cx.script.fps;
         let site = Site { output: &cx.output.name, scene: &scene.id };
-        if let Some(transition) = scene.transition.as_ref().filter(|transition| transition.kind != TransitionKind::Cut) {
-            let kind = words_of::<TransitionKind>()[transition.kind as usize];
-            let message = format!("the transition \"{kind}\" does not exist yet");
-            self.found.push(site.error("unsupported", "transition", None, message, "use \"cut\", or remove `transition`".into()));
-        }
-        let pads = self.pads(scene);
-        let end = frames as f64 / fps;
         let slots = self.slots(scene, site, frames);
-
-        let clips = slots.values().flatten().map(|part| (part.clip.id.as_str(), part.first as f64 / fps)).collect();
-        let moments = Moments { site, language: &cx.output.language, scene, spoken, lead: pads.lead, end, fps, clips };
         let (placed, found) = layout::place(cx, scene);
         self.found.extend(found);
         self.check_slots(scene, site);
-        let first = self.compiled.scenes.last().map_or(0, |before| before.first.saturating_add(before.frames));
-        let begin = first as f64 / fps;
+        let (begin, end) = (first as f64 / fps, frames as f64 / fps);
         let shows = |e: &&Element| e.from.unwrap_or_default() < begin + end - 1e-6 && e.to.is_none_or(|to| to > begin + 1e-6);
         let elements: Vec<Element> = cx.script.elements.iter().filter(shows).cloned().collect();
-        let (over, mut found) = layout::place_over(cx, scene, &elements);
-
-        let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, &slots, &mut self.files);
-        let mut sides = painter.paint(&placed);
-        let (own_found, own_moves, own_wanted) = (painter.found.len(), painter.moves.len(), painter.wanted.len());
-        for (side, more) in sides.iter_mut().zip(painter.paint_over(&over, (-begin, film - begin))) {
-            side.extend(more);
-        }
-        let Painter { shown, found: mut painted, mut moves, wanted, .. } = painter;
-        found.extend(painted.split_off(own_found));
-        self.found.extend(painted);
+        let (over, found) = layout::place_over(cx, scene, &elements);
         self.found.extend(found.into_iter().map(|finding| of_film(finding, &scene.id)));
+        Stage { scene, first, frames, film, slots, placed, over }
+    }
+
+    /// How the scene comes, unless it is a plain cut.
+    fn join(&mut self, stage: &Stage) -> Option<Join> {
+        let fps = self.cx.script.fps;
+        let join = Join::of(stage.scene.transition.as_ref(), fps)?;
+        let seconds = stage.frames as f64 / fps;
+        if join.seconds > seconds {
+            let site = Site { output: &self.cx.output.name, scene: &stage.scene.id };
+            let message = format!("the transition lasts {} s, but the scene only {} s", rounded(join.seconds), rounded(seconds));
+            self.found.push(site.error(
+                "out-of-range",
+                "transition",
+                None,
+                message,
+                "make the transition shorter, or the scene longer".into(),
+            ));
+            return Some(Join { seconds, ..join });
+        }
+        Some(join)
+    }
+
+    /// `shared` are the elements that a morph brings into this scene, and those that it takes to the next one.
+    fn scene(&mut self, stage: &Stage<'a>, before: Option<&Stage<'a>>, join: Option<Join>, shared: [&[String]; 2]) {
+        let fps = self.cx.script.fps;
+        let Stage { scene, first, frames, slots, .. } = stage;
+        let (begin, end) = (*first as f64 / fps, *frames as f64 / fps);
+        let site = Site { output: &self.cx.output.name, scene: &scene.id };
+        let joined = join.map_or(0.0, |join| join.seconds);
+        let [came, goes] = shared;
+
+        let pass = Pass { name: "", span: (joined, end), is_drawn: false, came, goes };
+        let mut painted = self.paint(stage, pass);
+        self.found.append(&mut painted.found);
+        self.compiled.moves.push(std::mem::take(&mut painted.moves));
+        for heard in std::mem::take(&mut painted.heard) {
+            self.compiled.sounds.extend(heard.sound.map(|volume| ClipSound {
+                src: heard.src,
+                from: heard.from,
+                at: begin + heard.at,
+                seconds: heard.frames as f64 / fps,
+                volume,
+                starts: heard.starts,
+                ends: heard.ends,
+            }));
+        }
+        let mixed = join.zip(before).map(|(join, before)| self.mixed(stage, before, join, shared));
+        let mixed = mixed.map(|nodes| (nodes, (joined * fps).round() as usize));
+
+        if let Some(spoken) = self.cx.spoken.get(&scene.id) {
+            let start = begin + self.pads(scene).lead;
+            let (from, to) = speech(spoken);
+            self.compiled.talk.push((start + from, start + to, scene.id.clone()));
+            self.compiled.voices.push(VoiceTime { scene: scene.id.clone(), at: start, spoken: spoken.clone() });
+        }
+        let time = SceneTime { id: scene.id.clone(), first: *first, frames: *frames };
+        self.compiled.scenes.push(time.clone());
+        let Painted { mut sides, over, shown, wanted, .. } = painted;
+        sides.iter_mut().zip(over).for_each(|(side, more)| side.extend(more));
+        self.want(scene, wanted);
+        let parts = shown.as_ref().and_then(|shown| slots.get(shown.slot.as_str())).map(Vec::as_slice).unwrap_or_default();
+        self.engine_scenes(scene, site, time, mixed, sides, shown.as_ref(), parts);
+    }
+
+    /// The nodes of the first moments of a scene, during which the one before goes on.
+    fn mixed(&mut self, stage: &Stage<'a>, before: &Stage<'a>, join: Join, [came, _]: [&[String]; 2]) -> Vec<Node> {
+        let (w, h) = self.cx.format;
+        let film = Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 };
+        let old_end = before.frames as f64 / self.cx.script.fps;
+        let is_morph = join.kind == TransitionKind::Morph;
+        let new = Pass { name: ", coming", span: (0.0, join.seconds), is_drawn: true, came, goes: &[] };
+        let old = Pass { name: ", going", span: (old_end, old_end + join.seconds), is_drawn: true, came: &[], goes: came };
+        let mut painted = [(before, old), (stage, new)].map(|(stage, pass)| {
+            if is_morph {
+                let stage = Stage { placed: units(&stage.placed), over: stage.over.clone(), slots: stage.slots.clone(), ..*stage };
+                let painted = self.paint(&stage, pass);
+                (stage.placed, painted)
+            } else {
+                (Vec::new(), self.paint(stage, pass))
+            }
+        });
+        for (_, painted) in &mut painted {
+            self.want(stage.scene, std::mem::take(&mut painted.wanted));
+        }
+        let [(old_units, mut old), (new_units, mut new)] = painted;
+        old.each.iter_mut().for_each(|nodes| shift(nodes, -old_end));
+        let mut nodes = if is_morph {
+            join.morph(old_units.into_iter().zip(old.each).collect(), new_units.into_iter().zip(new.each).collect())
+        } else {
+            join.mix(old.each.concat(), new.each.concat(), film)
+        };
+        nodes.extend(std::mem::take(&mut new.over).into_iter().flatten());
+        nodes
+    }
+
+    fn paint(&mut self, stage: &Stage<'a>, pass: Pass) -> Painted {
+        let cx = self.cx;
+        let Stage { scene, first, frames, film, slots, placed, over } = stage;
+        let fps = cx.script.fps;
+        let (begin, end) = (*first as f64 / fps, *frames as f64 / fps);
+        let clips = slots.values().flatten().map(|part| (part.clip.id.as_str(), part.first as f64 / fps)).collect();
+        let site = Site { output: &cx.output.name, scene: &scene.id };
+        let (language, spoken, lead) = (cx.output.language.as_str(), cx.spoken.get(&scene.id), self.pads(scene).lead);
+        let moments = Moments { site, language, scene, spoken, lead, end, fps, clips };
+        let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, slots, &mut self.files, pass);
+        let mut sides = Sides::default();
+        let mut each = Vec::new();
+        for element in placed {
+            let [under, above] = painter.paint(std::slice::from_ref(element));
+            if pass.is_drawn {
+                each.push(under);
+            } else {
+                sides[0].extend(under);
+                sides[1].extend(above);
+            }
+        }
+        let (own_found, own_moves, own_wanted) = (painter.found.len(), painter.moves.len(), painter.wanted.len());
+        let over = painter.paint_over(over, (-begin, film - begin));
+        let Painter { shown, mut found, mut moves, mut wanted, heard, .. } = painter;
+        let of_the_film = found.split_off(own_found);
+        found.extend(of_the_film.into_iter().map(|finding| of_film(finding, &scene.id)));
         let over_moves = moves.split_off(own_moves);
-        self.compiled.moves.push([moves, over_moves]);
-        self.compiled.placed.push(placed);
-        self.compiled.over.push(over);
-        for (i, wanted) in wanted.into_iter().enumerate() {
+        let is_own = |i: usize| i < own_wanted;
+        let wanted = wanted.drain(..).enumerate().map(|(i, wanted)| (is_own(i), wanted)).collect();
+        Painted { sides, each, over, shown, found, moves: [moves, over_moves], wanted, heard }
+    }
+
+    /// Orders the videos of the nodes. `true` marks those of the scene, `false` those of the film.
+    fn want(&mut self, scene: &Scene, wanted: Vec<(bool, Wanted)>) {
+        for (is_own, wanted) in wanted {
             let path = match &wanted.clip {
                 Some(clip) => format!("script/scenes/{}/clips/{clip}", scene.id),
-                None if i >= own_wanted => format!("script/elements/{}", wanted.element),
-                None => format!("script/scenes/{}/elements/{}", scene.id, wanted.element),
+                None if is_own => format!("script/scenes/{}/elements/{}", scene.id, wanted.element),
+                None => format!("script/elements/{}", wanted.element),
             };
-            self.compiled.sounds.extend(wanted.sound.map(|volume| ClipSound {
-                src: wanted.src.clone(),
-                from: wanted.from,
-                at: begin + wanted.at,
-                seconds: wanted.frames as f64 / fps,
-                volume,
-                starts: wanted.starts,
-                ends: wanted.ends,
-            }));
             self.compiled.clips.push(ClipJob {
                 index: self.compiled.film.scenes.len(),
                 node: Some(wanted.key),
                 is_loose: wanted.is_loose,
+                is_held: wanted.is_held,
                 path,
                 scene: scene.id.clone(),
                 clip: wanted.clip.unwrap_or_default(),
@@ -294,17 +435,6 @@ impl<'a> Compiler<'a> {
                 sound: wanted.sound,
             });
         }
-
-        if let Some(spoken) = spoken {
-            let start = first as f64 / fps + pads.lead;
-            let (from, to) = speech(spoken);
-            self.compiled.talk.push((start + from, start + to, scene.id.clone()));
-            self.compiled.voices.push(VoiceTime { scene: scene.id.clone(), at: start, spoken: spoken.clone() });
-        }
-        let time = SceneTime { id: scene.id.clone(), first, frames };
-        self.compiled.scenes.push(time.clone());
-        let parts = shown.as_ref().and_then(|shown| slots.get(shown.slot.as_str())).map(Vec::as_slice).unwrap_or_default();
-        self.engine_scenes(scene, site, time, sides, shown.as_ref(), parts);
     }
 
     fn pads(&self, scene: &Scene) -> Pads {
@@ -367,12 +497,38 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// One engine scene per clip, or one for all if there is none. The time runs on from one to the next.
-    fn engine_scenes(&mut self, scene: &Scene, site: Site, time: SceneTime, [under, over]: Sides, shown: Option<&Shown>, parts: &[Part]) {
+    /// One engine scene for the transition, if there is one, and then one per clip, or one for all if there is none. The time
+    /// runs on from one to the next.
+    #[allow(clippy::too_many_arguments)]
+    fn engine_scenes(
+        &mut self,
+        scene: &Scene,
+        site: Site,
+        time: SceneTime,
+        mixed: Option<(Vec<Node>, usize)>,
+        [under, over]: Sides,
+        shown: Option<&Shown>,
+        parts: &[Part],
+    ) {
         let fps = self.cx.script.fps;
+        let joined = mixed.as_ref().map_or(0, |(_, frames)| *frames);
+        for part in parts.iter().filter(|part| part.end > part.first) {
+            let Clip { src, r#in, sound, .. } = part.clip;
+            let at = part.first as f64 / fps;
+            self.compiled.sounds.extend(sound.map(|volume| ClipSound {
+                src: src.clone(),
+                from: r#in + (at - part.start).max(0.0),
+                at: time.first.saturating_add(part.first) as f64 / fps,
+                seconds: (part.end - part.first) as f64 / fps,
+                volume,
+                starts: true,
+                ends: true,
+            }));
+        }
         let mut pieces: Vec<(usize, usize, Option<&Part>)> = Vec::new();
-        pieces.extend(parts.iter().filter(|part| part.end > part.first).map(|part| (part.first, part.end, Some(part))));
-        let filled = pieces.last().map_or(0, |(_, end, _)| *end);
+        let seen = parts.iter().filter(|part| part.end > part.first.max(joined));
+        pieces.extend(seen.map(|part| (part.first.max(joined), part.end, Some(part))));
+        let filled = pieces.last().map_or(joined, |(_, end, _)| *end);
         if let (Some(shown), Some(last), true) = (shown, parts.last(), filled < time.frames) {
             let short = time.frames as f64 / fps - last.stop;
             let message = format!("after the clip \"{}\" the last {} s of the scene have no picture", last.clip.id, rounded(short));
@@ -387,24 +543,27 @@ impl<'a> Compiler<'a> {
         let taken: BTreeSet<&str> = self.cx.script.scenes.iter().map(|scene| scene.id.as_str()).collect();
         let numbered = (2..).map(|n| format!("{}-{n}", scene.id)).filter(|id| !taken.contains(id.as_str()));
         let mut ids = std::iter::once(scene.id.clone()).chain(numbered);
+        if let Some((nodes, frames)) = mixed {
+            self.compiled.film.scenes.push(model::Scene {
+                id: ids.next().expect("there is always a next number"),
+                first: time.first,
+                frames,
+                phase: 0.0,
+                under: nodes,
+                video: None,
+                over: Vec::new(),
+            });
+        }
         for (from, to, part) in pieces {
             let phase = from as f64 / fps;
             if let (Some(part), Some(shown)) = (part, shown) {
                 let Clip { id, src, r#in, focus, sound, .. } = part.clip;
                 let source = r#in + (phase - part.start).max(0.0);
-                self.compiled.sounds.extend(sound.map(|volume| ClipSound {
-                    src: src.clone(),
-                    from: source,
-                    at: time.first.saturating_add(from) as f64 / fps,
-                    seconds: (to - from) as f64 / fps,
-                    volume,
-                    starts: true,
-                    ends: true,
-                }));
                 self.compiled.clips.push(ClipJob {
                     index: self.compiled.film.scenes.len(),
                     node: None,
                     is_loose: false,
+                    is_held: false,
                     path: format!("script/scenes/{}/clips/{id}", scene.id),
                     scene: scene.id.clone(),
                     clip: id.clone(),

@@ -91,6 +91,8 @@ struct Playing<'a> {
     reel: &'a Reel,
     file: PathBuf,
     player: Option<Player>,
+    /// The frame of the file that was read last.
+    last: usize,
 }
 
 impl Playing<'_> {
@@ -102,10 +104,13 @@ impl Playing<'_> {
             assets.reels.borrow_mut().remove(&key);
             return Ok(());
         }
+        let frame = self.reel.frame(t, fps);
         let player = match &mut self.player {
+            Some(_) if frame == self.last => return Ok(()),
             Some(player) => player,
-            none => none.insert(Player::open(&self.file, self.reel, self.reel.frame(t, fps), fps)?),
+            none => none.insert(Player::open(&self.file, self.reel, frame, fps)?),
         };
+        self.last = frame;
         let image = player.frame().with_context(|| self.reel.src.clone())?;
         assets.reels.borrow_mut().insert(key, image);
         Ok(())
@@ -156,7 +161,7 @@ impl<'a> SceneRenderer<'a> {
             node.reels(&mut |reel| {
                 // The same picture twice at one time is read once.
                 if !reels.iter().any(|playing| playing.reel == reel) {
-                    reels.push(Playing { reel, file: base.join(&reel.src), player: None });
+                    reels.push(Playing { reel, file: base.join(&reel.src), player: None, last: 0 });
                 }
             });
         }

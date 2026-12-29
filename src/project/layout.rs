@@ -56,6 +56,21 @@ pub struct Placed {
     pub item: Option<(f64, f64)>,
 }
 
+impl Placed {
+    /// The box around the letters.
+    pub fn lines_area(&self) -> Option<Rect> {
+        let around = |a: Rect, b: Rect| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        };
+        self.lines.iter().map(|line| Rect { x: line.x, y: line.y, w: line.w, h: line.h }).reduce(around)
+    }
+
+    pub fn words(&self) -> String {
+        self.lines.iter().flat_map(|line| &line.spans).map(|span| span.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+}
+
 /// The elements of a scene, bottom first, and what is wrong with them.
 pub fn place(cx: &Context, scene: &Scene) -> (Vec<Placed>, Vec<Finding>) {
     let mut builder = Builder::new(cx, scene);

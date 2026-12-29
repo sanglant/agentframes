@@ -113,12 +113,12 @@ pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
 pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
     let made = each(&compiled.clips, |job| one(dir, job, fps));
     let mut found = Vec::new();
-    let mut reels: HashMap<&str, (Made, (f32, f32))> = HashMap::new();
+    let mut reels: HashMap<&str, (Made, &ClipJob)> = HashMap::new();
     for (job, made) in compiled.clips.iter().zip(made) {
         let told = made.map(|mut made| {
             let told = (made.channels, made.trouble.take());
             match &job.node {
-                Some(node) => drop(reels.insert(node, (made, job.focus))),
+                Some(node) => drop(reels.insert(node, (made, job))),
                 None => compiled.film.scenes[job.index].video = Some(made.layer),
             }
             told
@@ -126,12 +126,13 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         found.extend(findings(job, told));
     }
     let mut show = |reel: &mut Reel, area: (f32, f32)| {
-        let Some((Made { layer, frames, .. }, focus)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
+        let Some((Made { layer, frames, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
             return false;
         };
         let size = (layer.w, layer.h);
-        let (seconds, crop) = (*frames as f64 / fps, Some(window(size, area, *focus)));
-        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix };
+        let (seconds, crop) = (if job.is_held { reel.seconds } else { *frames as f64 / fps }, Some(window(size, area, job.focus)));
+        let plays = job.is_held.then_some(*frames);
+        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays };
         true
     };
     for scene in &mut compiled.film.scenes {
@@ -234,7 +235,7 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
     // The end of the clip is rounded up to a whole frame, so less than one may be missing.
     let missing = job.from + job.frames as f64 / fps - end_of(&media);
     if missing > 1.0 / fps - 1e-6 {
-        if job.is_loose {
+        if job.is_loose || job.is_held {
             let frames = ((end_of(&media) - job.from) * fps + 1e-6).max(0.0) as usize;
             return Ok(Examined { path, media, scales: None, frames });
         }
@@ -266,6 +267,9 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
 /// A video for `Shape::Video`. It is converted in long pieces and in its own shape, so that cutting, moving and resizing it
 /// costs nothing. The layer tells the file, its size and its first frame.
 fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fps: f64) -> Result<Made> {
+    // The file may be over where it should go on: then its last frame stands in.
+    let last = ClipJob { from: (end_of(media) - 1.0 / fps).max(0.0), ..job.clone() };
+    let (job, frames) = if job.is_held && frames == 0 { (&last, 1) } else { (job, frames) };
     let shown = (media.w as f64 * media.sar, media.h as f64);
     let share = (WIDEST / shown.0.max(shown.1)).min(1.0);
     let even = |side: f64| ((side * share / 2.0).round() as usize).max(1) * 2;

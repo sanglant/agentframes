@@ -8,6 +8,7 @@ use super::compile::Part;
 use super::format::{Kind, Template};
 use super::layout::{Placed, Rect};
 use super::motion::{self, Moments};
+use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg};
 use crate::model::{Ease, Fill, Node, Prop, Radial, Reel, Shadow, Shape, State, Tween};
 use crate::validate;
@@ -31,6 +32,7 @@ pub struct Shown {
 }
 
 /// A video that has to be prepared for a `Shape::Video`.
+#[derive(Clone)]
 pub struct Wanted {
     /// Stands in for the file in the node.
     pub key: String,
@@ -47,9 +49,25 @@ pub struct Wanted {
     pub sound: Option<f64>,
     /// It may end earlier, because nobody said how long it shows.
     pub is_loose: bool,
+    /// Its last frame stays if the file ends earlier.
+    pub is_held: bool,
     /// Whether it starts and ends in this scene, or goes on in the ones before and after.
     pub starts: bool,
     pub ends: bool,
+}
+
+/// What of a scene is painted.
+#[derive(Clone, Copy)]
+pub struct Pass<'a> {
+    /// Tells the videos of several passes over one scene apart.
+    pub name: &'static str,
+    /// Seconds of the scene that will be seen. A part after its end shows how the scene goes on under the next one.
+    pub span: (f64, f64),
+    /// Whether every clip is drawn, so that it can be mixed with others.
+    pub is_drawn: bool,
+    /// Elements that a morph brings from the scene before, or takes to the next one.
+    pub came: &'a [String],
+    pub goes: &'a [String],
 }
 
 /// How an element moves, and when it shows: for the editor.
@@ -74,8 +92,11 @@ pub struct Painter<'a> {
     pub files: &'a mut Files,
     /// The clips of every slot.
     pub slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
+    pub pass: Pass<'a>,
     pub shown: Option<Shown>,
     pub wanted: Vec<Wanted>,
+    /// The videos with sound, for as long as the scene lasts, whatever the pass shows of them.
+    pub heard: Vec<Wanted>,
     /// In the order in which `flat` lists the elements.
     pub moves: Vec<Moves>,
     pub found: Vec<Finding>,
@@ -105,10 +126,11 @@ impl<'a> Painter<'a> {
         moments: &'a Moments<'a>,
         slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
         files: &'a mut Files,
+        pass: Pass<'a>,
     ) -> Self {
         let (parents, known) = (Vec::new(), BTreeSet::new());
-        let (wanted, moves, found) = (Vec::new(), Vec::new(), Vec::new());
-        Painter { dir, template, format, moments, files, slots, shown: None, wanted, moves, found, parents, known }
+        let (wanted, heard, moves, found) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Painter { dir, template, format, moments, files, slots, pass, shown: None, wanted, heard, moves, found, parents, known }
     }
 
     pub fn paint(&mut self, placed: &'a [Placed]) -> Sides {
@@ -146,7 +168,20 @@ impl<'a> Painter<'a> {
                 self.note(placed, "out-of-range", message, "set `to` to a later time, or remove it");
             }
         }
-        let (state, tweens) = self.motion(placed, item, window);
+        let (mut state, mut tweens) = self.motion(placed, item, window);
+        let rest = State {
+            opacity: own.opacity.unwrap_or(1.0),
+            rotation: own.rotation.unwrap_or_default(),
+            scale: own.scale.unwrap_or(1.0),
+            ..State::default()
+        };
+        // An element that comes from the scene before is there already, and one that goes on does not leave.
+        if self.pass.came.contains(&placed.id) {
+            without_entrance(rest, &mut state, &mut tweens, window.0);
+        }
+        if self.pass.goes.contains(&placed.id) {
+            without_exit(rest, &mut tweens, window.1);
+        }
         self.moves.push(Moves { state, tweens: tweens.clone(), window });
         if own.kind == Kind::Clip {
             if !self.slots.contains_key(own.id.as_str()) {
@@ -344,7 +379,8 @@ impl<'a> Painter<'a> {
         let (wide, high) = self.format;
         let is_inside = x >= 0.0 && y >= 0.0 && x + w <= wide as f32 && y + h <= high as f32;
         let is_still = !turned.into_iter().any(is_moved);
-        let is_alone = self.shown.is_none() && item.is_none() && !has_time && !has_look && !is_small;
+        let has_joins = self.slots[own.id.as_str()].iter().any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps).is_some());
+        let is_alone = !self.pass.is_drawn && !has_joins && self.shown.is_none() && item.is_none() && !has_time && !has_look && !is_small;
         let mut path = self.parents.iter().skip(1).copied().chain([placed]);
         let is_free = self.parents.iter().all(|parent| !changes_clip(parent, path.next().expect("a child of every parent"), placed));
         is_alone && is_still && is_inside && is_free
@@ -355,8 +391,29 @@ impl<'a> Painter<'a> {
         let fps = self.moments.fps;
         let parts = &self.slots[placed.element.id.as_str()];
         let mut nodes = Vec::new();
+        let mut before: Option<&Part> = None;
         for part in parts.iter().filter(|part| part.end > part.first) {
             let (at, end) = (part.first as f64 / fps, part.end as f64 / fps);
+            let join = Join::of(part.clip.transition.as_ref(), fps).map(|join| Join { at, seconds: join.seconds.min(end - at), ..join });
+            let below = before.replace(part).zip(join).and_then(|(old, join)| {
+                let wanted = Wanted {
+                    key: String::new(),
+                    element: placed.id.clone(),
+                    clip: Some(old.clip.id.clone()),
+                    src: old.clip.src.clone(),
+                    from: old.clip.r#in + (at - old.start).max(0.0),
+                    at,
+                    frames: 0,
+                    size: (0, 0),
+                    focus: old.clip.focus,
+                    sound: None,
+                    is_loose: false,
+                    is_held: true,
+                    starts: false,
+                    ends: false,
+                };
+                self.reel(placed, wanted, (window.0.max(at), window.1.min(at + join.seconds)))
+            });
             let wanted = Wanted {
                 key: String::new(),
                 element: placed.id.clone(),
@@ -369,10 +426,15 @@ impl<'a> Painter<'a> {
                 focus: part.clip.focus,
                 sound: part.clip.sound,
                 is_loose: false,
+                is_held: false,
                 starts: true,
                 ends: true,
             };
-            nodes.extend(self.reel(placed, wanted, (window.0.max(at), window.1.min(end))));
+            let node = self.reel(placed, wanted, (window.0.max(at), window.1.min(end)));
+            match join.filter(|_| below.is_some()) {
+                Some(join) => nodes.extend(join.mix(below.into_iter().collect(), node.into_iter().collect(), placed.rect)),
+                None => nodes.extend(node),
+            }
         }
         nodes
     }
@@ -397,6 +459,7 @@ impl<'a> Painter<'a> {
             focus: own.focus.unwrap_or((0.5, 0.5)),
             sound: own.sound,
             is_loose: own.to.is_none(),
+            is_held: false,
             starts: true,
             ends: true,
         };
@@ -407,20 +470,37 @@ impl<'a> Painter<'a> {
     fn reel(&mut self, placed: &Placed, wanted: Wanted, window: Window) -> Option<Node> {
         let fps = self.moments.fps;
         let frame = |seconds: f64| (seconds * fps - 1e-6).ceil().max(0.0) as usize;
-        let (first, end) = (frame(window.0), frame(window.1.min(self.moments.end)));
+        let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
+        let from_at = |at: f64| {
+            let from = wanted.from + (at - wanted.at);
+            // Sums of times differ by rounding errors, and a file has nothing before its start.
+            if from.abs() < 1e-6 {
+                0.0
+            } else {
+                from
+            }
+        };
+        if wanted.sound.is_some() {
+            let (first, end) = (frame(window.0), frame(window.1.min(self.moments.end)));
+            let at = first as f64 / fps;
+            let part = Wanted { at, from: from_at(at), frames: end.saturating_sub(first), starts, ends, ..wanted.clone() };
+            self.heard.extend((end > first).then_some(part));
+        }
+        // What lasts to the end of the scene goes on under the next one, with its last frame if there is no more.
+        let goes_on = self.pass.span.1 > self.moments.end && window.1 >= self.moments.end - 1e-6;
+        let (first, end) = (window.0.max(self.pass.span.0), if goes_on { self.pass.span.1 } else { window.1.min(self.pass.span.1) });
+        let (first, end) = (frame(first), frame(end));
         if end <= first {
             return None;
         }
         let (at, frames) = (first as f64 / fps, end - first);
         let even = |side: f32| ((side / 2.0).round() as usize).max(1) * 2;
         let size = (even(placed.rect.w), even(placed.rect.h));
-        let key = format!("video {} of scene {}", self.wanted.len() + 1, self.moments.scene.id);
-        let reel = Reel { src: key.clone(), at, seconds: frames as f64 / fps, size, first: 0, crop: None, matrix: Matrix::Bt709 };
-        let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
-        let from = wanted.from + (at - wanted.at);
-        // Sums of times differ by rounding errors, and a file has nothing before its start.
-        let from = if from.abs() < 1e-6 { 0.0 } else { from };
-        self.wanted.push(Wanted { key, starts, ends, from, at, frames, size, ..wanted });
+        let key = format!("video {} of scene {}{}", self.wanted.len() + 1, self.moments.scene.id, self.pass.name);
+        let reel =
+            Reel { src: key.clone(), at, seconds: frames as f64 / fps, size, first: 0, crop: None, matrix: Matrix::Bt709, plays: None };
+        let from = from_at(at);
+        self.wanted.push(Wanted { key, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
         self.drawable(placed, node(Shape::Video(reel), placed.rect))
     }
 

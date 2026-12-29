@@ -31,6 +31,7 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
         index: 0,
         node: None,
         is_loose: false,
+        is_held: false,
         path: "script/scenes/a/clips/one".into(),
         scene: "a".into(),
         clip: "one".into(),

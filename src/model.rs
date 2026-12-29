@@ -168,6 +168,9 @@ pub struct Reel {
     pub crop: Option<(f32, f32, f32, f32)>,
     #[serde(default = "bt709")]
     pub matrix: Matrix,
+    /// How many frames of the file play; the last of them stays for the rest of the time. All that are asked for without this.
+    #[serde(default)]
+    pub plays: Option<usize>,
 }
 
 fn bt709() -> Matrix {
@@ -180,11 +183,13 @@ impl Reel {
     }
 
     pub fn frame(&self, t: f64, fps: f64) -> usize {
-        self.first + ((t - self.at) * fps).round().max(0.0) as usize
+        let n = ((t - self.at) * fps).round().max(0.0) as usize;
+        self.first + self.plays.map_or(n, |plays| n.min(plays.saturating_sub(1)))
     }
 
     pub fn frames(&self, fps: f64) -> usize {
-        (self.seconds * fps).round() as usize
+        let frames = (self.seconds * fps).round() as usize;
+        self.plays.map_or(frames, |plays| frames.min(plays))
     }
 }
 
@@ -206,6 +211,7 @@ pub enum Prop {
     Y,
     Scale,
     ScaleX,
+    ScaleY,
     Rotation,
     Blur,
     ClipRight,
@@ -326,6 +332,7 @@ pub struct State {
     pub y: f32,
     pub scale: f32,
     pub scale_x: f32,
+    pub scale_y: f32,
     pub rotation: f32,
     pub blur: f32,
     pub clip_right: f32,
@@ -334,7 +341,18 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        State { opacity: 1.0, x: 0.0, y: 0.0, scale: 1.0, scale_x: 1.0, rotation: 0.0, blur: 0.0, clip_right: 0.0, clip_bottom: 0.0 }
+        State {
+            opacity: 1.0,
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation: 0.0,
+            blur: 0.0,
+            clip_right: 0.0,
+            clip_bottom: 0.0,
+        }
     }
 }
 
@@ -346,6 +364,7 @@ impl State {
             Prop::Y => &mut self.y,
             Prop::Scale => &mut self.scale,
             Prop::ScaleX => &mut self.scale_x,
+            Prop::ScaleY => &mut self.scale_y,
             Prop::Rotation => &mut self.rotation,
             Prop::Blur => &mut self.blur,
             Prop::ClipRight => &mut self.clip_right,

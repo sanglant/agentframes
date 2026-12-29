@@ -289,6 +289,9 @@ pub struct Clip {
     /// Volume in dB; without it the clip is silent.
     #[serde(default)]
     pub sound: Option<f64>,
+    /// How it replaces the clip before it in its slot.
+    #[serde(default)]
+    pub transition: Option<Transition>,
 }
 
 fn centre() -> (f32, f32) {
@@ -345,6 +348,8 @@ pub enum TransitionKind {
     Crossfade,
     Slide,
     Wipe,
+    /// Elements of the same id move, turn, grow and change their colour from one scene to the next.
+    Morph,
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
