@@ -16,12 +16,16 @@ use skia_safe::{
     Rect, RoundOut, SamplingOptions, TileMode, Typeface,
 };
 
+use crate::effects::{self, Field};
 use crate::live::Kept;
-use crate::model::{Fill, Font, Node, Reel, Shadow, Shape, Span, State, Stroke};
+use crate::model::{Effect, Fill, Font, Node, Reel, Shadow, Shape, Span, State, Stroke};
 use crate::model::{Line, Tip};
+use crate::passage;
 
 /// The longest side of a picture, a film or a surface drawn ahead.
 pub const LARGEST: f32 = 16384.0;
+/// How many pictures with their effects done are kept.
+const FINISHED: usize = 8;
 
 /// Pictures and painted plates that all chunks of a render share, each made once.
 #[derive(Default)]
@@ -64,6 +68,9 @@ pub struct Assets<'s> {
     pub reels: RefCell<HashMap<String, Image>>,
     /// Shadows of rectangles, which never change shape.
     shadows: RefCell<HashMap<String, Option<(Image, Rect)>>>,
+    /// Pictures with their effects done: those that never change, and those of one moment.
+    done: RefCell<HashMap<String, Option<Image>>>,
+    moment: RefCell<(f64, HashMap<String, Option<Image>>)>,
 }
 
 /// For colours that `render::validate` has already accepted.
@@ -160,6 +167,40 @@ pub fn reel_key(reel: &Reel) -> String {
     format!("{} {}@{}", reel.src, reel.first, reel.at)
 }
 
+/// How letters are set. Without a `part` all of them show.
+#[derive(Clone, Copy, Debug)]
+struct Set<'a> {
+    font: &'a str,
+    size: f32,
+    ls: f32,
+    part: Option<(usize, usize)>,
+}
+
+/// A letter of a line with what belongs to it, such as an accent, or several that the font draws as one.
+#[derive(Clone, Copy, Debug)]
+pub struct Letter {
+    /// Its first character in the line, and the one after its last.
+    pub from: usize,
+    pub to: usize,
+    pub left: f32,
+    pub right: f32,
+}
+
+/// The spans, cut where the part starts and ends. What lies outside of it has no fill, but keeps its room.
+fn pieces(spans: &[Span], part: Option<(usize, usize)>) -> Vec<(&str, Option<&Fill>)> {
+    let Some((from, to)) = part else { return spans.iter().map(|span| (span.text.as_str(), Some(&span.color))).collect() };
+    let mut pieces = Vec::new();
+    let mut before = 0;
+    for Span { text, color } in spans {
+        let byte = |n: usize| text.char_indices().nth(n.saturating_sub(before)).map_or(text.len(), |(at, _)| at);
+        let (a, b) = (byte(from), byte(to));
+        let all = [(&text[..a], None), (&text[a..b], Some(color)), (&text[b..], None)];
+        pieces.extend(all.into_iter().filter(|(text, _)| !text.is_empty()));
+        before += text.chars().count();
+    }
+    pieces
+}
+
 impl<'s> Assets<'s> {
     pub fn new(base: &Path, fonts: &BTreeMap<String, Font>, shared: &'s Shared) -> Result<Self> {
         let mut provider = TypefaceFontProvider::new();
@@ -175,27 +216,30 @@ impl<'s> Assets<'s> {
             paragraphs: Default::default(),
             reels: Default::default(),
             shadows: Default::default(),
+            done: Default::default(),
+            moment: Default::default(),
         })
     }
 
     /// `area` is the node's box, which a gradient spans.
-    fn paragraph(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect, outline: Option<&Stroke>) -> std::rc::Rc<Paragraph> {
-        let key = format!("{font}|{size}|{ls}|{area:?}|{outline:?}|{}", serde_json::to_string(spans).unwrap());
-        let build = || std::rc::Rc::new(self.build(font, size, ls, spans, area, outline));
+    fn paragraph(&self, set: Set, spans: &[Span], area: Rect, outline: Option<&Stroke>) -> std::rc::Rc<Paragraph> {
+        let key = format!("{set:?}|{area:?}|{outline:?}|{}", serde_json::to_string(spans).unwrap());
+        let build = || std::rc::Rc::new(self.build(set, spans, area, outline));
         self.paragraphs.borrow_mut().entry(key).or_insert_with(build).clone()
     }
 
-    fn build(&self, font: &str, size: f32, ls: f32, spans: &[Span], area: Rect, outline: Option<&Stroke>) -> Paragraph {
+    fn build(&self, set: Set, spans: &[Span], area: Rect, outline: Option<&Stroke>) -> Paragraph {
         let mut builder = ParagraphBuilder::new(&ParagraphStyle::new(), self.fonts.clone());
-        for span in spans {
+        for (text, fill) in pieces(spans, set.part) {
             let mut style = TextStyle::new();
-            style.set_font_families(&[font]).set_font_size(size).set_letter_spacing(ls);
-            match &span.color {
-                _ if outline.is_some() => style.set_foreground_paint(&around(outline.expect("just asked"))),
-                Fill::Solid(hex) => style.set_color(color(hex)),
-                gradient => style.set_foreground_paint(&filled(gradient, area)),
+            style.set_font_families(&[set.font]).set_font_size(set.size).set_letter_spacing(set.ls);
+            match (fill, outline) {
+                (None, _) => style.set_color(Color::TRANSPARENT),
+                (_, Some(line)) => style.set_foreground_paint(&around(line)),
+                (Some(Fill::Solid(hex)), _) => style.set_color(color(hex)),
+                (Some(gradient), _) => style.set_foreground_paint(&filled(gradient, area)),
             };
-            builder.push_style(&style).add_text(&span.text);
+            builder.push_style(&style).add_text(text);
         }
         let mut paragraph = builder.build();
         paragraph.layout(f32::INFINITY);
@@ -205,7 +249,7 @@ impl<'s> Assets<'s> {
     /// The letters of `text` that the font cannot draw, each once.
     pub fn missing_letters(&self, font: &str, text: &str) -> String {
         let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
-        let missing = self.build(font, 16.0, 0.0, &[span], Rect::new_empty(), None).unresolved_codepoints();
+        let missing = self.build(Set { font, size: 16.0, ls: 0.0, part: None }, &[span], Rect::new_empty(), None).unresolved_codepoints();
         // Skia draws a box for a control character without counting it.
         let is_missing = |c: &char| c.is_control() || missing.contains(&(*c as i32));
         let mut letters = String::new();
@@ -219,7 +263,58 @@ impl<'s> Assets<'s> {
 
     pub fn text_width(&self, font: &str, size: f32, ls: f32, text: &str) -> f32 {
         let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
-        self.paragraph(font, size, ls, &[span], Rect::new_empty(), None).max_intrinsic_width()
+        self.paragraph(Set { font, size, ls, part: None }, &[span], Rect::new_empty(), None).max_intrinsic_width()
+    }
+
+    /// The letters of a line from first to last, with their edges as `Shape::Text` puts them into a box that starts at 0.
+    pub fn letters(&self, font: &str, size: f32, ls: f32, text: &str) -> Vec<Letter> {
+        let span = Span { text: text.into(), color: Fill::Solid("#000000".into()) };
+        let mut line = self.build(Set { font, size, ls, part: None }, &[span], Rect::new_empty(), None);
+        let mut letters: Vec<Letter> = Vec::new();
+        let mut units = 0;
+        for (i, (at, c)) in text.char_indices().enumerate() {
+            let glyphs = line.get_glyph_cluster_at(at);
+            let (left, right) =
+                glyphs.as_ref().map_or((0.0, 0.0), |glyphs| (glyphs.bounds.left - ls / 2.0, glyphs.bounds.right - ls / 2.0));
+            // An accent belongs to its letter, and the letters of a ligature to each other.
+            let is_accent = line.get_glyph_info_at_utf16_offset(units).is_some_and(|info| info.grapheme_cluster_text_range.start < units);
+            let goes_on = is_accent || glyphs.is_some_and(|glyphs| glyphs.text_range.start < at);
+            units += c.len_utf16();
+            match letters.last_mut().filter(|_| goes_on) {
+                Some(last) => (last.to, last.left, last.right) = (i + 1, last.left.min(left), last.right.max(right)),
+                None => letters.push(Letter { from: i, to: i + 1, left, right }),
+            }
+        }
+        letters
+    }
+
+    /// A finished picture that is made once: for good, or if it has a `t` for this moment.
+    fn finished(&self, key: String, t: Option<f64>, make: impl FnOnce() -> Option<Image>) -> Option<Image> {
+        let known = match t {
+            None => self.done.borrow().get(&key).cloned(),
+            Some(t) => {
+                let mut moment = self.moment.borrow_mut();
+                if moment.0 != t {
+                    *moment = (t, HashMap::new());
+                }
+                moment.1.get(&key).cloned()
+            }
+        };
+        known.unwrap_or_else(|| {
+            let made = make();
+            match t {
+                Some(_) => drop(self.moment.borrow_mut().1.insert(key, made.clone())),
+                None => {
+                    let mut done = self.done.borrow_mut();
+                    // Every size that a layer grows through would stay otherwise.
+                    if done.len() >= FINISHED {
+                        done.clear();
+                    }
+                    done.insert(key, made.clone());
+                }
+            }
+            made
+        })
     }
 
     fn image(&self, src: &str) -> Arc<Image> {
@@ -263,6 +358,30 @@ pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
     if s.opacity <= 0.0 {
         return Rect::new_empty();
     }
+    let node = &*node.now(t);
+    let mut r = content(node, &s, t);
+    if r.is_empty() {
+        return r;
+    }
+    if !node.effects.is_empty() {
+        r = affected(node, r, t);
+    }
+    r.outset((s.blur * 3.0, s.blur * 3.0));
+    if let Some(shadow) = &node.drop {
+        grow_for_shadow(&mut r, shadow);
+    }
+    Matrix::concat(ctm, &transform(node, &s)).map_rect(r).0
+}
+
+/// What the effects of a node can paint on, if its content fills `r`.
+fn affected(node: &Node, mut r: Rect, t: f64) -> Rect {
+    r.join(Rect::from_xywh(node.x, node.y, node.w, node.h));
+    let reach: f32 = node.effects.iter().map(|effect| effect.reach(t, [node.w, node.h])).sum();
+    r.with_outset((reach, reach))
+}
+
+/// The box of what a node shows itself, in its own coordinates and without its effects.
+fn content(node: &Node, s: &State, t: f64) -> Rect {
     let mut r = match &node.shape {
         Shape::Group { children } => children.iter().fold(Rect::new_empty(), |mut acc, c| {
             acc.join(bounds(c, t, &Matrix::default()));
@@ -291,14 +410,10 @@ pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
         }
         _ => {}
     }
-    if clips(node, &s) && !r.intersect(clip_rect(node, &s)) {
+    if clips(node, s) && !r.intersect(clip_rect(node, s)) {
         return Rect::new_empty();
     }
-    r.outset((s.blur * 3.0, s.blur * 3.0));
-    if let Some(shadow) = &node.drop {
-        grow_for_shadow(&mut r, shadow);
-    }
-    Matrix::concat(ctm, &transform(node, &s)).map_rect(r).0
+    r
 }
 
 /// Boxes that differ between two times.
@@ -308,18 +423,22 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
         if a.opacity <= 0.0 && b.opacity <= 0.0 {
             continue;
         }
-        let filtered = b.blur > 0.0 || node.drop.is_some();
+        let differs = a != b
+            || node.turns.iter().any(|turn| turn.differs(before, now))
+            || node.effects.iter().any(|effect| effect.differs(before, now))
+            || matches!(&node.shape, Shape::Video(reel) if reel.shows(before) || reel.shows(now));
+        // What is made from all of its content changes as a whole.
+        let is_whole = b.blur > 0.0 || node.drop.is_some() || !node.effects.is_empty() || node.mask.is_some() || node.shutter.is_some();
         match &node.shape {
-            Shape::Group { children } if a == b && !filtered => {
+            Shape::Group { children } if !differs && !is_whole => {
                 damage(children, before, now, &Matrix::concat(ctm, &transform(node, &b)), into);
             }
             _ => {
                 let mut inner = Vec::new();
-                if let Shape::Group { children } = &node.shape {
-                    damage(children, before, now, &Matrix::default(), &mut inner);
+                if !differs {
+                    node.inside().for_each(|child| damage(std::slice::from_ref(child), before, now, &Matrix::default(), &mut inner));
                 }
-                let plays = matches!(&node.shape, Shape::Video(reel) if reel.shows(before) || reel.shows(now));
-                if a != b || plays || !inner.is_empty() {
+                if differs || !inner.is_empty() {
                     let mut r = bounds(node, before, ctm);
                     r.join(bounds(node, now, ctm));
                     let r: IRect = r.round_out();
@@ -421,6 +540,119 @@ fn put_tip(canvas: &Canvas, tip: Tip, at: Point, way: Point, width: f32, paint: 
     canvas.restore_to_count(depth);
 }
 
+/// Where a part of the film is painted ahead, at the resolution at which it will be seen.
+struct Easel {
+    /// Pixels of the picture for one of the film.
+    k: f32,
+    size: (i32, i32),
+    /// From the coordinates of the node to the pixels of the picture.
+    to: Matrix,
+    /// Where the picture goes on the output if its pixels are those of the output, and else its matrix.
+    at: Result<(f32, f32), Matrix>,
+}
+
+impl Easel {
+    /// For the box `area` of the current coordinates. `is_kept` pictures lie on whole pixels wherever they go, so one fits all places.
+    fn new(canvas: &Canvas, area: Rect, is_kept: bool) -> Option<Easel> {
+        let m = canvas.local_to_device_as_3x3();
+        let k = m.scale_x().hypot(m.skew_y()).max(m.scale_y().hypot(m.skew_x()));
+        let is_upright = m.is_scale_translate() && m.scale_x() == m.scale_y() && k > 0.0;
+        let fits = |w: f32, h: f32| w >= 1.0 && h >= 1.0 && w <= LARGEST && h <= LARGEST;
+        if is_upright {
+            let (mut dx, mut dy) = (m.translate_x(), m.translate_y());
+            if is_kept {
+                (dx, dy) = (dx.round(), dy.round());
+            }
+            let px: IRect = Rect::from_xywh(area.left * k + dx, area.top * k + dy, area.width() * k, area.height() * k).round_out();
+            if fits(px.width() as f32, px.height() as f32) {
+                let mut to = Matrix::translate((dx - px.left as f32, dy - px.top as f32));
+                to.pre_scale((k, k), None);
+                return Some(Easel { k, size: (px.width(), px.height()), to, at: Ok((px.left as f32, px.top as f32)) });
+            }
+        }
+        let k = k.min(LARGEST / (area.width().max(area.height()) + 1.0));
+        let size = ((area.width() * k).ceil(), (area.height() * k).ceil());
+        if !(k > 0.0 && fits(size.0, size.1)) {
+            return None;
+        }
+        let mut to = Matrix::scale((k, k));
+        to.pre_translate((-area.left, -area.top));
+        Some(Easel { k, size: (size.0 as i32, size.1 as i32), to, at: Err(to.invert()?) })
+    }
+
+    fn paint(&self, work: impl FnOnce(&Canvas)) -> Option<Image> {
+        let mut surface = surfaces::raster_n32_premul(self.size)?;
+        let canvas = surface.canvas();
+        canvas.concat(&self.to);
+        work(canvas);
+        Some(surface.image_snapshot())
+    }
+
+    /// `own` is a box in the coordinates of the node.
+    fn field(&self, own: Rect, t: f64) -> Field {
+        // Another number for every frame, also at 240 of them a second.
+        Field { k: self.k, own: self.to.map_rect(own).0, t, frame: (t * 240.0).round().max(0.0) as u32 }
+    }
+
+    fn put(&self, canvas: &Canvas, image: &Image) {
+        canvas.save();
+        match &self.at {
+            Ok(at) => {
+                canvas.reset_matrix();
+                canvas.draw_image(image, *at, None);
+            }
+            Err(back) => {
+                canvas.concat(back);
+                let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
+                canvas.draw_image_with_sampling_options(image, (0, 0), smooth, None);
+            }
+        }
+        canvas.restore();
+    }
+
+    /// Tells pictures apart that look different because of where they are painted.
+    fn key(&self) -> String {
+        format!("{:?} {:?}", self.size, self.to)
+    }
+}
+
+/// The node with its effects.
+fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
+    let r = content(node, s, t);
+    if r.is_empty() {
+        return;
+    }
+    let is_still =
+        !matches!(node.shape, Shape::Video(_)) && node.inside().all(Node::is_static) && node.effects.iter().all(Effect::is_static);
+    let Some(easel) = Easel::new(canvas, affected(node, r, t), is_still) else { return };
+    let look =
+        (&node.shape, &node.effects, [node.x, node.y, node.w, node.h], node.clip, &node.mask, [s.clip_right, s.clip_bottom, s.drawn]);
+    let key = format!("{} {}", easel.key(), serde_json::to_string(&look).expect("nodes are plain data"));
+    let made = assets.finished(key, Some(t).filter(|_| !is_still), || {
+        let field = easel.field(Rect::from_xywh(node.x, node.y, node.w, node.h), t);
+        let mut image = easel.paint(|canvas| cut(canvas, assets, node, s, t))?;
+        for effect in &node.effects {
+            let Some(spec) = effects::named(&effect.kind) else { continue };
+            image = (spec.run)(&image, &field, &effect.given(t)).unwrap_or(image);
+        }
+        Some(image)
+    });
+    if let Some(image) = made {
+        easel.put(canvas, &image);
+    }
+}
+
+/// Mixes the two sides of a transition.
+fn pass(canvas: &Canvas, assets: &Assets, how: &Effect, sides: [&[Node]; 2], area: Rect, share: f32, t: f64) {
+    let (Some(spec), Some(easel)) = (passage::named(&how.kind), Easel::new(canvas, area, false)) else { return };
+    let [before, after] = sides.map(|nodes| easel.paint(|canvas| nodes.iter().for_each(|node| draw(canvas, assets, node, t))));
+    let Some((before, after)) = before.zip(after) else { return };
+    let field = easel.field(area, t);
+    if let Some(image) = (spec.run)(&before, &after, share, &field, &how.values_at(spec.params, t)) {
+        easel.put(canvas, &image);
+    }
+}
+
 /// The scale of the film, without the animated scale: a shadow keeps one resolution while its node grows.
 fn device_scale(canvas: &Canvas) -> f32 {
     let m = canvas.local_to_device_as_3x3();
@@ -454,11 +686,21 @@ fn put(canvas: &Canvas, image: &Image, area: Rect) {
     canvas.draw_image_rect_with_sampling_options(image, None, area, sampling, &Paint::default());
 }
 
+/// Whether the node is a piece of a text that was taken apart, or holds nothing else.
+fn holds_slice(node: &Node) -> bool {
+    match &node.shape {
+        Shape::Text { part, .. } => part.is_some(),
+        Shape::Group { children } => !children.is_empty() && children.iter().all(holds_slice),
+        _ => false,
+    }
+}
+
 pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
     let s = node.at(t);
     if s.opacity <= 0.0 {
         return;
     }
+    let node = &*node.now(t);
     let depth = canvas.save();
     canvas.concat(&transform(node, &s));
     // A layer of its own would have nothing below that could be blurred.
@@ -469,7 +711,14 @@ pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
         if s.blur > 0.0 {
             paint.set_image_filter(image_filters::blur((s.blur, s.blur), TileMode::Decal, None, None));
         }
-        canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+        // A layer as large as the screen for every letter of a text would take most of the time.
+        let is_bare = node.drop.is_none() && node.effects.is_empty();
+        let room = (is_bare && holds_slice(node)).then(|| content(node, &s, t));
+        let mut layer = SaveLayerRec::default().paint(&paint);
+        if let Some(room) = &room {
+            layer = layer.bounds(room);
+        }
+        canvas.save_layer(&layer);
     }
     if let (Some(d), Shape::Group { children }) = (&node.drop, &node.shape) {
         let content = children.iter().fold(Rect::new_empty(), |mut acc, c| {
@@ -482,13 +731,22 @@ pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             }
         }
     }
-    if clips(node, &s) {
-        let r = clip_rect(node, &s);
+    if node.effects.is_empty() {
+        cut(canvas, assets, node, &s, t);
+    } else {
+        affect(canvas, assets, node, &s, t);
+    }
+    canvas.restore_to_count(depth);
+}
+
+/// The shape of the node, cut to its box if it has to be.
+fn cut(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
+    if clips(node, s) {
+        let r = clip_rect(node, s);
         let radius = node.clip.unwrap_or(0.0);
         canvas.clip_rrect(RRect::new_rect_xy(r, radius, radius), ClipOp::Intersect, true);
     }
     shape(canvas, assets, node, t);
-    canvas.restore_to_count(depth);
 }
 
 /// The paint of a line around letters. Half of a stroke lies inside them, hidden by the letters themselves.
@@ -657,15 +915,17 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
                 canvas.restore();
             }
         }
-        Shape::Text { font, size, ls, spans, outline } => {
+        Shape::Text { font, size, ls, spans, outline, part } => {
+            let set = Set { font, size: *size, ls: *ls, part: part.map(|part| (part.from, part.to)) };
+            let r = part.map_or(r, |line| Rect::from_xywh(line.x, node.y, line.w, node.h));
             // The baseline as Chrome rounds it; Skia puts half of the letter spacing before the first glyph, CSS none.
-            let p = assets.paragraph(font, *size, *ls, spans, r, None);
+            let p = assets.paragraph(set, spans, r, None);
             let line = &p.get_line_metrics()[0];
             let (ascent, descent) = (line.ascent.round() as f32, line.descent.round() as f32);
             let baseline = node.y + ((node.h - ascent - descent) / 2.0).floor() + ascent;
-            let at = (node.x - ls / 2.0, baseline - p.alphabetic_baseline());
+            let at = (r.left - ls / 2.0, baseline - p.alphabetic_baseline());
             if let Some(line) = outline.as_ref().filter(|line| line.width > 0.0) {
-                assets.paragraph(font, *size, *ls, spans, r, Some(line)).paint(canvas, at);
+                assets.paragraph(set, spans, r, Some(line)).paint(canvas, at);
             }
             p.paint(canvas, at);
         }
@@ -687,6 +947,7 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             };
             canvas.draw_image_rect_with_sampling_options(image, Some((&part, SrcRectConstraint::Strict)), r, sampling, &Paint::default());
         }
+        Shape::Passage { how, before, after } => pass(canvas, assets, how, [before, after], r, node.at(t).drawn, t),
         Shape::Svg { src } => {
             resting(canvas, assets, src, r, r, |c| {
                 let (dom, own) = load_svg(&assets.base, src).expect("checked SVG");

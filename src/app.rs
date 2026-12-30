@@ -3,28 +3,30 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use skia_safe::Matrix;
 
 use crate::draw::turned;
-use crate::model::{Node, Shape, State};
+use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
 use crate::project::check::{Finding, Severity};
-use crate::project::compile::Moves;
+use crate::project::compile::{Moves, Staggered};
 use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
-use crate::project::format::{Element, Field, Kind, Length, Role, TrackAt};
+use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt};
 use crate::project::grow;
 use crate::project::history::{Author, EditError, Entry, Store};
 use crate::project::layout::Placed;
+use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
 use crate::project::ops::{apply, Op};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
 use crate::video;
 
-pub const GUIDE: &str = include_str!("project/guide.md");
+const GUIDE: &str = include_str!("project/guide.md");
 /// How many changes the history shows unless asked for more.
 pub const RECENT: usize = 50;
 const STARTER: [(&str, &str); 2] =
@@ -154,6 +156,9 @@ fn outline(p: &Project) -> Result<Value> {
     }
     let found = review::check(p, &outputs);
     let mut told = json!({ "revision": p.revision(), "dir": p.dir, "fps": p.script["fps"], "outputs": films, "scenes": scenes });
+    if p.script["brief"].is_string() {
+        told["brief"] = p.script["brief"].clone();
+    }
     told["layouts"] = Value::Object(layouts);
     told["tokens"] = p.template["tokens"].clone();
     (told["errors"], told["warnings"]) = counts(&found);
@@ -258,6 +263,10 @@ fn after(store: &Store, entry: &Entry) -> Result<Value> {
     let mut told = json!({ "revision": entry.revision, "seq": entry.seq, "ops": entry.ops });
     if let Some(notice) = &entry.notice {
         told["notice"] = json!(notice);
+    }
+    // The film is written already; a note that lost its element is no reason to call the change failed.
+    if let Err(e) = store.project().and_then(|p| notes::follow(&p.dir, &p, &entry.ops)) {
+        told["notice"] = json!(format!("the notes do not follow the new names: {e:#}"));
     }
     // The change is written; a film that cannot be checked is told, not taken for a failed edit.
     let found = store.project().and_then(|p| Ok(review::check(&p, &variant::outputs(&p.script)?)));
@@ -492,6 +501,390 @@ pub fn history(dir: &Path, since: Option<&str>, count: usize) -> Result<Value> {
     Ok(json!({ "revision": store.project()?.revision(), "changes": entries.iter().map(told).collect::<Vec<_>>() }))
 }
 
+// ---------- What a film can use
+
+/// How to write a film. The names of what there is come from the program itself, so that none is missing.
+pub fn guide() -> String {
+    let listed = |all: &Value| {
+        let names: Vec<String> =
+            all.as_array().into_iter().flatten().filter_map(|one| Some(format!("`{}`", one["name"].as_str()?))).collect();
+        names.join(" ")
+    };
+    let mut sections: Vec<(String, Vec<Value>)> = Vec::new();
+    for effect in crate::effects::told().as_array().into_iter().flatten() {
+        let section = effect["section"].as_str().unwrap_or_default();
+        match sections.iter_mut().find(|(known, _)| known == section) {
+            Some((_, all)) => all.push(effect.clone()),
+            None => sections.push((section.into(), vec![effect.clone()])),
+        }
+    }
+    let effects: Vec<String> = sections.into_iter().map(|(section, all)| format!("- {section}: {}", listed(&json!(all)))).collect();
+    let eases: Vec<String> = crate::ease::told().as_array().into_iter().flatten().map(|family| listed(&family["eases"])).collect();
+    GUIDE
+        .replace("{effects}", &effects.join("\n"))
+        .replace("{transitions}", &listed(&crate::passage::told()))
+        .replace("{eases}", &eases.join(", "))
+        .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
+}
+
+/// Every effect, transition, ease and way to blend, or those whose names contain a word: what each does and takes.
+pub fn effects(word: Option<&str>) -> Value {
+    let (word, mut told) = (word.unwrap_or_default().to_lowercase(), Map::new());
+    let has = |value: &Value| {
+        ["name", "section", "about"].iter().any(|key| value[*key].as_str().is_some_and(|text| text.to_lowercase().contains(&word)))
+    };
+    let kept = |all: Value| Value::Array(all.as_array().into_iter().flatten().filter(|value| has(value)).cloned().collect());
+    told.insert("effects".into(), kept(crate::effects::told()));
+    told.insert("transitions".into(), kept(transitions()));
+    let mut eases = crate::ease::told();
+    for family in eases.as_array_mut().into_iter().flatten() {
+        if !family["family"].as_str().is_some_and(|name| name.to_lowercase().contains(&word)) {
+            family["eases"] = kept(family["eases"].take());
+        }
+    }
+    eases.as_array_mut().into_iter().for_each(|all| all.retain(|family| family["eases"].as_array().is_some_and(|eases| !eases.is_empty())));
+    told.insert("eases".into(), eases);
+    told.insert("blends".into(), kept(json!(Blend::ALL.map(|blend| json!({ "name": blend })))));
+    Value::Object(told)
+}
+
+/// Those that move and fade layers, and those of the table.
+fn transitions() -> Value {
+    let ways =
+        json!({ "name": "direction", "takes": "choice", "words": ["left", "right", "up", "down"], "unit": "", "about": "where it goes" });
+    let way = |usual: &str| {
+        let mut way = ways.clone();
+        way["usual"] = json!(usual);
+        json!([way])
+    };
+    let plain = [
+        ("cut", "Nothing: the next one is there at once.", 0.0, json!([])),
+        ("crossfade", "The next one fades in over this one.", 0.5, json!([])),
+        ("slide", "Both move, one pushes the other away.", 0.5, way("left")),
+        ("wipe", "An edge uncovers the next one.", 0.5, way("right")),
+        ("morph", "What is in both scenes travels to its new place, the rest fades. Between scenes only.", 0.5, json!([])),
+    ];
+    let mut all: Vec<Value> = plain
+        .into_iter()
+        .map(|(name, about, length, params)| json!({ "name": name, "about": about, "length": length, "params": params }))
+        .collect();
+    all.extend(crate::passage::told().as_array().into_iter().flatten().cloned());
+    json!(all)
+}
+
+/// The curve of an ease from its start to its end, at equal distances in time.
+pub fn curve(name: &str) -> Result<Value> {
+    const POINTS: usize = 120;
+    let ease = Ease::try_from(name.to_string()).map_err(|e| anyhow::anyhow!(e))?;
+    // On a way of 1000 pixels a finer step than this cannot be seen.
+    let points = (0..=POINTS).map(|i| (f64::from(ease.apply(i as f32 / POINTS as f32)) * 1e5).round() / 1e5);
+    Ok(json!({ "name": String::from(ease), "curve": points.collect::<Vec<_>>() }))
+}
+
+// ---------- Notes to an agent
+
+/// How often somebody who waits looks for a letter.
+const LOOK: Duration = Duration::from_millis(200);
+/// Stands for an agent that runs already, among the names of programs.
+pub const OPEN: &str = "open";
+
+/// The notes that are written down, with those whose scene is gone marked, and nothing else that follows from the film.
+pub fn plain_notes(dir: &Path) -> Result<Value> {
+    let p = open(dir)?;
+    let mut told = json!(Desk::open(&p.dir)?.notes()?);
+    for note in told.as_array_mut().into_iter().flatten() {
+        if is_gone(&p, note["scene"].as_str()) {
+            note["gone"] = json!(true);
+        }
+    }
+    Ok(told)
+}
+
+fn is_gone(p: &Project, scene: Option<&str>) -> bool {
+    scene.is_some_and(|scene| p.value(&format!("script/scenes/{scene}")).is_err())
+}
+
+/// All notes as an agent needs them, with a letter that waits, which stays where it is.
+pub fn notes(dir: &Path) -> Result<Value> {
+    let p = open(dir)?;
+    let (all, letter, past) = {
+        let desk = Desk::open(&p.dir)?;
+        (desk.notes()?, desk.letter(), desk.past())
+    };
+    let since = letter.as_ref().map_or(past.revision, |letter| letter.since.clone());
+    told_notes(&p, all.iter(), letter.and_then(|letter| letter.message), since.as_deref())
+}
+
+fn told_notes<'a>(p: &Project, notes: impl Iterator<Item = &'a Note>, message: Option<String>, since: Option<&str>) -> Result<Value> {
+    let mut films = BTreeMap::new();
+    let mut told = Vec::new();
+    for note in notes {
+        let spot = &note.spot;
+        let output = film::output(p, spot.output.as_deref()).or_else(|_| film::output(p, None));
+        let start = match (&output, &spot.scene) {
+            (Ok(output), Some(scene)) => {
+                let starts = films.entry(output.name.clone()).or_insert_with(|| starts(p, output));
+                starts.get(scene).copied()
+            }
+            _ => spot.scene.is_none().then_some(0.0),
+        };
+        let mut own = json!(note);
+        let time = start.zip(spot.from.or(spot.scene.is_some().then_some(0.0))).map(|(start, from)| rounded(start + from));
+        let until = start.zip(spot.to).map(|(start, to)| rounded(start + to));
+        own["where"] = json!(place_of(spot, time.filter(|_| spot.from.is_some()), until));
+        own["paths"] = json!(paths_of(p, spot));
+        // The start of a scene often shows nothing yet, so without a time of its own it is not offered as a moment to look at.
+        if let Some(time) = time.filter(|_| spot.from.is_some()) {
+            own["time"] = json!(time);
+        }
+        if is_gone(p, spot.scene.as_deref()) {
+            own["gone"] = json!(true);
+        }
+        told.push(own);
+    }
+    let changes = since.and_then(|since| changed_by_hand(&p.dir, since));
+    Ok(json!({ "revision": p.revision(), "dir": p.dir, "brief": p.script["brief"], "message": message, "notes": told, "changes": changes }))
+}
+
+/// When each scene of an output begins.
+fn starts(p: &Project, output: &Output) -> BTreeMap<String, f64> {
+    let (Some(compiled), _) = film::compiled(p, output) else { return BTreeMap::new() };
+    compiled.scenes.iter().map(|time| (time.id.clone(), time.first as f64 / compiled.film.fps)).collect()
+}
+
+fn place_of(spot: &Spot, time: Option<f64>, until: Option<f64>) -> String {
+    let mut words = Vec::new();
+    let scene = spot.scene.as_ref().map(|scene| format!("scene \"{scene}\""));
+    let item = spot.item.as_ref().map(|item| {
+        let kind = match item.kind {
+            What::Element => "element",
+            What::Clip => "clip",
+            What::Voice => "voice",
+            What::Audio => "sound",
+        };
+        item.id.as_ref().map_or_else(|| kind.to_string(), |id| format!("{kind} \"{id}\""))
+    });
+    words.push(match (item, scene) {
+        (Some(item), Some(scene)) => format!("{item} in {scene}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => "the whole film".into(),
+    });
+    match (time, until) {
+        (Some(from), Some(to)) if to > from => words.push(format!("{from} to {to} s of the film")),
+        (Some(at), _) => words.push(format!("at {at} s of the film")),
+        _ => {}
+    }
+    if let Some((x, y)) = spot.point {
+        words.push(format!("at {:.0}% of the width and {:.0}% of the height", x * 100.0, y * 100.0));
+    }
+    words.extend(spot.output.as_ref().filter(|_| spot.from.is_some()).map(|output| format!("output {output}")));
+    words.join(", ")
+}
+
+/// Where in the film the thing is written that a note is about.
+fn paths_of(p: &Project, spot: &Spot) -> Vec<String> {
+    let scene = spot.scene.as_ref().map(|scene| format!("script/scenes/{scene}"));
+    let Some(item) = &spot.item else { return scene.into_iter().filter(|path| p.value(path).is_ok()).collect() };
+    let id = item.id.as_deref().unwrap_or_default();
+    let mut paths = Vec::new();
+    match (item.kind, scene) {
+        (What::Clip, Some(scene)) => paths.push(format!("{scene}/clips/{id}")),
+        (What::Voice, Some(scene)) => paths.push(format!("{scene}/voice")),
+        (What::Audio, _) => paths.push(format!("script/audio/{id}")),
+        (What::Element, Some(scene)) => {
+            let own = notes::last_name(id);
+            paths.push(format!("{scene}/elements/{own}"));
+            let layout = p.value(&format!("{scene}/layout")).ok();
+            for name in layout.iter().flat_map(|layout| match layout {
+                Value::Object(choices) => choices.values().filter_map(Value::as_str).collect(),
+                layout => layout.as_str().into_iter().collect::<Vec<_>>(),
+            }) {
+                paths.push(format!("template/layouts/{name}/elements/{own}"));
+            }
+            paths.retain(|path| p.value(path).is_ok());
+            if paths.iter().any(|path| path.starts_with("template/")) {
+                // Written or not, this is where a change for this scene alone belongs.
+                paths.push(format!("{scene}/overrides/{id}"));
+            }
+            return paths;
+        }
+        (What::Element, None) => paths.push(format!("script/elements/{}", notes::last_name(id))),
+        _ => {}
+    }
+    paths.retain(|path| p.value(path).is_ok());
+    paths
+}
+
+/// What the person changed in the editor after a revision, each place once; `None` if the history does not reach back to it.
+fn changed_by_hand(dir: &Path, since: &str) -> Option<Vec<String>> {
+    let entries = Store::open(dir).and_then(|store| store.since(since)).ok()?;
+    let mut paths: Vec<String> = Vec::new();
+    for path in entries.iter().filter(|entry| entry.author == Author::Editor).flat_map(|entry| &entry.touched) {
+        let path = path.split("//").next().unwrap_or(path);
+        if !paths.iter().any(|known| known == path) {
+            paths.push(path.into());
+        }
+    }
+    Some(paths)
+}
+
+/// What the person changed since they last sent something, `None` before the first time.
+pub fn changes_since(dir: &Path) -> Result<Option<Vec<String>>> {
+    let dir = &open(dir)?.dir;
+    let past = Desk::open(dir)?.past();
+    Ok(past.revision.and_then(|since| changed_by_hand(dir, &since)))
+}
+
+fn wording(text: &str) -> Result<&str> {
+    Some(text.trim()).filter(|text| !text.is_empty()).context("the text is empty")
+}
+
+/// `what` has the `text` and, if it is about something, `scene`, `item`, `output`, `from`, `to` and `point`.
+pub fn add_note(dir: &Path, mut what: Value, by: By) -> Result<Value> {
+    let p = open(dir)?;
+    let text = what.as_object_mut().and_then(|what| what.remove("text")).context("a note is an object with a `text`")?;
+    let text = wording(text.as_str().context("`text` must be a text")?)?.to_string();
+    let spot: Spot = serde_json::from_value(what).context("the place of the note")?;
+    notes::check_spot(&spot)?;
+    if let Some(scene) = &spot.scene {
+        p.value(&format!("script/scenes/{scene}"))?;
+    }
+    if spot.output.is_some() {
+        film::output(&p, spot.output.as_deref())?;
+    }
+    Ok(json!(Desk::open(&p.dir)?.add(&text, spot, by, p.revision())?))
+}
+
+/// Corrects a note that no agent has yet.
+pub fn change_note(dir: &Path, id: &str, text: &str) -> Result<Value> {
+    let text = wording(text)?;
+    Desk::open(&open(dir)?.dir)?.change(|notes| {
+        let note = notes::by_id(notes, id)?;
+        ensure!(note.state == notes::State::Open, "an agent has the note \"{id}\" already; reply to it instead");
+        note.text = text.into();
+        Ok(json!(note))
+    })
+}
+
+pub fn remove_notes(dir: &Path, ids: &[String]) -> Result<Value> {
+    let desk = Desk::open(&open(dir)?.dir)?;
+    desk.change(|notes| {
+        ids.iter().try_for_each(|id| notes::by_id(notes, id).map(|_| ()))?;
+        notes.retain(|note| !ids.contains(&note.id));
+        Ok(())
+    })?;
+    desk.take_out(ids)?;
+    Ok(json!({ "removed": ids }))
+}
+
+/// Says something to a note. It is done if an agent says so, and open again otherwise.
+pub fn answer_note(dir: &Path, id: &str, text: &str, by: By, is_done: bool) -> Result<Value> {
+    let text = wording(text)?;
+    let desk = Desk::open(&open(dir)?.dir)?;
+    let told = desk.change(|notes| {
+        let note = notes::by_id(notes, id)?;
+        note.replies.push(Reply { by, text: text.into(), at: notes::now() });
+        note.state = if is_done { notes::State::Done } else { notes::State::Open };
+        Ok(json!(note))
+    })?;
+    match by {
+        // Whoever answers has read the letter.
+        By::Agent if desk.letter().is_some_and(|letter| letter.notes.iter().any(|known| known == id)) => desk.drop_letter()?,
+        By::Agent => {}
+        By::Person => desk.take_out(&[id.into()])?,
+    }
+    Ok(told)
+}
+
+/// Gives notes to an agent: they count as sent. A letter that nobody took yet goes along with one for the same agent, and is
+/// taken back for another.
+fn hand_over(dir: &Path, name: &str, agent: &str, ids: &[String], message: Option<&str>) -> Result<(Project, Letter)> {
+    let p = open(dir)?;
+    let message = message.map(str::trim).filter(|message| !message.is_empty()).map(String::from);
+    let desk = Desk::open(&p.dir)?;
+    let (mut past, old) = (desk.past(), desk.letter());
+    let since = old.as_ref().map_or_else(|| past.revision.clone(), |old| old.since.clone());
+    let has_changes = || since.as_deref().and_then(|since| changed_by_hand(&p.dir, since)).is_some_and(|changes| !changes.is_empty());
+    ensure!(!ids.is_empty() || message.is_some() || has_changes(), "there is nothing to send: write a note or a message first");
+    let mut letter = Letter { name: name.into(), notes: ids.to_vec(), message, since, at: notes::now() };
+    let mut left = Vec::new();
+    match old {
+        Some(old) if agent == OPEN => {
+            letter.notes.splice(..0, old.notes.into_iter().filter(|id| !ids.contains(id)));
+            letter.message = [old.message, letter.message].into_iter().flatten().reduce(|a, b| format!("{a}\n{b}"));
+        }
+        old => left.extend(old.into_iter().flat_map(|old| old.notes).filter(|id| !ids.contains(id))),
+    }
+    desk.change(|notes| {
+        for id in ids {
+            let note = notes::by_id(notes, id)?;
+            // One that was sent may go again: the agent that had it can be gone.
+            ensure!(note.state != notes::State::Done, "the note \"{id}\" is done; reply to it first");
+            note.state = notes::State::Sent;
+        }
+        let left = notes.iter_mut().filter(|note| note.state == notes::State::Sent && left.contains(&note.id));
+        left.for_each(|note| note.state = notes::State::Open);
+        letter.notes.retain(|id| notes.iter().any(|note| note.id == *id));
+        Ok(())
+    })?;
+    desk.drop_letter()?;
+    (past.revision, past.agent) = (Some(p.revision()), Some(agent.into()));
+    desk.remember(&past)?;
+    Ok((p, letter))
+}
+
+/// Leaves notes for an agent that runs already, which takes them when it looks.
+pub fn leave_letter(dir: &Path, name: &str, ids: &[String], message: Option<&str>) -> Result<()> {
+    let (p, letter) = hand_over(dir, name, OPEN, ids, message)?;
+    Desk::open(&p.dir)?.leave(&letter)
+}
+
+/// Gives notes to an agent that is started for them, and answers with what it has to know.
+pub fn send_notes(dir: &Path, name: &str, agent: &str, ids: &[String], message: Option<&str>) -> Result<Value> {
+    let (p, letter) = hand_over(dir, name, agent, ids, message)?;
+    read_letter(&p, &letter)
+}
+
+fn read_letter(p: &Project, letter: &Letter) -> Result<Value> {
+    let all = Desk::open(&p.dir)?.notes()?;
+    told_notes(p, all.iter().filter(|note| letter.notes.contains(&note.id)), letter.message.clone(), letter.since.as_deref())
+}
+
+/// Opens notes again that an agent was given and did not answer.
+pub fn unsent(dir: &Path, ids: &[String]) -> Result<()> {
+    Desk::open(&open(dir)?.dir)?.change(|notes| {
+        let left = notes.iter_mut().filter(|note| note.state == notes::State::Sent && ids.contains(&note.id));
+        left.for_each(|note| note.state = notes::State::Open);
+        Ok(())
+    })
+}
+
+/// Waits until the person sends something and takes it. `None` when the time is up or `is_over` says so.
+pub fn wait_for_notes(dir: &Path, name: &str, until: Option<Instant>, is_over: &mut dyn FnMut() -> bool) -> Result<Option<Value>> {
+    let dir = &open(dir)?.dir;
+    let _here = Listener::new(dir, name)?;
+    loop {
+        if is_over() {
+            return Ok(None);
+        }
+        let taken = {
+            let desk = Desk::open(dir)?;
+            let letter = desk.letter();
+            if letter.is_some() {
+                desk.drop_letter()?;
+            }
+            letter
+        };
+        if let Some(letter) = taken {
+            return read_letter(&open(dir)?, &letter).map(Some);
+        }
+        if until.is_some_and(|until| Instant::now() >= until) {
+            return Ok(None);
+        }
+        std::thread::sleep(LOOK);
+    }
+}
+
 /// Copies a file into the project's `assets` and tells what it is.
 pub fn import(dir: &Path, file: &Path) -> Result<Value> {
     let name = file.file_name().context("the path has no file name")?.to_string_lossy().into_owned();
@@ -575,6 +968,29 @@ fn words(placed: &Placed) -> Option<String> {
     (placed.element.kind == Kind::Text).then(|| spans.map(|span| span.text.as_str()).collect::<Vec<_>>().join(" "))
 }
 
+/// The way from one value to the next, in a scene that starts at `begin`. `again` tells its first play; without `times` it goes on
+/// until the element is gone.
+fn bar_of(prop: &str, [from, to]: [Value; 2], begin: f64, (at, dur): (f64, f64), ease: Ease, again: Option<Again>) -> Value {
+    let (start, end) = (rounded(begin + at), rounded(begin + at + dur));
+    let mut told = json!({ "prop": prop, "from": from, "to": to, "start": start, "end": end, "ease": ease, "through": [] });
+    if let Some(Again { at, length, pause, times, yoyo }) = again {
+        let times = Some(times).filter(|times| *times < u32::MAX);
+        told["again"] = json!({ "at": rounded(begin + at), "length": rounded(length), "pause": pause, "times": times, "yoyo": yoyo });
+    }
+    told
+}
+
+fn tween_bar(tween: &Tween, begin: f64) -> Value {
+    let ends = [json!(tween.from), json!(tween.to)];
+    let mut told = bar_of(&Target::Prop(tween.prop).name(), ends, begin, (tween.at, tween.dur), tween.ease, tween.again);
+    told["through"] = json!(tween.through);
+    told
+}
+
+fn turn_bar(turn: &Turn, begin: f64) -> Value {
+    bar_of(&Target::Part(turn.part).name(), [json!(turn.from), json!(turn.to)], begin, (turn.at, turn.dur), turn.ease, turn.again)
+}
+
 /// Everything over time, in seconds of the film: the scenes with their elements, the film's own elements, and all sound.
 pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
     let p = open(dir)?;
@@ -590,11 +1006,21 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         let (from, to) = laid.moves.window;
         let inside = (i + 1..all.len()).filter(|other| all[*other].parent == Some(i));
         let inside: Vec<Value> = inside.map(|other| bar(all, other, begin, source)).collect();
-        let tweens = laid.moves.tweens.iter().map(|tween| {
-            let (start, end) = (rounded(begin + tween.at), rounded(begin + tween.at + tween.dur));
-            json!({ "prop": tween.prop, "from": tween.from, "to": tween.to, "start": start, "end": end, "ease": tween.ease, "through": tween.through })
+        let moves = laid.moves;
+        let whole = moves.tweens.iter().map(|tween| tween_bar(tween, begin)).chain(moves.turns.iter().map(|turn| turn_bar(turn, begin)));
+        let changes = moves.changes.iter().map(|(id, change)| {
+            let ends = [json!(change.from), json!(change.to)];
+            bar_of(&format!("{id}.{}", change.name), ends, begin, (change.at, change.dur), change.ease, change.again)
         });
-        let tweens: Vec<Value> = tweens.collect();
+        let mut tweens: Vec<Value> = whole.chain(changes).collect();
+        for Staggered { count, each, by, from, spread, tweens: own, turns } in &moves.staggered {
+            let parts = json!({ "count": count, "each": each, "by": by, "from": from, "spread": rounded(*spread) });
+            let own = own.iter().map(|tween| tween_bar(tween, begin)).chain(turns.iter().map(|turn| turn_bar(turn, begin)));
+            tweens.extend(own.map(|mut told| {
+                told["parts"] = parts.clone();
+                told
+            }));
+        }
         let source = source(laid.placed.id.as_str());
         json!({
             "id": laid.placed.id, "kind": own.kind.name(), "source": source, "from": rounded(begin + from), "to": rounded(begin + to),
@@ -753,8 +1179,7 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
 }
 
 fn bare() -> Node {
-    let shape = Shape::Group { children: Vec::new() };
-    Node { shape, x: 0.0, y: 0.0, w: 0.0, h: 0.0, origin: (0.0, 0.0), clip: None, drop: None, base: State::default(), tweens: Vec::new() }
+    Node::new(Shape::Group { children: Vec::new() }, [0.0; 4])
 }
 
 /// A small picture of a file of the project, or how loud it is over its length.

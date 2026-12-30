@@ -568,6 +568,23 @@ fn shared(scenes: Option<Place>, index: &Index, kind: Kind, [old, new]: [&str; 2
     Ok(Named { items, reads: Box::new(reads) })
 }
 
+/// The tracks that change a value of this effect, each with its name.
+fn tracks_of<'a>(project: &'a Project, names: &'a Names, effect: &Place, id: &str) -> Vec<(Place<'a>, String)> {
+    let list = effect.steps.iter().rposition(|step| matches!(step, Step::Key(key) if key == "effects"));
+    let Some(element) = list.filter(|_| effect.level == Level::Effect).and_then(|at| Place::walk(project, names, &effect.steps[..at]))
+    else {
+        return Vec::new();
+    };
+    let entries = element.key("motion").into_iter().flat_map(|motion| motion.variants()).flat_map(|motion| motion.inside());
+    let entries = entries.flat_map(|entry| entry.variants());
+    let tracks = entries.filter_map(|entry| entry.key("tracks")).flat_map(|tracks| tracks.variants()).flat_map(|tracks| tracks.inside());
+    let named = tracks.filter_map(|track| match track.steps.last() {
+        Some(Step::Key(key)) if key.strip_prefix(id).is_some_and(|rest| rest.starts_with('.')) => Some((track.clone(), key.clone())),
+        _ => None,
+    });
+    named.collect()
+}
+
 fn rename(project: &mut Project, names: &Names, path: &str, new: &str) -> Done {
     let place = find(project, names, path).map_err(miss)?;
     holder(project, &place, path)?;
@@ -618,8 +635,17 @@ fn rename(project: &mut Project, names: &Names, path: &str, new: &str) -> Done {
             None => new.into(),
         };
     }
+    // The tracks of the element name a value of an effect as `id.value`.
+    let tracks = tracks_of(project, names, &place, &old);
+    for (track, key) in &tracks {
+        keys.push((track.steps.clone(), key.replacen(&old, new, 1)));
+    }
     let values: Vec<Vec<Step>> = refs.iter().filter(|r| !r.is_key).map(|r| r.place.steps.clone()).collect();
-    let touched_refs: Vec<String> = refs.iter().map(|r| r.place.touch.clone()).collect();
+    let tracks = tracks.iter().flat_map(|(track, key)| {
+        let around = track.touch.strip_suffix(key.as_str()).unwrap_or_default();
+        [track.touch.clone(), format!("{around}{}", key.replacen(&old, new, 1))]
+    });
+    let touched_refs: Vec<String> = refs.iter().map(|r| r.place.touch.clone()).chain(tracks).collect();
     let (first, items) = (place.steps.clone(), named.items);
     let item_keys: Vec<bool> = items.iter().map(|steps| is_key(&walk(project, names, steps))).collect();
 

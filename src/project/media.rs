@@ -334,7 +334,7 @@ pub(super) fn part_of(file: &Path, extension: &str) -> PathBuf {
 }
 
 /// Writes a text so that another process never reads half of it.
-fn save(file: &Path, text: &str) -> Result<()> {
+pub(super) fn save(file: &Path, text: &str) -> Result<()> {
     let part = part_of(file, "");
     std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)).with_context(|| file.display().to_string())
 }

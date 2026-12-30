@@ -5,12 +5,16 @@ use std::path::Path;
 
 use super::check::Finding;
 use super::compile::Part;
-use super::format::{Kind, Look as Colours, Sound, Template};
-use super::layout::{Placed, Rect};
-use super::motion::{self, Moments};
+use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
+use super::layout::{self, Placed, Rect};
+use super::lines::is_space;
+use super::motion::{self, Moments, Moved};
+use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
-use crate::draw::{load_image, load_svg};
-use crate::model::{Ease, Fill, Node, Prop, Radial, Reel, Shadow, Shape, State, Stroke, Tween};
+use crate::draw::{load_image, load_svg, Assets, Letter};
+use crate::model::{
+    Amount, Change, Ease, Effect, Fill, Mask, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stroke, Turn, Tween,
+};
 use crate::validate;
 use crate::video::Matrix;
 
@@ -34,9 +38,9 @@ pub struct Shown {
 /// How strongly a cover blurs unless it says so: letters of usual size cannot be read any more.
 const COVER: f32 = 24.0;
 
-/// Whether one of the elements, however deep, blurs what lies below it.
+/// Whether one of the elements, however deep, shows what lies below it changed: blurred, or mixed with its own colours.
 pub fn covers(placed: &[Placed]) -> bool {
-    placed.iter().any(|placed| placed.element.kind == Kind::Cover || covers(&placed.children))
+    placed.iter().any(|placed| placed.element.kind == Kind::Cover || placed.element.blend.is_some() || covers(&placed.children))
 }
 
 /// A video that has to be prepared for a `Shape::Video`.
@@ -86,6 +90,27 @@ pub struct Moves {
     pub state: State,
     pub tweens: Vec<Tween>,
     pub window: (f64, f64),
+    /// Colours and paths that change.
+    pub turns: Vec<Turn>,
+    /// Values of effects that change, by the id of the effect.
+    pub changes: Vec<(String, Change)>,
+    /// What only parts of it do. The box of the element does not move with them.
+    pub staggered: Vec<Staggered>,
+}
+
+/// An entry of motion that the parts of an element play one after the other.
+#[derive(Clone)]
+pub struct Staggered {
+    pub count: usize,
+    pub each: f64,
+    /// What a text is divided into. Other elements move by their children.
+    pub by: Option<&'static str>,
+    pub from: &'static str,
+    /// Seconds from the first part to the last.
+    pub spread: f64,
+    /// Those of the first part.
+    pub tweens: Vec<Tween>,
+    pub turns: Vec<Turn>,
 }
 
 /// What is wrong with a picture file, by its path and whether it is an SVG. Shared by the scenes, so each loads once.
@@ -94,15 +119,38 @@ pub type Files = BTreeMap<(String, bool), Option<(&'static str, String)>>;
 type Item = Option<(f64, f64)>;
 type Window = (f64, f64);
 
+/// The element whose motion is read, the caption around it, and when it shows.
+type Around<'p> = (&'p Placed, Item, Window);
+
+/// A piece of a line of text that moves on its own.
+#[derive(Clone, Copy)]
+struct Piece {
+    line: usize,
+    /// Its first character in the line, and the one after its last.
+    from: usize,
+    to: usize,
+    rect: Rect,
+}
+
+/// All pieces of one size, with how each of them moves.
+struct Level {
+    by: By,
+    pieces: Vec<(Piece, Moved)>,
+}
+
 pub struct Painter<'a> {
     pub dir: &'a Path,
     pub template: &'a Template,
     pub format: (usize, usize),
+    /// Measures the letters of a text.
+    assets: &'a Assets<'a>,
     pub moments: &'a Moments<'a>,
     pub files: &'a mut Files,
     /// The clips of every slot.
     pub slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
     pub pass: Pass<'a>,
+    /// Degrees for which the shutter is open, unless an element says otherwise.
+    pub motion_blur: Option<f64>,
     /// Something blurs what lies below, so that must not be copied in afterwards.
     pub has_cover: bool,
     pub shown: Option<Shown>,
@@ -123,7 +171,7 @@ fn is_cut(prop: Prop) -> bool {
 }
 
 fn node(shape: Shape, Rect { x, y, w, h }: Rect) -> Node {
-    Node { shape, x, y, w, h, origin: (0.0, 0.0), clip: None, drop: None, base: State::default(), tweens: Vec::new() }
+    Node::new(shape, [x, y, w, h])
 }
 
 fn group(children: Vec<Node>, rect: Rect) -> Node {
@@ -133,8 +181,7 @@ fn group(children: Vec<Node>, rect: Rect) -> Node {
 impl<'a> Painter<'a> {
     pub fn new(
         dir: &'a Path,
-        template: &'a Template,
-        format: (usize, usize),
+        cx: &layout::Context<'a>,
         moments: &'a Moments<'a>,
         slots: &'a BTreeMap<&'a str, Vec<Part<'a>>>,
         files: &'a mut Files,
@@ -144,12 +191,14 @@ impl<'a> Painter<'a> {
         let (wanted, heard, moves, found) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         Painter {
             dir,
-            template,
-            format,
+            template: cx.template,
+            format: cx.format,
+            assets: cx.assets,
             moments,
             files,
             slots,
             pass,
+            motion_blur: None,
             has_cover: false,
             shown: None,
             wanted,
@@ -173,7 +222,7 @@ impl<'a> Painter<'a> {
     fn all(&mut self, placed: &'a [Placed], item: Item, window: Window) -> Sides {
         let mut sides = Sides::default();
         for element in placed {
-            let [under, over] = self.element(element, item, window);
+            let [under, over] = self.element(element, item, window, Moved::default());
             sides[0].extend(under);
             sides[1].extend(over);
         }
@@ -185,7 +234,8 @@ impl<'a> Painter<'a> {
         usize::from(self.shown.is_some())
     }
 
-    fn element(&mut self, placed: &'a Placed, item: Item, around: Window) -> Sides {
+    /// `given` is what the element around it does to its shape.
+    fn element(&mut self, placed: &'a Placed, item: Item, around: Window, given: Moved) -> Sides {
         let item = placed.item.or(item);
         let own = &placed.element;
         let start = around.0 + own.from.unwrap_or_default();
@@ -196,21 +246,37 @@ impl<'a> Painter<'a> {
                 self.note(placed, "out-of-range", message, "set `to` to a later time, or remove it");
             }
         }
-        let (mut state, mut tweens) = self.motion(placed, item, window);
-        let rest = State {
+        let own_state = State {
             opacity: own.opacity.unwrap_or(1.0),
             rotation: own.rotation.unwrap_or_default(),
             scale: own.scale.unwrap_or(1.0),
             ..State::default()
         };
-        // An element that comes from the scene before is there already, and one that goes on does not leave.
-        if self.pass.came.contains(&placed.id) {
-            without_entrance(rest, &mut state, &mut tweens, window.0);
+        let is_split = own.motion.iter().any(|entry| entry.stagger.is_some()) && (!placed.lines.is_empty() || !parts(placed).is_empty());
+        let whole: Vec<(&Motion, f64)> =
+            own.motion.iter().filter(|entry| !is_split || entry.stagger.is_none()).map(|entry| (entry, 0.0)).collect();
+        let around = (placed, item, window);
+        let Moved { mut state, mut tweens, mut turns, changes, .. } = self.motion(around, &whole, own_state, &|_| true);
+        self.stay(placed, own_state, (&mut state, &mut tweens), window);
+        let staggered = if is_split { self.staggered(around) } else { Vec::new() };
+        self.moves.push(Moves {
+            state,
+            tweens: tweens.clone(),
+            window,
+            turns: turns.iter().flat_map(|(_, _, turns)| turns.clone()).collect(),
+            changes: changes.iter().flat_map(|(id, _, _, all)| all.iter().map(|change| (id.clone(), change.clone()))).collect(),
+            staggered,
+        });
+        // What the element says about its shape itself counts more than what is given.
+        for prop in [Prop::Drawn, Prop::W, Prop::H, Prop::Radius] {
+            let is_free = *state.of(prop) == *State::default().of(prop) && !tweens.iter().any(|tween| tween.prop == prop);
+            if is_free {
+                *state.of(prop) = *{ given.state }.of(prop);
+                tweens.extend(given.tweens.iter().filter(|tween| tween.prop == prop).cloned());
+            }
         }
-        if self.pass.goes.contains(&placed.id) {
-            without_exit(rest, &mut tweens, window.1);
-        }
-        self.moves.push(Moves { state, tweens: tweens.clone(), window });
+        let more: Vec<_> = given.turns.into_iter().filter(|(part, ..)| !turns.iter().any(|(own, ..)| own == part)).collect();
+        turns.extend(more);
         if own.kind == Kind::Clip {
             if !self.slots.contains_key(own.id.as_str()) {
                 return Sides::default();
@@ -226,7 +292,15 @@ impl<'a> Painter<'a> {
                 return Sides::default();
             }
         }
-        let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false };
+        // What changes the shape belongs to the shape, or it would be lost where the element has children as well.
+        let (of_shape, tweens): (Vec<Tween>, Vec<Tween>) = tweens.into_iter().partition(|tween| tween.prop.is_of_shape());
+        let State { drawn, w, h, radius, .. } = state;
+        let form = State { drawn, w, h, radius, ..State::default() };
+        let State { drawn, w, h, radius, .. } = State::default();
+        let state = State { drawn, w, h, radius, ..state };
+        let effects = self.effects(placed, &changes);
+        let shutter = self.shutter(placed, &tweens);
+        let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false, effects, shutter, mask: None, is_split };
         look.is_cut = (state.clip_right, state.clip_bottom) != (0.0, 0.0) || look.tweens.iter().any(|t| is_cut(t.prop));
         // The engine draws the shadow of a box itself, but it would cut that too.
         let of_box = if own.kind == Kind::Rect && !look.is_cut { look.shadow.take() } else { None };
@@ -234,9 +308,19 @@ impl<'a> Painter<'a> {
         let first = self.side();
         let mut content = Sides::default();
         content[first] = self.body(placed, of_box, window);
+        for node in content[first].iter_mut().filter(|node| node.tweens.is_empty()) {
+            if own.kind != Kind::Text {
+                (node.base, node.tweens) = (form, of_shape.clone());
+            }
+            dress(node, &turns);
+        }
+        if is_split && own.kind == Kind::Text {
+            content[first] = self.split(around, std::mem::take(&mut content[first]));
+        }
         self.parents.push(placed);
-        let children = self.all(&placed.children, item, window);
+        let (children, mask) = self.children(around, is_split);
         self.parents.pop();
+        look.mask = mask;
         for (side, children) in children.into_iter().enumerate().filter(|(_, children)| !children.is_empty()) {
             match own.clip.filter(|_| own.kind == Kind::Rect) {
                 Some(radius) => content[side].push(Node { clip: Some(radius), ..group(children, placed.rect) }),
@@ -245,7 +329,7 @@ impl<'a> Painter<'a> {
         }
         let [under, over] = content;
         // The shadow lies below everything the element shows, so also below the clip.
-        let above = Look { shadow: look.shadow.clone().filter(|_| first == 1), tweens: look.tweens.clone(), ..look };
+        let above = Look { shadow: look.shadow.clone().filter(|_| first == 1), ..look.clone() };
         // Here every node of the film passes with all that was put around it. What the elements inside made has passed
         // before, so a fault belongs to this one.
         [self.whole(placed, under, look, window), self.whole(placed, over, above, window)]
@@ -258,10 +342,13 @@ impl<'a> Painter<'a> {
             return None;
         }
         let Placed { element: own, rect, children, .. } = placed;
-        let Look { state, tweens, shadow, is_cut: cuts } = look;
+        let Look { state, tweens, shadow, is_cut: cuts, effects, shutter, mask, is_split } = look;
         let is_group = matches!(own.kind, Kind::Group | Kind::Repeat | Kind::Captions);
         // A line of text is smaller than the box that a cut is measured from.
-        let is_alone = !is_group && children.is_empty() && content.len() == 1 && !(own.kind == Kind::Text && cuts);
+        let is_alone = !is_group
+            && children.is_empty()
+            && content.len() == 1
+            && !(own.kind == Kind::Text && (cuts || is_split || !effects.is_empty()));
         let mut whole = if is_alone { content.remove(0) } else { group(content, *rect) };
         let (x, y) = own.origin.unwrap_or((rect.w / 2.0, rect.h / 2.0));
         whole.origin = (rect.x + x, rect.y + y);
@@ -269,17 +356,22 @@ impl<'a> Painter<'a> {
             Kind::Clip | Kind::Video => own.radius.filter(|radius| *radius > 0.0),
             kind => own.clip.filter(|_| kind != Kind::Rect && kind.uses("clip")),
         };
-        if shadow.is_some() && (is_alone || cuts || whole.clip.is_some()) {
-            // The engine casts the shadow of a group's children, so what cuts them goes on a node inside.
-            let (cut, rest) = tweens.into_iter().partition(|t| is_cut(t.prop));
+        let is_changed = !effects.is_empty() || mask.is_some();
+        (whole.effects, whole.mask) = (effects, mask.map(Box::new));
+        // A node that is the shape itself keeps what changes the shape.
+        let State { drawn, w, h, radius, .. } = whole.base;
+        let of_shape = std::mem::take(&mut whole.tweens);
+        if shadow.is_some() && (is_alone || cuts || whole.clip.is_some() || is_changed) {
+            // The engine casts the shadow of a group's children, so what cuts or changes them goes on a node inside.
+            let (cut, rest): (Vec<Tween>, _) = tweens.into_iter().partition(|t| is_cut(t.prop));
             let origin = whole.origin;
-            whole.base = State { clip_right: state.clip_right, clip_bottom: state.clip_bottom, ..State::default() };
-            whole.tweens = cut;
+            whole.base = State { clip_right: state.clip_right, clip_bottom: state.clip_bottom, drawn, w, h, radius, ..State::default() };
+            whole.tweens = [cut, of_shape].concat();
             whole = Node { origin, base: State { clip_right: 0.0, clip_bottom: 0.0, ..state }, tweens: rest, ..group(vec![whole], *rect) };
         } else {
-            (whole.base, whole.tweens) = (state, tweens);
+            (whole.base, whole.tweens) = (State { drawn, w, h, radius, ..state }, [tweens, of_shape].concat());
         }
-        whole.drop = shadow;
+        (whole.drop, whole.blend, whole.shutter) = (shadow, own.blend, shutter);
         Some(self.in_its_time(placed, whole, window))
     }
 
@@ -295,6 +387,7 @@ impl<'a> Painter<'a> {
             dur: 0.0,
             ease: Ease::None,
             through: Vec::new(),
+            again: None,
         };
         let base = State { opacity: 0.0, ..State::default() };
         // The box of the node inside: that of a text may be larger than the engine takes, and its lines fine.
@@ -363,7 +456,7 @@ impl<'a> Painter<'a> {
         let mut nodes = Vec::new();
         for line in &placed.lines {
             let (font, spans, outline) = (style.font.clone(), line.spans.clone(), outline.clone());
-            let shape = Shape::Text { font, size: style.size, ls: style.spacing, spans, outline };
+            let shape = Shape::Text { font, size: style.size, ls: style.spacing, spans, outline, part: None };
             nodes.extend(self.drawable(placed, node(shape, Rect { x: line.x, y: line.y, w: line.w, h: line.h })));
         }
         nodes
@@ -395,18 +488,237 @@ impl<'a> Painter<'a> {
         faults.is_empty().then_some(node)
     }
 
-    fn motion(&mut self, placed: &Placed, item: Item, window: Window) -> (State, Vec<Tween>) {
-        let own = &placed.element;
-        let state = State {
-            opacity: own.opacity.unwrap_or(1.0),
-            rotation: own.rotation.unwrap_or_default(),
-            scale: own.scale.unwrap_or(1.0),
-            ..State::default()
+    /// The effects that are on, with their values and how these change.
+    fn effects(&self, placed: &Placed, changes: &[(String, String, Amount, Vec<Change>)]) -> Vec<Effect> {
+        let made = placed.element.effects.iter().filter(|effect| effect.on).map(|own| {
+            let mut effect = Effect { kind: own.kind.clone(), values: own.values.clone(), changes: Vec::new() };
+            for (_, name, first, all) in changes.iter().filter(|(id, ..)| *id == own.id) {
+                effect.values.insert(name.clone(), first.clone());
+                effect.changes.extend(all.clone());
+            }
+            effect
+        });
+        // One that does not exist is told where the format is checked.
+        made.filter(|effect| crate::effects::named(&effect.kind).is_some()).collect()
+    }
+
+    /// Seconds for which the element is exposed, if it moves as a whole.
+    fn shutter(&self, placed: &Placed, tweens: &[Tween]) -> Option<f64> {
+        let degrees = placed.element.motion_blur.or(self.motion_blur).filter(|degrees| *degrees > 0.0)?;
+        let moves = |tween: &Tween| matches!(tween.prop, Prop::X | Prop::Y | Prop::Scale | Prop::ScaleX | Prop::ScaleY | Prop::Rotation);
+        tweens.iter().any(moves).then_some(degrees / 360.0 / self.moments.fps)
+    }
+
+    /// The children, without the one that says where the others are seen.
+    fn children(&mut self, (placed, item, window): Around<'a>, is_split: bool) -> (Sides, Option<Mask>) {
+        let own = &placed.element.mask;
+        let count = parts(placed).len();
+        let mut entries = Vec::new();
+        if is_split {
+            entries = placed.element.motion.iter().filter(|entry| entry.stagger.is_some()).map(|e| (e, motion::delays(e, count))).collect();
+        }
+        let (mut sides, mut mask, mut i) = (Sides::default(), None, 0);
+        for child in &placed.children {
+            if let Some(own) = own.as_ref().filter(|own| child.element.id == own.child) {
+                let made = self.element(child, item, window, Moved::default());
+                let node = group(made.into_iter().flatten().collect(), placed.rect);
+                mask = Some(Mask { node, by: own.by, invert: own.invert });
+                continue;
+            }
+            let mut made;
+            if is_split {
+                let entries: Vec<(&Motion, f64)> = entries.iter().map(|(entry, delays)| (*entry, delays[i])).collect();
+                i += 1;
+                let kind = child.element.kind;
+                let of_shape = |target: &Target| match target {
+                    Target::Prop(Prop::Radius) | Target::Part(_) => kind.uses(&target.name()),
+                    Target::Prop(prop) => prop.is_of_shape(),
+                    Target::Effect { .. } => false,
+                };
+                let given = self.motion((placed, item, window), &entries, State::default(), &of_shape);
+                made = self.element(child, item, window, given);
+                let moved = self.part((placed, item, window), &entries);
+                for nodes in made.iter_mut().filter(|nodes| !nodes.is_empty()) {
+                    *nodes = vec![self.moving(placed, std::mem::take(nodes), child.rect, &moved)];
+                }
+            } else {
+                made = self.element(child, item, window, Moved::default());
+            }
+            sides.iter_mut().zip(made).for_each(|(side, nodes)| side.extend(nodes));
+        }
+        let Some(own) = own else { return (sides, None) };
+        if mask.is_none() {
+            let known = placed.children.iter().map(|child| child.element.id.as_str()).collect();
+            let place = format!("elements/{}/mask", placed.id);
+            self.add(placed, self.moments.site.unknown(&place, Some(&placed.id), "child", &own.child, known));
+        }
+        (sides, mask)
+    }
+
+    /// How entries of its motion move the element or a part of it, which has these values of its own. Each entry comes later by
+    /// its seconds, and only the tracks that `takes` wants are used.
+    fn motion(&mut self, around: Around, entries: &[(&Motion, f64)], own: State, takes: &dyn Fn(&Target) -> bool) -> Moved {
+        let (placed, item, window) = around;
+        let parts: Vec<Kind> = parts(placed).into_iter().map(|part| part.element.kind).collect();
+        let cx = motion::Context {
+            presets: &self.template.presets,
+            moments: self.moments,
+            id: &placed.id,
+            own,
+            item,
+            window,
+            kind: placed.element.kind,
+            parts: &parts,
+            effects: &placed.element.effects,
+            colors: &self.template.tokens.colors,
         };
-        let cx = motion::Context { presets: &self.template.presets, moments: self.moments, id: &placed.id, own: state, item, window };
-        let (state, tweens, found) = motion::tweens(&own.motion, &cx);
-        found.into_iter().for_each(|finding| self.add(placed, finding));
-        (state, tweens)
+        let mut moved = motion::moved(entries, &cx, takes);
+        std::mem::take(&mut moved.found).into_iter().for_each(|finding| self.add(placed, finding));
+        moved
+    }
+
+    /// An element that a morph brings from the scene before is there already, and one that goes on does not leave.
+    fn stay(&self, placed: &Placed, rest: State, (state, tweens): (&mut State, &mut Vec<Tween>), window: Window) {
+        let (came, goes) = (self.pass.came.contains(&placed.id), self.pass.goes.contains(&placed.id));
+        // What repeats is neither an entrance nor an exit.
+        let repeats: Vec<Prop> = tweens.iter().filter(|tween| tween.again.is_some()).map(|tween| tween.prop).collect();
+        let (kept, mut once): (Vec<Tween>, Vec<Tween>) = std::mem::take(tweens).into_iter().partition(|t| repeats.contains(&t.prop));
+        if came {
+            without_entrance(rest, state, &mut once, window.0);
+        }
+        if goes {
+            without_exit(rest, &mut once, window.1);
+        }
+        *tweens = [kept, once].concat();
+    }
+
+    /// The place, size, angle and opacity of one part at a time.
+    fn part(&mut self, around: Around, entries: &[(&Motion, f64)]) -> Moved {
+        let (placed, _, window) = around;
+        let mut moved =
+            self.motion(around, entries, State::default(), &|target| matches!(target, Target::Prop(prop) if !prop.is_of_shape()));
+        // The last of them may arrive long after the first, and the first may leave long before the last.
+        let late = entries.iter().map(|(_, later)| later.abs()).fold(0.0, f64::max);
+        self.stay(placed, State::default(), (&mut moved.state, &mut moved.tweens), (window.0 + late, window.1 - late));
+        moved
+    }
+
+    /// Nodes that move together around their middle.
+    fn moving(&self, placed: &Placed, mut nodes: Vec<Node>, rect: Rect, moved: &Moved) -> Node {
+        // Inside a layer of its own there would be nothing to mix with.
+        let blend = if let [node] = &mut nodes[..] { node.blend.take() } else { None };
+        let Rect { x, y, w, h } = rect;
+        let (base, tweens, shutter) = (moved.state, moved.tweens.clone(), self.shutter(placed, &moved.tweens));
+        Node { origin: (x + w / 2.0, y + h / 2.0), base, tweens, shutter, blend, ..group(nodes, rect) }
+    }
+
+    /// What the parts of an element do, for the editor.
+    fn staggered(&mut self, around: Around) -> Vec<Staggered> {
+        let placed = around.0;
+        let is_text = placed.element.kind == Kind::Text;
+        let mut all = Vec::new();
+        for entry in &placed.element.motion {
+            let Some(Stagger { each, by, from }) = entry.stagger else { continue };
+            let count = if is_text { self.pieces(placed, by).len() } else { parts(placed).len() };
+            let delays = motion::delays(entry, count);
+            let (first, last) = delays.iter().fold((f64::MAX, f64::MIN), |(first, last), n| (first.min(*n), last.max(*n)));
+            if count == 0 {
+                continue;
+            }
+            let Moved { tweens, turns, .. } = self.motion(around, &[(entry, first)], State::default(), &|_| true);
+            let turns = turns.into_iter().flat_map(|(_, _, turns)| turns).collect();
+            let (by, from) = (words_of::<By>()[by as usize], words_of::<StaggerFrom>()[from as usize]);
+            all.push(Staggered { count, each, by: is_text.then_some(by), from, spread: last - first, tweens, turns });
+        }
+        all
+    }
+
+    /// The pieces of a text, without the spaces between them.
+    fn pieces(&self, placed: &Placed, by: By) -> Vec<Piece> {
+        let Some(style) = placed.element.style.as_ref().and_then(|name| self.template.tokens.text.get(name)) else { return Vec::new() };
+        let mut pieces = Vec::new();
+        for (i, line) in placed.lines.iter().enumerate() {
+            let text: String = line.spans.iter().map(|span| span.text.as_str()).collect();
+            let letters = self.assets.letters(&style.font, style.size, style.spacing, &text);
+            let spaces: Vec<bool> = text.chars().map(is_space).collect();
+            let words = letters.split(|letter| spaces[letter.from]).filter(|word| !word.is_empty());
+            let made: Vec<&[Letter]> = match by {
+                By::Lines => vec![&letters[..]],
+                By::Words => words.collect(),
+                By::Letters => words.flat_map(|word| word.chunks(1)).collect(),
+            };
+            for letters in made {
+                let (left, right) = letters.iter().fold((f32::MAX, f32::MIN), |(a, b), letter| (a.min(letter.left), b.max(letter.right)));
+                let (from, to) = (letters[0].from, letters[letters.len() - 1].to);
+                pieces.push(Piece { line: i, from, to, rect: Rect { x: line.x + left, y: line.y, w: right - left, h: line.h } });
+            }
+        }
+        pieces
+    }
+
+    /// The lines of a text as parts that move one after the other. Lines hold words, and words hold letters, so that each entry
+    /// moves what it names as a whole.
+    fn split(&mut self, around: Around, lines: Vec<Node>) -> Vec<Node> {
+        let entries = &around.0.element.motion;
+        let mut levels: Vec<Level> = Vec::new();
+        for by in [By::Lines, By::Words, By::Letters] {
+            let own: Vec<&Motion> = entries.iter().filter(|entry| entry.stagger.is_some_and(|stagger| stagger.by == by)).collect();
+            if own.is_empty() {
+                continue;
+            }
+            let pieces = self.pieces(around.0, by);
+            let delays: Vec<Vec<f64>> = own.iter().map(|entry| motion::delays(entry, pieces.len())).collect();
+            let moved = |(i, piece): (usize, Piece)| {
+                let entries: Vec<(&Motion, f64)> = own.iter().zip(&delays).map(|(entry, delays)| (*entry, delays[i])).collect();
+                (piece, self.part(around, &entries))
+            };
+            levels.push(Level { by, pieces: pieces.into_iter().enumerate().map(moved).collect() });
+        }
+        let has_line = lines.iter().any(|line| matches!(&line.shape, Shape::Text { outline: Some(_), .. }));
+        let split = Split { placed: around.0, turns: self.colours(around, &levels), lines, has_line };
+        // The line around a letter would lie on its neighbour, so all of them go below all letters.
+        let layers: &[Ink] = if has_line { &[Ink::Line, Ink::Letter] } else { &[Ink::Letter] };
+        let whole = |line: usize| Piece { line, from: 0, to: usize::MAX, rect: Rect::default() };
+        let all =
+            |ink: &Ink| (0..split.lines.len()).flat_map(|line| self.nest(&split, &levels, whole(line), &[], *ink)).collect::<Vec<_>>();
+        layers.iter().flat_map(all).collect()
+    }
+
+    /// The colours of the smallest pieces, where those of every entry come together.
+    fn colours(&mut self, around: Around, levels: &[Level]) -> Vec<Vec<(Paintable, String, Vec<Turn>)>> {
+        let entries = &around.0.element.motion;
+        let delays: Vec<Vec<f64>> = entries
+            .iter()
+            .map(|entry| {
+                let level = levels.iter().find(|level| entry.stagger.is_some_and(|stagger| stagger.by == level.by));
+                level.map_or_else(Vec::new, |level| motion::delays(entry, level.pieces.len()))
+            })
+            .collect();
+        let Some(smallest) = levels.last() else { return Vec::new() };
+        let mut all = Vec::new();
+        for (piece, _) in &smallest.pieces {
+            let own = entries.iter().zip(&delays).map(|(entry, delays)| {
+                let level = levels.iter().find(|level| entry.stagger.is_some_and(|stagger| stagger.by == level.by));
+                let i = level.and_then(|level| level.pieces.iter().position(|(around, _)| around.holds(piece)));
+                (entry, i.map_or(0.0, |i| delays[i]))
+            });
+            let own: Vec<(&Motion, f64)> = own.collect();
+            all.push(self.motion(around, &own, State::default(), &|target| matches!(target, Target::Part(_))).turns);
+        }
+        all
+    }
+
+    /// The pieces inside of one, with those inside of them. `around` tells when those around them are clear.
+    fn nest(&self, split: &Split, levels: &[Level], within: Piece, around: &[Clear], ink: Ink) -> Vec<Node> {
+        let Some((level, smaller)) = levels.split_first() else { return Vec::new() };
+        let mut nodes = Vec::new();
+        for (i, (piece, moved)) in level.pieces.iter().enumerate().filter(|(_, (piece, _))| within.holds(piece)) {
+            let clear = if split.has_line { [around, &clear(moved)].concat() } else { Vec::new() };
+            let inside =
+                if smaller.is_empty() { split.inked(i, piece, &clear, ink) } else { self.nest(split, smaller, *piece, &clear, ink) };
+            nodes.push(self.moving(split.placed, inside, piece.rect, moved));
+        }
+        nodes
     }
 
     /// Whether the engine can copy the pixels of the scene's clips into this element, which is much faster than drawing them.
@@ -416,16 +728,33 @@ impl<'a> Painter<'a> {
             let mut own = state;
             *own.of(prop) != *State::default().of(prop) || tweens.iter().any(|t| t.prop == prop)
         };
-        let turned = [Prop::Opacity, Prop::X, Prop::Y, Prop::ScaleX, Prop::Rotation, Prop::Blur, Prop::ClipRight, Prop::ClipBottom];
+        let turned = [
+            Prop::Opacity,
+            Prop::X,
+            Prop::Y,
+            Prop::ScaleX,
+            Prop::Rotation,
+            Prop::Blur,
+            Prop::ClipRight,
+            Prop::ClipBottom,
+            Prop::W,
+            Prop::H,
+            Prop::Radius,
+        ];
         let is_small = state.scale < 1.0 || tweens.iter().any(|t| t.prop == Prop::Scale && (t.from < 1.0 || t.to < 1.0));
         let has_time = own.from.is_some() || own.to.is_some();
-        let has_look =
-            own.radius.is_some_and(|radius| radius != 0.0) || own.shadow.is_some() || own.origin.is_some() && is_moved(Prop::Scale);
+        let has_look = own.radius.is_some_and(|radius| radius != 0.0)
+            || own.shadow.is_some()
+            || own.origin.is_some() && is_moved(Prop::Scale)
+            || own.blend.is_some()
+            || own.effects.iter().any(|effect| effect.on);
         let Rect { x, y, w, h } = placed.rect;
         let (wide, high) = self.format;
         let is_inside = x >= 0.0 && y >= 0.0 && x + w <= wide as f32 && y + h <= high as f32;
         let is_still = !turned.into_iter().any(is_moved);
-        let has_joins = self.slots[own.id.as_str()].iter().any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps).is_some());
+        let has_joins = self.slots[own.id.as_str()]
+            .iter()
+            .any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps, &self.template.tokens.colors).is_some());
         let is_alone = !self.pass.is_drawn
             && !self.has_cover
             && !has_joins
@@ -447,8 +776,9 @@ impl<'a> Painter<'a> {
         let mut before: Option<&Part> = None;
         for part in parts.iter().filter(|part| part.end > part.first) {
             let (at, end) = (part.first as f64 / fps, part.end as f64 / fps);
-            let join = Join::of(part.clip.transition.as_ref(), fps).map(|join| Join { at, seconds: join.seconds.min(end - at), ..join });
-            let below = before.replace(part).zip(join).and_then(|(old, join)| {
+            let join = Join::of(part.clip.transition.as_ref(), fps, &self.template.tokens.colors);
+            let join = join.map(|join| Join { at, seconds: join.seconds.min(end - at), ..join });
+            let below = before.replace(part).zip(join.as_ref()).and_then(|(old, join)| {
                 let wanted = Wanted {
                     key: String::new(),
                     element: placed.id.clone(),
@@ -578,14 +908,116 @@ impl<'a> Painter<'a> {
     }
 }
 
+impl Piece {
+    fn holds(&self, other: &Piece) -> bool {
+        self.line == other.line && self.from <= other.from && other.to <= self.to
+    }
+}
+
+/// What of a text is painted: the lines around its letters, or the letters.
+#[derive(Clone, Copy, PartialEq)]
+enum Ink {
+    Line,
+    Letter,
+}
+
+/// Opacities that are 1 while a piece is clear, and 0 while it fades or is blurred.
+type Clear = (f32, Vec<Tween>);
+
+fn clear(Moved { state, tweens, .. }: &Moved) -> Vec<Clear> {
+    let of = |prop: Prop, is_clear: fn(f32) -> bool| {
+        let own: Vec<&Tween> = tweens.iter().filter(|tween| tween.prop == prop).collect();
+        let first = is_clear(*{ *state }.of(prop));
+        let jump = |tween: &Tween, at: f64, is_clear: bool| {
+            let to = f32::from(u8::from(is_clear));
+            Tween { prop: Prop::Opacity, from: to, to, at, dur: 0.0, ease: Ease::None, through: Vec::new(), again: tween.again }
+        };
+        let jumps = |tween: &&Tween| {
+            let (from, to) = (is_clear(tween.from), is_clear(tween.to));
+            [jump(tween, tween.at, from && to), jump(tween, tween.at + tween.dur, to)]
+        };
+        (!first || !own.is_empty()).then(|| (f32::from(u8::from(first)), own.iter().flat_map(jumps).collect()))
+    };
+    [of(Prop::Opacity, |n| n >= 1.0), of(Prop::Blur, |n| n <= 0.0)].into_iter().flatten().collect()
+}
+
+/// A text that is taken apart.
+struct Split<'s> {
+    placed: &'s Placed,
+    lines: Vec<Node>,
+    /// Of every one of the smallest pieces.
+    turns: Vec<Vec<(Paintable, String, Vec<Turn>)>>,
+    /// Whether there is a line around its letters.
+    has_line: bool,
+}
+
+impl Split<'_> {
+    /// One of the smallest pieces, painted where it stands in its line. While it fades, its letters lie right on their own line,
+    /// which would shine through them otherwise.
+    fn inked(&self, i: usize, piece: &Piece, clear: &[Clear], ink: Ink) -> Vec<Node> {
+        let line = &self.lines[piece.line];
+        let slice = Some(Slice { from: piece.from, to: piece.to, x: line.x, w: line.w });
+        let mut letters = Node { x: piece.rect.x, w: piece.rect.w, ..line.clone() };
+        if !self.turns[i].is_empty() {
+            dress(&mut letters, &self.turns[i]);
+        }
+        let mut line = Node { turns: Vec::new(), ..letters.clone() };
+        if let Shape::Text { outline, part, .. } = &mut letters.shape {
+            (*outline, *part) = (None, slice);
+        }
+        if let Shape::Text { spans, part, .. } = &mut line.shape {
+            spans.iter_mut().for_each(|span| span.color = Fill::Solid("#0000".into()));
+            *part = slice;
+        }
+        let seen = |node: Node, opacity: f32, tweens: Vec<Tween>| Node {
+            base: State { opacity, ..State::default() },
+            tweens,
+            ..group(vec![node], piece.rect)
+        };
+        match ink {
+            Ink::Letter => vec![clear.iter().fold(letters, |node, (first, tweens)| seen(node, *first, tweens.clone()))],
+            Ink::Line => {
+                let unclear = clear.iter().map(|(first, tweens)| {
+                    let other = tweens.iter().map(|tween| Tween { from: 1.0 - tween.from, to: 1.0 - tween.to, ..tween.clone() });
+                    seen(letters.clone(), 1.0 - first, other.collect())
+                });
+                [line].into_iter().chain(unclear).collect()
+            }
+        }
+    }
+}
+
+/// The children that a `stagger` moves one after the other: not the one that only says where the others are seen.
+fn parts(placed: &Placed) -> Vec<&Placed> {
+    let mask = placed.element.mask.as_ref().map(|mask| mask.child.as_str());
+    placed.children.iter().filter(|child| Some(child.element.id.as_str()) != mask).collect()
+}
+
+/// Puts the first colour or path into a shape, and lets it change.
+fn dress(node: &mut Node, turns: &[(Paintable, String, Vec<Turn>)]) {
+    for (part, first, _) in turns {
+        // As a turn that is over: the shape then has the value.
+        let first = Turn { part: *part, from: first.clone(), to: first.clone(), at: 0.0, dur: 0.0, ease: Ease::None, again: None };
+        node.turns = vec![first];
+        *node = node.now(0.0).into_owned();
+    }
+    node.turns = turns.iter().flat_map(|(_, _, all)| all.clone()).collect();
+}
+
 /// How the whole element appears.
+#[derive(Clone)]
 struct Look {
+    effects: Vec<Effect>,
+    shutter: Option<f64>,
+    mask: Option<Mask>,
     state: State,
     tweens: Vec<Tween>,
     /// Cast by everything the element shows.
     shadow: Option<Shadow>,
     /// Whether `clipRight` or `clipBottom` cuts it.
     is_cut: bool,
+    /// Whether its parts have moves of their own.
+    is_split: bool,
 }
 
 /// The engine copies the pixels of a plain clip, so nothing around it may change them.
@@ -603,6 +1035,9 @@ fn changes_clip(parent: &Placed, child: &Placed, clip: &Placed) -> bool {
     let (a, b) = (parent.rect, clip.rect);
     let is_inside = b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h;
     !own.motion.is_empty()
+        || own.effects.iter().any(|effect| effect.on)
+        || own.blend.is_some()
+        || own.mask.is_some()
         || own.from.is_some()
         || own.to.is_some()
         || own.opacity.is_some_and(|n| n < 1.0)

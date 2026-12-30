@@ -84,6 +84,10 @@ const S = {
   job: null, exportOf: "", scale: 1, exported: null, exportError: null, copied: false,
   /** What is selected besides `pick`, files chosen in the media panel, taps for markers, and whether changes stay in this output. */
   more: [], ghosts: null, band: null, files: [], each: 3, taps: [], only: false,
+  /** Notes to the agent, what is known about it, and the version of both; the note that is looked at, written, or changed. */
+  notes: null, agent: null, notesKey: undefined, notesFault: null, note: null, noting: null, noteDrag: null, noteField: null,
+  /** Texts for the agent that were not added or sent yet, answers that somebody has seen, and what is shown in full. */
+  noteTexts: new Map(), sendText: "", sendTo: null, isSending: false, heard: {}, runSeen: null, oldNotes: new Set(), longTexts: new Set(), isAllAnswers: false,
   picture: { key: null, error: null, slow: false }, thumbs: new Map(), toasts: [],
 };
 

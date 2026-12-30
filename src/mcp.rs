@@ -1,41 +1,73 @@
 //! The actions of a project as MCP tools: JSON-RPC over standard input and output, one message per line.
 
-use std::io::{BufRead, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
+use crate::agents;
 use crate::app;
 use crate::project::film::Export;
 use crate::project::history::Author;
+use crate::project::notes::{self, By};
 
 /// Newest first. A client that asks for another one gets the first and decides.
 const VERSIONS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
 /// Wide enough to judge a picture, small enough for a model to take.
 const WIDTH: usize = 1280;
+/// As many notes come with a picture. For more the agent can ask for a `frame`.
+const PICTURES: usize = 6;
 
-const INSTRUCTIONS: &str = "AgentFrames makes videos from two JSON files: a script (scenes, texts, clips, voice, music) and a template (colours, layouts, motion). Read `guide` once before you write or change a film. Then: `get` for the outline and its revision, `edit` with operations for that revision, `check` for problems, `frame` to look at the result, `render` for the MP4. A person may have the same film open in the editor and sees your changes at once; on a conflict read the value again and decide.";
+const INSTRUCTIONS: &str = "AgentFrames makes videos from two JSON files: a script (scenes, texts, clips, voice, music) and a template (colours, layouts, motion). Read `guide` once before you write or change a film. Then: `get` for the outline and its revision, `edit` with operations for that revision, `check` for problems, `frame` to look at the result, `render` for the MP4. A person may have the same film open in the editor and sees your changes at once; on a conflict read the value again and decide. They can also write notes to you there: `open` opens the editor, `notes` reads or waits for notes, `answer_note` answers them.";
+
+/// Everything that lasts longer than one message.
+#[derive(Default)]
+struct Session {
+    /// The program that asks, by the name a person knows.
+    client: String,
+    /// Waits for notes that have not been answered, by their message, and whether the client gave up.
+    waits: BTreeMap<String, Arc<AtomicBool>>,
+    /// The editor that was opened from here. It ends with this process.
+    editor: Option<Child>,
+}
+
+fn write(message: &Value) -> Result<()> {
+    // One line at a time, also from those that wait.
+    static OUTPUT: Mutex<()> = Mutex::new(());
+    let _one = OUTPUT.lock().unwrap();
+    let mut output = std::io::stdout();
+    writeln!(output, "{message}").and_then(|()| output.flush()).context("standard output")
+}
 
 /// Answers until the input ends.
 pub fn serve(project: Option<&Path>) -> Result<()> {
-    let (input, mut output) = (std::io::stdin().lock(), std::io::stdout().lock());
-    for line in input.lines() {
+    let mut session = Session { client: agents::called(""), ..Session::default() };
+    for line in std::io::stdin().lock().lines() {
         let line = line.context("standard input")?;
         if line.trim().is_empty() {
             continue;
         }
         let answer = match serde_json::from_str::<Value>(&line) {
             Ok(Value::Array(all)) => {
-                let answers: Vec<Value> = all.iter().filter_map(|message| answer(project, message)).collect();
+                let answers: Vec<Value> = all.iter().filter_map(|message| session.answer(project, message)).collect();
                 (!answers.is_empty()).then_some(Value::Array(answers))
             }
-            Ok(message) => answer(project, &message),
+            Ok(message) => session.answer(project, &message),
             Err(e) => Some(problem(&Value::Null, -32700, &format!("not JSON: {e}"))),
         };
         if let Some(answer) = answer {
-            writeln!(output, "{answer}").and_then(|()| output.flush()).context("standard output")?;
+            write(&answer)?;
         }
+    }
+    if let Some(mut editor) = session.editor {
+        let _ = editor.kill();
+        let _ = editor.wait();
     }
     Ok(())
 }
@@ -44,8 +76,123 @@ fn problem(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-/// The answer to one message; a notification has none.
-pub fn answer(project: Option<&Path>, message: &Value) -> Option<Value> {
+impl Session {
+    /// The answer to one message. A notification has none, and one that waits for notes answers later.
+    fn answer(&mut self, project: Option<&Path>, message: &Value) -> Option<Value> {
+        let params = &message["params"];
+        match (message["method"].as_str()?, params["name"].as_str()) {
+            ("initialize", _) => self.client = agents::called(params["clientInfo"]["name"].as_str().unwrap_or_default()),
+            ("notifications/cancelled", _) => {
+                self.waits.remove(&params["requestId"].to_string()).into_iter().for_each(|is_over| is_over.store(true, Ordering::Relaxed));
+            }
+            ("tools/call", Some("notes")) => {
+                let seconds = params["arguments"]["wait"].as_f64().filter(|seconds| *seconds > 0.0);
+                if let (Some(seconds), Some(id)) = (seconds, message.get("id")) {
+                    return self.wait(project, id, &params["arguments"], seconds);
+                }
+            }
+            ("tools/call", Some("open")) => {
+                let opened = folder(project, &params["arguments"]).and_then(|dir| self.open(&dir)).map(|told| vec![text(&told)]);
+                return Some(json!({ "jsonrpc": "2.0", "id": message.get("id")?, "result": result(opened) }));
+            }
+            _ => {}
+        }
+        answer(project, message)
+    }
+
+    /// Waits beside the other messages, because a person may take long to write.
+    fn wait(&mut self, project: Option<&Path>, id: &Value, arguments: &Value, seconds: f64) -> Option<Value> {
+        let dir = match folder(project, arguments) {
+            Ok(dir) => dir,
+            Err(e) => return Some(json!({ "jsonrpc": "2.0", "id": id, "result": result(Err(e)) })),
+        };
+        let is_over = Arc::new(AtomicBool::new(false));
+        self.waits.retain(|_, is_over| Arc::strong_count(is_over) > 1);
+        self.waits.insert(id.to_string(), is_over.clone());
+        let (id, name) = (id.clone(), self.client.clone());
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs_f64(seconds.min(86400.0));
+            let got = app::wait_for_notes(&dir, &name, Some(until), &mut || is_over.load(Ordering::Relaxed));
+            if is_over.load(Ordering::Relaxed) {
+                return;
+            }
+            let content = got.map(|told| match told {
+                Some(told) => with_pictures(&dir, told),
+                None => vec![text(
+                    &json!({ "waiting": true, "message": "Nothing was sent yet. Call `notes` with `wait` again to go on waiting." }),
+                )],
+            });
+            let _ = write(&json!({ "jsonrpc": "2.0", "id": id, "result": result(content) }));
+        });
+        None
+    }
+
+    /// Opens the editor for the person, unless it is open.
+    fn open(&mut self, dir: &Path) -> Result<Value> {
+        let told = |port: u16| json!({ "url": format!("http://127.0.0.1:{port}/"), "message": "The person can write notes to you there. Call `notes` with `wait` to get them, do them, answer each with `answer_note`, and wait again." });
+        if let Some(port) = notes::editor(dir) {
+            return Ok(told(port));
+        }
+        let mut command = Command::new(std::env::current_exe()?);
+        command.arg("open").arg(dir).env("AGENTFRAMES_AGENT", &self.client);
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        agents::end_with_this(&mut command);
+        let mut child = command.spawn().context("the editor")?;
+        let mut lines = BufReader::new(child.stdout.take().context("the editor's output")?).lines();
+        let port = lines.next().and_then(Result::ok).and_then(|line| line.split("127.0.0.1:").nth(1)?.split('/').next()?.parse().ok());
+        let Some(port) = port else {
+            let mut why = String::new();
+            child.stderr.take().map(|mut pipe| pipe.read_to_string(&mut why));
+            let _ = child.wait();
+            anyhow::bail!("the editor did not start: {}", why.trim());
+        };
+        // It writes one line more, which would fail if nobody could read it.
+        lines.next();
+        self.editor = Some(child);
+        Ok(told(port))
+    }
+}
+
+/// The film that a call is about.
+fn folder(project: Option<&Path>, arguments: &Value) -> Result<PathBuf> {
+    let given = arguments["project"].as_str().map(|given| project.map_or_else(|| PathBuf::from(given), |project| project.join(given)));
+    given.or_else(|| project.map(Path::to_path_buf)).context("`project` is missing: the folder of the film")
+}
+
+fn result(content: Result<Vec<Value>>) -> Value {
+    match content {
+        Ok(content) => json!({ "content": content }),
+        Err(e) => json!({ "content": [text(&app::failure(&e))], "isError": true }),
+    }
+}
+
+/// Notes for an agent: without those that are done, and with pictures of their moments.
+fn with_pictures(dir: &Path, mut told: Value) -> Vec<Value> {
+    if let Some(notes) = told["notes"].as_array_mut() {
+        notes.retain(|note| note["state"] != "done");
+    }
+    let mut moments: Vec<(f64, Option<&str>, Vec<&str>)> = Vec::new();
+    for note in told["notes"].as_array().into_iter().flatten() {
+        let (Some(time), Some(id)) = (note["time"].as_f64(), note["id"].as_str()) else { continue };
+        let output = note["output"].as_str();
+        match moments.iter_mut().find(|(at, of, _)| *at == time && *of == output) {
+            Some((_, _, ids)) => ids.push(id),
+            None => moments.push((time, output, vec![id])),
+        }
+    }
+    let mut content = vec![text(&told)];
+    for (time, output, ids) in moments.iter().take(PICTURES) {
+        // A film with errors has no pictures; the notes are worth reading all the same.
+        if let Ok(picture) = app::picture(dir, *output, Some(*time), WIDTH) {
+            content.push(json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" }));
+            content.push(text(&json!(format!("The picture above is {time} s of the film, for {}.", ids.join(", ")))));
+        }
+    }
+    content
+}
+
+/// The answer to one message that needs nothing but itself.
+fn answer(project: Option<&Path>, message: &Value) -> Option<Value> {
     let id = message.get("id")?;
     let method = message["method"].as_str()?;
     let params = &message["params"];
@@ -67,10 +214,7 @@ pub fn answer(project: Option<&Path>, message: &Value) -> Option<Value> {
             if !tools(true).iter().any(|tool| tool["name"] == name) {
                 return Some(problem(id, -32602, &format!("there is no tool \"{name}\"")));
             }
-            match call(project, name, &params["arguments"]) {
-                Ok(content) => json!({ "content": content }),
-                Err(e) => json!({ "content": [text(&app::failure(&e))], "isError": true }),
-            }
+            result(call(project, name, &params["arguments"]))
         }
         _ => return Some(problem(id, -32601, &format!("there is no method \"{method}\""))),
     };
@@ -87,7 +231,7 @@ fn tools(has_project: bool) -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str], is_read_only: bool| {
         let mut properties = properties;
         let mut required: Vec<&str> = required.to_vec();
-        if name != "guide" {
+        if !["guide", "effects"].contains(&name) {
             properties["project"] = folder.clone();
             if !has_project || name == "new" {
                 required.push("project");
@@ -231,16 +375,64 @@ fn tools(has_project: bool) -> Vec<Value> {
             &["seq"],
             false,
         ),
+        tool(
+            "effects",
+            "Every effect, transition, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
+            json!({ "word": { "type": "string" } }),
+            &[],
+            true,
+        ),
+        tool(
+            "open",
+            "Opens the film in the editor for the person, who can change it there and write notes to you, and answers with its address. The editor ends with this server.",
+            json!({}),
+            &[],
+            false,
+        ),
+        tool(
+            "notes",
+            "What the person wants done or corrected: notes that are not done, each with its place, its paths in the film and a picture of its moment, a message, and what they changed by hand since they last wrote. With `wait` it answers when they send something in the editor.",
+            json!({ "wait": { "type": "number", "description": "Seconds to wait at most, such as 50. Many programs end a call after a minute" } }),
+            &[],
+            true,
+        ),
+        tool(
+            "answer_note",
+            "Answers a note in one or two sentences, in its language. It counts as done unless `done` is false: for a question, or if it cannot be done.",
+            json!({ "id": { "type": "string", "description": "Such as n1" }, "text": { "type": "string" }, "done": { "type": "boolean" } }),
+            &["id", "text"],
+            false,
+        ),
+        tool(
+            "add_note",
+            "Leaves a note for the person in the editor, such as a question about a scene.",
+            json!({
+                "text": { "type": "string" },
+                "scene": { "type": "string" },
+                "item": {
+                    "type": "object",
+                    "properties": { "kind": { "type": "string", "enum": ["element", "clip", "voice", "audio"] }, "id": { "type": "string" } },
+                    "required": ["kind"],
+                },
+                "from": { "type": "number", "description": "Seconds from the start of the scene, or of the film without one" },
+                "to": { "type": "number" },
+                "output": output,
+            }),
+            &["text"],
+            false,
+        ),
+        tool("remove_note", "Deletes a note.", json!({ "id": { "type": "string" } }), &["id"], false),
     ]
 }
 
 fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Value>> {
     let word = |key: &str| arguments[key].as_str();
-    if name == "guide" {
-        return Ok(vec![text(&json!(app::GUIDE))]);
+    match name {
+        "guide" => return Ok(vec![text(&json!(app::guide()))]),
+        "effects" => return Ok(vec![text(&app::effects(word("word")))]),
+        _ => {}
     }
-    let given = word("project").map(|given| project.map_or_else(|| PathBuf::from(given), |project| project.join(given)));
-    let dir = given.or_else(|| project.map(Path::to_path_buf)).context("`project` is missing: the folder of the film")?;
+    let dir = folder(project, arguments)?;
     let output = word("output");
     let told = match name {
         "new" => app::create(&dir)?,
@@ -279,6 +471,17 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "history" if arguments["seq"].is_u64() => app::change(&dir, arguments["seq"].as_u64().unwrap_or_default())?,
         "history" => app::history(&dir, word("since"), app::RECENT)?,
         "undo" => app::undo(&dir, arguments["seq"].as_u64().context("`seq` is missing")?, Author::Agent)?,
+        "notes" => return Ok(with_pictures(&dir, app::notes(&dir)?)),
+        "answer_note" => {
+            let (id, words) = (word("id").context("`id` is missing")?, word("text").context("`text` is missing")?);
+            app::answer_note(&dir, id, words, By::Agent, arguments["done"] != false)?
+        }
+        "add_note" => {
+            let mut note = arguments.clone();
+            note.as_object_mut().map(|note| note.remove("project"));
+            app::add_note(&dir, note, By::Agent)?
+        }
+        "remove_note" => app::remove_notes(&dir, &[word("id").context("`id` is missing")?.into()])?,
         _ => unreachable!("every tool is handled"),
     };
     Ok(vec![text(&told)])

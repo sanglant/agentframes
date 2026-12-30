@@ -163,9 +163,12 @@ function viewScript() {
       h("p", { class: "soft num" }, `${plural(said, "word")} of narration`),
       viewVoiceSums(),
       h("span", { class: "grow" }), h("button", { onclick: e => askScene(e, all.at(-1)?.id) }, icon("plus"), "Add scene")),
-    h("div", { key: "head", class: "rowhead", "aria-hidden": "true" }, h("span", null, "Scene"), h("span", null, "What happens"), h("span", null, "Narration"), h("span", null, "On screen"), h("span", null, "Length")),
-    h("ol", { key: "rows", class: "scroll rows" }, all.map((scene, i) => viewRow(scene, i, all)),
-      !all.length && h("li", { key: "none", class: "none" }, h("p", null, "Write the film before you make it."), h("p", { class: "soft" }, "Add a scene, say what happens in it and what is spoken."), h("div", null, h("button", { class: "main", onclick: e => askScene(e) }, "Add the first scene")))),
+    h("div", { key: "sheet", class: "scroll scriptsheet" },
+      viewBrief(),
+      h("div", { key: "head", class: "rowhead", "aria-hidden": "true" }, h("span", null, "Scene"), h("span", null, "What happens"), h("span", null, "Narration"), h("span", null, "On screen"), h("span", null, "Length")),
+      h("ol", { key: "rows", class: "rows" }, all.map((scene, i) => viewRow(scene, i, all)),
+        !all.length && h("li", { key: "none", class: "none" }, h("p", null, "Write the film before you make it."), h("p", { class: "soft" }, "Add a scene, say what happens in it and what is spoken."), h("div", null, h("button", { class: "main", onclick: e => askScene(e) }, "Add the first scene"))))),
+    viewSending("script"),
   ];
 }
 
@@ -202,6 +205,7 @@ function viewRow(scene, i, all) {
       underField(`${base}/length`, null, draft, `len-${id}`),
       scene.voice && h("button", { class: "link", onclick: () => act(() => [{ op: "set", path: length.path, value: isVoice ? time?.seconds ?? 3 : "voice" }], "Change length") }, isVoice ? "Set seconds" : "Follow the voice")),
     h("div", { class: "do" }, iconButton("split", "Split at the cursor in the narration", { onpointerdown: e => e.preventDefault(), onclick: () => splitNarration(id) }), iconButton("copy", "Duplicate", { onclick: () => duplicate(id) }), iconButton("bin", "Delete scene", { onclick: () => remove(id) })),
+    h("div", { class: "rownotes" }, viewSceneNotes(id)),
     h("button", { class: "between", title: "Add a scene here", "aria-label": `Add a scene after ${id}`, onclick: e => askScene(e, id) }, icon("plus")));
 }
 

@@ -8,7 +8,9 @@ use skia_safe::Path as SkPath;
 
 use crate::color;
 use crate::draw::{load_face, load_image, load_svg, LARGEST};
-use crate::model::{Fill, Film, Font, Node, Reel, Scene, Shadow, Shape, Stroke};
+use crate::effects;
+use crate::model::{Fill, Film, Font, Node, Part, Reel, Scene, Shadow, Shape, Stroke};
+use crate::passage;
 use crate::video::{self, Matrix, Media};
 
 struct Check<'a> {
@@ -77,12 +79,12 @@ impl<'a> Check<'a> {
     fn node(&mut self, at: &str, node: &'a Node) {
         self.alone(at, node);
         match &node.shape {
-            Shape::Group { children } => children.iter().for_each(|c| self.node(at, c)),
             Shape::Image { src, .. } => self.source(at, "image", src, |base, src| load_image(base, src).map(drop)),
             Shape::Svg { src } => self.source(at, "svg", src, |base, src| load_svg(base, src).map(drop)),
             Shape::Video(reel) => self.reel(at, reel),
             _ => {}
         }
+        node.inside().for_each(|inner| self.node(at, inner));
     }
 
     fn reel(&mut self, at: &str, reel: &'a Reel) {
@@ -117,8 +119,37 @@ impl<'a> Check<'a> {
                 self.found.push(format!("{at}: `drop` only works on a group"));
             }
         }
+        for effect in &node.effects {
+            if effects::named(&effect.kind).is_none() {
+                self.found.push(format!("{at}: there is no effect \"{}\"", effect.kind));
+            }
+            self.found.extend(effect.faults(effect.params()).into_iter().map(|(_, message)| format!("{at}: {message}")));
+        }
+        for turn in &node.turns {
+            let [from, to] = [&turn.from, &turn.to];
+            if turn.part != Part::D {
+                [from, to].into_iter().for_each(|text| self.colour(at, text));
+                continue;
+            }
+            match (SkPath::from_svg(from), SkPath::from_svg(to)) {
+                (Some(a), Some(b)) if a.is_interpolatable(&b) => {}
+                (Some(_), Some(_)) => {
+                    self.found.push(format!("{at}: \"{from}\" cannot turn into \"{to}\": both need the same commands in the same order"));
+                }
+                (a, _) => self.found.push(format!("{at}: bad path data \"{}\"", if a.is_none() { from } else { to })),
+            }
+        }
+        if node.shutter.is_some_and(|seconds| !(0.0..=2.0).contains(&seconds)) {
+            self.found.push(format!("{at}: `shutter` must be from 0 to 2 s"));
+        }
         match &node.shape {
             Shape::Group { .. } | Shape::Svg { .. } => {}
+            Shape::Passage { how, .. } => {
+                if passage::named(&how.kind).is_none() {
+                    self.found.push(format!("{at}: there is no transition \"{}\"", how.kind));
+                }
+                self.found.extend(how.faults(passage::params(&how.kind)).into_iter().map(|(_, message)| format!("{at}: {message}")));
+            }
             Shape::Image { outline, .. } => self.outline(at, outline.as_ref()),
             Shape::Video(reel) => {
                 if !(reel.at.is_finite() && reel.seconds > 0.0 && reel.seconds.is_finite()) {
@@ -261,9 +292,7 @@ pub(crate) fn faults(at: &str, node: &Node, fonts: &BTreeMap<String, Font>) -> V
     let mut check = Check { fonts, base: Path::new(""), found: Vec::new(), seen: BTreeSet::new(), reels: BTreeMap::new(), fps: 0.0 };
     check.alone(at, node);
     let mut found = check.found;
-    if let Shape::Group { children } = &node.shape {
-        children.iter().for_each(|child| found.extend(faults(at, child, fonts)));
-    }
+    node.inside().for_each(|inner| found.extend(faults(at, inner, fonts)));
     found
 }
 

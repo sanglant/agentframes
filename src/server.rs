@@ -11,9 +11,11 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
 
+use crate::agents::{self, Program, Runs};
 use crate::app;
 use crate::project::film::Export;
 use crate::project::history::{Author, EditError, Store};
+use crate::project::notes::{self, By, Desk};
 
 const PORT: u16 = 7878;
 const PAGE: &str = include_str!("editor/index.html");
@@ -23,7 +25,7 @@ macro_rules! parts {
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
     "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
-    "cuts.js" "many.js" "outs.js"
+    "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
@@ -45,6 +47,9 @@ struct Editor {
     dir: PathBuf,
     port: u16,
     job: Mutex<Job>,
+    /// The agent that opened this editor, if it was not a person.
+    opener: Option<String>,
+    runs: Runs,
 }
 
 struct Request {
@@ -78,11 +83,24 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     };
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
-    println!("The editor is at {url} - stop it with Ctrl+C.");
+    let dir = dir.canonicalize()?;
+    let opener = agents::around();
+    // Before the address is told, or another one could be opened for the same film.
+    notes::mark_editor(&dir, port)?;
+    // Whoever started this may read only the address and close the pipe, which is no reason to stop.
+    let mut output = std::io::stdout();
+    let _ = writeln!(output, "The editor is at {url} - stop it with Ctrl+C.");
+    if let Some(name) = &opener {
+        let _ = writeln!(
+            output,
+            "{name}: there the person can write notes to you. Wait for them with `agentframes notes {dir:?} --wait`, in the background: \
+             it ends when they send some. Do them, answer each, and wait again."
+        );
+    }
     if std::env::var_os("AGENTFRAMES_NO_BROWSER").is_none() {
         let _ = Command::new("xdg-open").arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     }
-    let editor = Arc::new(Editor { dir: dir.canonicalize()?, port, job: Mutex::default() });
+    let editor = Arc::new(Editor { dir, port, job: Mutex::default(), opener, runs: Runs::default() });
     for stream in listener.incoming().flatten() {
         let editor = editor.clone();
         std::thread::spawn(move || {
@@ -162,7 +180,10 @@ impl Editor {
                 let kind = if name.ends_with(".css") { "text/css; charset=utf-8" } else { "text/javascript; charset=utf-8" };
                 return Ok(Answer { status: "200 OK", kind, body: (*text).into() });
             }
-            ("GET", "/api/revision") => json!({ "revision": Store::open(dir)?.project()?.revision() }),
+            ("GET", "/api/revision") => {
+                let revision = Store::open(dir)?.project()?.revision();
+                json!({ "notes": self.trace(&revision), "revision": revision })
+            }
             ("GET", "/api/film") => {
                 let mut told = app::get(dir, None)?;
                 told["template"] = app::get(dir, Some("template"))?["value"].take();
@@ -188,6 +209,8 @@ impl Editor {
             ("GET", "/api/folders") => app::folders(dir, word("path"))?,
             ("POST", "/api/reveal") => self.reveal()?,
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
+            ("GET", "/api/effects") => app::effects(None),
+            ("GET", "/api/ease") => app::curve(word("name").context("`name` is missing")?)?,
             ("GET", "/api/speech") => app::programs(Some(dir))?,
             ("GET", "/api/thumb") => {
                 let width = number("w").unwrap_or(320.0) as usize;
@@ -240,6 +263,19 @@ impl Editor {
                 let what = app::spoken(body["file"].as_str(), body["scene"].as_str())?;
                 app::transcribe(dir, what, body["language"].as_str(), body["with"].as_str(), Author::Editor)?
             }
+            ("GET", "/api/notes") => self.notes()?,
+            ("POST", "/api/notes") => {
+                self.write_note(body()?)?;
+                self.notes()?
+            }
+            ("POST", "/api/send") => {
+                self.send(&body()?)?;
+                self.notes()?
+            }
+            ("POST", "/api/agent/stop") => {
+                agents::stop(&self.runs);
+                self.notes()?
+            }
             ("POST", "/api/language") => {
                 let body = body()?;
                 app::add_language(dir, body["name"].as_str().context("`name` is missing")?, body["from"].as_str(), Author::Editor)?
@@ -262,6 +298,59 @@ impl Editor {
             _ => return Ok(json_answer("404 Not Found", &json!({ "error": "not_found", "message": "there is nothing here" }))),
         };
         Ok(json_answer("200 OK", &told))
+    }
+
+    /// The notes, and who can be sent some.
+    fn notes(&self) -> Result<Value> {
+        let past = Desk::open(&self.dir)?.past();
+        let listeners = notes::listeners(&self.dir);
+        let mut targets = Vec::new();
+        if let Some(name) = listeners.first().or(self.opener.as_ref()) {
+            targets.push(json!({ "id": app::OPEN, "name": name, "listening": !listeners.is_empty() }));
+        }
+        targets.extend(Program::installed().iter().map(|program| json!({ "id": program.key(), "name": program.name() })));
+        let is_there = |id: &str| targets.iter().any(|target| target["id"] == id);
+        let last = past.agent.filter(|id| is_there(id));
+        let usual =
+            if is_there(app::OPEN) { Some(app::OPEN.into()) } else { last.or_else(|| targets.first()?["id"].as_str().map(String::from)) };
+        let letter = notes::letter(&self.dir)?.map(|letter| json!({ "name": letter.name, "notes": letter.notes, "at": letter.at }));
+        let run = self.runs.lock().unwrap().clone();
+        let changes = app::changes_since(&self.dir)?.map(|changes| changes.len());
+        let agent = json!({ "targets": targets, "usual": usual, "changes": changes, "letter": letter, "run": run });
+        Ok(json!({ "notes": app::plain_notes(&self.dir)?, "agent": agent }))
+    }
+
+    /// Differs whenever `notes` would answer something else. A change of the film can take a note its scene.
+    fn trace(&self, revision: &str) -> String {
+        let run = json!(*self.runs.lock().unwrap()).to_string();
+        let programs: Vec<&str> = Program::installed().into_iter().map(Program::key).collect();
+        let whole = format!("{revision} {} {} {run}", notes::trace(&self.dir), programs.join(" "));
+        blake3::hash(whole.as_bytes()).to_hex()[..12].into()
+    }
+
+    fn write_note(&self, asked: Value) -> Result<Value> {
+        let dir = &self.dir;
+        if let Some(ids) = asked["remove"].as_array() {
+            return app::remove_notes(dir, &names(ids));
+        }
+        match (asked["id"].as_str(), asked["reply"].as_str(), asked["text"].as_str()) {
+            (Some(id), Some(reply), _) => app::answer_note(dir, id, reply, By::Person, false),
+            (Some(id), None, Some(text)) => app::change_note(dir, id, text),
+            _ => app::add_note(dir, asked, By::Person),
+        }
+    }
+
+    /// Takes notes to the agent that is open already, or starts one for them.
+    fn send(&self, asked: &Value) -> Result<()> {
+        let to = asked["to"].as_str().context("`to` is missing: the agent")?;
+        let (ids, message) = (names(asked["notes"].as_array().map_or(&[], Vec::as_slice)), asked["message"].as_str());
+        if to != app::OPEN {
+            return agents::start(&self.dir, Program::named(to)?, &ids, message, &self.runs);
+        }
+        let run = self.runs.lock().unwrap();
+        ensure!(!agents::is_running(&run), "another agent is still working; stop it first, or send these when it is done");
+        let name = notes::listeners(&self.dir).into_iter().next().or_else(|| self.opener.clone());
+        app::leave_letter(&self.dir, &name.context("no agent has opened this editor or waits for notes")?, &ids, message)
     }
 
     /// Opens the folder of the last export in the file manager of this computer.
@@ -358,6 +447,10 @@ impl Editor {
         std::io::copy(&mut file.take(size), stream)?;
         Ok(())
     }
+}
+
+fn names(ids: &[Value]) -> Vec<String> {
+    ids.iter().filter_map(Value::as_str).map(String::from).collect()
 }
 
 /// Four numbers such as `0,0,640,360`.

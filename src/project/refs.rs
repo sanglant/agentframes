@@ -51,11 +51,13 @@ impl Kind {
             "preset" => Kind::Preset,
             "layout" => Kind::Layout,
             "scene" => Kind::Scene,
-            "after" => Kind::Element,
+            "after" | "child" => Kind::Element,
             "slot" => Kind::Slot,
             "clip" => Kind::Clip,
             "cue" => Kind::Cue,
             "field" => Kind::Field,
+            // Values of effects and transitions.
+            _ if key.ends_with("_color") => Kind::Color,
             _ => return None,
         })
     }
@@ -309,6 +311,14 @@ impl<'a> Index<'a> {
                         colors.for_each(|color| {
                             texts(&color).into_iter().for_each(|(name, leaf)| self.add(Kind::Color, name, &leaf, false, readers));
                         });
+                    }
+                    // The keyframes of a colour.
+                    if ["fill", "color", "stroke"].contains(&key.as_str()) || key.contains('.') && key.ends_with("color") {
+                        let frames = inner.variants().into_iter().filter(|track| track.value.is_array()).flat_map(|track| track.inside());
+                        for color in frames.filter_map(|frame| frame.index(1)) {
+                            let named = texts(&color).into_iter().filter(|(name, _)| !name.starts_with('$'));
+                            named.for_each(|(name, leaf)| self.add(Kind::Color, name, &leaf, false, readers));
+                        }
                     }
                     if let Some(repeated) = repeated.as_ref().filter(|_| key == "item" || key == "states") {
                         self.collect(&inner, readers, repeated);

@@ -461,7 +461,7 @@ function setMotion(item, side, name, time) {
     if (name) {
       const model = motionModel(item, rest, { [name]: preset }), hand = model.entries.find(own => isHandMade(own.entry)), own = model.entries.find(own => own.preset === name && atEnd(own.entry) === (side === "out"));
       const prop = hand && Object.keys(own.tracks).find(prop => hand.tracks[prop] && hand.tracks[prop][0].at < own.tracks[prop].at(-1).at - 1e-6 && hand.tracks[prop].at(-1).at > own.tracks[prop][0].at + 1e-6);
-      if (prop) throw new Error(`${nameOf(name)} changes the ${ROWS[rowOf(prop)][0].toLowerCase()} while your own keyframes do. Move or delete those first, or choose a motion without it.`);
+      if (prop) throw new Error(`${nameOf(name)} changes the ${rowAt(rowOf(prop))[0].toLowerCase()} while your own keyframes do. Move or delete those first, or choose a motion without it.`);
     }
     return [...ops, ...writes(item, { motion: rest.length ? rest : undefined })];
   }, name ? "Change the motion" : "Remove the motion");

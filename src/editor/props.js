@@ -50,8 +50,8 @@ function viewColorPop() {
 
 // ---------- Copying how something looks
 
-const LOOKING = ["style", "color", "align", "valign", "fill", "radius", "clip", "opacity", "stroke", "shadow", "outline", "look", "w", "h"];
-const CAN_HAVE = { style: ["text", "captions"], color: ["text", "captions"], align: ["text", "captions"], valign: ["text", "captions"], fill: ["rect", "path"], radius: ["rect", "video", "clip"], clip: ["image", "svg", "group"], stroke: ["rect"], outline: ["image"], look: ["video"] };
+const LOOKING = ["style", "color", "align", "valign", "fill", "radius", "clip", "opacity", "stroke", "shadow", "outline", "look", "effects", "blend", "motion_blur", "w", "h"];
+const CAN_HAVE = { style: ["text", "captions"], color: ["text", "captions"], align: ["text", "captions"], valign: ["text", "captions"], fill: ["rect", "path"], radius: ["rect", "video", "clip"], clip: ["image", "svg", "group"], stroke: ["rect"], outline: ["image"], look: ["video"], effects: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), blend: Object.keys(KIND_ICON).filter(kind => kind !== "cover") };
 function copyLook(isMove) {
   const item = S.pick;
   if (item?.kind !== "element") return toast("Select the layer whose look you want to copy first.");
@@ -107,7 +107,7 @@ function viewOutline(key, get, make) {
 const TIPS = [["none", "None"], ["arrow", "Arrow"], ["dot", "Dot"], ["bar", "Bar"]];
 function viewStroke(item, base, kind) {
   const get = () => read(item, "stroke"), value = get(), line = read(item, "line") ?? {}, setLine = (change, label) => act(() => { const next = Object.fromEntries(Object.entries({ ...read(item, "line"), ...change }).filter(([, one]) => one != null && one !== "none")); return writes(item, { line: Object.keys(next).length ? next : undefined }); }, label), width = value?.width ?? 4;
-  return h("div", { key: "stroke", class: "pair" }, numberField("Line", { path: `${base}/stroke#width`, value: value?.width, look: () => get()?.width, ops: n => writes(item, { stroke: n ? { color: accent(), ...get(), width: n } : undefined }), hint: "0", least: 0, isOptional: true }), value && colorButton("Line colour", { short: "Colour", get: () => get()?.color, make: color => writes(item, { stroke: { ...get(), color } }) }),
+  return h("div", { key: "stroke", class: "pair" }, numberField("Line", { path: `${base}/stroke#width`, value: value?.width, look: () => get()?.width, ops: n => writes(item, { stroke: n ? { color: accent(), ...get(), width: n } : undefined }), hint: "0", least: 0, isOptional: true }), value && colorButton("Line colour", { short: "Colour", ...colorHow(item, "stroke", { get: () => get()?.color, make: color => writes(item, { stroke: { ...get(), color } }) }) }),
     kind === "path" && value && [choiceField("Start", line.start ?? "none", TIPS, tip => setLine({ start: tip }, "Change the tip")), choiceField("End", line.end ?? "none", TIPS, tip => setLine({ end: tip }, "Change the tip"))],
     kind === "path" && value && choiceField("Dashes", line.dash ? "yes" : "no", [["no", "None"], ["yes", "Dashed"]], kind => setLine({ dash: kind === "yes" ? [width * 2.5, width * 2] : null }, "Change the dashes")));
 }
@@ -176,7 +176,7 @@ function viewSpeech(item) {
 }
 /** For a finding that something should be decided: the buttons that decide it. */
 function viewDecision(finding) {
-  if (finding.code !== "sound-over-cut") return null;
+  if (finding.code !== "sound-over-cut") return viewLostEffect(finding);
   const id = list(S.film.script.audio).map(idOf).find(id => finding.message.includes(`"${id}"`) || finding.message.includes(id));
   return id && h("div", { class: "acts" }, h("button", { onclick: () => setAt(`script/audio/${id}/carry`, true, "Let the effect go on") }, "Let it go on"), h("button", { onclick: () => setAt(`script/audio/${id}/carry`, false, "End the effect with the scene") }, "End it with the scene"));
 }

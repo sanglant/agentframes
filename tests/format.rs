@@ -4,7 +4,7 @@ use std::path::Path;
 
 use agentframes::model::{Ease, Fill, Prop};
 use agentframes::project::check::Finding;
-use agentframes::project::format::{Anchor, Cue, Edge, Field, Length, Pad, Scalar, Script, Size, Template, TrackAt};
+use agentframes::project::format::{Anchor, Cue, Edge, Field, Length, Pad, Scalar, Script, Size, Target, Template, TrackAt};
 use agentframes::project::variant::{self, Names, Output};
 use agentframes::project::Project;
 use common::{small, write, TempDir};
@@ -79,7 +79,7 @@ fn small_film_opens() {
     let heading = &template.layouts["title"].elements[1];
     assert_eq!(heading.y, Some(800.0));
     assert_eq!(heading.motion[0].with["from"], 64.0);
-    let rise = &template.presets["rise"].tracks[&Prop::Y];
+    let rise = &template.presets["rise"].tracks[&Target::Prop(Prop::Y)];
     assert!(matches!(&rise[0].value, Scalar::Param(name) if name == "from"));
     assert!(matches!(rise[1].ease, Ease::Power3Out));
 }
@@ -442,7 +442,7 @@ fn full_element() {
     assert!(matches!(at[3], Anchor::Cue { cue, offset } if cue == "a" && *offset == 1.0));
     assert!(matches!(at[4], Anchor::Clip { clip, offset } if clip == "c1" && *offset == 0.0));
     assert!(matches!(at[5], Anchor::Item { edge: Edge::End, .. }));
-    assert!(matches!(pill.motion[5].tracks[&Prop::ClipRight][0].ease, Ease::Power1Out));
+    assert!(matches!(pill.motion[5].tracks[&Target::Prop(Prop::ClipRight)][0].ease, Ease::Power1Out));
 
     project.template["layouts"]["title"]["elements"][1]["states"]["current"]["chapter"]["fil"] = json!(1);
     let found = project.typed(&output(&project, "play-en-wide")).err().unwrap();

@@ -401,7 +401,7 @@ pub fn values<'a>(project: &'a Project, names: &'a Names, touch: &str) -> Vec<&'
 /// The ids that a list has had, by its name in the history.
 pub type Taken<'a> = Option<&'a dyn Fn(&str) -> Vec<String>>;
 
-/// A clip or a motion entry without an id, and one it can have.
+/// A clip, an effect or a motion entry without an id, and one it can have.
 pub struct Nameless {
     pub steps: Vec<Step>,
     pub path: String,
@@ -410,7 +410,7 @@ pub struct Nameless {
 
 impl Nameless {
     pub fn finding(&self, output: &str) -> Finding {
-        let list = if self.path.contains("/clips/") { "clips" } else { "motion" };
+        let list = ["clips", "effects"].into_iter().find(|list| self.path.contains(&format!("/{list}/"))).unwrap_or("motion");
         let message = format!("{}: every item of `{list}` needs an id of its own", self.path);
         let fix = format!("add \"id\": \"{}\" in the file, or set the whole `{list}`", self.id);
         Finding { outputs: vec![output.into()], ..Finding::error("missing-id", &self.path, message, Some(fix)) }
@@ -432,6 +432,7 @@ impl Place<'_> {
         let prefix = match self.level {
             Level::Clip => "c",
             Level::Motion => "m",
+            Level::Effect => "e",
             _ => "",
         };
         if !self.value.is_array() || prefix.is_empty() {

@@ -159,6 +159,7 @@ pub(super) enum Level {
     Layout,
     Element,
     Motion,
+    Effect,
     States,
     Overrides,
     /// The changes to one element.
@@ -173,7 +174,7 @@ impl Level {
 
     /// Whether a list here holds items with ids. Every other list is one value.
     pub fn holds_items(self) -> bool {
-        matches!(self, Level::Track | Level::Scene | Level::Clip | Level::Element | Level::Motion)
+        matches!(self, Level::Track | Level::Scene | Level::Clip | Level::Element | Level::Motion | Level::Effect)
     }
 
     pub fn inside(self, key: &str) -> Level {
@@ -195,6 +196,7 @@ impl Level {
                 Level::Element
             }
             (Level::Element | Level::Changes, "motion") => Level::Motion,
+            (Level::Element | Level::Changes, "effects") => Level::Effect,
             (Level::Element | Level::Changes, "states") => Level::States,
             (Level::Overrides, _) => Level::Changes,
             _ => Level::Plain,

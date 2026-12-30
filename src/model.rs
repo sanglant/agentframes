@@ -1,10 +1,15 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use skia_safe::Path as SkPath;
 
+use crate::color;
+pub use crate::ease::Ease;
+use crate::effects::{self, Given, Param, Takes};
 use crate::video::Matrix;
 
 #[derive(Deserialize, Serialize)]
@@ -131,6 +136,17 @@ pub struct Span {
     pub color: Fill,
 }
 
+/// Letters of a line that are painted where they stand in it, with its kerning and its gradient.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct Slice {
+    /// The first character that shows, and the one after the last.
+    pub from: usize,
+    pub to: usize,
+    /// Left edge and width of the whole line.
+    pub x: f32,
+    pub w: f32,
+}
+
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Shape {
@@ -182,6 +198,9 @@ pub enum Shape {
         /// Around the letters and below them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         outline: Option<Stroke>,
+        /// Only some letters of a line. The box of the node is theirs then.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        part: Option<Slice>,
     },
     Image {
         src: String,
@@ -193,6 +212,13 @@ pub enum Shape {
         src: String,
     },
     Video(Reel),
+    /// Two pictures that a shader mixes, by `drawn` as the share of the way.
+    Passage {
+        /// A name in `passage::PASSAGES`, with its values.
+        how: Effect,
+        before: Vec<Node>,
+        after: Vec<Node>,
+    },
 }
 
 /// A moving picture that is drawn like any other shape, so it can be turned, faded and covered. Its file runs at the film's
@@ -238,7 +264,7 @@ impl Reel {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone, Debug)]
 pub struct Tween {
     pub prop: Prop,
     pub from: f32,
@@ -249,6 +275,8 @@ pub struct Tween {
     /// Values on the way, at equal distances along a bent path, both ends included. Without them the way is straight.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub through: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<Again>,
 }
 
 impl Tween {
@@ -269,6 +297,271 @@ impl Tween {
     }
 }
 
+/// A number, or a word such as a colour.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum Amount {
+    Number(f32),
+    Switch(bool),
+    Word(String),
+}
+
+/// An entry of motion that plays more than once.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct Again {
+    /// When the first play starts, and how long each lasts.
+    pub at: f64,
+    pub length: f64,
+    /// Seconds between two plays, in which the last picture stays.
+    pub pause: f64,
+    /// How many times more; `u32::MAX` goes on for good.
+    pub times: u32,
+    /// Every second play runs backwards.
+    pub yoyo: bool,
+}
+
+impl Again {
+    /// The time within the first play that shows the same.
+    pub fn first(&self, t: f64) -> f64 {
+        let span = self.length + self.pause;
+        if t < self.at || span <= 0.0 {
+            return t;
+        }
+        // A little early, because a frame that begins a play may differ from its time by a rounding error.
+        let n = ((t - self.at) / span + 1e-9).floor().min(f64::from(self.times));
+        let within = (t - self.at - n * span).clamp(0.0, self.length);
+        self.at + if self.yoyo && n % 2.0 == 1.0 { self.length - within } else { within }
+    }
+}
+
+/// The time that counts for something that may play more than once.
+fn played(again: Option<Again>, t: f64) -> f64 {
+    again.map_or(t, |again| again.first(t))
+}
+
+/// From one value of an effect to the next.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Change {
+    pub name: String,
+    pub from: Amount,
+    pub to: Amount,
+    pub at: f64,
+    pub dur: f64,
+    pub ease: Ease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<Again>,
+}
+
+/// An effect with its values, or how a passage runs.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Effect {
+    pub kind: String,
+    /// Those that are not as usual.
+    #[serde(default)]
+    pub values: BTreeMap<String, Amount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<Change>,
+}
+
+fn share(at: f64, dur: f64, ease: Ease, t: f64) -> f32 {
+    let p = ((t - at) / dur).min(1.0) as f32;
+    if p >= 1.0 {
+        1.0
+    } else {
+        ease.apply(p)
+    }
+}
+
+/// The colour at a share of the way between two, which have been checked before.
+pub fn mixed(from: &str, to: &str, share: f32) -> String {
+    let (Ok(a), Ok(b)) = (color::parse(from), color::parse(to)) else { return to.into() };
+    let part = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * share).round().clamp(0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}{:02x}", part(a.r(), b.r()), part(a.g(), b.g()), part(a.b(), b.b()), part(a.a(), b.a()))
+}
+
+impl Effect {
+    /// What it takes as an effect. A transition may have the same name, and takes what its own table says.
+    pub fn params(&self) -> &'static [Param] {
+        effects::named(&self.kind).map_or(&[], |spec| spec.params)
+    }
+
+    pub fn given(&self, t: f64) -> Given {
+        self.values_at(self.params(), t)
+    }
+
+    /// The values at a moment, with the usual ones for the rest.
+    pub fn values_at(&self, params: &'static [Param], t: f64) -> Given {
+        let mut now = self.values.clone();
+        for change in &self.changes {
+            let t = played(change.again, t);
+            if t < change.at {
+                continue;
+            }
+            let share = share(change.at, change.dur, change.ease, t);
+            let value = match (&change.from, &change.to) {
+                (Amount::Number(a), Amount::Number(b)) => Amount::Number(a + (b - a) * share),
+                (Amount::Word(a), Amount::Word(b)) if share < 1.0 => Amount::Word(mixed(a, b, share)),
+                (_, to) => to.clone(),
+            };
+            now.insert(change.name.clone(), value);
+        }
+        let number = |name: &str| now.get(name).and_then(|value| if let Amount::Number(n) = value { Some(*n) } else { None });
+        let word = |name: &str| now.get(name).and_then(|value| if let Amount::Word(word) = value { Some(word.as_str()) } else { None });
+        let switch = |name: &str| now.get(name).and_then(|value| if let Amount::Switch(is_on) = value { Some(*is_on) } else { None });
+        Given::new(params, number, word, switch)
+    }
+
+    pub fn is_static(&self) -> bool {
+        self.changes.is_empty() && !effects::named(&self.kind).is_some_and(|spec| (spec.moves)(&self.given(0.0)))
+    }
+
+    /// Whether the picture differs between two moments although what it is made from does not.
+    pub fn differs(&self, before: f64, now: f64) -> bool {
+        !self.is_static()
+            && (self.given(before) != self.given(now) || effects::named(&self.kind).is_some_and(|spec| (spec.moves)(&self.given(now))))
+    }
+
+    /// How far it paints outside of its layer, in pixels of the film.
+    pub fn reach(&self, t: f64, size: [f32; 2]) -> f32 {
+        effects::named(&self.kind).map_or(0.0, |spec| (spec.reach)(&self.given(t), size).max(0.0))
+    }
+
+    /// The values with a wrong name or type, or outside of their limits, each with what is wrong with it.
+    pub fn faults(&self, params: &[Param]) -> Vec<(String, String)> {
+        let all = self
+            .values
+            .iter()
+            .map(|(name, value)| (name, value))
+            .chain(self.changes.iter().flat_map(|c| [(&c.name, &c.from), (&c.name, &c.to)]));
+        let mut found = Vec::new();
+        for (name, value) in all {
+            let Some(param) = params.iter().find(|param| param.name == name) else {
+                let known: Vec<&str> = params.iter().map(|param| param.name).collect();
+                found.push((name.clone(), format!("\"{}\" has no value `{name}`; it has: {}", self.kind, known.join(", "))));
+                continue;
+            };
+            let wanted = match (param.takes, value) {
+                (Takes::Number { least, most, .. }, Amount::Number(n)) if n.is_finite() && *n >= least && *n <= most => continue,
+                (Takes::Color(_), Amount::Word(word)) if color::parse(word).is_ok() => continue,
+                (Takes::Choice(words), Amount::Word(word)) if words.contains(&word.as_str()) => continue,
+                (Takes::Switch(_), Amount::Switch(_)) => continue,
+                (Takes::Number { least, most, .. }, _) => format!("a number from {least} to {most}"),
+                (Takes::Color(_), _) => "a colour".into(),
+                (Takes::Choice(words), _) => format!("one of {}", words.join(", ")),
+                (Takes::Switch(_), _) => "true or false".into(),
+            };
+            let value = serde_json::to_string(value).unwrap_or_default();
+            found.push((name.clone(), format!("`{name}` of \"{}\" is {value}, but has to be {wanted}", self.kind)));
+        }
+        found
+    }
+}
+
+/// What of a shape changes that is no number of its state.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Part {
+    Fill,
+    /// Of a text.
+    Color,
+    Stroke,
+    D,
+}
+
+/// A colour that turns into another one, or a path.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Turn {
+    pub part: Part,
+    pub from: String,
+    pub to: String,
+    pub at: f64,
+    pub dur: f64,
+    pub ease: Ease,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub again: Option<Again>,
+}
+
+impl Turn {
+    /// Whether something happens between two moments.
+    pub fn differs(&self, before: f64, now: f64) -> bool {
+        self.again.is_some() || now >= self.at && before < self.at + self.dur
+    }
+
+    fn value(&self, t: f64) -> String {
+        let share = share(self.at, self.dur, self.ease, t);
+        match self.part {
+            _ if share == 1.0 => self.to.clone(),
+            Part::D => {
+                let between =
+                    SkPath::from_svg(&self.from).zip(SkPath::from_svg(&self.to)).and_then(|(from, to)| to.interpolate(&from, share));
+                between.map_or_else(|| self.to.clone(), |path| path.to_svg())
+            }
+            _ => mixed(&self.from, &self.to, share),
+        }
+    }
+}
+
+/// How the colours of a layer mix with those below it, as in CSS.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Blend {
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+    Add,
+}
+
+impl Blend {
+    pub const ALL: [Blend; 16] = [
+        Blend::Multiply,
+        Blend::Screen,
+        Blend::Overlay,
+        Blend::Darken,
+        Blend::Lighten,
+        Blend::ColorDodge,
+        Blend::ColorBurn,
+        Blend::HardLight,
+        Blend::SoftLight,
+        Blend::Difference,
+        Blend::Exclusion,
+        Blend::Hue,
+        Blend::Saturation,
+        Blend::Color,
+        Blend::Luminosity,
+        Blend::Add,
+    ];
+}
+
+/// The content of a node is seen only where this node is.
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Mask {
+    pub node: Node,
+    #[serde(default)]
+    pub by: MaskBy,
+    #[serde(default)]
+    pub invert: bool,
+}
+
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MaskBy {
+    #[default]
+    Alpha,
+    Light,
+}
+
 #[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Debug, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "camelCase")]
 pub enum Prop {
@@ -284,143 +577,20 @@ pub enum Prop {
     ClipBottom,
     /// The share of a line that is drawn already, from 0 to 1.
     Drawn,
+    /// Width, height and corner radius of the shape itself, in pixels.
+    W,
+    H,
+    Radius,
 }
 
-/// Written as its GSAP name, such as `power2Out` or `backOut(1.7)`.
+impl Prop {
+    /// Whether it changes the shape and not the place of all that an element shows.
+    pub fn is_of_shape(self) -> bool {
+        matches!(self, Prop::Drawn | Prop::W | Prop::H | Prop::Radius)
+    }
+}
+
 #[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
-#[serde(try_from = "String", into = "String")]
-pub enum Ease {
-    None,
-    Power1In,
-    Power1Out,
-    Power1InOut,
-    Power2In,
-    Power2Out,
-    Power2InOut,
-    Power3In,
-    Power3Out,
-    Power3InOut,
-    ExpoIn,
-    ExpoOut,
-    SineIn,
-    SineOut,
-    SineInOut,
-    BackIn(f32),
-    BackOut(f32),
-    Back2Out,
-    /// The curve of CSS `cubic-bezier`, by its two handles.
-    Bezier(f32, f32, f32, f32),
-}
-
-/// Every ease without a number.
-const EASES: [(&str, Ease); 16] = [
-    ("none", Ease::None),
-    ("power1In", Ease::Power1In),
-    ("power1Out", Ease::Power1Out),
-    ("power1InOut", Ease::Power1InOut),
-    ("power2In", Ease::Power2In),
-    ("power2Out", Ease::Power2Out),
-    ("power2InOut", Ease::Power2InOut),
-    ("power3In", Ease::Power3In),
-    ("power3Out", Ease::Power3Out),
-    ("power3InOut", Ease::Power3InOut),
-    ("expoIn", Ease::ExpoIn),
-    ("expoOut", Ease::ExpoOut),
-    ("sineIn", Ease::SineIn),
-    ("sineOut", Ease::SineOut),
-    ("sineInOut", Ease::SineInOut),
-    ("back2Out", Ease::Back2Out),
-];
-
-impl TryFrom<String> for Ease {
-    type Error = String;
-
-    fn try_from(name: String) -> std::result::Result<Self, String> {
-        // A huge overshoot would leave the range of numbers that can be drawn.
-        let number = |of: &str| {
-            let inside = name.strip_prefix(of)?.strip_prefix('(')?.strip_suffix(')')?;
-            inside.parse::<f32>().ok().filter(|n| (0.0..=100.0).contains(n))
-        };
-        let bezier = || {
-            let inside = name.strip_prefix("bezier(")?.strip_suffix(')')?;
-            let numbers: Vec<f32> = inside.split(',').map(|n| n.trim().parse().ok()).collect::<Option<_>>()?;
-            let [a, b, c, d] = numbers[..] else { return None };
-            // Time cannot run backwards, the value may overshoot.
-            let is_fine = [a, c].iter().all(|x| (0.0..=1.0).contains(x)) && [b, d].iter().all(|y| (-10.0..=10.0).contains(y));
-            is_fine.then_some(Ease::Bezier(a, b, c, d))
-        };
-        let named = EASES.iter().find(|(known, _)| *known == name).map(|(_, ease)| *ease);
-        named.or_else(bezier).or_else(|| number("backIn").map(Ease::BackIn)).or_else(|| number("backOut").map(Ease::BackOut)).ok_or_else(|| {
-            let known: Vec<&str> = EASES.iter().map(|(known, _)| *known).collect();
-            format!("unknown ease \"{name}\"; known: {}, backIn(n), backOut(n) with n from 0 to 100, bezier(x1,y1,x2,y2) with x from 0 to 1 and y from -10 to 10", known.join(", "))
-        })
-    }
-}
-
-impl From<Ease> for String {
-    fn from(ease: Ease) -> String {
-        match ease {
-            Ease::BackIn(n) => format!("backIn({n})"),
-            Ease::BackOut(n) => format!("backOut({n})"),
-            Ease::Bezier(a, b, c, d) => format!("bezier({a},{b},{c},{d})"),
-            _ => {
-                let same = |(_, other): &&(&str, Ease)| std::mem::discriminant(other) == std::mem::discriminant(&ease);
-                EASES.iter().find(same).expect("every plain ease is listed").0.into()
-            }
-        }
-    }
-}
-
-impl Ease {
-    /// Same curves as GSAP 3.
-    pub fn apply(self, p: f32) -> f32 {
-        use std::f32::consts::{FRAC_PI_2, PI};
-        let q = 1.0 - p;
-        // An in-out curve is the in curve on the first half and its mirror image on the second.
-        let in_out = |power: i32| if p < 0.5 { (p * 2.0).powi(power) / 2.0 } else { 1.0 - (q * 2.0).powi(power) / 2.0 };
-        let expo = |p: f32| 2f32.powf(10.0 * (p - 1.0)) * p + p.powi(6) * (1.0 - p);
-        let back = |p: f32, over: f32| p * p * ((over + 1.0) * p - over);
-        match self {
-            Ease::None => p,
-            Ease::Power1In => p * p,
-            Ease::Power1Out => 1.0 - q * q,
-            Ease::Power1InOut => in_out(2),
-            Ease::Power2In => p.powi(3),
-            Ease::Power2Out => 1.0 - q.powi(3),
-            Ease::Power2InOut => in_out(3),
-            Ease::Power3In => p.powi(4),
-            Ease::Power3Out => 1.0 - q.powi(4),
-            Ease::Power3InOut => in_out(4),
-            Ease::ExpoIn => expo(p),
-            Ease::ExpoOut => 1.0 - expo(q),
-            Ease::SineIn => 1.0 - (p * FRAC_PI_2).cos(),
-            Ease::SineOut => (p * FRAC_PI_2).sin(),
-            Ease::SineInOut => (1.0 - (p * PI).cos()) / 2.0,
-            Ease::BackIn(over) => back(p, over),
-            Ease::BackOut(over) => (p - 1.0) * (p - 1.0) * ((over + 1.0) * (p - 1.0) + over) + 1.0,
-            Ease::Back2Out => Ease::BackOut(2.0).apply(p),
-            Ease::Bezier(a, b, c, d) => {
-                let at = |u: f32, first: f32, second: f32| {
-                    let v = 1.0 - u;
-                    3.0 * v * v * u * first + 3.0 * v * u * u * second + u * u * u
-                };
-                // The time only grows along the curve, so halving finds its place.
-                let (mut low, mut high) = (0.0f32, 1.0f32);
-                for _ in 0..24 {
-                    let middle = (low + high) / 2.0;
-                    if at(middle, a, c) < p {
-                        low = middle;
-                    } else {
-                        high = middle;
-                    }
-                }
-                at((low + high) / 2.0, b, d)
-            }
-        }
-    }
-}
-
-#[derive(Deserialize, Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct State {
     pub opacity: f32,
@@ -435,6 +605,20 @@ pub struct State {
     pub clip_bottom: f32,
     #[serde(skip_serializing_if = "is_one")]
     pub drawn: f32,
+    /// As the shape has it, unless these are set.
+    #[serde(skip_serializing_if = "is_unset")]
+    pub w: f32,
+    #[serde(skip_serializing_if = "is_unset")]
+    pub h: f32,
+    #[serde(skip_serializing_if = "is_unset")]
+    pub radius: f32,
+}
+
+/// Stands for a size that a state leaves as it is. Not a number would not be equal to itself.
+const UNSET: f32 = f32::MIN;
+
+fn is_unset(n: &f32) -> bool {
+    *n == UNSET
 }
 
 fn is_one(n: &f32) -> bool {
@@ -455,6 +639,9 @@ impl Default for State {
             clip_right: 0.0,
             clip_bottom: 0.0,
             drawn: 1.0,
+            w: UNSET,
+            h: UNSET,
+            radius: UNSET,
         }
     }
 }
@@ -473,7 +660,15 @@ impl State {
             Prop::ClipRight => &mut self.clip_right,
             Prop::ClipBottom => &mut self.clip_bottom,
             Prop::Drawn => &mut self.drawn,
+            Prop::W => &mut self.w,
+            Prop::H => &mut self.h,
+            Prop::Radius => &mut self.radius,
         }
+    }
+
+    /// Width, height and radius, those that are set.
+    pub fn sizes(&self) -> [Option<f32>; 3] {
+        [self.w, self.h, self.radius].map(|n| Some(n.max(0.0)).filter(|_| !is_unset(&n)))
     }
 }
 
@@ -501,54 +696,155 @@ pub struct Node {
     pub base: State,
     #[serde(default)]
     pub tweens: Vec<Tween>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<Turn>,
+    /// Run in this order on the picture of the node, before its place, angle, size and opacity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<Effect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<Blend>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Box<Mask>>,
+    /// Seconds for which a frame is exposed: what moves in that time is blurred along its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutter: Option<f64>,
 }
 
 impl Node {
+    pub fn new(shape: Shape, [x, y, w, h]: [f32; 4]) -> Node {
+        Node {
+            shape,
+            x,
+            y,
+            w,
+            h,
+            origin: (0.0, 0.0),
+            clip: None,
+            drop: None,
+            base: State::default(),
+            tweens: Vec::new(),
+            turns: Vec::new(),
+            effects: Vec::new(),
+            blend: None,
+            mask: None,
+            shutter: None,
+        }
+    }
+
+    /// The nodes in here, whatever they are for.
+    pub fn inside(&self) -> impl Iterator<Item = &Node> {
+        let [a, b]: [&[Node]; 2] = match &self.shape {
+            Shape::Group { children } => [children, &[]],
+            Shape::Passage { before, after, .. } => [before, after],
+            _ => [&[], &[]],
+        };
+        a.iter().chain(b).chain(self.mask.as_deref().map(|mask| &mask.node))
+    }
+
+    /// The node with everything put in place that changes its shape at this moment. What its state says stays with the state.
+    pub fn now(&self, t: f64) -> Cow<'_, Node> {
+        let sizes = self.at(t).sizes();
+        if self.turns.is_empty() && sizes == [None; 3] {
+            return Cow::Borrowed(self);
+        }
+        let mut now = self.clone();
+        let [w, h, round] = sizes;
+        (now.w, now.h) = (w.unwrap_or(self.w), h.unwrap_or(self.h));
+        if let Some(round) = round {
+            match &mut now.shape {
+                Shape::Rect { radius, .. } | Shape::Cover { radius, .. } => *radius = round,
+                _ => now.clip = Some(round),
+            }
+        }
+        if let Shape::Video(reel) = &mut now.shape {
+            reel.crop = Some(covering(reel, (self.w, self.h), (now.w, now.h)));
+        }
+        for turn in &self.turns {
+            let t = played(turn.again, t);
+            if t < turn.at {
+                continue;
+            }
+            let value = turn.value(t);
+            match (turn.part, &mut now.shape) {
+                (Part::Fill, Shape::Rect { fill, .. } | Shape::Ellipse { fill, .. } | Shape::Path { fill, .. }) => {
+                    *fill = Fill::Solid(value)
+                }
+                (Part::Fill, Shape::Radials { fill, .. }) => *fill = value,
+                (Part::Color, Shape::Text { spans, .. }) => spans.iter_mut().for_each(|span| span.color = Fill::Solid(value.clone())),
+                (Part::Stroke, Shape::Rect { stroke, .. } | Shape::Ellipse { stroke, .. } | Shape::Path { stroke, .. }) => {
+                    stroke.iter_mut().for_each(|stroke| stroke.color.clone_from(&value));
+                }
+                (Part::D, Shape::Path { d, .. }) => *d = value,
+                _ => {}
+            }
+        }
+        Cow::Owned(now)
+    }
+
     pub fn at(&self, t: f64) -> State {
         let mut s = self.base;
-        for tween in self.tweens.iter().filter(|k| t >= k.at) {
-            *s.of(tween.prop) = tween.value(t);
+        for tween in &self.tweens {
+            let t = played(tween.again, t);
+            if t >= tween.at {
+                *s.of(tween.prop) = tween.value(t);
+            }
         }
         s
     }
 
     pub fn is_static(&self) -> bool {
         self.tweens.is_empty()
-            && match &self.shape {
-                Shape::Group { children } => children.iter().all(Node::is_static),
-                Shape::Video(_) => false,
-                _ => true,
-            }
+            && self.turns.is_empty()
+            && !matches!(self.shape, Shape::Video(_))
+            && self.effects.iter().all(Effect::is_static)
+            && self.inside().all(Node::is_static)
     }
 
     /// Keeps the moving pictures for which `f` is true, and may change them. It also gets the size of the box.
     pub fn retain_reels(nodes: &mut Vec<Node>, f: &mut dyn FnMut(&mut Reel, (f32, f32)) -> bool) {
-        nodes.retain_mut(|node| match &mut node.shape {
-            Shape::Video(reel) => f(reel, (node.w, node.h)),
-            Shape::Group { children } => {
-                Node::retain_reels(children, f);
-                true
+        nodes.retain_mut(|node| {
+            if let Some(mask) = &mut node.mask {
+                let mut inside = vec![mask.node.clone()];
+                Node::retain_reels(&mut inside, f);
+                mask.node = inside.pop().unwrap_or_else(|| Node::new(Shape::Group { children: Vec::new() }, [0.0; 4]));
             }
-            _ => true,
+            match &mut node.shape {
+                Shape::Video(reel) => return f(reel, (node.w, node.h)),
+                Shape::Group { children } => Node::retain_reels(children, f),
+                Shape::Passage { before, after, .. } => [before, after].into_iter().for_each(|side| Node::retain_reels(side, f)),
+                _ => {}
+            }
+            true
         });
     }
 
     /// Calls `f` with every moving picture in here.
     pub fn reels<'a>(&'a self, f: &mut dyn FnMut(&'a Reel)) {
-        match &self.shape {
-            Shape::Group { children } => children.iter().for_each(|child| child.reels(f)),
-            Shape::Video(reel) => f(reel),
-            _ => {}
+        if let Shape::Video(reel) = &self.shape {
+            f(reel);
         }
+        self.inside().for_each(|node| node.reels(f));
     }
 
     fn sources<'a>(&'a self, into: &mut Vec<&'a str>) {
-        match &self.shape {
-            Shape::Group { children } => children.iter().for_each(|c| c.sources(into)),
-            Shape::Image { src, .. } | Shape::Svg { src } | Shape::Video(Reel { src, .. }) => into.push(src),
-            _ => {}
+        if let Shape::Image { src, .. } | Shape::Svg { src } | Shape::Video(Reel { src, .. }) = &self.shape {
+            into.push(src);
         }
+        self.inside().for_each(|node| node.sources(into));
     }
+}
+
+/// The part of a video that covers a box of another shape than the one it was made for.
+fn covering(reel: &Reel, (w, h): (f32, f32), (wide, high): (f32, f32)) -> (f32, f32, f32, f32) {
+    let (x, y, cw, ch) = reel.crop.unwrap_or((0.0, 0.0, reel.size.0 as f32, reel.size.1 as f32));
+    if wide <= 0.0 || high <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return (x, y, cw, ch);
+    }
+    // Pixels of the file for one of the box, across and down, as before the change.
+    let (across, down) = (cw / w, ch / h);
+    let k = (cw / (wide * across)).min(ch / (high * down));
+    let (nw, nh) = (wide * across * k, high * down * k);
+    (x + (cw - nw) / 2.0, y + (ch - nh) / 2.0, nw, nh)
 }
 
 type Digests = BTreeMap<String, String>;

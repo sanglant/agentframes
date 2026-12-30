@@ -5,14 +5,18 @@
 const TOOLS = [
   ["select", "Select", "V", "M4 2.500l8.500 5.300-3.700.900L7 12.500z"], ["hand", "Move the view", "H", "M5 8V4a1 1 0 012 0v3-4.500a1 1 0 012 0V7 3.500a1 1 0 012 0V9c0 3-1.500 4.500-3.500 4.500S5 12.500 4 11L2.800 8.800a.9.9 0 011.500-1z"], null,
   ["text", "Text", "T", "M3 4.500V3h10v1.500M8 3v10M6 13h4"], ["rect", "Rectangle", "R", "M2.500 4h11v8h-11z"], ["ellipse", "Ellipse", "O", "M8 3.500c3.300 0 5.500 2 5.500 4.500S11.300 12.500 8 12.500 2.500 10.500 2.500 8 4.700 3.500 8 3.500z"],
-  ["line", "Line", "L", "M3 13L13 3"], ["arrow", "Arrow", "Shift L", "M3 13L13 3M7.500 3H13v5.500"], ["pen", "Pen", "P", "M3 13l1-4 6.500-6.500 3 3L7 12zM9 4l3 3"],
+  ["line", "Line", "L", "M3 13L13 3"], ["arrow", "Arrow", "Shift L", "M3 13L13 3M7.500 3H13v5.500"], ["pen", "Pen", "P", "M3 13l1-4 6.500-6.500 3 3L7 12zM9 4l3 3"], null,
+  ["note", "Note to the agent", "C", "M2.500 3h11v8H7.500l-3 2.700V11h-2z"],
 ];
 const toolName = id => TOOLS.find(tool => tool?.[0] === id)?.[1] ?? "";
 function setTool(id) {
   if (S.pen) endPen(false);
   S.tool = id;
   $("view").dataset.tool = id;
+  document.body.dataset.tool = id;
   if (id !== "select") { S.hover = null; S.inside = null; }
+  // Enter then means what is selected, and not the button that was pressed.
+  if (id === "note") $("lanes")?.focus({ preventScroll: true, focusVisible: false });
   render();
 }
 function viewToolbar_() {
@@ -43,6 +47,7 @@ const stickTo = (p, lines, e) => { if (!S.isSnapping || e.altKey) return { p, ma
 function useTool(e) {
   const tool = S.tool;
   if (tool === "hand") return dragView(e);
+  if (tool === "note") return pressForNote(e);
   e.preventDefault();
   if (S.writing) return;
   if (tool === "pen") return pressPen(e);

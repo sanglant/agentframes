@@ -52,7 +52,7 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
 }
 
 fn zoom(from: f32, to: f32, at: f64, dur: f64) -> Vec<Tween> {
-    vec![Tween { prop: Prop::Scale, from, to, at, dur, ease: Ease::None, through: Vec::new() }]
+    vec![Tween { prop: Prop::Scale, from, to, at, dur, ease: Ease::None, through: Vec::new(), again: None }]
 }
 
 /// The luma of every frame as the engine's decoder would get it, before any matrix.
@@ -449,7 +449,8 @@ fn what_cannot_be_shown_is_a_finding() {
         assert!(refused(&dir, &job, "out-of-range").message.contains("scale"));
     }
     // An overshoot under 1 on the way down counts too.
-    let tween = Tween { prop: Prop::Scale, from: 1.5, to: 1.0, at: 0.0, dur: 0.5, ease: Ease::BackOut(3.0), through: Vec::new() };
+    let tween =
+        Tween { prop: Prop::Scale, from: 1.5, to: 1.0, at: 0.0, dur: 0.5, ease: Ease::BackOut(3.0), through: Vec::new(), again: None };
     refused(&dir, &ClipJob { scale: vec![tween], ..job("fine.mp4", 0.0, 30, (320, 180)) }, "out-of-range");
 }
 

@@ -178,15 +178,15 @@ function viewMenu() {
   return [h("div", { key: "menu", class: "menu", role: "menu", onkeydown: move, oncontextmenu: e => e.preventDefault() }, S.pop.entries.map((entry, i) => entry === null ? h("hr", { key: i }) : entry.title ? h("p", { key: i, class: "soft" }, entry.title) : h("button", { key: i, role: "menuitem", disabled: !!entry[3], onclick: () => { S.pop = null; entry[1](); render(); } }, h("span", { class: "grow cut" }, entry[0]), entry[2] && h("span", { class: "soft keys-of" }, entry[2]))))];
 }
 
-const layerEntries = item => {
+const layerEntries = (item, point) => {
   const { over } = homeOf(item), stack = stackOf(item), i = stack.indexOf(item.id), many = allPicked().length > 1, isIn = barsTo(item).length > 1;
   return [["Copy", copyAny, "Ctrl C"], ["Duplicate", () => copyItem(), "Ctrl D", !!over && !many], ["Copy the look", () => copyLook(), "Ctrl Alt C", many], ["Paste the look", () => pasteLook(), "Ctrl Alt V", !S.copiedLook], !many && list(read(item, "motion")).length > 0 && ["Copy the moves", () => copyLook(true)], S.copiedMove && ["Paste the moves", () => pasteLook(true)], [many ? "Delete them" : over && S.scope === "scene" ? "Hide in this scene" : "Delete", () => deleteItem(), "Del"], null,
     !many && i >= 0 && ["Bring forward", () => shiftLayer(item, 1), "PgUp", i >= stack.length - 1], !many && i >= 0 && ["Send backward", () => shiftLayer(item, -1), "PgDn", i <= 0], null,
     ["Animate", () => { S.anim || toggleAnimate(); }, "A", many], !many && ["Add a keyframe here", () => keyHere(item), "K"], !many && momentsOf(motionModel(item)).length > 0 && ["Play the move in a loop", loopMove, "Shift Space"], null,
     !many && ["Split at the playhead", () => split(), "S", !!over || isIn], !many && item.source !== "film" && !over && !isIn && ["Show it over the film", () => makeFilm(item)], !many && item.source === "film" && ["Put it into a scene", () => makeScene(item)], !many && item.scene && S.line?.scenes.at(-1)?.id !== item.scene && ["Take to the next scene", () => takeAlong(item)], null,
-    ["Group", groupPicked, "Ctrl G"], !many && read(item, "kind") === "group" && ["Ungroup", ungroupPicked, "Ctrl Shift G"], !many && !item.id.includes("/") && ["Rename", () => { S.side = "layers"; S.renaming = item; for (const bar of barsTo(item).slice(0, -1)) S.openLayers.add(lockKey({ ...item, id: bar.id })); render(); setTimeout(() => { $("rename")?.focus(); $("rename")?.select(); }); }],
+    ["Group", groupPicked, "Ctrl G"], many && allPicked().length === 2 && ["Use the upper one as the mask", maskPicked], !many && parentGroupOf(item) && !isMaskOf(item, parentGroupOf(item)) && !item.id.includes("/") && [`Use it as the mask of ${parentGroupOf(item).id}`, () => maskGroupWith(item)], !many && canHaveEffects(item) && ["Add an effect…", () => { S.tab = "props"; openGallery("effects", item); }], !many && read(item, "kind") === "group" && ["Ungroup", ungroupPicked, "Ctrl Shift G"], !many && !item.id.includes("/") && ["Rename", () => { S.side = "layers"; S.renaming = item; for (const bar of barsTo(item).slice(0, -1)) S.openLayers.add(lockKey({ ...item, id: bar.id })); render(); setTimeout(() => { $("rename")?.focus(); $("rename")?.select(); }); }],
     [allPicked().every(one => S.locked.has(lockKey(one))) ? "Unlock" : "Lock", () => toggleLock(), "Ctrl Shift L"], !many && [read(item, "hidden") === true ? "Show" : "Hide", () => toggleHidden(item), "Ctrl Shift H"], null,
-    ["Zoom to it", zoomToPick, "Shift 2"]];
+    ["Zoom to it", zoomToPick, "Shift 2"], !many && ["Note to the agent", () => noteOn(item, point), "C"]];
 };
 /** The menu on the picture: what lies below the pointer, and what can be done with it. */
 function pictureMenu(e) {
@@ -195,7 +195,7 @@ function pictureMenu(e) {
   const place = inFilm(e), under = S.boxes.all.filter(box => box.seen && !isLoose(box.kind) && isWithin(box, place)).toReversed(), box = pickAt(place), at = { t: S.t, ...place };
   if (box && !isPicked(itemOfBox(box)) && !coversAll(box)) choose(itemOfBox(box), { isKept: aroundOf(box).some(one => one.id === S.inside) });
   const item = S.pick?.kind === "element" && (box && !coversAll(box) || !box) && box ? S.pick : null;
-  openMenu([...(item ? layerEntries(item) : []), null, S.clip && ["Paste", pasteAny, "Ctrl V"], ...(item ? [] : [["Add a text", () => addText(), "T"], ["Add a rectangle", () => addRect(), "R"], ["Select everything", chooseAll, "Ctrl A"]]),
+  openMenu([...(item ? layerEntries(item, shareOfFrame(place)) : []), null, S.clip && ["Paste", pasteAny, "Ctrl V"], ...(item ? [] : [["Add a text", () => addText(), "T"], ["Add a rectangle", () => addRect(), "R"], ["Select everything", chooseAll, "Ctrl A"], null, ["Note to the agent", () => beginNote(placeAt({ t: S.t, point: shareOfFrame(place) }), { x: e.clientX, y: e.clientY }), "C"]]),
     ...(under.length > 1 ? [null, { title: "Select below the pointer" }, ...under.slice(0, 8).map(one => [one.text ? `${one.id} “${cutText(one.text, 24)}”` : one.id, () => { S.inside = parentOf(one)?.id ?? null; choose(itemOfBox(one), { isKept: true }); }])] : []),
     null, ["Whole picture", zoomFit, "Shift 1"]], e.clientX, e.clientY);
 }
@@ -221,6 +221,7 @@ $("view").onpointermove = e => {
   S.over = "view";
   if (S.isDragging || S.playing || !S.film) return;
   if (S.pen) { S.pen.at = inFilm(e); return paint(); }
+  if (S.tool === "note") { const next = noteBoxAt(inFilm(e)); if (next !== S.hover) { S.hover = next; paint(); } return; }
   if (S.tool !== "select") return;
   const next = (e.ctrlKey || e.metaKey ? hitAt(inFilm(e)) : pickAt(inFilm(e))) ?? null, isAlt = e.altKey;
   if (next !== S.hover || isAlt !== S.isAlt) { S.hover = next; S.isAlt = isAlt; paint(); }

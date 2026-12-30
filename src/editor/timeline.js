@@ -441,10 +441,10 @@ function barView(item, bar, { label, title, height, tiles, wave, onpointerdown, 
 /** The menu of a bar. */
 function barEntries(item) {
   if (item.kind === "element") return layerEntries(item);
-  if (item.kind === "voice") return [["Delete the voice", () => deleteItem(), "Del"]];
-  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"]];
+  if (item.kind === "voice") return [["Delete the voice", () => deleteItem(), "Del"], null, ["Note to the agent", () => noteOn(item), "C"]];
+  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"], null, ["Note to the agent", () => noteOn(item), "C"]];
 }
-const sceneEntries = id => [["Split at the playhead", () => split(null), "S"], ["Duplicate", () => duplicate(id), "Ctrl D"], ["Delete the scene", () => remove(id), "Del"], null, ["Earlier", () => step(id, -1), "Alt ↑"], ["Later", () => step(id, 1), "Alt ↓"], null, ["Work area on this scene", () => { const time = timesOf(id); setArea(time.start, time.start + time.seconds); }], ["Zoom the timeline to it", () => { const time = timesOf(id); S.zoom = Math.min(LARGEST_ZOOM, (room() - 40) / time.seconds); draw(); $("lanes").scrollLeft = time.start * zoom() - 20; }]];
+const sceneEntries = id => [["Split at the playhead", () => split(null), "S"], ["Duplicate", () => duplicate(id), "Ctrl D"], ["Delete the scene", () => remove(id), "Del"], null, ["Earlier", () => step(id, -1), "Alt ↑"], ["Later", () => step(id, 1), "Alt ↓"], null, ["Work area on this scene", () => { const time = timesOf(id); setArea(time.start, time.start + time.seconds); }], ["Zoom the timeline to it", () => { const time = timesOf(id); S.zoom = Math.min(LARGEST_ZOOM, (room() - 40) / time.seconds); draw(); $("lanes").scrollLeft = time.start * zoom() - 20; }], null, ["Note to the agent", () => beginNote(placeAt({ scene: id })), "C"]];
 
 function viewElementBar(item, bar, height) {
   const src = bar.src, isVideo = bar.kind === "video", to = isVideo && src ? Math.min(bar.to, bar.from + leftIn(src, bar.in ?? 0)) : bar.to, inner = height - 4;
@@ -522,7 +522,8 @@ function viewTime() {
         width > 20 && h("span", { class: `cap cut${width < 48 ? " tight" : ""}`, translate: "no" }, h("b", null, `${i + 1} `), width >= 48 && scene.id, mark && h("span", { class: "mark", "data-kind": mark.kind }, icon(mark.kind === "error" ? "error" : "warn"))),
         h("b", { class: "edge to", "data-edge": "to" }));
     }).concat(live?.scene || live?.liftScene ? [] : line.scenes.slice(1).map((scene, i) => viewJoin(sceneCut(scene.id), Math.min(scene.to - scene.from, line.scenes[i].to - line.scenes[i].from) * pps))), { isStuck: true, top: RULER }),
-    ...(isGraph ? [viewGraph(chosen, Math.max(170, ($("lanes")?.clientHeight || S.height - 44) - RULER - TALL - 5))] : [
+    viewNoteLane(pps, cuts),
+    ...(isGraph ? [viewGraph(chosen, Math.max(170, ($("lanes")?.clientHeight || S.height - 44) - RULER - TALL - 5 - noteLaneHeight()))] : [
     film.length ? film.map((bars, i) => {
       const stack = line.elements.map(bar => bar.id), order = bars.map(bar => stack.indexOf(bar.id)), bar = bars.find(bar => isSame(S.pick, ofFilm(bar.id))) ?? bars[0], item = ofFilm(bar.id), height = isTall(bar) ? TALL : LOW, isHidden = read(item, "hidden") === true;
       return [lane("film", `film-${bars[0].id}`, height, [viewTwisty(item), icon(KIND_ICON[bar.kind] ?? "rect"), h("span", { class: "cut grow", translate: "no" }, bars.length > 1 && !isSame(S.pick, item) ? bars.map(bar => bar.id).join(", ") : bar.id),
@@ -560,6 +561,7 @@ function viewTime() {
   }, h("div", { class: "all", style: `width:${(LABEL + wide).toFixed(0)}px` }, rows,
     h("i", { key: "now", class: "now", style: `left:${(LABEL + S.t * pps).toFixed(1)}px` }),
     (live?.guide ?? spot?.guide) != null && h("i", { key: "guide", class: "guide", style: `left:${(LABEL + (live?.guide ?? spot.guide) * pps).toFixed(1)}px` }),
+    viewNoteBand(pps),
     markers().map(marker => h("i", { key: `ml${marker.at}`, class: "markline", style: `left:${(LABEL + (live?.marker?.id === String(marker.at) ? live.marker.at : marker.at) * pps).toFixed(1)}px` })),
     spot?.bar && spot.row && h("div", { key: "dropbar", class: "dropbar", style: `left:${(LABEL + spot.bar.from * pps).toFixed(1)}px;width:${Math.max(3, (spot.bar.to - spot.bar.from) * pps).toFixed(1)}px;top:${spot.row.top + 2}px;height:${spot.row.height - 4}px` }),
     (live?.layer ?? (spot?.y != null && spot)) && h("i", { key: "layer", class: "layer", style: `top:${(live?.layer ?? spot).y - 1}px` }))),

@@ -12,7 +12,7 @@ A film is a folder with two JSON files. `script.json` says what the film tells: 
 5. `frame` draws pictures at given times, `--sheet` one per scene, or the times of `--at` together in one picture. Look at them: a film without findings can still look bad.
 6. `render` writes `out/<output>.mp4`, beside it the spoken lines as `.srt` and the chapters as `.chapters.txt`. After a change it draws only what changed.
 
-A person may have the same film open in the editor. If someone changed a value after your revision, `edit` answers with a conflict and the present value: read it, decide, and send the edit again with the new revision. Do not write the files directly while the film is open elsewhere; such a change is recorded, but it cannot be checked first.
+A person may have the same film open in the editor. If someone changed a value after your revision, `edit` answers with a conflict and the present value: read it, decide, and send the edit again with the new revision. Do not write the files directly while the film is open elsewhere; such a change is recorded, but it cannot be checked first. They can also write to you there, see Notes.
 
 ## Commands
 
@@ -30,12 +30,17 @@ agentframes listen <project> <file>           silence, main part, speech and bea
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes speech [project]                 programs that write down speech
+agentframes effects [word]                   effects, transitions, eases and blend modes with their values
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png      several times in one picture
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
+agentframes notes <project> [--wait [--seconds N]]                    what the person wants, or waits until they send it
+agentframes answer <project> <id> <text> [--open]                     answers a note
+agentframes note <project> <text> [--scene SCENE] [--element ID | --clip ID] [--at SECONDS] [--to SECONDS]
+agentframes note <project> --remove ID
 agentframes open <project> [--port N]        the editor in the browser
 agentframes mcp [project]                    the same actions as MCP tools
 agentframes schema                           this text
@@ -89,6 +94,7 @@ template.json:
 | Key | Meaning |
 |---|---|
 | `fps` | A number or `"30000/1001"` |
+| `brief` | What the film is for, whom it speaks to and what it should be like, in the person's words. Read it before you plan a scene. It shows nothing |
 | `languages`, `cuts`, `formats` | Names of the variants. `cuts` is optional. A format has `name`, `w`, `h`, both even |
 | `outputs` | The films to export, named from one language, one cut (if there are any) and one format: `"en-wide"`, `"pl-social-tall"` |
 | `voice` | `lead` and `tail`: seconds of a scene before and after its voice, 0.5 and 0.7 unless given |
@@ -97,6 +103,7 @@ template.json:
 | `scenes` | In order |
 | `elements` | Elements over all scenes, bottom first, see Layers |
 | `look` | Colours of all clips and videos, see Looks |
+| `motion_blur` | For everything that moves, in degrees; see Motion |
 | `speech` | The program that writes down speech: `"tinyasr"` (unless given), `"whisper"` or `"kirinki"`, see Speech to text |
 | `markers` | Moments to cut at, such as the beats of the music: `[{"at": 3.2, "text": "drop"}]`. They show nothing |
 
@@ -167,6 +174,7 @@ A scene can be planned before anything is recorded: `"note"` says what happens, 
 | `slide` | Both move; `direction` says where to: `left` (usual), `right`, `up`, `down` |
 | `wipe` | An edge moves in the `direction` (usually `right`) and uncovers the new one |
 | `morph` | Between scenes only. An element that has the same id and kind in both goes from its old place, size, angle and colour to the new ones, all others fade |
+| {transitions} | A shader mixes both pictures. Its values stand beside `kind`: `{"kind": "iris", "x": 0.3}`; `effects` tells what each takes and how long it usually is |
 
 For a morph give an element the same id in both scenes, also in different layouts or groups. Its entrance in the new scene and its exit in the old one do not play, because it is there all the time.
 
@@ -199,6 +207,17 @@ For a morph give an element the same id in both scenes, also in different layout
 - `listen` tells where a file is silent, where the main part of music begins, and its beat. `beats` puts markers on the beat; begin scenes and clips there.
 - With a `master`, speech is brought to -15 LUFS and music to -20 before `volume`, and the whole film to the master's level.
 
+## Notes
+
+The person tells you what to do or to correct in notes, written in the editor on an element, a clip, a stretch of time, a scene or the whole film: "too linear", "let these fade in and up".
+
+1. `notes` answers with those that are not done: `where` in words, `paths` in the film, `time` for `frame`, a `message`, and `changes`, the paths the person changed by hand since they last wrote. Keep what they wrote there. Over MCP a note about a moment comes with its picture.
+2. Look at the moment, change the film, look again.
+3. `answer_note` (`agentframes answer`) for every note: one or two sentences in its language. It is done then. For a question, or if it cannot be done, answer with `done` false (`--open`).
+4. Wait for the next ones: `agentframes notes <project> --wait` ends when the person sends some, so run it in the background; over MCP call `notes` with `wait`. The editor shows them that you listen.
+
+`open` over MCP, or `agentframes open`, gives the person the editor. Notes lie in `notes.json` and are no part of the film's revision. `add_note` (`agentframes note`) leaves one for the person, such as a question about a scene.
+
 ## Template
 
 `tokens` has `colors` (`#rgb`, `#rrggbb`, `#rrggbbaa`), `fonts` (a path, or `{"src": path, "wght": 700}` for a variable font) and `text` styles: `font`, `size`, `color`, and optionally `spacing` (pixels between letters), `line_height` (1.2) `case` (`"upper"`) and `outline` (`{"width": 4, "color": "ink"}`, around the letters). Everything else uses them by name.
@@ -226,7 +245,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
 
-All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
+All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`, `effects`, `blend`, `motion_blur`; `mask` on `group` and `rect`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
 
 - `w` and `h` are pixels, `"hug"` (as large as the content) or `"fill"` (what is left of the box around). A text without `h` is as high as its lines.
 - `row` or `column` on a group or rect places its children one after the other: `{"gap": 24, "align": "center", "justify": "start", "pad": [16, 32]}`. `align` is across, `justify` along (`start` `center` `end`), `pad` is one number or `[top and bottom, left and right]`.
@@ -257,10 +276,30 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 - `tracks`: per property a list of `[time, value, ease]`. The ease belongs to the way into that keyframe; without one it is `power1Out`. Before the first keyframe its value holds, after the last one too.
 - Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `scaleY`, `rotation` (degrees), `blur` (pixels), `drawn` (from 0 to 1: the line of a path, a rectangle or an ellipse draws itself), `clipRight` and `clipBottom` (pixels cut off).
 - A fourth entry bends the way into a keyframe: `[time, value, ease, [out, in]]`. `out` is a handle at the value before, `in` one at this value, both as offsets, like the handles of a pen tool. Give `x` and `y` the same times and eases and bend both: `"x": [[0, 0], [1, 600, "power2InOut", [300, 0]]], "y": [[0, 0], [1, 400, "power2InOut", [0, -300]]]` starts to the right and arrives from above. The ease then counts along the curve, so an even one keeps an even speed also in the bends.
-- Eases: `none`, `power1In` `power1Out` `power1InOut`, `power2In` `power2Out` `power2InOut`, `power3In` `power3Out` `power3InOut`, `expoIn` `expoOut`, `sineIn` `sineOut` `sineInOut`, `back2Out`, `backIn(1.7)`, `backOut(1.7)`, or your own curve as in CSS: `bezier(0.2,0.8,0.2,1)`.
+- Also: `w`, `h` and `radius` (pixels of the shape itself; what lies inside keeps its place), `fill`, `color` (of a text) and `stroke` (colours by name or as hex: `[[0, "ink"], [0.5, "accent"]]`), `d` (path data with the same commands in every keyframe), and every number or colour of an effect as `<id of the effect>.<value>`, such as `"glow.radius"`.
+- Eases: {eases}, or your own curve as in CSS: `bezier(0.2,0.8,0.2,1)`. The numbers in brackets are the usual ones. `spring(damping)` with 1 does not swing, 0.7 to 0.85 looks calm, below 0.3 it needs a second or more.
+- Loops: `"repeat": 3` plays the entry three times more, `"repeat": "end"` until the element is gone. `"yoyo": true` goes back every second time, `"pause": 0.2` waits in between.
+- One after the other: `"stagger": 0.05`, or `{"each": 0.05, "by": "letters", "from": "start"}`. On a text `by` is `letters`, `words` (unless given) or `lines`; on something with children, or a repeat, the children follow each other. `from` is `start`, `end`, `middle` or `random`. Every part gets the whole entry. With `at: {"end": …}` the last part keeps the written time.
 - `at` is seconds of the scene, `{"start": 0.2}`, `{"end": -0.5}` (from the end), `{"cue": "name", "offset": 0.1}`, `{"clip": "c1"}`, or inside captions `{"item": "start"}` and `{"item": "end"}`.
 - `"fit": "end"` makes the times shares of what is left of the scene: `[[0, 0], [1, 1, "none"]]` runs until its end.
+- An entrance slows down as it arrives (`power3Out`, `expoOut`, `spring(0.8)`), an exit speeds up (`power2In`), a camera does both (`power2InOut`). `none` is for what turns or runs on. The same ease and length on everything looks made by a machine.
 - `presets` in the template: `{"rise": {"params": {"from": 48, "time": 0.5}, "tracks": {"y": [[0, "$from"], ["$time", 0, "power3Out"]]}}}`.
+
+### Effects
+
+`"effects": [{"id": "grain", "kind": "grain", "amount": 0.2}, {"id": "wave", "kind": "wave", "amplitude": 12, "on": false}]` on any element but a `cover`; on a group they change all of it as one picture. They run in the order of the list on the finished picture of the element, before its place, size, angle and opacity. Lengths are pixels of the film.
+
+{effects}
+
+Most blurs, glows and `chromatic-aberration` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
+
+`effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
+
+### Blending, masks and motion blur
+
+- `"blend": "multiply"`: how the colours of an element mix with what lies below it, inside of the group around it. {blends}
+- `"mask": {"child": "window", "by": "alpha", "invert": false}` on a group or rect: the child with this id is not shown; everything else in there is seen only where it is. `by` is `alpha` or `light` (white shows, black hides). The child may be a text, a path, a picture or a video, and it can move.
+- `"motion_blur": 180` on an element, or in the script for the whole film: what moves is blurred along its way, as by a film camera whose shutter is open for this angle, 0 to 720.
 
 ## Operations
 

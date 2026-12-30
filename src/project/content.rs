@@ -9,8 +9,8 @@ use super::format::{Case, Element, Extra, Field, Items, Kind, Overrides, Scene, 
 use super::layout::Context;
 use super::lines::{cleaned, Broken};
 use super::voice;
-use crate::color;
-use crate::model::{Fill, Span};
+use crate::model::{Amount, Fill, Span};
+use crate::{color, effects};
 
 /// Shown for a colour that does not exist.
 const MAGENTA: &str = "#ff00ff";
@@ -366,6 +366,14 @@ impl<'a> Builder<'a> {
         let edges = edges.into_iter().chain([element.shadow.as_mut().map(|s| &mut s.color)]);
         for color in edges.flatten().chain(stops) {
             *color = self.color(color, id);
+        }
+        for effect in &mut element.effects {
+            let params = effects::named(&effect.kind).map_or(&[][..], |spec| spec.params);
+            for param in params.iter().filter(|param| matches!(param.takes, effects::Takes::Color(_))) {
+                if let Some(Amount::Word(color)) = effect.values.get_mut(param.name) {
+                    *color = self.color(color, id);
+                }
+            }
         }
     }
 

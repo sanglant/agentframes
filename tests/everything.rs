@@ -1,0 +1,111 @@
+//! Every effect and every transition that the tables list, in a film: the editor's picture, the export and the export in
+//! twice the size have to show the same.
+mod common;
+
+use std::path::Path;
+
+use agentframes::app;
+use agentframes::project::film::Export;
+use agentframes::{effects, passage};
+use common::{ffmpeg, TempDir};
+use serde_json::{json, Value};
+
+const W: usize = 320;
+const H: usize = 180;
+/// Frames of a scene with an effect, of one with a transition, and of the transition into it.
+const SHORT: usize = 4;
+const FRAMES: usize = 12;
+const JOINED: usize = 6;
+
+fn film(dir: &TempDir, scenes: Vec<Value>) {
+    let picture = dir.join("photo.png");
+    // Soft shapes, hard edges, dark and light, as a photo has them.
+    let graph = "gradients=s=400x260:c0=#1d3557:c1=#f1c27d:c2=#e63946:x0=0:y0=0:x1=400:y1=260:nb_colors=3,drawbox=60:50:90:70:white:fill,drawbox=230:120:110:90:#0b132b:fill,drawbox=250:30:60:60:#2a9d8f:fill";
+    ffmpeg(&["-f", "lavfi", "-i", graph, "-frames:v", "1", picture.to_str().unwrap()]);
+    let script = json!({ "fps": 30, "languages": ["en"], "outputs": ["en-wide"], "formats": [{ "name": "wide", "w": W, "h": H }], "scenes": scenes });
+    let ground = |fill: &str| json!({ "id": "ground", "kind": "rect", "x": 0, "y": 0, "w": "fill", "h": "fill", "fill": fill });
+    let photo = json!({ "id": "photo", "kind": "image", "src": "photo.png", "x": 60, "y": 25, "w": 200, "h": 130 });
+    let layouts = json!({
+        "photo": { "formats": ["wide"], "elements": [ground("#dfe6ee"), photo] },
+        "dark": { "formats": ["wide"], "elements": [ground("#1b1f2a"), { "id": "box", "kind": "rect", "x": 40, "y": 30, "w": 120, "h": 80, "fill": "#f4a261", "radius": 12 }] },
+    });
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    std::fs::write(dir.join("template.json"), json!({ "tokens": {}, "layouts": layouts }).to_string()).unwrap();
+    let told = app::check(dir.path(), None).unwrap();
+    assert_eq!(told["errors"], 0, "{told:#}");
+}
+
+fn raw(args: &[&str], filter: &str) -> Vec<u8> {
+    ffmpeg(&[args, &["-vf", filter, "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]].concat())
+}
+
+/// PSNR in dB.
+fn likeness(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: f64 = a.iter().zip(b).map(|(a, b)| (f64::from(*a) - f64::from(*b)).powi(2)).sum();
+    10.0 * (65025.0 / (sum / a.len() as f64 + 1e-9)).log10()
+}
+
+/// Compares the film at these frames, each with its name.
+fn compare(dir: &TempDir, moments: &[(String, usize)]) {
+    let render = |scale: usize, folder: &str| {
+        let how = Export { encoder: "lossless".into(), scale, ..Export::default() };
+        let told = app::render(dir.path(), None, Some(&dir.join(folder)), &how, &|_| ()).unwrap();
+        told["films"][0]["file"].as_str().unwrap().to_string()
+    };
+    let (small, large) = (render(1, "small"), render(2, "large"));
+    let mut bad = Vec::new();
+    for (name, frame) in moments {
+        let at = format!("select=eq(n\\,{frame})");
+        let exported = raw(&["-i", &small], &at);
+        let doubled = raw(&["-i", &large], &format!("{at},scale={W}:{H}:flags=area"));
+        let quick = dir.join("quick.jpg");
+        std::fs::write(&quick, app::draft(dir.path(), None, *frame as f64 / 30.0, W, None, false, json!([])).unwrap()).unwrap();
+        let quick = raw(&["-i", quick.to_str().unwrap()], "null");
+        let [editor, twice] = [likeness(&exported, &quick), likeness(&exported, &doubled)];
+        if editor < 27.0 || twice < 24.0 {
+            bad.push(format!("{name}: {editor:.1} dB in the editor, {twice:.1} dB in twice the size"));
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+#[test]
+fn every_effect_looks_the_same_everywhere() {
+    let dir = TempDir::new();
+    let names: Vec<&str> = effects::all().map(|spec| spec.name).collect();
+    let scene = |(i, kind): (usize, &&str)| {
+        let own = json!({ "photo": { "effects": [{ "id": "fx", "kind": kind }] } });
+        json!({ "id": format!("s{i}"), "layout": "photo", "length": SHORT as f64 / 30.0, "overrides": own })
+    };
+    film(&dir, names.iter().enumerate().map(scene).collect());
+    let moments: Vec<(String, usize)> = names.iter().enumerate().map(|(i, name)| (name.to_string(), i * SHORT + 2)).collect();
+    compare(&dir, &moments);
+}
+
+#[test]
+fn every_transition_looks_the_same_everywhere() {
+    let dir = TempDir::new();
+    let mut scenes = vec![json!({ "id": "first", "layout": "photo", "length": FRAMES as f64 / 30.0 })];
+    let mut moments = Vec::new();
+    for (i, spec) in passage::PASSAGES.iter().enumerate() {
+        let transition = json!({ "kind": spec.name, "length": JOINED as f64 / 30.0 });
+        let layout = if i % 2 == 0 { "dark" } else { "photo" };
+        scenes.push(json!({ "id": format!("s{i}"), "layout": layout, "length": FRAMES as f64 / 30.0, "transition": transition }));
+        moments.push((spec.name.to_string(), (i + 1) * FRAMES + JOINED / 2));
+    }
+    film(&dir, scenes);
+    compare(&dir, &moments);
+}
+
+#[test]
+fn an_effect_that_never_changes_is_made_once() {
+    let dir = TempDir::new();
+    let own = json!({ "photo": { "effects": [{ "id": "soft", "kind": "blur", "amount": 30 }] } });
+    film(&dir, vec![json!({ "id": "a", "layout": "photo", "length": 3, "overrides": own })]);
+    let how = Export { encoder: "lossless".into(), ..Export::default() };
+    let told = app::render(dir.path(), None, None, &how, &|_| ()).unwrap();
+    let frames = raw(&["-i", told["films"][0]["file"].as_str().unwrap()], "select=eq(n\\,0)");
+    assert_eq!(frames, raw(&["-i", told["films"][0]["file"].as_str().unwrap()], "select=eq(n\\,80)"));
+    assert!(Path::new(told["films"][0]["file"].as_str().unwrap()).is_file());
+}

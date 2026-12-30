@@ -9,7 +9,8 @@ use super::check::Finding;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::variant::{check_only, Names};
-use crate::model::{Ease, Fill, Font, Line, Linear, Prop, Radial, Shadow, Stroke};
+use crate::model::{self, Amount, Blend, Ease, Fill, Font, Line, Linear, MaskBy, Prop, Radial, Shadow, Stroke};
+use crate::{color, effects, passage};
 
 /// Changes to elements, by element id and property. The values stay JSON; `typed` has checked that each could be read.
 pub type Overrides = BTreeMap<String, Map<String, Value>>;
@@ -25,13 +26,19 @@ macro_rules! loose {
     };
 }
 
-loose!(Length, Field, Cue, TrackAt, Size, Pad, Items, Anchor, Scalar, Keyframe, Sound, Look);
+loose!(Length, Field, Cue, TrackAt, Size, Pad, Items, Anchor, Scalar, Keyframe, Sound, Look, Repeat, Stagger);
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Script {
     #[serde(deserialize_with = "fps")]
     pub fps: f64,
+    /// Degrees for which the shutter is open: everything that moves is blurred along its way.
+    #[serde(default)]
+    pub motion_blur: Option<f64>,
+    /// What the film is for and what it should be like, for the people and agents who make it.
+    #[serde(default)]
+    pub brief: Option<String>,
     pub languages: Vec<String>,
     #[serde(default)]
     pub cuts: Vec<String>,
@@ -553,20 +560,23 @@ pub struct Extra {
     pub element: Element,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, Clone, Debug)]
 pub struct Transition {
     pub kind: TransitionKind,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<Direction>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub length: Option<f64>,
-    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ease: Option<Ease>,
+    /// What a shader takes, as the table of transitions describes.
+    #[serde(flatten)]
+    pub values: BTreeMap<String, Amount>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+const TRANSITION: [&str; 4] = ["kind", "direction", "length", "ease"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionKind {
     Cut,
     Crossfade,
@@ -574,6 +584,89 @@ pub enum TransitionKind {
     Wipe,
     /// Elements of the same id move, turn, grow and change their colour from one scene to the next.
     Morph,
+    /// A shader mixes both pictures.
+    Passage(&'static str),
+}
+
+const PLAIN: [(&str, TransitionKind); 5] = [
+    ("cut", TransitionKind::Cut),
+    ("crossfade", TransitionKind::Crossfade),
+    ("slide", TransitionKind::Slide),
+    ("wipe", TransitionKind::Wipe),
+    ("morph", TransitionKind::Morph),
+];
+
+impl TransitionKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            TransitionKind::Passage(name) => name,
+            _ => PLAIN.iter().find(|(_, kind)| *kind == self).expect("every plain transition is listed").0,
+        }
+    }
+
+    pub fn named(name: &str) -> Option<TransitionKind> {
+        let plain = PLAIN.iter().find(|(known, _)| *known == name).map(|(_, kind)| *kind);
+        plain.or_else(|| passage::named(name).map(|spec| TransitionKind::Passage(spec.name)))
+    }
+}
+
+impl Serialize for TransitionKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
+impl Transition {
+    /// The shader with its values, colours by their names in the template.
+    pub fn how(&self, colors: &BTreeMap<String, String>) -> Option<model::Effect> {
+        let TransitionKind::Passage(name) = self.kind else { return None };
+        let mut how = model::Effect { kind: name.into(), values: self.values.clone(), changes: Vec::new() };
+        name_colors(&mut how, passage::params(name), colors);
+        Some(how)
+    }
+}
+
+/// Puts the template's colours in place of their names. Answers with the names that it does not have.
+pub fn name_colors(effect: &mut model::Effect, params: &[effects::Param], colors: &BTreeMap<String, String>) -> Vec<String> {
+    let mut unknown = Vec::new();
+    for param in params.iter().filter(|param| matches!(param.takes, effects::Takes::Color(_))) {
+        let Some(Amount::Word(word)) = effect.values.get_mut(param.name) else { continue };
+        match colors.get(word.as_str()) {
+            Some(color) => word.clone_from(color),
+            None if color::parse(word).is_err() => unknown.push(word.clone()),
+            None => {}
+        }
+    }
+    unknown
+}
+
+impl<'de> Deserialize<'de> for Transition {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let mut map = BTreeMap::<String, Value>::deserialize(d)?;
+        let name = taken_word(&mut map, "kind")?.ok_or_else(|| missing("kind"))?;
+        let kind = TransitionKind::named(&name).ok_or_else(|| {
+            let known = PLAIN.iter().map(|(known, _)| *known).chain(passage::PASSAGES.iter().map(|spec| spec.name));
+            D::Error::custom(format!("there is no transition \"{name}\"{}", among(&name, known.collect()).0))
+        })?;
+        let length = match map.remove("length") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_f64().ok_or_else(|| D::Error::custom(format!("`length` is {value}, but has to be seconds")))?),
+        };
+        let ease = taken_word(&mut map, "ease")?.map(Ease::try_from).transpose().map_err(D::Error::custom)?;
+        let mut direction = None;
+        // The direction of a shader is one of its own values.
+        if !matches!(kind, TransitionKind::Passage(_)) {
+            let word = taken_word(&mut map, "direction")?;
+            let read = |word: String| Direction::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(word));
+            direction = word.map(read).transpose()?;
+            if let Some(name) = map.keys().next() {
+                let hint = read::suggestion(name, TRANSITION.into_iter()).0;
+                return Err(D::Error::custom(format!("`{name}` means nothing for \"{}\"{hint}", kind.name())));
+            }
+        }
+        Ok(Transition { kind, direction, length, ease, values: amounts(map)? })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -656,7 +749,7 @@ pub enum Case {
 pub struct Preset {
     #[serde(default)]
     pub params: BTreeMap<String, f64>,
-    pub tracks: BTreeMap<Prop, Vec<Keyframe>>,
+    pub tracks: BTreeMap<Target, Vec<Keyframe>>,
     #[serde(default)]
     pub fit: Option<Fit>,
 }
@@ -712,8 +805,8 @@ impl Kind {
     /// Whether elements of this kind may have the property.
     pub fn uses(self, property: &str) -> bool {
         let own: &[&str] = match self {
-            Kind::Group => &["clip", "children", "row", "column"],
-            Kind::Rect => &["clip", "fill", "stroke", "radius", "children", "row", "column"],
+            Kind::Group => &["clip", "children", "row", "column", "mask"],
+            Kind::Rect => &["clip", "fill", "stroke", "radius", "children", "row", "column", "mask"],
             Kind::Radials => &["fill", "layers"],
             Kind::Path => &["d", "view", "fill", "stroke", "line"],
             Kind::Ellipse => &["fill", "stroke"],
@@ -726,9 +819,27 @@ impl Kind {
             Kind::Captions => &["style", "color", "align", "valign", "max_lines", "max_chars", "item"],
             Kind::Repeat => &["item", "items", "where", "gap", "column", "states"],
         };
-        let shared =
-            ["id", "kind", "x", "y", "w", "h", "from", "to", "hidden", "opacity", "rotation", "scale", "origin", "shadow", "motion"];
-        shared.contains(&property) || own.contains(&property)
+        let shared = [
+            "id",
+            "kind",
+            "x",
+            "y",
+            "w",
+            "h",
+            "from",
+            "to",
+            "hidden",
+            "opacity",
+            "rotation",
+            "scale",
+            "origin",
+            "shadow",
+            "motion",
+            "effects",
+            "blend",
+            "motion_blur",
+        ];
+        shared.contains(&property) && !(self == Kind::Cover && ["effects", "blend"].contains(&property)) || own.contains(&property)
     }
 }
 
@@ -844,6 +955,88 @@ pub struct Element {
     pub states: Option<States>,
     #[serde(default)]
     pub motion: Vec<Motion>,
+    /// Run one after the other on the finished picture of the element.
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    /// How its colours mix with those below it.
+    #[serde(default)]
+    pub blend: Option<Blend>,
+    #[serde(default)]
+    pub mask: Option<Mask>,
+    /// Instead of the script's.
+    #[serde(default)]
+    pub motion_blur: Option<f64>,
+}
+
+/// One of the children is not shown: it says where the others are seen.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Mask {
+    pub child: String,
+    #[serde(default)]
+    pub by: MaskBy,
+    #[serde(default)]
+    pub invert: bool,
+}
+
+/// An effect with its values, which the table of effects describes.
+#[derive(Clone, Debug)]
+pub struct Effect {
+    pub id: String,
+    pub kind: String,
+    pub on: bool,
+    pub values: BTreeMap<String, Amount>,
+}
+
+const EFFECT: [&str; 3] = ["id", "kind", "on"];
+
+impl<'de> Deserialize<'de> for Effect {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut map = BTreeMap::<String, Value>::deserialize(d)?;
+        let (id, kind) = (taken_word(&mut map, "id")?, taken_word(&mut map, "kind")?);
+        let on = match map.remove("on") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(on)) => on,
+            Some(other) => return Err(serde::de::Error::custom(format!("`on` is {other}, but has to be true or false"))),
+        };
+        Ok(Effect { id: id.unwrap_or_default(), kind: kind.ok_or_else(|| missing("kind"))?, on, values: amounts(map)? })
+    }
+}
+
+/// As `suggestion`, for tables that are too long to be told in a finding.
+fn among(name: &str, known: Vec<&str>) -> (String, String) {
+    let (hint, fix) = read::suggestion(name, known.iter().copied());
+    if hint.starts_with(", did you mean") {
+        return (hint, fix);
+    }
+    (format!("; there are {}", known.len()), "use a name that `effects` (`agentframes effects`) lists".into())
+}
+
+fn missing<E: serde::de::Error>(key: &str) -> E {
+    E::custom(format!("`{key}` is missing"))
+}
+
+fn taken_word<E: serde::de::Error>(map: &mut BTreeMap<String, Value>, key: &str) -> Result<Option<String>, E> {
+    match map.remove(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(word)) => Ok(Some(word)),
+        Some(other) => Err(E::custom(format!("`{key}` is {other}, but has to be a text"))),
+    }
+}
+
+fn amounts<E: serde::de::Error>(map: BTreeMap<String, Value>) -> Result<BTreeMap<String, Amount>, E> {
+    let read = |(name, value): (String, Value)| {
+        let amount = match &value {
+            Value::Null => return None,
+            Value::Number(n) => n.as_f64().map(|n| Amount::Number(n as f32)),
+            Value::Bool(is_on) => Some(Amount::Switch(*is_on)),
+            Value::String(word) => Some(Amount::Word(word.clone())),
+            _ => None,
+        };
+        let wrong = || E::custom(format!("`{name}` is {value}, but has to be a number, a text, true or false"));
+        Some(amount.ok_or_else(wrong).map(|amount| (name.clone(), amount)))
+    };
+    map.into_iter().filter_map(read).collect()
 }
 
 impl Element {
@@ -881,7 +1074,7 @@ macro_rules! changeable {
 }
 
 changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in focus sound look outline field style color align valign
-    max_lines max_chars content row column items r#where gap states motion);
+    max_lines max_chars content row column items r#where gap states motion effects blend mask motion_blur);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Size {
@@ -1036,9 +1229,138 @@ pub struct Motion {
     #[serde(default)]
     pub with: BTreeMap<String, f64>,
     #[serde(default)]
-    pub tracks: BTreeMap<Prop, Vec<Keyframe>>,
+    pub tracks: BTreeMap<Target, Vec<Keyframe>>,
     #[serde(default)]
     pub fit: Option<Fit>,
+    /// How many times more it plays.
+    #[serde(default)]
+    pub repeat: Option<Repeat>,
+    /// Every second time it plays backwards.
+    #[serde(default)]
+    pub yoyo: bool,
+    /// Seconds between two plays.
+    #[serde(default)]
+    pub pause: f64,
+    /// The parts of the element move one after the other.
+    #[serde(default)]
+    pub stagger: Option<Stagger>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Times(u32),
+    /// Until the element is gone.
+    End,
+}
+
+impl<'de> Loose<'de> for Repeat {
+    const EXPECTS: &'static str = "a whole number from 0 to 10000 or \"end\"";
+
+    fn number(n: f64) -> Option<Self> {
+        (n.fract() == 0.0 && (0.0..=10000.0).contains(&n)).then_some(Repeat::Times(n as u32))
+    }
+
+    fn text(s: &str) -> Option<Self> {
+        (s == "end").then_some(Repeat::End)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stagger {
+    /// Seconds from one part to the next.
+    pub each: f64,
+    /// What a text is divided into; anything else moves by its children.
+    pub by: By,
+    pub from: StaggerFrom,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum By {
+    Letters,
+    #[default]
+    Words,
+    Lines,
+}
+
+/// The part that moves first.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum StaggerFrom {
+    #[default]
+    Start,
+    End,
+    Middle,
+    Random,
+}
+
+impl<'de> Loose<'de> for Stagger {
+    const EXPECTS: &'static str = "seconds or {\"each\": seconds, \"by\": \"letters\", \"words\" or \"lines\", \"from\": \"start\", \"end\", \"middle\" or \"random\"}";
+
+    fn number(n: f64) -> Option<Self> {
+        (0.0..=60.0).contains(&n).then_some(Stagger { each: n, by: By::default(), from: StaggerFrom::default() })
+    }
+
+    fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let StaggerParts { each, by, from } = StaggerParts::deserialize(d)?;
+        if !(0.0..=60.0).contains(&each) {
+            return Err(serde::de::Error::custom("`each` must be from 0 to 60 seconds"));
+        }
+        Ok(Stagger { each, by, from })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaggerParts {
+    each: f64,
+    #[serde(default)]
+    by: By,
+    #[serde(default)]
+    from: StaggerFrom,
+}
+
+/// What a track changes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Target {
+    Prop(Prop),
+    /// A colour, or the path of an element of the kind `path`.
+    Part(model::Part),
+    /// A value of an effect, written as `glow.radius` for the effect with the id `glow`.
+    Effect {
+        id: String,
+        value: String,
+    },
+}
+
+const PARTS: [(&str, model::Part); 4] =
+    [("fill", model::Part::Fill), ("color", model::Part::Color), ("stroke", model::Part::Stroke), ("d", model::Part::D)];
+
+impl Target {
+    pub fn name(&self) -> String {
+        match self {
+            Target::Prop(prop) => words_of::<Prop>()[*prop as usize].into(),
+            Target::Part(part) => PARTS.iter().find(|(_, known)| known == part).expect("every part is listed").0.into(),
+            Target::Effect { id, value } => format!("{id}.{value}"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(d)?;
+        if let Some((id, value)) = name.split_once('.').filter(|(id, value)| !id.is_empty() && !value.is_empty()) {
+            return Ok(Target::Effect { id: id.into(), value: value.into() });
+        }
+        if let Some((_, part)) = PARTS.iter().find(|(known, _)| *known == name) {
+            return Ok(Target::Part(*part));
+        }
+        let prop: Result<Prop, serde::de::value::Error> = Prop::deserialize(serde::de::value::StrDeserializer::new(&name));
+        prop.map(Target::Prop).map_err(|_| {
+            let known = words_of::<Prop>().iter().copied().chain(PARTS.map(|(known, _)| known));
+            serde::de::Error::custom(format!("nothing called \"{name}\" can be animated{}", read::suggestion(&name, known).0))
+        })
+    }
 }
 
 /// `End`: the times in the tracks are shares of the time left in the scene.
@@ -1144,22 +1466,26 @@ impl<'de> Loose<'de> for Keyframe {
     }
 }
 
-/// A number, or a preset's parameter written as `"$name"`.
+/// A number, a preset's parameter written as `"$name"`, or a word such as a colour.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {
     Number(f64),
     Param(String),
+    Word(String),
 }
 
 impl<'de> Loose<'de> for Scalar {
-    const EXPECTS: &'static str = "a number or a parameter as \"$name\"";
+    const EXPECTS: &'static str = "a number, a colour or a parameter as \"$name\"";
 
     fn number(n: f64) -> Option<Self> {
         Some(Scalar::Number(n))
     }
 
     fn text(s: &str) -> Option<Self> {
-        s.strip_prefix('$').filter(|name| !name.is_empty()).map(|name| Scalar::Param(name.into()))
+        match s.strip_prefix('$') {
+            Some(name) => Some(name).filter(|name| !name.is_empty()).map(|name| Scalar::Param(name.into())),
+            None => Some(Scalar::Word(s.into())),
+        }
     }
 }
 
@@ -1243,7 +1569,6 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         Clip,
         Voice,
         Extra,
-        Transition,
         Template,
         Tokens,
         TextStyle,
@@ -1256,6 +1581,8 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         Where,
         States,
         Motion,
+        StaggerParts,
+        Mask,
         AnchorNames,
         Prop,
         Shadow,
@@ -1265,11 +1592,16 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         Linear,
         Weight
     ];
-    words.into_iter().flatten().copied().collect()
+    let values = effects::all().flat_map(|spec| spec.params).chain(passage::PASSAGES.iter().flat_map(|spec| spec.params));
+    let more = EFFECT.into_iter().chain(TRANSITION).chain(PARTS.map(|(name, _)| name)).chain(values.map(|param| param.name));
+    words.into_iter().flatten().copied().chain(more).collect()
 }
 
 /// What the types alone do not refuse in a template.
 pub(super) fn check_template(template: &Template, at: &Spot, found: &mut Vec<Finding>) {
+    for (name, preset) in &template.presets {
+        check_tracks(&preset.tracks, &at.key("presets").key(name).key("tracks"), found);
+    }
     let layouts = at.key("layouts");
     for (name, layout) in &template.layouts {
         let at = layouts.key(name);
@@ -1284,6 +1616,7 @@ pub(super) fn check_template(template: &Template, at: &Spot, found: &mut Vec<Fin
 /// What the types alone do not refuse in a script. A scene's own elements share their ids with its layout.
 pub(super) fn check_script(script: &Script, template: Option<&Template>, names: &Names, at: &Spot, found: &mut Vec<Finding>) {
     check_ids(script.audio.iter().map(|track| &track.id), &at.key("audio"), found);
+    check_shutter(script.motion_blur, at, found);
     let mut over = Vec::new();
     script.elements.iter().for_each(|element| check_element(element, &at.key("elements"), &mut over, found));
     check_unique(&over, &at.key("elements"), found);
@@ -1292,6 +1625,8 @@ pub(super) fn check_script(script: &Script, template: Option<&Template>, names: 
     for scene in &script.scenes {
         let at = scenes.scene(&scene.id);
         check_ids(scene.clips.iter().map(|clip| &clip.id), &at.key("clips"), found);
+        check_transition(scene.transition.as_ref(), &at, found);
+        scene.clips.iter().for_each(|clip| check_transition(clip.transition.as_ref(), &at.key("clips").key(&clip.id), found));
         check_only(&scene.only, names, &at.key("only"), found);
         check_overrides(&scene.overrides, &at.key("overrides"), found);
 
@@ -1333,6 +1668,23 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
         }
     }
     check_motion(&element.motion, &at.key("motion"), found);
+    let effects = at.key("effects");
+    check_ids(element.effects.iter().map(|effect| &effect.id), &effects, found);
+    for effect in &element.effects {
+        if effects::named(&effect.kind).is_none() {
+            let (hint, fix) = among(&effect.kind, effects::all().map(|spec| spec.name).collect());
+            found.push(effects.key(&effect.id).error(
+                "unknown-reference",
+                format!("there is no effect \"{}\"{hint}", effect.kind),
+                Some(fix),
+            ));
+        }
+        if effect.id.contains('.') {
+            let fix = "choose another id: a track names a value of it as `id.value`";
+            found.push(effects.key(&effect.id).error("invalid-value", format!("the id \"{}\" has a dot", effect.id), Some(fix.into())));
+        }
+    }
+    check_shutter(element.motion_blur, at, found);
     if let Some(states) = &element.states {
         let at = at.key("states");
         for (name, state) in [("before", &states.before), ("current", &states.current), ("after", &states.after)] {
@@ -1341,15 +1693,52 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
     }
 }
 
+fn check_shutter(degrees: Option<f64>, at: &Spot, found: &mut Vec<Finding>) {
+    if degrees.is_some_and(|degrees| !(0.0..=720.0).contains(&degrees)) {
+        let fix = "use 180 for the look of a film camera, 0 for none".into();
+        found.push(at.key("motion_blur").error("out-of-range", "`motion_blur` is an angle from 0 to 720".into(), Some(fix)));
+    }
+}
+
+/// `clips` have transitions as scenes do.
+fn check_transition(transition: Option<&Transition>, at: &Spot, found: &mut Vec<Finding>) {
+    let Some(transition) = transition else { return };
+    let at = at.key("transition");
+    if let Some(how) = transition.how(&BTreeMap::new()) {
+        let params = passage::params(&how.kind);
+        // Names of colours are looked up in the template later.
+        let is_name = |name: &String| params.iter().any(|param| param.name == name && matches!(param.takes, effects::Takes::Color(_)));
+        let faults = how.faults(params).into_iter().filter(|(name, _)| !is_name(name));
+        found.extend(faults.map(|(name, message)| at.key(&name).error("invalid-value", message, None)));
+    }
+}
+
+/// Words are for colours, paths and values of effects.
+fn check_tracks(tracks: &BTreeMap<Target, Vec<Keyframe>>, at: &Spot, found: &mut Vec<Finding>) {
+    for (target, keys) in tracks {
+        for (i, key) in keys.iter().enumerate() {
+            let value = Some(&key.value).filter(|_| matches!(target, Target::Prop(_)));
+            for scalar in [Some(&key.at), value].into_iter().flatten() {
+                let Scalar::Word(word) = scalar else { continue };
+                let fix = Some(format!("write a number, or a preset's parameter as \"${word}\""));
+                found.push(at.key(&target.name()).key(&i.to_string()).error("invalid-value", format!("\"{word}\" is no number"), fix));
+            }
+        }
+    }
+}
+
 fn check_motion(entries: &[Motion], at: &Spot, found: &mut Vec<Finding>) {
     check_ids(entries.iter().map(|entry| &entry.id), at, found);
     for entry in entries {
+        check_tracks(&entry.tracks, &at.key(&entry.id).key("tracks"), found);
         let own = !entry.tracks.is_empty();
         let problem = match &entry.preset {
             Some(_) if own => "a motion has either a `preset` or `tracks`, not both",
             Some(_) if entry.fit.is_some() => "`fit` belongs to `tracks`; a preset has its own",
             None if !own => "a motion needs a `preset` or `tracks`",
             None if !entry.with.is_empty() => "`with` only works together with a `preset`",
+            _ if !(0.0..=3600.0).contains(&entry.pause) => "`pause` is a number of seconds, 0 or more",
+            _ if entry.repeat.is_none() && (entry.yoyo || entry.pause > 0.0) => "`yoyo` and `pause` only work together with `repeat`",
             _ => continue,
         };
         found.push(at.key(&entry.id).error("invalid-value", problem.into(), None));

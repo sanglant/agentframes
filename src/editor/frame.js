@@ -54,6 +54,7 @@ function commands() {
   add("Add", "Import files", () => { S.side = "media"; $("files").click(); render(); }, "Ctrl I");
   add("Add", "Marker at the playhead", addMarker, "M", isMontage);
   for (const tool of TOOLS) if (tool && (HAS_SHAPES || ["select", "hand", "text", "rect"].includes(tool[0]))) add("Tool", tool[1], () => setTool(tool[0]), tool[2], isMontage);
+  add("Agent", "Send the notes to the agent", () => { S.mode === "script" || showNotes(); sendNotes(); }, null, !!targetNow() && toSend().length + typedNotes().length > 0 && S.agent.run?.state !== "running");
   for (const thing of THINGS()) add("Insert", thing.name, () => insertThing(thing), null, isMontage);
   for (const [kind, name] of SCENE_KINDS()) add("Add", `Scene: ${name}`, () => insertScene(S.sel ?? scenes().at(-1)?.id, kind));
   add("Edit", "Split at the playhead", () => split(), "S", isMontage);
@@ -61,11 +62,14 @@ function commands() {
   add("Edit", "Delete", () => deleteItem(), "Del", isMontage);
   add("Edit", "Delete and close the gap", () => closeGap(), "Shift Del", isMontage && ["clip", "element"].includes(S.pick?.kind));
   if (item) {
-    add("Layer", S.anim ? "Stop animating" : "Animate", toggleAnimate, "A"); add("Layer", "Add a keyframe", () => keyHere(), "K"); add("Layer", "Group", groupPicked, "Ctrl G"); add("Layer", "Take the group apart", ungroupPicked, "Ctrl Shift G", read(item, "kind") === "group");
+    add("Layer", S.anim ? "Stop animating" : "Animate", toggleAnimate, "A"); add("Layer", "Add a keyframe", () => keyHere(), "K"); add("Layer", "Ready-made entrances: letters, words, lines, one after the other", () => openEntrances(item), null, !!hasParts(item)); add("Layer", "Group", groupPicked, "Ctrl G"); add("Layer", "Take the group apart", ungroupPicked, "Ctrl Shift G", read(item, "kind") === "group");
     add("Layer", "Bring forward", () => shiftLayer(item, 1), "PgUp"); add("Layer", "Send backward", () => shiftLayer(item, -1), "PgDn"); add("Layer", isLocked(item) ? "Unlock" : "Lock", () => toggleLock(), "Ctrl Shift L"); add("Layer", read(item, "hidden") === true ? "Show" : "Hide", () => toggleHidden(item), "Ctrl Shift H");
     add("Layer", "Copy the look", () => copyLook(), "Ctrl Alt C"); add("Layer", "Paste the look", () => pasteLook(), "Ctrl Alt V", !!S.copiedLook); add("Layer", "Take to the next scene", () => takeAlong(item), null, !!item.scene);
+    if (allPicked().length === 2) add("Layer", "Use the upper one as the mask", maskPicked);
+    if (canHaveEffects(item)) { add("Layer", "Add an effect…", () => openGallery("effects", item)); add("Layer", "Blend…", () => openGallery("blend", item)); for (const spec of kitOf("effects")) add("Effect", kitName(spec.name), () => { S.tab = "props"; addEffect(item, spec.name); }); }
     for (const [line, name] of LINES) add("Layer", `Align: ${name}`, () => alignTo(line));
   }
+  if (S.pick?.kind === "cut" && isMontage) for (const spec of kindsFor(S.pick)) add("Transition", kitName(spec.name), () => setJoin(S.pick, { kind: spec.name }));
   add("View", "Whole picture", zoomFit, "Shift 1", isMontage); add("View", "Zoom to the selection", zoomToPick, "Shift 2", isMontage && !!item); add("View", "Picture at 100%", zoomFull, "Shift 0", isMontage);
   add("View", S.graph ? "Close the graph" : "Graph of values and speed", toggleGraph, "G", isMontage); add("View", "Show only what moves", showMoves, "U", isMontage); add("View", "Whole film on the timeline", () => { S.zoom = null; render(); }, "\\", isMontage);
   add("View", S.isSnapping ? "Turn snapping off" : "Turn snapping on", () => { S.isSnapping = !S.isSnapping; remember(); render(); }, "N", isMontage); add("View", S.isBare ? "Show the panels" : "Hide the panels", toggleBare, "Ctrl \\", isMontage);

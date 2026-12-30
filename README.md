@@ -42,9 +42,24 @@ For Claude Code, in the folder where you keep the film:
 claude mcp add agentframes -- agentframes mcp
 ```
 
-It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history` and `undo`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
+
+## Motion, effects and transitions
+
+A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 53 effects on any layer (colour, blur, transform, distort, noise), masks, blend modes, motion blur and 25 transitions. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+
+## Tell the agent what to change
+
+In the editor press `C` and click an element, a clip or a moment on the timeline, and write what you want: "too linear", "let these fade in and up". In the Script view every scene has a field for it, and the film has a brief on top. Then send the notes; the agent changes the film, answers each one, and you see its changes as they come.
+
+- **An agent opened the editor** (it ran `agentframes open` or used the tool `open`): the notes go to it, into the conversation you are in.
+- **You opened the editor:** choose Claude Code, Codex or Antigravity (`agy`) among those on your `PATH`. The program runs in the background with your account and its own limits, and the next notes continue the same conversation.
+
+A program that was started from the editor may use other files and commands in the film's folder without asking. Codex and Antigravity keep it there with their sandboxes, Antigravity without network. Claude Code runs in its `auto` mode, in which it judges every command itself; it is told to stay in the folder, but nothing forces it to. The history of the film can undo changes of the film, not of other files.
+
+The notes lie in `notes.json` beside the film.
 
 ## Speech to text
 

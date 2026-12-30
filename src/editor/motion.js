@@ -4,39 +4,30 @@
 
 /** The rows below a layer. Both sides of a position are one row, because one drag on the picture changes them together. */
 const ROWS = {
-  place: ["Position", ["x", "y"]], scale: ["Scale", ["scale", "scaleX", "scaleY"]], rotation: ["Rotation", ["rotation"]],
-  opacity: ["Opacity", ["opacity"]], blur: ["Blur", ["blur"]], drawn: ["Drawn", ["drawn"]], cut: ["Cut off", ["clipRight", "clipBottom"]],
+  place: ["Position", ["x", "y"]], size: ["Size", ["w", "h"]], scale: ["Scale", ["scale", "scaleX", "scaleY"]], rotation: ["Rotation", ["rotation"]], opacity: ["Opacity", ["opacity"]], blur: ["Blur", ["blur"]], radius: ["Corner radius", ["radius"]],
+  fill: ["Fill", ["fill"]], color: ["Colour", ["color"]], stroke: ["Line colour", ["stroke"]], drawn: ["Drawn", ["drawn"]], d: ["Shape", ["d"]], cut: ["Cut off", ["clipRight", "clipBottom"]],
 };
-const rowOf = prop => Object.keys(ROWS).find(row => ROWS[row][1].includes(prop));
+const rowAt = row => ROWS[row] ?? [nameOf(row.replace(".", " ")), [row]];
+const rowOf = prop => Object.keys(ROWS).find(row => ROWS[row][1].includes(prop)) ?? prop;
+const isOfEffect = prop => prop.includes(".");
+function paramOf(item, prop) {
+  const [id, value] = prop.split("."), own = list(read(item, "effects")).find(effect => effect.id === id);
+  return own && list(S.kit?.effects).find(spec => spec.name === own.kind)?.params.find(param => param.name === value);
+}
+const SIZED = ["rect", "image", "svg", "video", "clip", "ellipse", "path", "cover", "radials"], ROUND = ["rect", "video", "clip", "cover"];
+/** Whether an element has what a row changes. A gradient cannot turn into another one, and a text keeps the size of its letters. */
+function hasRow(item, row) {
+  const kind = read(item, "kind"), isPaint = value => value === undefined || typeof value === "string";
+  if (isOfEffect(row)) return list(read(item, "effects")).some(effect => effect.id === row.split(".")[0]);
+  if (row === "size") return SIZED.includes(kind);
+  if (row === "radius") return ROUND.includes(kind);
+  if (row === "fill") return ["rect", "ellipse", "path", "radials"].includes(kind) && typeof read(item, "fill") === "string";
+  if (row === "color") return ["text", "captions"].includes(kind) && isPaint(read(item, "color"));
+  if (row === "stroke") return hasLine(item) && isPaint(read(item, "stroke").color);
+  if (row === "d") return kind === "path";
+  return row !== "drawn" || hasLine(item);
+}
 
-/** The curves of the engine (`Ease::apply` in model.rs). */
-const power = n => p => p ** n, turned = f => p => 1 - f(1 - p), both = f => p => p < 0.5 ? f(p * 2) / 2 : 1 - f(2 - p * 2) / 2;
-const expo = p => 2 ** (10 * (p - 1)) * p + p ** 6 * (1 - p), sine = p => 1 - Math.cos(p * Math.PI / 2), backing = over => p => p * p * ((over + 1) * p - over);
-const CURVES = { none: p => p, expoIn: expo, expoOut: turned(expo), sineIn: sine, sineOut: turned(sine), sineInOut: p => (1 - Math.cos(p * Math.PI)) / 2, back2Out: turned(backing(2)) };
-for (const n of [1, 2, 3]) Object.assign(CURVES, { [`power${n}In`]: power(n + 1), [`power${n}Out`]: turned(power(n + 1)), [`power${n}InOut`]: both(power(n + 1)) });
-/** An own curve as in CSS, by its two handles. */
-function bezier([a, b, c, d]) {
-  const at = (u, first, second) => 3 * (1 - u) * (1 - u) * u * first + 3 * (1 - u) * u * u * second + u ** 3;
-  return p => { let low = 0, high = 1; for (let i = 0; i < 24; i++) { const middle = (low + high) / 2; if (at(middle, a, c) < p) low = middle; else high = middle; } return p <= 0 ? 0 : p >= 1 ? 1 : at((low + high) / 2, b, d); };
-}
-const handlesOf = name => /^bezier\((.+)\)$/.exec(name)?.[1].split(",").map(Number) ?? null;
-/** The handles that come closest to a curve of the list, to start an own one from. */
-const CLOSEST = { none: [0.33, 0.33, 0.67, 0.67], sineIn: [0.12, 0, 0.39, 0], sineOut: [0.61, 1, 0.88, 1], sineInOut: [0.37, 0, 0.63, 1], power1In: [0.11, 0, 0.5, 0], power1Out: [0.5, 1, 0.89, 1], power1InOut: [0.45, 0, 0.55, 1],
-  power2In: [0.32, 0, 0.67, 0], power2Out: [0.33, 1, 0.68, 1], power2InOut: [0.65, 0, 0.35, 1], power3In: [0.5, 0, 0.75, 0], power3Out: [0.25, 1, 0.5, 1], power3InOut: [0.76, 0, 0.24, 1], expoIn: [0.7, 0, 0.84, 0], expoOut: [0.16, 1, 0.3, 1] };
-const nearHandles = name => handlesOf(name) ?? CLOSEST[name] ?? (name.startsWith("backIn") ? [0.36, 0, 0.66, -0.56] : [0.34, 1.56, 0.64, 1]);
-function curve(name) {
-  if (CURVES[name]) return CURVES[name];
-  if (name.startsWith("bezier")) return bezier(handlesOf(name));
-  const [, way, over] = /^back(In|Out)\((.+)\)$/.exec(name) ?? [];
-  return !way ? CURVES.power1Out : way === "In" ? backing(Number(over)) : turned(backing(Number(over)));
-}
-const EASES = [
-  ["Slows down", [["sineOut", "Gently"], ["power1Out", "Softly"], ["power2Out", "Clearly"], ["power3Out", "Strongly"], ["expoOut", "Sharply"]]],
-  ["Speeds up", [["sineIn", "Gently"], ["power1In", "Softly"], ["power2In", "Clearly"], ["power3In", "Strongly"], ["expoIn", "Sharply"]]],
-  ["Both", [["sineInOut", "Gently"], ["power1InOut", "Softly"], ["power2InOut", "Clearly"], ["power3InOut", "Strongly"]]],
-  ["Other", [["none", "Even"], ["backOut(1.7)", "Overshoots"], ["backIn(1.7)", "Winds up"]]],
-];
-const easeName = name => { if (name.startsWith("bezier")) return "Own curve"; const [group, own] = EASES.flatMap(([group, all]) => all.map(one => [group, one])).find(([, one]) => one[0] === name) ?? []; return !own ? name : group === "Other" ? own[1] : `${group === "Both" ? "Speeds up, slows down" : group} ${own[1].toLowerCase()}`; };
 /** What a new keyframe gets: things start and stop calmly. */
 const USUAL_EASE = "power1InOut";
 
@@ -53,7 +44,7 @@ function windowOf(item) { const { begin, stop } = timesOfItem(item), bar = barsT
 function motionModel(item, given = read(item, "motion"), more) {
   const win = windowOf(item), presets = { ...S.film.template.presets, ...more }, scene = lineScene(item.scene ?? S.sel), cues = sceneOf(scene?.id)?.cues || {}, bar = barsTo(item).at(-1);
   const entries = list(given).map(entry => {
-    const preset = entry.preset ? pick(presets[entry.preset]) : null, params = { ...preset?.params, ...entry.with }, number = value => typeof value === "string" ? Number(params[value.slice(1)]) : value;
+    const preset = entry.preset ? pick(presets[entry.preset]) : null, params = { ...preset?.params, ...entry.with }, number = value => typeof value === "string" && value[0] === "$" ? Number(params[value.slice(1)]) : value;
     const tracks = Object.entries(pick(preset ? preset.tracks : entry.tracks) || {}).map(([prop, keys]) => [prop, list(keys).map(([t, v, ease, bend]) => ({ t: number(t), v: number(v), ease: ease ?? "power1Out", bend: bend ?? null }))]).filter(([, keys]) => keys.length);
     const start = () => {
       const at = entry.at ?? 0;
@@ -68,31 +59,54 @@ function motionModel(item, given = read(item, "motion"), more) {
       return tween ? tween.start - a.t : null;
     };
     const from = start(), fit = preset ? preset.fit : entry.fit, stretch = fit === "end" ? Math.max(1e-3, win.to - from) : 1;
-    return { entry, id: entry.id, preset: entry.preset ?? null, from, fit, stretch, tracks: from == null ? {} : Object.fromEntries(tracks.map(([prop, keys]) => [prop, keys.map(({ t, v, ease, bend }) => ({ at: from + t * stretch, v, ease, bend }))])) };
+    return { entry, id: entry.id, preset: entry.preset ?? null, from, until: win.to, fit, stretch, tracks: from == null ? {} : Object.fromEntries(tracks.map(([prop, keys]) => [prop, keys.map(({ t, v, ease, bend }) => ({ at: from + t * stretch, v, ease, bend }))])) };
   });
   return { item, win, entries, told: [], props: new Set() };
 }
-const usualOf = (item, prop) => prop === "opacity" || prop === "scale" ? read(item, prop) ?? 1 : prop.startsWith("scale") || prop === "drawn" ? 1 : 0;
+function usualOf(item, prop) {
+  if (isOfEffect(prop)) { const [id, value] = prop.split("."); return list(read(item, "effects")).find(effect => effect.id === id)?.[value] ?? paramOf(item, prop)?.usual ?? 0; }
+  if (prop === "opacity" || prop === "scale") return read(item, prop) ?? 1;
+  if (prop === "w" || prop === "h") { const own = read(item, prop); return typeof own === "number" ? own : Math.round(boxOf(item)?.[prop] ?? 0); }
+  if (prop === "radius" || prop === "fill" || prop === "d") return read(item, prop) ?? { radius: 0, fill: "#00000000", d: "" }[prop];
+  if (prop === "color") return read(item, "color") ?? pick(S.film.template.tokens?.text?.[read(item, "style")]?.color) ?? "#000000";
+  if (prop === "stroke") return read(item, "stroke")?.color ?? "#000000";
+  return prop.startsWith("scale") || prop === "drawn" ? 1 : 0;
+}
+const hexOf = paint => { const own = paintOf(paint) ?? "#000000", short = own.length < 6 ? `#${[...own.slice(1)].map(c => c + c).join("")}` : own; return short.length === 7 ? `${short}ff` : short; };
+function between(prop, a, b, share) {
+  if (typeof a !== "string" || typeof b !== "string") return a + (b - a) * share;
+  if (rowOf(prop) !== "d") return `#${[1, 3, 5, 7].map(i => { const [p, q] = [hexOf(a), hexOf(b)].map(hex => parseInt(hex.slice(i, i + 2), 16)); return clamp(Math.round(p + (q - p) * share), 0, 255).toString(16).padStart(2, "0"); }).join("")}`.replace(/^(#.{6})ff$/, "$1");
+  const number = /-?\d*\.?\d+(?:e[-+]?\d+)?/gi, all = b.match(number) ?? [];
+  let i = 0;
+  return (a.match(number) ?? []).length !== all.length ? b : a.replace(number, own => +(Number(own) + (Number(all[i++]) - Number(own)) * share).toFixed(2));
+}
 /** Only a line can draw itself. */
 const hasLine = item => ["path", "rect", "ellipse"].includes(read(item, "kind")) && read(item, "stroke") != null;
 const tracksOf = (model, prop) => model.entries.filter(own => own.tracks[prop]?.length).map(own => ({ own, keys: own.tracks[prop] })).sort((a, b) => a.keys[0].at - b.keys[0].at || a.keys.at(-1).at - b.keys.at(-1).at);
 
+function trackAt(own, prop, at) {
+  const keys = own.tracks[prop];
+  let value = keys[0].v;
+  for (let i = 1; i < keys.length && at >= keys[i - 1].at; i++) {
+    const [a, b] = [keys[i - 1], keys[i]];
+    if (at >= b.at - 1e-6) { value = b.v; continue; }
+    const share = curve(b.ease)((at - a.at) / (b.at - a.at)), through = throughOf(own, prop, i);
+    if (!through) { value = between(prop, a.v, b.v, share); continue; }
+    const along = share * (through.length - 1), n = clamp(Math.floor(along), 0, through.length - 2);
+    value = through[n] + (through[n + 1] - through[n]) * (along - n);
+  }
+  return value;
+}
 function valueAt(model, prop, t) {
   const tracks = tracksOf(model, prop);
   let value = tracks[0]?.keys[0].v ?? usualOf(model.item, prop);
-  for (const { own, keys } of tracks) {
-    if (t < keys[0].at - 1e-6) break;
-    value = keys[0].v;
-    for (let i = 1; i < keys.length && t >= keys[i - 1].at; i++) {
-      const [a, b] = [keys[i - 1], keys[i]];
-      if (t >= b.at - 1e-6) { value = b.v; continue; }
-      const share = curve(b.ease)((t - a.at) / (b.at - a.at)), through = throughOf(own, prop, i);
-      if (!through) { value = a.v + (b.v - a.v) * share; continue; }
-      const along = share * (through.length - 1), n = clamp(Math.floor(along), 0, through.length - 2);
-      value = through[n] + (through[n + 1] - through[n]) * (along - n);
-    }
-  }
+  for (const { own, keys } of tracks) { const at = playedAt(own, t); if (at >= keys[0].at - 1e-6) value = trackAt(own, prop, at); }
   return value;
+}
+function colorsOver(own, prop, from, to, isBack) {
+  if (prop === "d") return "none";
+  const stops = Array.from({ length: 13 }, (_, i) => paintOf(trackAt(own, prop, from + (to - from) * i / 12)) ?? "transparent");
+  return `linear-gradient(90deg,${(isBack ? stops.reverse() : stops).join(",")})`;
 }
 // ---------- Bent paths, laid out as the engine does (`curve` in project/motion.rs)
 
@@ -147,16 +161,17 @@ const isStraight = ({ a, b, out, into }) => { const d = { x: b.x - a.x, y: b.y -
 /** Whether the way goes through a point without a corner. */
 const isSmooth = (before, after) => { if (!before || !after) return false; const p = before.into, q = after.out, m = Math.hypot(p.x, p.y), n = Math.hypot(q.x, q.y); return m > 0.5 && n > 0.5 && (before.isBent || after.isBent) && (p.x * q.x + p.y * q.y) / m / n < -0.9995; };
 
-const MOVES = Object.values(ROWS).flatMap(([, props]) => props);
-const stateAt = (model, t) => Object.fromEntries(MOVES.map(prop => [prop, valueAt(model, prop, t)]));
+const MOVES = Object.values(ROWS).flatMap(([, props]) => props), OF_STATE = ["place", "scale", "rotation", "opacity", "blur", "drawn", "cut"].flatMap(row => ROWS[row][1]);
+const propsOf = model => { const all = new Set(model.entries.flatMap(own => Object.keys(own.tracks).filter(prop => own.tracks[prop].length))); return [...MOVES.filter(prop => all.has(prop)), ...[...all].filter(isOfEffect).sort()]; };
+const stateAt = (model, t) => Object.fromEntries(OF_STATE.map(prop => [prop, valueAt(model, prop, t)]));
 
-const DIGITS = { drawn: 3, x: 0, y: 0, rotation: 1, blur: 1, opacity: 3, scale: 3, scaleX: 3, scaleY: 3, clipRight: 0, clipBottom: 0 };
-const tidy = (prop, value) => { const by = 10 ** (DIGITS[prop] ?? 3); return Math.round(value * by) / by + 0; };
+const DIGITS = { drawn: 3, x: 0, y: 0, w: 0, h: 0, radius: 0, rotation: 1, blur: 1, opacity: 3, scale: 3, scaleX: 3, scaleY: 3, clipRight: 0, clipBottom: 0 };
+const tidy = (prop, value) => { if (typeof value === "string") return value; const by = 10 ** (DIGITS[prop] ?? 3); return Math.round(value * by) / by + 0; };
 function motionJson(model) {
   return model.entries.filter(own => !own.isChanged || Object.values(own.tracks).some(keys => keys.length)).map(own => {
     if (!own.isChanged) return own.entry;
     const { preset, with: _, tracks: __, fit: ___, ...rest } = own.entry;
-    const tracks = MOVES.filter(prop => own.tracks[prop]?.length).map(prop => [prop, own.tracks[prop].map(({ at, v, ease, bend }, i) => [ms((at - own.from) / own.stretch), v, ...(i && (ease !== "power1Out" || bend) ? [ease] : []), ...(i && bend ? [bend] : [])])]);
+    const tracks = propsOf({ entries: [own] }).map(prop => [prop, own.tracks[prop].map(({ at, v, ease, bend }, i) => [ms((at - own.from) / own.stretch), v, ...(i && (ease !== "power1Out" || bend) ? [ease] : []), ...(i && bend ? [bend] : [])])]);
     return { ...rest, ...(own.fit && { fit: own.fit }), tracks: Object.fromEntries(tracks) };
   });
 }
@@ -170,17 +185,17 @@ function ownTracks(model, own) {
   return own;
 }
 function handMade(model) {
-  let own = model.entries.find(own => own.id === "keys" && own.from != null);
-  if (!own) { own = { entry: { id: freeId("keys", new Set(model.entries.map(own => own.id))) }, preset: null, from: model.win.from, stretch: 1, tracks: {}, isChanged: true }; own.id = own.entry.id; model.entries.push(own); }
+  let own = model.entries.find(own => /^keys(-\d+)?$/.test(own.id) && own.from != null && !own.entry.repeat && own.entry.stagger == null);
+  if (!own) { own = { entry: { id: freeId("keys", new Set(model.entries.map(own => own.id))) }, preset: null, from: model.win.from, until: model.win.to, stretch: 1, tracks: {}, isChanged: true }; own.id = own.entry.id; model.entries.push(own); }
   return ownTracks(model, own);
 }
 /** Entries that change one property at the same time become one. */
 function untangle(model, own) {
-  for (const prop of MOVES) {
-    const keys = own.tracks[prop];
-    if (!keys?.length) continue;
-    const other = tracksOf(model, prop).find(track => track.own !== own && track.keys[0].at < own.tracks[prop].at(-1).at - 1e-6 && track.keys.at(-1).at > own.tracks[prop][0].at + 1e-6);
+  for (const [prop, keys] of Object.entries(own.tracks)) {
+    if (!keys.length) continue;
+    const mine = playsFor(own, keys), isApart = track => track.own === own || track.keys.at(-1).at <= mine.from + 1e-6 && !loopOf(track.own) || track.keys[0].at >= mine.to - 1e-6 || playsFor(track.own, track.keys).to <= mine.from + 1e-6, other = tracksOf(model, prop).find(track => !isApart(track));
     if (!other) continue;
+    if ([own, other.own].some(({ entry }) => entry.repeat || entry.stagger != null)) return fits(model, own);
     ownTracks(model, other.own);
     for (const [prop, keys] of Object.entries(other.own.tracks)) {
       const mine = own.tracks[prop] ?? [], isTaken = key => mine.some(one => Math.abs(one.at - key.at) < near());
@@ -192,11 +207,12 @@ function untangle(model, own) {
 }
 /** Moves that followed on from each other still do: what comes before or after takes the new value along. */
 function jointed(model, prop, change) {
-  const isJoined = (a, b) => Math.abs(a.keys.at(-1).v - b.keys[0].v) < 1e-6, before = tracksOf(model, prop), pairs = before.slice(1).map((track, i) => [before[i], track]).filter(([a, b]) => isJoined(a, b)).map(([a, b]) => [a.own, b.own]);
+  const isWord = v => typeof v === "string", isEqual = (v, w) => isWord(v) || isWord(w) ? v === w : Math.abs(v - w) < 1e-6, isJoined = (a, b) => !loopOf(a.own) && !loopOf(b.own) && isEqual(a.keys.at(-1).v, b.keys[0].v), before = tracksOf(model, prop), pairs = before.slice(1).map((track, i) => [before[i], track]).filter(([a, b]) => isJoined(a, b)).map(([a, b]) => [a.own, b.own]);
   const own = change();
   const carry = (track, from, to) => {
-    if (Math.abs(from - to) < 1e-6) return;
+    if (isEqual(from, to)) return;
     ownTracks(model, track.own);
+    if (isWord(from)) { for (const key of track.keys) if (key.v === from) key.v = to; return; }
     const isShare = prop === "opacity" || prop.startsWith("scale");
     for (const key of track.keys) key.v = tidy(prop, isShare && Math.abs(from) > 1e-6 ? key.v * to / from : isShare ? key.v : key.v + to - from);
   };
@@ -208,13 +224,16 @@ function jointed(model, prop, change) {
 
 /** Writes values at a moment. Without keyframes so far, the old value stays at the moment the work started from, `anchor`. */
 function putKeys(model, t, values, { ease, anchor } = {}) {
+  const now = t;
   for (const [prop, given] of Object.entries(values)) {
     const v = tidy(prop, given);
     model.props.add(prop);
     jointed(model, prop, () => {
-      const tracks = tracksOf(model, prop), isIn = track => t >= track.keys[0].at - near() && t <= track.keys.at(-1).at + near();
+      let t = now;
+      const tracks = tracksOf(model, prop), isIn = ({ own, keys }) => { const reach = playsFor(own, keys); return t >= reach.from - near() && t <= reach.to + near(); };
       let own = (tracks.find(track => !track.own.preset && isIn(track)) ?? tracks.find(isIn))?.own;
-      if (own) ownTracks(model, own);
+      // In a later play of something that repeats, the same moment of the first one is changed.
+      if (own) { ownTracks(model, own); t = playedAt(own, t); }
       else {
         const old = tracksOf(model, prop).findLast(track => track.keys.at(-1).at < t), begin = Math.max(old?.keys.at(-1).at ?? -Infinity, anchor != null && anchor < t - near() ? anchor : -Infinity);
         const start = begin > -Infinity ? valueAt(model, prop, begin) : null, later = !tracks.length && anchor > t + near() ? valueAt(model, prop, anchor) : null;
@@ -271,11 +290,12 @@ function editKeys(item, label, change, { after, base } = {}) {
     told = [...new Set(model.told)];
     const motion = motionJson(model), next = motion.length ? motion : undefined;
     if (same(next, list(read(item, "motion")).length ? read(item, "motion") : undefined)) return null;
-    return motionWrites(item, next, model.props.has("x") || model.props.has("y"));
+    return motionWrites(item, next, isPlaced(model));
   }, label, after, base).then(seq => { if (seq && told.length) toast(`${told.join(" and ")} ${told.length > 1 ? "are" : "is"} made of own keyframes now, so that the moves fit together.`, null, "info"); return seq; });
 }
 /** Distances fit one picture shape, so other formats keep the moves they have. */
 const motionWrites = (item, motion, isPlaced) => writes(item, { motion }, isPlaced ? ["motion"] : []);
+const isPlaced = model => ["x", "y", "w", "h"].some(prop => model.props.has(prop));
 
 const pickedKeys = () => S.pick?.kind === "element" ? S.keys : new Set();
 /** The moments and values of what is selected on the lanes. */
@@ -302,7 +322,9 @@ function pasteKeys() {
   if (item?.kind !== "element") return toast("Select the layer that gets the keyframes first.");
   const found = new Set();
   editKeys(item, "Paste keyframes", model => {
-    for (const { by, values, ease } of keys) putKeys(model, t + by, values, { ease });
+    const fitting = values => Object.fromEntries(Object.entries(values).filter(([prop]) => hasRow(item, rowOf(prop))));
+    if (keys.every(({ values }) => !Object.keys(fitting(values)).length)) throw new Error(`${item.id} has none of these properties.`);
+    for (const { by, values, ease } of keys) putKeys(model, t + by, fitting(values), { ease });
     for (const own of model.entries) for (const [prop, all] of Object.entries(own.tracks)) for (const key of all) if (keys.some(({ by, values }) => prop in values && Math.abs(t + by - key.at) < near())) found.add(keyId(rowOf(prop), own, key.at));
   }, { after: () => { S.keys = found; } });
 }
@@ -326,13 +348,33 @@ const keyValues = (item, values, label, base) => { const t = S.t, anchor = ancho
 /** Holds the present values at the playhead: of one row, or of every row that moves. */
 function keyHere(item = S.pick, only) {
   if (item?.kind !== "element") return toast("Select a layer first, then add a keyframe.");
-  const model = motionModel(item), t = S.t, moving = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length)), rows = only ? [only] : moving.length ? moving : ["place"];
+  const model = motionModel(item), t = S.t, moving = movingRows(model).filter(row => row !== "d"), rows = only ? [only] : moving.length ? moving : ["place"];
   if (t < model.win.from - near() || t > model.win.to + near()) return toast(`Move the playhead to where ${item.id} shows first.`);
   const values = Object.fromEntries(rows.flatMap(row => propsIn(model, row).map(prop => [prop, valueAt(model, prop, t)])));
   editKeys(item, "Add a keyframe", model => putKeys(model, t, values));
 }
 /** The properties of a row that are in use; a new row starts with its first one, or both sides of a position. */
-const propsIn = (model, row) => { const used = ROWS[row][1].filter(prop => tracksOf(model, prop).length); return row === "place" ? ["x", "y"] : used.length ? used : [ROWS[row][1][0]]; };
+const propsIn = (model, row) => { const used = rowAt(row)[1].filter(prop => tracksOf(model, prop).length); return row === "place" ? ["x", "y"] : used.length ? used : row === "size" ? ["w", "h"] : [rowAt(row)[1][0]]; };
+const movingRows = model => [...new Set(propsOf(model).map(rowOf))];
+
+// ---------- One value, for a field of the properties. `prop` is the name of its track, such as `w`, `fill` or `glow.radius`.
+
+const isKeyed = (item, prop) => isAnimating(item) && hasRow(item, rowOf(prop)) || tracksOf(motionModel(item), prop).length > 0;
+function keyOps(item, values, t = S.t) {
+  const model = motionModel(item);
+  putKeys(model, t, values, { anchor: S.anim ? anchorFor(item, t) : undefined });
+  return motionWrites(item, motionJson(model), isPlaced(model));
+}
+function sizeOps(item, values) {
+  const model = motionModel(item), isMoved = prop => ["w", "h", "radius"].includes(prop) && tracksOf(model, prop).length > 0, some = is => Object.fromEntries(Object.entries(values).filter(([prop]) => isMoved(prop) === is)), [moved, rest] = [some(true), some(false)];
+  return [...(Object.keys(rest).length ? writes(item, rest) : []), ...(Object.keys(moved).length ? keyOps(item, moved) : [])];
+}
+function keyButton(item, prop, label = rowAt(rowOf(prop))[0]) {
+  const model = motionModel(item), keys = tracksOf(model, prop).flatMap(({ own, keys }) => own.preset ? [] : keys.map(key => ({ own, key }))), here = keys.filter(({ key }) => Math.abs(key.at - S.t) < near());
+  return h("button", { key: `key-${prop}`, class: "icon bare tiny kadd", "data-on": here.length > 0, "data-moves": tracksOf(model, prop).length > 0, "aria-label": here.length ? `Delete the keyframe of ${label} here` : `Add a keyframe of ${label} here`, title: here.length ? "Delete the keyframe at the playhead" : "Add a keyframe at the playhead",
+    onclick: () => here.length ? editKeys(item, "Delete the keyframe", model => dropKeys(model, new Set(here.map(({ own, key }) => keyId(rowOf(prop), own, key.at))))) : keyHere(item, rowOf(prop)) }, icon("key"));
+}
+const colorHow = (item, prop, how, t = S.t) => !isKeyed(item, prop) ? how : { get: () => valueAt(motionModel(item), prop, t), make: value => keyOps(item, { [prop]: value }, t) };
 
 /** All moments with a keyframe, with those of presets. */
 const momentsOf = (model, row) => [...new Set(model.entries.flatMap(own => Object.entries(own.tracks).filter(([prop]) => !row || rowOf(prop) === row).flatMap(([, keys]) => keys.map(key => Math.round(key.at * 1000)))))].sort((a, b) => a - b).map(n => n / 1000);
@@ -345,7 +387,8 @@ function loopMove() {
   if (item?.kind !== "element") return toast("Select a layer that moves, or a cut. Then this plays it over and over.");
   const chosen = chosenKeys().map(key => key.at), model = motionModel(item), all = chosen.length > 1 ? chosen : momentsOf(model);
   if (!all.length) return loopRange(Math.max(model.win.from - 0.3, S.t - 1), Math.min(model.win.to + 0.3, S.t + 1.5));
-  loopRange(Math.max(0, all[0] - 0.3), all.at(-1) + 0.5);
+  const last = chosen.length > 1 ? all.at(-1) : Math.max(all.at(-1), ...model.entries.filter(own => own.from != null).map(own => endOf(item, own)));
+  loopRange(Math.max(0, all[0] - 0.3), last + 0.5);
 }
 
 // ---------- The rows on the timeline
@@ -363,7 +406,7 @@ function dragKeys(e, item, id, ids) {
       const stuck = stick(times.map(t => t + dx / pps), sticky, e);
       by = clamp(dx / pps + stuck.by, model.win.from - times[0], model.win.to - times.at(-1));
       S.keys = chosen;
-      tryLive(() => { const model = motionModel(item); shiftKeys(model, chosen, by); return motionWrites(item, motionJson(model), model.props.has("x") || model.props.has("y")); });
+      tryLive(() => { const model = motionModel(item); shiftKeys(model, chosen, by); return motionWrites(item, motionJson(model), isPlaced(model)); });
       S.live = { keys: { ids: chosen, by }, guide: stuck.guide, tip: times.length > 1 ? `${times.length} keyframes, ${by >= 0 ? "+" : "−"}${Math.abs(by).toFixed(2)} s` : `keyframe at ${short(times[0] + by)}` };
       paint();
     },
@@ -406,9 +449,14 @@ const freePreset = (item, id) => editKeys(item, "Turn into keyframes", model => 
 
 const giveEase = (model, ids, ease) => eachKey(model, ids, (own, prop, chosen) => { ownTracks(model, own); for (const key of chosen) key.ease = ease; });
 /** Shows a curve while its handles are dragged. */
-function tryEase(item, ids, ease) {
+function tryEase(item, ids, ease, isGivenUp) {
   S.trialEase = ease && { ids, ease };
-  if (ease) tryLive(() => trialOps(item)); else endLive(true);
+  if (ease) tryLive(() => trialOps(item)); else endLive(!isGivenUp);
+}
+function secondsTo(model, ids) {
+  let seconds = 1;
+  eachKey(model, ids, (own, prop, chosen) => { const i = own.tracks[prop].indexOf(chosen[0]); if (i > 0) seconds = chosen[0].at - own.tracks[prop][i - 1].at; });
+  return seconds;
 }
 const setEase = (item, ids, ease) => editKeys(item, "Change the curve", model => giveEase(model, ids, ease));
 
@@ -428,16 +476,20 @@ function viewPathShapes(item, ids, { isShort } = {}) {
     !isShort && h("p", { class: "soft" }, "Or drag the round grip on the picture for any other shape.", pieces.length === 1 && [" ", h("button", { class: "link", title: "Double click on the point does the same", onclick: () => turnCorner(item, pieces[0].own, pieces[0].b.at) }, "Round or sharp corner at its end")]));
 }
 
-const curvePath = (name, w, height, from = 0, to = 1) => { const f = curve(name), at = p => height - (f(p) * (to - from) + from) * height; return Array.from({ length: 25 }, (_, i) => `${i ? "L" : "M"}${(i / 24 * w).toFixed(1)} ${at(i / 24).toFixed(1)}`).join(""); };
-
+function rowsOf(item, isAll, model = motionModel(item)) {
+  const moving = movingRows(model);
+  return [...Object.keys(ROWS).filter(row => moving.includes(row) || isAll && !["cut", "d"].includes(row) && hasRow(item, row)), ...moving.filter(isOfEffect)];
+}
 function viewKeyRows(item, isAll, depth = 1) {
-  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, isMine = isSame(item, S.pick), chosen = isMine ? S.keys : new Set(), rows = Object.keys(ROWS).filter(row => ROWS[row][1].some(prop => tracksOf(model, prop).length) || (isAll || S.anim && isMine) && row !== "cut" && (row !== "drawn" || hasLine(item)));
+  const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, isMine = isSame(item, S.pick), chosen = isMine ? S.keys : new Set(), rows = rowsOf(item, isAll || S.anim && isMine, model);
   const x = at => (at * pps).toFixed(1);
   return rows.map((row, n) => {
-    const [name, props] = ROWS[row], moments = momentsOf(model, row), here = moments.find(at => Math.abs(at - t) < near()), before = moments.findLast(at => at < t - near()), after = moments.find(at => at > t + near()), kids = [];
+    const [name, props] = rowAt(row), isPath = row === "d", moments = momentsOf(model, row), here = moments.find(at => Math.abs(at - t) < near()), before = moments.findLast(at => at < t - near()), after = moments.find(at => at > t + near()), kids = [];
     for (const own of model.entries) {
       const used = props.filter(prop => own.tracks[prop]?.length);
       if (!used.length) continue;
+      const isWord = typeof own.tracks[used[0]][0].v === "string";
+      kids.push(...viewAgain(item, own, used, row, isMine));
       const times = [...new Set(used.flatMap(prop => own.tracks[prop].map(key => Math.round(key.at * 1000))))].sort((a, b) => a - b).map(n => n / 1000);
       if (own.preset) {
         const moved = live?.preset?.id === own.id ? live.preset : null, from = times[0] + (moved && moved.edge !== "to" ? moved.by : 0), to = times.at(-1) + (moved && moved.edge !== "from" ? moved.by : 0), isOut = atEnd(own.entry), hasTime = motionTime(own.entry) != null;
@@ -449,22 +501,22 @@ function viewKeyRows(item, isAll, depth = 1) {
       const ids = times.map(at => keyId(row, own, at)), put = i => times[i] + (isMine && live?.keys?.ids.has(ids[i]) ? live.keys.by : 0), prop = used[0];
       for (let i = 1; i < times.length; i++) {
         const key = used.map(prop => own.tracks[prop].find(key => Math.abs(key.at - times[i]) < 1e-3)).find(Boolean), a = Math.min(put(i - 1), put(i)), wide = Math.abs(put(i) - put(i - 1)) * pps, isOn = S.pop?.kind === "ease" && S.pop.ids.includes(ids[i]);
-        kids.push(h("button", { key: `s-${ids[i]}`, class: "kseg", "data-on": isOn, "aria-label": row === "place" ? `Path and speed to ${short(times[i])}: ${easeName(key.ease)}` : `${name}: ${easeName(key.ease)}. Change the curve.`, title: S.isDragging ? null : row === "place" ? `Click to bend the path or to change the speed (${easeName(key.ease).toLowerCase()})` : `${easeName(key.ease)}. Click to choose another curve.`, style: `left:${x(a)}px;width:${wide.toFixed(1)}px`,
+        kids.push(h("button", { key: `s-${ids[i]}`, class: "kseg", "data-on": isOn, "data-word": isWord && !isPath, "aria-label": row === "place" ? `Path and speed to ${short(times[i])}: ${easeName(key.ease)}` : `${name}: ${easeName(key.ease)}. Change the curve.`, title: S.isDragging ? null : row === "place" ? `Click to bend the path or to change the speed (${easeName(key.ease).toLowerCase()})` : `${easeName(key.ease)}. Click to choose another curve.`, style: `left:${x(a)}px;width:${wide.toFixed(1)}px`,
           onpointerdown: e => { e.stopPropagation(); }, onclick: e => { const rect = e.currentTarget.getBoundingClientRect(); if (!isMine) choose(item); openPop({ kind: "ease", ids: [ids[i]] }, rect); } },
-          h("svg", { viewBox: "0 0 100 16", preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: curvePath(key.ease, 100, 16, 0.18, 0.82) }))));
+          isWord && !isPath ? h("i", { class: "kband", style: `background:${colorsOver(own, prop, times[i - 1], times[i])}` }) : h("svg", { viewBox: "0 0 100 16", preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: curvePath(key.ease, 100, 16, 0.18, 0.82) }))));
       }
-      times.forEach((at, i) => kids.push(h("b", { key: `k-${ids[i]}`, class: "kf", role: "button", tabindex: "0", "aria-pressed": String(chosen.has(ids[i])), "data-here": Math.abs(at - t) < near(), "aria-label": `${name} keyframe at ${short(at)}${tellValue(model, row, at)}`, title: S.isDragging ? null : `${name} at ${short(at)}${tellValue(model, row, at)}`, style: `left:${x(put(i))}px`,
+      times.forEach((at, i) => kids.push(h("b", { key: `k-${ids[i]}`, class: "kf", role: "button", tabindex: "0", "aria-pressed": String(chosen.has(ids[i])), "data-here": Math.abs(at - t) < near(), "aria-label": `${name} keyframe at ${short(at)}${tellValue(model, row, at)}`, title: S.isDragging ? null : `${name} at ${short(at)}${tellValue(model, row, at)}`, "data-word": isWord && !isPath, style: `left:${x(put(i))}px${isWord && !isPath ? `;--paint:${paintOf(trackAt(own, prop, at)) ?? "transparent"}` : ""}`, ondblclick: isWord && !isPath ? e => { e.stopPropagation(); openPop({ kind: "color", label: name, how: colorHow(item, prop, {}, at) }, e.currentTarget.getBoundingClientRect()); } : null,
         onpointerdown: e => { e.stopPropagation(); if (e.button) return; if (!isMine) choose(item); dragKeys(e, item, ids[i], [ids[i]]); },
-        oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isMine) choose(item); if (!S.keys.has(ids[i])) S.keys = new Set([ids[i]]); const rect = e.currentTarget.getBoundingClientRect(); openMenu([["Copy", copyKeys, "Ctrl C"], ["Paste at the playhead", pasteAny, "Ctrl V", !S.clip], ["Delete", deleteKeys, "Del"], null, ["Speed and path…", () => openPop({ kind: "ease", ids: [...S.keys] }, rect), null, times.indexOf(at) === 0], ["Go there", () => seek(at, true)], ["Play it in a loop", loopMove, "Shift Space"]], e.clientX, e.clientY); },
+        oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isMine) choose(item); if (!S.keys.has(ids[i])) S.keys = new Set([ids[i]]); const rect = e.currentTarget.getBoundingClientRect(); openMenu([["Copy", copyKeys, "Ctrl C"], ["Paste at the playhead", pasteAny, "Ctrl V", !S.clip], ["Delete", deleteKeys, "Del"], null, ["Speed and path…", () => openPop({ kind: "ease", ids: [...S.keys] }, rect), null, times.indexOf(at) === 0], ["Repeat, or part by part…", () => openPlays(own.id, row, rect)], null, ["Go there", () => seek(at, true)], ["Play it in a loop", loopMove, "Shift Space"]], e.clientX, e.clientY); },
         onkeydown: e => {
           const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
           if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); S.keys = new Set(e.shiftKey ? [...S.keys, ids[i]] : [ids[i]]); seek(at, true); }
           else if (by && !e.repeat && !S.busy) { e.preventDefault(); e.stopPropagation(); let found; editKeys(item, "Move the keyframe", model => { found = shiftKeys(model, new Set([ids[i]]), by / fps()); }, { after: () => { S.keys = found; } }).then(() => document.querySelector('.kf[aria-pressed="true"]')?.focus()); }
         } })));
     }
-    const step = (sign, label, to) => h("button", { class: "icon bare tiny", disabled: to == null, "aria-label": `${label} keyframe of ${name}`, title: `${label} keyframe`, onclick: () => seek(to, true) }, icon(sign));
+    const isFixed = here == null && isPath, step = (sign, label, to) => h("button", { class: "icon bare tiny", disabled: to == null, "aria-label": `${label} keyframe of ${name}`, title: `${label} keyframe`, onclick: () => seek(to, true) }, icon(sign));
     return lane("keys", `keys-${barKey(item)}-${row}`, ROW, [row === "cut" ? h("i", { class: "twisty" }) : h("button", { class: "icon bare tiny watch", "data-on": moments.length > 0, "aria-pressed": String(moments.length > 0), "aria-label": moments.length ? `Take all keyframes of ${name} away` : `Start to animate ${name}`, title: moments.length ? "Takes the keyframes away and keeps this value" : "Keeps keyframes of this value from now on", onclick: () => toggleWatch(item, row) }, icon("watch")), h("span", { class: "cut grow" }, name), h("span", { class: "values" }, viewValues(item, row, model)), step("back", "Previous", before),
-      h("button", { class: "icon bare tiny kadd", "data-on": here != null, "aria-label": here != null ? `Delete the ${name} keyframe here` : `Add a ${name} keyframe here`, title: here != null ? "Delete the keyframe at the playhead" : "Add a keyframe at the playhead", onclick: () => {
+      h("button", { class: "icon bare tiny kadd", "data-on": here != null, disabled: isFixed, "aria-label": here != null ? `Delete the ${name} keyframe here` : `Add a ${name} keyframe here`, title: here != null ? "Delete the keyframe at the playhead" : isFixed ? "Another shape is written in the film's files or by your agent" : "Add a keyframe at the playhead", onclick: () => {
         if (here == null) return keyHere(item, row);
         const ids = new Set(model.entries.filter(own => !own.preset).map(own => keyId(row, own, here)));
         editKeys(item, "Delete the keyframe", model => dropKeys(model, ids));
@@ -475,68 +527,55 @@ function viewKeyRows(item, isAll, depth = 1) {
 }
 function tellValue(model, row, at) {
   const v = prop => valueAt(model, prop, at);
-  return `: ${{ place: () => `${tidy("x", v("x"))}, ${tidy("y", v("y"))} px`, scale: () => `${Math.round(v("scale") * v("scaleX") * 100)}%`, rotation: () => `${tidy("rotation", v("rotation"))}°`, opacity: () => `${Math.round(v("opacity") * 100)}%`, blur: () => `${tidy("blur", v("blur"))} px`, drawn: () => `${Math.round(v("drawn") * 100)}%`, cut: () => `${v("clipRight")}, ${v("clipBottom")} px` }[row]()}`;
+  return `: ${row === "place" ? `${tidy("x", v("x"))}, ${tidy("y", v("y"))} px` : row === "scale" ? `${Math.round(v("scale") * v("scaleX") * 100)}%` : rowAt(row)[1].filter(prop => rowAt(row)[1].length === 1 || row === "size" || row === "cut" || tracksOf(model, prop).length).map(prop => tellNumber(prop, v(prop), model.item)).join(row === "size" ? " × " : ", ")}`;
 }
 
 // ---------- The small window for a choice at the pointer
 
-function openPop(pop, rect) { S.pop = { ...pop, x: rect.left + rect.width / 2, y: rect.top, bottom: rect.bottom, item: S.pick }; render(); setTimeout(() => ($("pop").querySelector("[aria-pressed=true], [aria-checked=true]") ?? $("pop").querySelector("button"))?.focus({ preventScroll: true })); }
-const closePop = () => { S.pop = null; render(); };
+function openPop(pop, rect) { endTrials(); S.pop = { ...pop, x: rect.left + rect.width / 2, y: rect.top, bottom: rect.bottom, item: S.pick }; render(); setTimeout(() => $("pop").querySelector('.ease[aria-pressed="true"]')?.scrollIntoView({ block: "center" })); setTimeout(() => ($("pop").querySelector("[aria-pressed=true], [aria-checked=true]") ?? $("pop").querySelector(".entrance, .playpart button") ?? $("pop").querySelector("button"))?.focus({ preventScroll: true })); }
+const closePop = () => { S.pop = null; endTrials(); render(); };
+function endTrials() {
+  const isTried = !!S.easeSeen;
+  Object.assign(S, { easeText: "", easeSeen: null, easeTrial: null });
+  if (isTried) tryEase(null, null, null, !S.busy);
+}
 addEventListener("pointerdown", e => { if (S.pop && !e.target.closest("#pop")) closePop(); }, true);
 $("pop").onkeydown = e => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePop(); $("lanes")?.focus({ preventScroll: true }); }
   const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -5, ArrowDown: 5 }[e.key];
-  if (!by || !e.target.closest(".ease, .kind")) return;
-  const all = [...$("pop").querySelectorAll(".ease, .kind")], next = all[clamp(all.indexOf(e.target) + by, 0, all.length - 1)];
+  if (!by || !e.target.closest(".kind")) return;
+  const all = [...$("pop").querySelectorAll(".kind")], next = all[clamp(all.indexOf(e.target) + by, 0, all.length - 1)];
   e.preventDefault();
   e.stopPropagation();
   next?.focus();
 };
 
-function viewEases(current, set, tryIt) {
-  return [EASES.map(([group, all]) => h("div", { key: group, class: "easerow", role: "group", "aria-label": group }, h("span", { class: "soft" }, group), h("div", null, all.map(([name, label]) => h("button", { key: name, class: "ease", "aria-pressed": String(name === current), "aria-label": easeName(name), title: easeName(name), onclick: () => set(name) },
-    h("svg", { viewBox: "-3 -7 46 34", "aria-hidden": "true" }, h("path", { class: "axis", d: "M0 20H40M0 0H40" }), h("path", { d: curvePath(name, 40, 20) })), h("span", null, label))),
-    group === "Other" && h("button", { key: "own", class: "ease ownstart", "aria-pressed": String(!!handlesOf(current)), title: "Your own curve, starting from the one that is chosen", onclick: () => handlesOf(current) || set(`bezier(${nearHandles(current)})`) }, h("svg", { viewBox: "-3 -7 46 34", "aria-hidden": "true" }, h("path", { class: "axis", d: "M0 20H40M0 0H40" }), h("path", { d: "M0 20C22 20 14 0 40 0" }), h("path", { class: "arm", d: "M0 20H22M40 0H14" }), h("circle", { cx: 22, cy: 20, r: 3 }), h("circle", { cx: 14, cy: 0, r: 3 })), h("span", null, "Own"))))), viewOwnCurve(current, set, tryIt)];
-}
-/** An own curve: two handles on a graph of time and way. */
-function viewOwnCurve(current, set, tryIt = () => {}) {
-  const isOwn = !!handlesOf(current), W = 220, H = 96, low = -0.5, high = 1.5, x = v => v * W, y = v => (high - v) / (high - low) * H;
-  if (!isOwn) return null;
-  const now = S.curve ?? handlesOf(current), name = `bezier(${now})`;
-  const drag = (e, n) => {
-    e.preventDefault(); e.stopPropagation();
-    const box = e.currentTarget.closest("svg").getBoundingClientRect();
-    follow(e, { click: () => {}, cancel: () => { S.curve = null; tryIt(null); },
-      move: ({ e }) => { const next = [...now], round = v => Math.round(v * 100) / 100; next[n] = round(clamp((e.clientX - box.left) / box.width, 0, 1)); next[n + 1] = round(clamp(high - (e.clientY - box.top) / box.height * (high - low), low, high)); if (e.shiftKey) next[n + 1] = Math.round(next[n + 1]); S.curve = next; tryIt(`bezier(${next})`); render(); },
-      end: () => { const next = S.curve; Promise.resolve(next && set(`bezier(${next})`)).then(() => { S.curve = null; tryIt(null); render(); }); } });
-  };
-  const nudge = (e, n) => { const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key]; if (!by || S.busy) return; e.preventDefault(); e.stopPropagation(); const next = [...now]; next[n] = clamp(Math.round((next[n] + by[0] * 0.05) * 100) / 100, 0, 1); next[n + 1] = clamp(Math.round((next[n + 1] + by[1] * 0.05) * 100) / 100, low, high); set(`bezier(${next})`); };
-  const grip = (n, ax, ay) => [h("path", { key: `l${n}`, class: "arm", d: `M${x(ax)} ${y(ay)}L${x(now[n])} ${y(now[n + 1])}` }), h("circle", { key: `h${n}`, class: "armend", cx: x(now[n]), cy: y(now[n + 1]), r: 6, tabindex: "0", role: "slider", "aria-label": n ? "Handle at the end" : "Handle at the start", "aria-valuetext": `${now[n]}, ${now[n + 1]}`, onpointerdown: e => drag(e, n), onkeydown: e => nudge(e, n) })];
-  return h("div", { key: "own", class: "easerow own" }, h("span", { class: "soft" }, "Own curve"), h("svg", { class: "graph", viewBox: `-8 -8 ${W + 16} ${H + 16}` }, h("path", { class: "axis", d: `M0 ${y(0)}H${W}M0 ${y(1)}H${W}M0 0V${H}M${W} 0V${H}` }), h("path", { class: "shape", d: Array.from({ length: 61 }, (_, i) => `${i ? "L" : "M"}${x(i / 60).toFixed(1)} ${y(curve(name)(i / 60)).toFixed(1)}`).join("") }), grip(0, 0, 0), grip(2, 1, 1)),
-    h("p", { class: "soft num" }, `Across is time, up is the way. ${now.join(", ")}`));
-}
 function viewPop() {
   const { kind, item, ids, id } = S.pop, model = item?.kind === "element" && isThere(item) ? motionModel(item) : null;
   if (kind === "ease" && model) {
     const keys = chosenKeys(item, new Set(ids)), current = keys[0]?.ease;
     if (!keys.length) return null;
-    return [h("header", { key: "head", class: "pophead" }, h("b", null, keys[0].row === "place" ? "Path and speed" : "How it changes"), h("button", { class: "bare", title: "Play it over and over (Shift Space)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
+    return [h("header", { key: "head", class: "pophead" }, h("b", null, keys[0].row === "place" ? "Path and speed" : `How the ${rowAt(keys[0].row)[0].toLowerCase()} changes`), h("button", { class: "bare", title: "Play it over and over (Shift Space)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
       keys[0].row === "place" && viewPathShapes(item, new Set(ids)),
-      h("h3", { key: "speed", class: "lab" }, "Speed", h("span", { class: "soft" }, " how fast it goes along the way")),
-      viewEases(current, ease => setEase(item, new Set(ids), ease), ease => tryEase(item, new Set(ids), ease))];
+      keys[0].row === "place" && h("h3", { key: "speed", class: "lab" }, "Speed", h("span", { class: "soft" }, " how fast it goes along the way")),
+      viewEases(current, ease => setEase(item, new Set(ids), ease), (ease, isGivenUp) => tryEase(item, new Set(ids), ease, isGivenUp), secondsTo(model, new Set(ids)))];
   }
   if (kind === "preset" && model) {
     const own = model.entries.find(own => own.id === id), side = own && atEnd(own.entry) ? "out" : "in";
     if (!own?.preset) return null;
     return [h("header", { key: "head", class: "pophead" }, h("b", null, nameOf(own.preset)), h("button", { class: "bare", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
       h("p", { key: "about", class: "soft" }, "A ready motion of the template. Its parts can be changed one by one once it is made of keyframes."),
-      h("div", { key: "acts", class: "acts" }, h("button", { class: "main", onclick: () => freePreset(item, id) }, icon("key"), "Turn into keyframes"), h("button", { onclick: () => { S.pop = null; act(() => writes(item, { motion: ((rest = list(read(item, "motion")).filter(entry => entry.id !== id)) => rest.length ? rest : undefined)() }), "Remove the motion"); } }, icon("bin"), "Remove"))];
+      h("div", { key: "acts", class: "acts" }, h("button", { class: "main", onclick: () => freePreset(item, id) }, icon("key"), "Turn into keyframes"), h("button", { onclick: () => { S.pop = null; act(() => writes(item, { motion: ((rest = list(read(item, "motion")).filter(entry => entry.id !== id)) => rest.length ? rest : undefined)() }), "Remove the motion"); } }, icon("bin"), "Remove")), viewLoop(item, own), viewStagger(item, own)];
   }
+  if (kind === "plays") return viewPlaysPop();
+  if (kind === "entrances") return viewEntrances();
   if (kind === "join") return viewJoinPop();
   if (kind === "scene") return [h("header", { key: "head", class: "pophead" }, h("b", null, S.pop.after ? `New scene after ${S.pop.after}` : "The first scene"), iconButton("x", "Close", { onclick: closePop })), h("ul", { key: "list", class: "layouts" }, viewSceneKinds(S.pop.after))];
   if (kind === "drop") return viewDropPop();
   if (kind === "output") return viewOutputPop();
   if (kind === "menu") return viewMenu();
+  if (kind === "note") return viewNotePop();
+  if (kind === "gallery") return viewGallery();
   if (kind === "color") return viewColorPop();
   if (kind === "pauses") return viewPausePop();
   return null;
@@ -681,7 +720,8 @@ function dragPathKey(e, box, item, key) {
 function viewMoves(k, box) {
   const item = S.pick, lines = [], kids = [], isBusy = S.move && !S.move.isPath;
   if (!box || S.writing) return { lines, kids };
-  const model = trialModel(item), moments = momentsOf(model);
+  // Where the parts go one by one, no path of the whole would be true.
+  const all = trialModel(item), model = { ...all, entries: all.entries.filter(own => own.entry.stagger == null) }, moments = momentsOf(model);
   if (!moments.length) return { lines, kids };
   const t = S.t, tracks = [...tracksOf(model, "x"), ...tracksOf(model, "y")], first = Math.min(...tracks.map(track => track.keys[0].at)), last = Math.max(...tracks.map(track => track.keys.at(-1).at));
   const rest = middleIn(box, stateNow(box)), spot = at => middleIn(box, stateAt(model, at)), to = p => `${(p.x * k).toFixed(1)} ${(p.y * k).toFixed(1)}`;
@@ -723,7 +763,7 @@ function viewMoves(k, box) {
   if (isBusy) return { lines, kids };
   for (const [name, at] of [["before", moments.findLast(at => at < t - near())], ["after", moments.find(at => at > t + near())]]) {
     if (at == null || at < model.win.from - 1e-3 || at > model.win.to + 1e-3) continue;
-    const state = stateAt(model, at), shape = { matrix: matrixIn(box, state), x: box.x, y: box.y, w: box.w, h: box.h }, now = shapeOf(box), far = cornersOf(shape).some((p, i) => Math.hypot(p.x - cornersOf(now)[i].x, p.y - cornersOf(now)[i].y) * k > 3);
+    const state = stateAt(model, at), shape = { matrix: matrixIn(box, state), x: box.x, y: box.y, w: tracksOf(model, "w").length ? valueAt(model, "w", at) : box.w, h: tracksOf(model, "h").length ? valueAt(model, "h", at) : box.h }, now = shapeOf(box), far = cornersOf(shape).some((p, i) => Math.hypot(p.x - cornersOf(now)[i].x, p.y - cornersOf(now)[i].y) * k > 3);
     if (!far) continue;
     // Of a picture the file is shown, of a text the last picture, which has nothing else in its place.
     const src = ["image", "svg", "video"].includes(box.kind) && read(item, "src"), url = src && thumbOf(src, read(item, "in") ?? 0, 320), faint = clamp(state.opacity * 0.4, 0.08, 0.4);
@@ -747,16 +787,22 @@ function toKey(by) {
 
 const MOVE_FIELDS = [["x", "Moved across", { unit: "px" }], ["y", "Moved down", { unit: "px" }], ["scale", "Scale", { unit: "%", factor: 100, least: 0, step: 5 }], ["rotation", "Turned by", { unit: "°" }], ["opacity", "Opacity", { unit: "%", factor: 100, least: 0, most: 100, step: 5 }], ["blur", "Blur", { unit: "px", least: 0 }]];
 
+function moreFields(item, model) {
+  const rows = rowsOf(item, !!S.anim, model).filter(row => !["place", "scale", "rotation", "opacity", "blur", "drawn", "d", "cut"].includes(row));
+  return rows.flatMap(row => rowAt(row)[1].map(prop => [prop, propName(prop), limitsOf(item, prop)]));
+}
 /** The values of the motion at the playhead. Changing one writes a keyframe there. */
 function viewMotionNow(item) {
   const model = motionModel(item), chosen = chosenKeys(item), t = chosen.length === 1 ? chosen[0].at : S.t, isIn = t >= model.win.from - near() && t <= model.win.to + near();
   const here = momentsOf(model).some(at => Math.abs(at - t) < near()), last = chosen.length ? chosen.filter(key => !key.isFirst) : [], frame = Math.round(t * fps());
   if (!isIn) return h("p", { key: "keys", class: "note" }, `${item.id} does not show at the playhead.`);
   return h("section", { key: "keys", class: "keybox" }, h("h3", { class: "lab" }, icon("key"), chosen.length > 1 ? `${chosen.length} keyframes selected` : `${here ? "Keyframe" : "New keyframe"} at ${short(t)}`),
-    chosen.length < 2 && h("div", { class: "pair" }, MOVE_FIELDS.map(([prop, label, rest]) => {
+    chosen.length < 2 && h("div", { class: "pair" }, [...MOVE_FIELDS, ...moreFields(item, model)].map(([prop, label, rest]) => {
       const now = () => valueAt(motionModel(item), prop, t);
-      return numberField(label, { path: `keys/${barKey(item)}/${prop}/${frame}`, value: tidy(prop, now()), look: () => tidy(prop, now()), ops: value => { const model = motionModel(item); putKeys(model, t, { [prop]: value }, { anchor: anchorFor(item, t) }); return motionWrites(item, motionJson(model), prop === "x" || prop === "y"); }, ...rest });
+      if (typeof now() === "string") return colorButton(label, { get: now, make: value => keyOps(item, { [prop]: value }, t) });
+      return numberField(label, { path: `keys/${barKey(item)}/${prop}/${frame}`, value: tidy(prop, now()), look: () => tidy(prop, now()), ops: value => keyOps(item, { [prop]: value }, t), ...rest });
     })),
-    last.length > 0 && h("div", { class: "f" }, h("span", { class: "lab" }, "How it gets there"), last[0].row === "place" && viewPathShapes(item, S.keys), viewEases(last[0].ease, ease => setEase(item, S.keys, ease), ease => tryEase(item, S.keys, ease))),
+    chosen.length === 1 && chosen[0].row === "d" && h("div", { class: "f shapenow" }, viewShape(item, chosen[0].values.d), h("p", { class: "soft" }, "This shape can be moved in time here. Its line is written in the film's files.")),
+    last.length > 0 && h("div", { class: "f" }, h("span", { class: "lab" }, "How it gets there"), last[0].row === "place" && viewPathShapes(item, S.keys), viewEaseNow(last[0].ease, ease => setEase(item, S.keys, ease), (ease, isGivenUp) => tryEase(item, S.keys, ease, isGivenUp), secondsTo(model, S.keys)), h("button", { onclick: e => openPop({ kind: "ease", ids: [...S.keys] }, e.currentTarget.getBoundingClientRect()) }, icon("curve"), "All curves…")),
     h("div", { class: "acts" }, h("button", { onclick: () => loopMove() }, icon("loop"), S.loop ? "Stop" : "Play in a loop"), chosen.length > 0 && h("button", { onclick: deleteKeys }, icon("bin"), "Delete")));
 }

@@ -67,6 +67,15 @@ fn edit_and_conflict() {
 }
 
 #[test]
+fn a_long_answer_may_be_cut_off() {
+    let mut child = Command::new(PROGRAM).arg("effects").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::with_capacity(64, child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!((line.as_str(), String::from_utf8_lossy(&out.stderr).as_ref()), ("EFFECTS\n", ""));
+}
+
+#[test]
 fn wrong_usage() {
     for args in [&["fly"][..], &["get"], &["edit", "x", "-"], &["check", "x", "--at", "1"], &["render", "x", "--scale", "big"]] {
         assert_eq!(run(args, "").status.code(), Some(2), "{args:?}");
@@ -165,6 +174,10 @@ fn the_guide_is_right_and_complete() {
             }
         }
     }
+    assert!(!guide.contains("{eff") && !guide.contains("{eas") && !guide.contains("{tra") && !guide.contains("{ble"));
+    for name in agentframes::effects::all().map(|spec| spec.name).chain(agentframes::passage::PASSAGES.iter().map(|spec| spec.name)) {
+        assert!(guide.contains(&format!("`{name}`")), "{name}");
+    }
     assert!(codes.len() > 15, "{codes:?}");
     let missing: Vec<_> = codes.iter().filter(|code| !guide.contains(&format!("`{code}`"))).collect();
     assert_eq!(missing, Vec::<&String>::new());
@@ -210,7 +223,13 @@ fn mcp() {
             "frame",
             "render",
             "history",
-            "undo"
+            "undo",
+            "effects",
+            "open",
+            "notes",
+            "answer_note",
+            "add_note",
+            "remove_note"
         ]
     );
 
@@ -273,6 +292,12 @@ fn the_editor_server() {
 
     assert!(String::from_utf8(http(port, "GET", "/", "", "").1).unwrap().contains("<title>"));
     assert_eq!((http(port, "GET", "/editor/base.js", "", "").0, http(port, "GET", "/editor/server.rs", "", "").0), (200, 404));
+    let known = get("/api/effects");
+    let names = |kind: &str| known[kind].as_array().unwrap().iter().map(|one| one["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert!(names("effects").contains(&"wave") && names("transitions").starts_with(&["cut", "crossfade", "slide", "wipe", "morph"]));
+    assert!(names("blends").contains(&"color-dodge") && known["eases"][0]["eases"][0]["name"].is_string());
+    let curve = get("/api/ease?name=backOut(1.7)")["curve"].clone();
+    assert_eq!((&curve[0], &curve[120], curve[60].as_f64().unwrap() > 1.0), (&json!(0.0), &json!(1.0), true));
     let told = get("/api/film");
     let base = told["revision"].as_str().unwrap();
     assert_eq!(told["script"]["scenes"][0]["id"], "opening");

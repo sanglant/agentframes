@@ -2,13 +2,15 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use agentframes::project::film::Export;
 use agentframes::project::history::Author;
+use agentframes::project::notes::By;
 use agentframes::render::{self, RenderOptions};
-use agentframes::{app, mcp, server};
+use agentframes::{agents, app, mcp, server};
 use anyhow::{anyhow, ensure, Context, Result};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const USAGE: &str = "agentframes [folder] [--port N]          opens the film in this folder, or begins one there
 agentframes new <folder>
@@ -23,12 +25,17 @@ agentframes listen <project> <file>
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
 agentframes speech [project]
+agentframes effects [word]                   effects, transitions, eases and blend modes, all or those that fit a word
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
+agentframes notes <project> [--wait [--seconds N]]
+agentframes note <project> <text> [--scene SCENE] [--element ID | --clip ID] [--at SECONDS] [--to SECONDS]
+agentframes note <project> --remove ID
+agentframes answer <project> <id> <text> [--open]
 agentframes open <project> [--port N]
 agentframes mcp [project]
 agentframes schema
@@ -52,17 +59,24 @@ const COMMANDS: &[&str] = &[
     "tighten",
     "beats",
     "speech",
+    "effects",
     "transcribe",
     "timeline",
     "frame",
     "render",
     "history",
+    "notes",
+    "note",
+    "answer",
     "open",
     "mcp",
     "schema",
     "measure",
     "help",
 ];
+
+/// Options without a value.
+const FLAGS: &[&str] = &["--wait", "--open"];
 
 /// Used wrongly, as opposed to refused.
 #[derive(Debug)]
@@ -93,6 +107,8 @@ impl Args {
         while let Some(arg) = all.next() {
             if arg == "--json" {
                 args.json = true;
+            } else if known.contains(&arg.as_str()) && FLAGS.contains(&arg.as_str()) {
+                args.named.push((arg, String::new()));
             } else if known.contains(&arg.as_str()) {
                 let Some(value) = all.next() else { return usage(format!("{arg} needs a value")) };
                 args.named.push((arg, value));
@@ -146,6 +162,11 @@ fn main() {
 
 /// `false` if everything ran, but errors were found.
 fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
+    // These only print, so whoever has read enough, such as `head`, may end them. Others write to programs of their own.
+    if ["effects", "schema", "get", "history", "help"].contains(&command) {
+        // SAFETY: nothing else runs yet that could rely on the signal being ignored.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let is_folder = command.is_empty() || command == "--port" || !COMMANDS.contains(&command) && Path::new(command).is_dir();
     if is_folder {
         let first = (!command.is_empty()).then(|| command.to_string());
@@ -159,11 +180,14 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "history" => &["--since", "--undo", "--show"],
         "add-language" => &["--from"],
         "add-format" => &["--from", "--size"],
+        "notes" => &["--wait", "--seconds"],
+        "note" => &["--scene", "--element", "--clip", "--at", "--to", "--remove"],
+        "answer" => &["--open"],
         "open" => &["--port"],
         "tighten" => &["--pause"],
         "beats" => &["--every", "--output"],
         "transcribe" => &["--scene", "--language", "--with"],
-        "new" | "get" | "import" | "assets" | "listen" | "speech" | "mcp" | "schema" | "measure" => &[],
+        "new" | "get" | "import" | "assets" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -178,7 +202,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "frame" if is_film => return engine_frame(&args).map(|()| true).map_err(|e| anyhow!("{e:#}")),
         "measure" => return measure(&args).map(|()| true),
         "schema" => {
-            print!("{}", app::GUIDE);
+            print!("{}", app::guide());
             return Ok(true);
         }
         "speech" => {
@@ -188,6 +212,16 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
                 println!("{told:#}");
             } else {
                 programs(&told);
+            }
+            return Ok(true);
+        }
+        "effects" => {
+            args.only(1)?;
+            let told = app::effects(args.plain.first().map(String::as_str));
+            if args.json {
+                println!("{told:#}");
+            } else {
+                effects(&told);
             }
             return Ok(true);
         }
@@ -202,8 +236,8 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
     args.only(match command {
-        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "beats" | "transcribe" => 2,
-        "tighten" => 3,
+        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "beats" | "transcribe" | "note" => 2,
+        "tighten" | "answer" => 3,
         _ => 1,
     })?;
     let told = match command {
@@ -268,6 +302,29 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             Some(seq) => app::undo(dir, seq, Author::Agent)?,
             None => app::history(dir, args.get("--since"), app::RECENT)?,
         },
+        "notes" if args.get("--wait").is_some() => {
+            let until = args.number::<f64>("--seconds")?.map(|seconds| Instant::now() + Duration::from_secs_f64(seconds.clamp(0.0, 1e6)));
+            let name = agents::around().unwrap_or_else(|| "Your agent".into());
+            eprintln!("waiting for notes from the editor");
+            app::wait_for_notes(dir, &name, until, &mut || false)?.unwrap_or_else(|| json!({ "waiting": true }))
+        }
+        "notes" => app::notes(dir)?,
+        "note" if args.get("--remove").is_some() => app::remove_notes(dir, &[args.get("--remove").expect("it is there").into()])?,
+        "note" => {
+            let mut note = json!({ "text": args.nth(1, "the text")? });
+            args.get("--scene").into_iter().for_each(|scene| note["scene"] = json!(scene));
+            for (option, kind) in [("--element", "element"), ("--clip", "clip")] {
+                args.get(option).into_iter().for_each(|id| note["item"] = json!({ "kind": kind, "id": id }));
+            }
+            for (option, key) in [("--at", "from"), ("--to", "to")] {
+                args.number::<f64>(option)?.into_iter().for_each(|time| note[key] = json!(time));
+            }
+            app::add_note(dir, note, By::Agent)?
+        }
+        "answer" => {
+            let (id, text) = (args.nth(1, "the id of the note")?, args.nth(2, "the text")?);
+            app::answer_note(dir, id, text, By::Agent, args.get("--open").is_none())?
+        }
         "open" => return server::serve(dir, args.number("--port")?).map(|()| true),
         _ => unreachable!("every command is handled"),
     };
@@ -326,6 +383,10 @@ fn show(command: &str, told: &Value) {
         "new" => println!("{} is ready. Look at it with `agentframes open`, or change it with `agentframes edit`.", word(&told["dir"])),
         "edit" | "add-language" | "add-format" => println!("revision {}", word(&told["revision"])),
         "import" => println!("{}", word(&told["src"])),
+        "notes" if told["waiting"] == true => println!("nothing was sent yet"),
+        "notes" => print!("{}", agents::request(told, false)),
+        "note" if told.get("removed").is_some() => println!("removed"),
+        "note" | "answer" => println!("{} is {}", word(&told["id"]), word(&told["state"])),
         "tighten" => println!("revision {}, {} s of pauses are gone", word(&told["revision"]), told["removed"]),
         "transcribe" => println!("{}\nword times: {}", word(&told["text"]), word(&told["timings"])),
         "frame" => {
@@ -365,6 +426,40 @@ fn show(command: &str, told: &Value) {
     }
     if command == "check" {
         println!("{} errors, {} warnings", told["errors"], told["warnings"]);
+    }
+}
+
+fn effects(told: &Value) {
+    let word = |value: &Value| value.as_str().map_or_else(|| value.to_string(), String::from);
+    let params = |of: &Value| {
+        for param in of["params"].as_array().into_iter().flatten() {
+            let limits = match param["takes"].as_str() {
+                Some("number") => format!("{}, {} to {}{}", param["usual"], param["least"], param["most"], word(&param["unit"])),
+                Some("choice") => param["words"].as_array().into_iter().flatten().map(word).collect::<Vec<_>>().join(" | "),
+                _ => word(&param["usual"]),
+            };
+            println!("      {:<12} {limits:<28} {}", word(&param["name"]), word(&param["about"]));
+        }
+    };
+    for (title, all) in [("EFFECTS", &told["effects"]), ("TRANSITIONS", &told["transitions"])] {
+        for (i, one) in all.as_array().into_iter().flatten().enumerate() {
+            if i == 0 {
+                println!("{title}");
+            }
+            let section = one["section"].as_str().map(|section| format!(" ({section})")).unwrap_or_default();
+            println!("  {}{section}: {}", word(&one["name"]), word(&one["about"]));
+            params(one);
+        }
+    }
+    for (i, ease) in told["eases"].as_array().into_iter().flatten().flat_map(|family| family["eases"].as_array()).flatten().enumerate() {
+        if i == 0 {
+            println!("EASES");
+        }
+        println!("  {:<22} {}", word(&ease["name"]), word(&ease["about"]));
+    }
+    let blends: Vec<String> = told["blends"].as_array().into_iter().flatten().map(|blend| word(&blend["name"])).collect();
+    if !blends.is_empty() {
+        println!("BLEND\n  {}", blends.join(", "));
     }
 }
 

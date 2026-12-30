@@ -1,10 +1,14 @@
+pub mod agents;
 pub mod app;
 pub mod color;
 pub mod draw;
+pub mod ease;
+pub mod effects;
 pub mod frame;
 pub mod live;
 pub mod mcp;
 pub mod model;
+pub mod passage;
 pub mod project;
 pub mod render;
 pub mod server;

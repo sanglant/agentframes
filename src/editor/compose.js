@@ -11,7 +11,7 @@ const hidePath = box => { const item = itemOfBox(box), { base, over } = homeOf(i
 function canCompose(boxes) {
   const tops = S.boxes.all.filter(box => box.parent == null), order = boxes.map(box => tops.indexOf(box)).sort((a, b) => a - b), time = lineScene(S.boxes.scene), out = output();
   if (S.boxes.key !== wantedBoxes().key || order[0] < 0 || order.some((n, i) => i && n !== order[i - 1] + 1) || sharpArea()) return null;
-  if (S.boxes.all.some(box => box.kind === "cover" && box.seen)) return null;
+  if (S.boxes.all.some(box => box.seen && (box.kind === "cover" || read(itemOfBox(box), "blend") != null))) return null;
   // During a transition a scene is drawn as a whole.
   const join = time && joinOf(sceneCut(time.id));
   if (join && S.t < join.at + join.length + 1e-6) return null;

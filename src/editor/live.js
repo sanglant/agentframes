@@ -73,7 +73,7 @@ const settleLive = () => { if (S.isLive && !S.busy && !S.isDragging && !S.writin
 /** The operations of everything that is typed but not saved yet. */
 const draftOps = () => [...S.drafts.values()].filter(draft => draft.value !== INVALID && !draft.isGone && draft.state !== "clash").flatMap(draft => draft.ops ? draft.ops(draft.value) : [draft.value === undefined ? { op: "remove", path: draft.path } : { op: "set", path: draft.path, value: draft.value }]);
 /** The operations of the move that is being tried on the picture. */
-const trialOps = item => { const model = trialModel(item); return motionWrites(item, motionJson(model), model.props.has("x") || model.props.has("y")); };
+const trialOps = item => { const model = trialModel(item); return motionWrites(item, motionJson(model), isPlaced(model)); };
 
 // ---------- Writing on the picture in the letters of the film
 

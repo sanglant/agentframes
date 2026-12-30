@@ -168,6 +168,7 @@ function read(item, prop, out = output()) {
 }
 
 const PER_FORMAT = new Set(["x", "y", "w", "h"]);
+const isListed = prop => prop === "motion" || prop === "effects";
 const formats = () => [...new Set(S.film.outputs.map(out => out.format))];
 
 /** Operations that give this output a value. Places and sizes differ by format, so the others keep what they have. */
@@ -177,7 +178,7 @@ function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   if (S.only && S.film.outputs.length > 1) {
     const key = ownKey(out);
     if (isChoice(whole)) return [{ op: "set", path: `${way.path}/${key}`, value }];
-    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0 }[way.path.split("/").pop()]);
+    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null }[way.path.split("/").pop()]);
     if (rest === undefined) throw new Error("Give it a value in all outputs first. Then this output can have its own.");
     return [{ op: "set", path: way.path, value: { "*": rest, [key]: value } }];
   }
@@ -201,10 +202,10 @@ function writes(item, values, placed = []) {
     const isPerFormat = PER_FORMAT.has(prop) || placed.includes(prop), isUnset = given === undefined;
     if (isScene) {
       if (isUnset && at(`${base}/${prop}`) === undefined) { delete rest[prop]; ops.push(...write(`${over}/${prop}`, undefined)); }
-      else ops.push(...write(`${over}/${prop}`, isUnset ? null : given, { isPerFormat, others: out => read(item, prop, out) ?? (prop === "motion" ? [] : undefined) }));
+      else ops.push(...write(`${over}/${prop}`, isUnset ? null : given, { isPerFormat, others: out => read(item, prop, out) ?? (isListed(prop) ? [] : undefined) }));
       continue;
     }
-    const others = out => read(item, prop, out) ?? (prop === "x" || prop === "y" ? 0 : prop === "motion" ? [] : "fill");
+    const others = out => read(item, prop, out) ?? (prop === "x" || prop === "y" ? 0 : isListed(prop) ? [] : prop === "w" || prop === "h" ? "fill" : undefined);
     ops.push(...write(`${base}/${prop}`, given, { isPerFormat, others }));
     // A change of the scene would hide what the template now says.
     if (over && rest[prop] !== undefined) { ops.push({ op: "remove", path: `${over}/${prop}` }); delete rest[prop]; }

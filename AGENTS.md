@@ -31,7 +31,8 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
 4. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
 5. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
-6. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
+6. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
+7. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
 
@@ -41,6 +42,8 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 2. `draw.rs` draws the layers with Skia, the library Chrome uses, which is why the result can match HyperFrames.
 3. `frame.rs` keeps two plates, `under` and `over` the recording, and repaints only the boxes whose nodes changed. Blending happens in YUV; the recording never passes through RGB.
 4. `video.rs` runs `ffmpeg` processes for decoding, encoding, audio and joining. `tiles.rs` tracks the changed squares.
+
+5. `effects/` and `passage.rs` are tables: one entry holds the name, values, limits and code of an effect or a shader transition, and the format, checks, guide, `agentframes effects`, MCP and the editor read them. A new one is one entry; `tests/everything.rs` then compares its picture in the editor, the export and 4K. `ease.rs` is the same for eases. `cargo run --release --example sheet -- out.png [name …]` draws them, `--example times` measures them.
 
 `model.rs` is the film format. `export-linkedin.mjs` writes one directly, without a project.
 
@@ -82,6 +85,13 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **Speech recognizers are separate programs**, found in `~/.local/share/agentframes/speech/<name>` (or `AGENTFRAMES_SPEECH`), and never downloaded by AgentFrames. TinyASR is under the GPL, so it must not be linked; `speech/tinyasr.c` is a program of its own. The user chose TinyASR as the default. The connections were written from documentation and tested only with stand-ins (`tests/kit.rs`).
 - **Kirinki has no word times** (its timestamp heads were removed), so `Work::kirinki` gives it each stretch of speech alone and spreads the words over it.
 - **A known text keeps its spelling** (`cutting::aligned`): a recognizer only gives it the times, or captions would show misheard names.
+- **`Node::now(t)`** is the node with everything put in place that changes its shape (colours, paths, sizes), so drawing and bounds need not know about it. Loops are not unrolled: `Again::first(t)` maps the time into the first play.
+- **Effects are painted at the resolution at which they are seen** (`draw::Easel`), so lengths are multiplied by `Field::k`. One that never changes is made once and moved by whole pixels.
+- **Effects and transitions are loops in Rust, not SkSL** (`effects/rows.rs`): Skia interprets a shader on the CPU, and one read of the picture costs about 25 ms at 1080p, more than most whole effects take now.
+- **An effect and a transition may share a name** (`blur`), so each is looked up only in its own table.
+- **Every part of a split text keeps the shaping of its line** (`Shape::Text { part }`): kerning, gradients and outlines stay as they are in the whole text, and only the letters of the part are painted.
+- **Notes are no part of the film** (`notes.json`, own lock): they change no picture and must not cause a conflict. `app::after` renames them with scenes and elements. The brief is `script/brief` and has the film's history.
+- **An agent that is open gets notes only when it asks**: nothing can write into another program's terminal. `agentframes notes --wait` ends when the person sends, which wakes an agent that ran it in the background. `agents::around` knows by the environment who opened the editor.
 - **The server reads a refused request to its end** (`server::finish`); closed with unread data, the browser loses the answer.
 - **`write_png` needs `accurate_rnd+full_chroma_int`**; without them ffmpeg makes stills 2 levels darker than the video.
 - **Fades are at most half of a sound**, or the usual 0.8 s fade out would swallow short effects.

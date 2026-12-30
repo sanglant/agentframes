@@ -1,10 +1,13 @@
 //! How one scene or clip replaces another. The one before goes on below or beside the new one for the length of the
 //! transition, so nothing after it moves in time.
 
+use std::collections::BTreeMap;
+
 use super::format::{Align, Direction, Element, Kind, Transition, TransitionKind};
 use super::layout::{Placed, Rect};
 use crate::draw::turned;
-use crate::model::{Ease, Node, Prop, Shape, State, Tween};
+use crate::model::{Again, Ease, Effect, Node, Prop, Shape, State, Tween};
+use crate::passage;
 
 /// Seconds, unless the transition says otherwise.
 const LENGTH: f64 = 0.5;
@@ -12,27 +15,31 @@ const LENGTH: f64 = 0.5;
 const EDGE: f64 = 1.5;
 
 /// A transition with everything decided, in seconds of the thing that comes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Join {
     pub kind: TransitionKind,
     pub direction: Option<Direction>,
     pub ease: Ease,
     pub at: f64,
     pub seconds: f64,
+    /// The shader that mixes both sides, with its values.
+    pub how: Option<Effect>,
 }
 
 impl Join {
     /// `None` for a plain cut. The length is a whole number of frames.
-    pub fn of(transition: Option<&Transition>, fps: f64) -> Option<Join> {
+    pub fn of(transition: Option<&Transition>, fps: f64, colors: &BTreeMap<String, String>) -> Option<Join> {
         let transition = transition.filter(|transition| transition.kind != TransitionKind::Cut)?;
-        let frames = (transition.length.unwrap_or(LENGTH) * fps).round().max(1.0);
+        let usual = passage::named(transition.kind.name()).map_or(LENGTH, |spec| spec.length);
+        let frames = (transition.length.unwrap_or(usual) * fps).round().max(1.0);
         let ease = transition.ease.unwrap_or(Ease::Power2InOut);
-        Some(Join { kind: transition.kind, direction: transition.direction, ease, at: 0.0, seconds: frames / fps })
+        let (kind, direction, how) = (transition.kind, transition.direction, transition.how(colors));
+        Some(Join { kind, direction, ease, at: 0.0, seconds: frames / fps, how })
     }
 
     fn tween(&self, prop: Prop, from: f32, to: f32) -> Tween {
         // A little early, because the first frame and this time may differ by a rounding error.
-        Tween { prop, from, to, at: self.at - 1e-9, dur: self.seconds, ease: self.ease, through: Vec::new() }
+        Tween { prop, from, to, at: self.at - 1e-9, dur: self.seconds, ease: self.ease, through: Vec::new(), again: None }
     }
 
     /// Both sides over each other. `area` is what they fill.
@@ -42,6 +49,15 @@ impl Join {
             let tweens = vec![self.tween(Prop::X, from.0, to.0), self.tween(Prop::Y, from.1, to.1)];
             Node { base, tweens, ..group(nodes, area) }
         };
+        if let Some(how) = self.how.clone() {
+            let base = State { drawn: 0.0, ..State::default() };
+            let shape = Shape::Passage { how, before, after };
+            return vec![Node {
+                base,
+                tweens: vec![self.tween(Prop::Drawn, 0.0, 1.0)],
+                ..Node::new(shape, [area.x, area.y, area.w, area.h])
+            }];
+        }
         match self.kind {
             TransitionKind::Slide => {
                 let (x, y) = way(self.direction.unwrap_or(Direction::Left), area);
@@ -137,9 +153,7 @@ fn way(direction: Direction, area: Rect) -> (f32, f32) {
 }
 
 fn group(children: Vec<Node>, area: Rect) -> Node {
-    let Rect { x, y, w, h } = area;
-    let shape = Shape::Group { children };
-    Node { shape, x, y, w, h, origin: (0.0, 0.0), clip: None, drop: None, base: State::default(), tweens: Vec::new() }
+    Node::new(Shape::Group { children }, [area.x, area.y, area.w, area.h])
 }
 
 /// Where an element is seen at rest.
@@ -186,8 +200,9 @@ fn is_same(a: &Placed, b: &Placed) -> bool {
 /// Whether nothing but its place, size and angle differs.
 fn looks_alike(a: &Placed, b: &Placed) -> bool {
     let plain = |placed: &Placed| {
-        let Element { style, color, fill, stroke, radius, shadow, opacity, src, d, layers, .. } = &placed.element;
-        format!("{style:?}{color:?}{fill:?}{stroke:?}{radius:?}{shadow:?}{opacity:?}{src:?}{d:?}{layers:?}{:?}", placed.words())
+        let Element { style, color, fill, stroke, radius, shadow, opacity, src, d, layers, effects, blend, .. } = &placed.element;
+        let look = format!("{style:?}{color:?}{fill:?}{stroke:?}{radius:?}{shadow:?}{opacity:?}{src:?}{d:?}{layers:?}{effects:?}{blend:?}");
+        format!("{look}{:?}", placed.words())
     };
     // Two moments of a video are two pictures.
     !matches!(a.element.kind, Kind::Video | Kind::Clip) && a.children.is_empty() && b.children.is_empty() && plain(a) == plain(b)
@@ -206,6 +221,9 @@ pub fn units(placed: &[Placed]) -> Vec<Placed> {
             && own.rotation.unwrap_or_default() == 0.0
             && own.scale.unwrap_or(1.0) == 1.0
             && own.clip.is_none()
+            && own.effects.is_empty()
+            && own.blend.is_none()
+            && own.mask.is_none()
             && (own.shadow.is_none() || own.kind == Kind::Rect);
         match own.kind {
             Kind::Group | Kind::Repeat if is_plain => all.extend(units(&element.children)),
@@ -265,10 +283,26 @@ fn properties(tweens: &[Tween]) -> Vec<Prop> {
 
 /// Moves everything in time, as for a scene that goes on in the next one.
 pub fn shift(nodes: &mut [Node], seconds: f64) {
+    let move_loop = |again: &mut Option<Again>| again.iter_mut().for_each(|again| again.at += seconds);
     for node in nodes {
-        node.tweens.iter_mut().for_each(|tween| tween.at += seconds);
+        for tween in &mut node.tweens {
+            tween.at += seconds;
+            move_loop(&mut tween.again);
+        }
+        for turn in &mut node.turns {
+            turn.at += seconds;
+            move_loop(&mut turn.again);
+        }
+        for change in node.effects.iter_mut().flat_map(|effect| &mut effect.changes) {
+            change.at += seconds;
+            move_loop(&mut change.again);
+        }
+        if let Some(mask) = &mut node.mask {
+            shift(std::slice::from_mut(&mut mask.node), seconds);
+        }
         match &mut node.shape {
             Shape::Group { children } => shift(children, seconds),
+            Shape::Passage { before, after, .. } => [before, after].into_iter().for_each(|side| shift(side, seconds)),
             Shape::Video(reel) => reel.at += seconds,
             _ => {}
         }

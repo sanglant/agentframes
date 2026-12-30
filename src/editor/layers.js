@@ -65,7 +65,7 @@ const inTemplate = "This comes from the template. Switch to “Whole template”
 const canMoveIn = item => homeOf(item).over ? S.scope === "template" : true;
 
 /** Puts the selected elements into a new group. They stay where they are. */
-async function groupPicked() {
+async function groupPicked({ mask } = {}) {
   const items = allPicked();
   if (!items.length) return toast("Select what belongs together first.");
   const holders = items.map(holderOf);
@@ -79,11 +79,11 @@ async function groupPicked() {
   const base = format => { const box = parent && places.of(format, parent); return box ? { x: box.x, y: box.y } : { x: 0, y: 0 }; };
   tryTo(() => {
     const elements = order.map(item => { const element = structuredClone(elementOf(item)); return { ...element, x: perFormat(format => places.of(format, item)?.x - around(format).l), y: perFormat(format => places.of(format, item)?.y - around(format).t), ...(element.w === "fill" && { w: perFormat(format => places.of(format, item)?.w) }), ...(element.h === "fill" && { h: perFormat(format => places.of(format, item)?.h) }) }; });
-    const group = { id, kind: "group", x: perFormat(format => around(format).l - base(format).x), y: perFormat(format => around(format).t - base(format).y), w: perFormat(format => around(format).r - around(format).l), h: perFormat(format => around(format).b - around(format).t), children: elements };
+    const group = { id, kind: "group", x: perFormat(format => around(format).l - base(format).x), y: perFormat(format => around(format).t - base(format).y), w: perFormat(format => around(format).r - around(format).l), h: perFormat(format => around(format).b - around(format).t), children: elements, ...(mask && { mask: { child: order.at(-1).id } }) };
     const last = holders[0].ids.indexOf(order.at(-1).id), next = holders[0].ids.slice(last + 1).find(other => !order.some(item => item.id === other)), entry = holders[0].isWrapped ? at(`${holders[0].path}/${order.at(-1).id}`) : null, after = entry?.after && !order.some(item => item.id === entry.after) ? entry.after : null;
     return [...(holders[0].isWrapped ? order.flatMap(item => unfollow(item.scene, item.id)).filter(op => !order.some(item => op.path.includes(`/elements/${item.id}/`))) : []), ...order.map(item => ({ op: "remove", path: `${homeOf(item).base}` })),
       { op: "insert", path: holders[0].path, value: holders[0].isWrapped ? { ...(after && { after }), element: group } : group, ...(next && { before: next }) }];
-  }, "Group", () => { S.inside = holders[0].parent?.id ?? null; choose({ ...items[0], id }, { isKept: true }); S.openLayers.add(lockKey({ ...items[0], id })); });
+  }, mask ? "Use it as the mask" : "Group", () => { S.inside = holders[0].parent?.id ?? null; choose({ ...items[0], id }, { isKept: true }); S.openLayers.add(lockKey({ ...items[0], id })); });
 }
 /** Takes a group apart; what was in it stays where it is. */
 async function ungroupPicked() {
@@ -173,7 +173,7 @@ function renameLayer(item, name) {
 function viewLayers() {
   if (!S.film || !S.line) return [h("div", { key: "none", class: "none" }, h("p", { class: "soft" }, "The layers appear when the errors are fixed."))];
   const scene = sceneNow(), { film, scene: own } = treeOf(scene), rows = S.layerRows = new Map();
-  const row = (node, depth) => {
+  const row = (node, depth, parent) => {
     const { item } = node, key = `${item.source === "film" ? "f" : "s"}/${item.id}`, isOpen = node.kids.length > 0 && (S.openLayers.has(lockKey(item)) || S.pick?.kind === "element" && barsTo(S.pick).slice(0, -1).some(bar => bar.id === item.id)), isPickedRow = isPicked(item), lock = S.locked.has(lockKey(item)), isRenaming = S.renaming && isSame(S.renaming, item), drop = S.layerDrop?.key === key ? S.layerDrop.side : null;
     rows.set(key, node);
     const name = node.isRow ? item.id.split("/").slice(-2).join(" ") : item.id;
@@ -185,9 +185,10 @@ function viewLayers() {
       icon(KIND_ICON[node.kind] ?? "rect"),
       isRenaming ? h("input", { id: "rename", raw: true, value: item.id, "aria-label": "Name", spellcheck: "false", onblur: e => S.renaming && renameLayer(item, e.target.value), onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); else if (e.key === "Escape") { S.renaming = null; render(); } } })
         : h("span", { class: "grow cut", title: item.source === "layout" ? `${item.id}, from the template` : item.id }, h("span", { translate: "no" }, name), node.text && h("span", { class: "soft" }, ` ${node.text}`)),
+      isMaskOf(item, parent) && h("span", { class: "sign", title: `Says where the others of ${parent.id} are seen` }, icon("mask")), !node.isRow && effectsOf(item).length > 0 && h("span", { class: "sign", title: plural(effectsOf(item).length, "effect") }, icon("effect")),
       !node.isRow && [h("button", { class: "tiny", tabindex: "-1", "data-on": lock, "aria-label": lock ? `Unlock ${item.id}` : `Lock ${item.id}`, title: lock ? "Unlock" : "Lock: it cannot be taken on the picture", onclick: () => toggleLock([item]) }, icon(lock ? "lock" : "unlock")),
         h("button", { class: "tiny", tabindex: "-1", "data-on": node.isHidden, "aria-label": node.isHidden ? `Show ${item.id}` : `Hide ${item.id}`, title: node.isHidden ? "Show" : "Hide", onclick: () => toggleHidden(item) }, icon(node.isHidden ? "closed" : "eye"))]),
-      isOpen && node.kids.toReversed().map(kid => row(kid, depth + 1))];
+      isOpen && node.kids.toReversed().map(kid => row(kid, depth + 1, item))];
   };
   return [h("div", { key: "tree", class: "scroll layers" },
     h("h3", { key: "hf" }, "Over the film"), film.length ? h("ul", { key: "film", role: "tree", "aria-label": "Layers over the film" }, film.toReversed().map(node => row(node, 0))) : h("p", { key: "nof", class: "soft" }, "Nothing. Drag a layer here to show it across scenes."),

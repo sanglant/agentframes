@@ -4,17 +4,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::check::{rounded, Finding, Site};
-use super::format::{Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, TransitionKind};
+use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
-pub use super::nodes::Moves;
 use super::nodes::{covers, Files, Painter, Pass, Shown, Sides, Wanted};
+pub use super::nodes::{Moves, Staggered};
 use super::transition::{carried, shift, units, Join};
 use super::variant::Output;
 use super::voice::{self, Spoken};
 use super::Project;
 use crate::draw::{load_face, Assets, Shared, LARGEST};
 use crate::model::{self, Ease, Film, Font, Node, Prop, Tween};
+use crate::passage;
 use crate::validate::is_side;
 
 /// Seconds that stand in for a voice that cannot be read.
@@ -163,11 +164,11 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
     }
     // The first scene has nothing to come from.
     let joins: Vec<Option<Join>> = (0..stages.len()).map(|i| if i > 0 { compiler.join(&stages[i]) } else { None }).collect();
-    let morphs = |i: usize| joins.get(i).copied().flatten().is_some_and(|join| join.kind == TransitionKind::Morph);
+    let morphs = |i: usize| joins.get(i).and_then(Option::as_ref).is_some_and(|join| join.kind == TransitionKind::Morph);
     let shared = |i: usize| if morphs(i) { carried(&stages[i - 1].placed, &stages[i].placed) } else { Vec::new() };
     let shared: Vec<Vec<String>> = (0..=stages.len()).map(shared).collect();
     for (i, stage) in stages.iter().enumerate() {
-        compiler.scene(stage, i.checked_sub(1).map(|before| &stages[before]), joins[i], [&shared[i], &shared[i + 1]]);
+        compiler.scene(stage, i.checked_sub(1).map(|before| &stages[before]), joins[i].clone(), [&shared[i], &shared[i + 1]]);
     }
     for stage in stages {
         compiler.compiled.placed.push(stage.placed);
@@ -286,7 +287,17 @@ impl<'a> Compiler<'a> {
     /// How the scene comes, unless it is a plain cut.
     fn join(&mut self, stage: &Stage) -> Option<Join> {
         let fps = self.cx.script.fps;
-        let join = Join::of(stage.scene.transition.as_ref(), fps)?;
+        let colors = &self.cx.template.tokens.colors;
+        let clips = stage.scene.clips.iter().map(|clip| (format!("clips/{}/transition", clip.id), clip.transition.as_ref()));
+        for (place, transition) in clips.chain([("transition".into(), stage.scene.transition.as_ref())]) {
+            let Some(mut how) = transition.and_then(|transition| transition.how(&BTreeMap::new())) else { continue };
+            let params = passage::params(&how.kind);
+            for name in name_colors(&mut how, params, colors) {
+                let site = Site { output: &self.cx.output.name, scene: &stage.scene.id };
+                self.found.push(site.unknown(&place, None, "colour", &name, colors.keys().map(String::as_str).collect()));
+            }
+        }
+        let join = Join::of(stage.scene.transition.as_ref(), fps, colors)?;
         let seconds = stage.frames as f64 / fps;
         if join.seconds > seconds {
             let site = Site { output: &self.cx.output.name, scene: &stage.scene.id };
@@ -309,7 +320,7 @@ impl<'a> Compiler<'a> {
         let Stage { scene, first, frames, slots, .. } = stage;
         let (begin, end) = (*first as f64 / fps, *frames as f64 / fps);
         let site = Site { output: &self.cx.output.name, scene: &scene.id };
-        let joined = join.map_or(0.0, |join| join.seconds);
+        let joined = join.as_ref().map_or(0.0, |join| join.seconds);
         let [came, goes] = shared;
 
         let pass = Pass { name: "", span: (joined, end), is_drawn: false, came, goes };
@@ -385,8 +396,9 @@ impl<'a> Compiler<'a> {
         let site = Site { output: &cx.output.name, scene: &scene.id };
         let (language, spoken, lead) = (cx.output.language.as_str(), cx.spoken.get(&scene.id), self.pads(scene).lead);
         let moments = Moments { site, language, scene, spoken, lead, end, fps, clips };
-        let mut painter = Painter::new(self.dir, cx.template, cx.format, &moments, slots, &mut self.files, pass);
+        let mut painter = Painter::new(self.dir, cx, &moments, slots, &mut self.files, pass);
         painter.has_cover = covers(placed) || covers(over);
+        painter.motion_blur = cx.script.motion_blur;
         let mut sides = Sides::default();
         let mut each = Vec::new();
         for element in placed {
@@ -585,7 +597,7 @@ impl<'a> Compiler<'a> {
                     w: shown.w,
                     h: shown.h,
                     focus: *focus,
-                    scale: scale_between(shown, phase, (to - 1) as f64 / fps),
+                    scale: scale_between(shown, phase, (to - 1) as f64 / fps, fps),
                     sound: *sound,
                     look: self.look(*look),
                 });
@@ -620,7 +632,16 @@ fn speech(spoken: &Spoken) -> (f64, f64) {
 }
 
 /// The scale from the frame at `start` to the one at `last`, with times that count from `start`.
-fn scale_between(shown: &Shown, start: f64, last: f64) -> Vec<Tween> {
+fn scale_between(shown: &Shown, start: f64, last: f64, fps: f64) -> Vec<Tween> {
+    if shown.tweens.iter().any(|tween| tween.prop == Prop::Scale && tween.again.is_some()) {
+        // What repeats is written down frame by frame, because the clip is prepared without knowing about repeats.
+        let bare = Node::new(model::Shape::Group { children: Vec::new() }, [0.0; 4]);
+        let all = Node { base: model::State { scale: shown.scale, ..Default::default() }, tweens: shown.tweens.clone(), ..bare };
+        let frames = ((last - start) * fps).round() as usize;
+        let through: Vec<f32> = (0..=frames).map(|n| all.at(start + n as f64 / fps).scale).collect();
+        let (from, to) = (through[0], through[frames]);
+        return vec![Tween { prop: Prop::Scale, from, to, at: 0.0, dur: last - start, ease: Ease::None, through, again: None }];
+    }
     let mut before = shown.scale;
     let mut tweens = Vec::new();
     for tween in shown.tweens.iter().filter(|tween| tween.prop == Prop::Scale && tween.at <= last) {
@@ -631,7 +652,10 @@ fn scale_between(shown: &Shown, start: f64, last: f64) -> Vec<Tween> {
         }
     }
     if before != 1.0 && tweens.first().is_none_or(|tween| tween.at > 0.0) {
-        tweens.insert(0, Tween { prop: Prop::Scale, from: before, to: before, at: 0.0, dur: 0.0, ease: Ease::None, through: Vec::new() });
+        tweens.insert(
+            0,
+            Tween { prop: Prop::Scale, from: before, to: before, at: 0.0, dur: 0.0, ease: Ease::None, through: Vec::new(), again: None },
+        );
     }
     tweens
 }

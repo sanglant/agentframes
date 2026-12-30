@@ -14,7 +14,7 @@ pub fn cleaned(text: &str) -> String {
     text.replace("\r\n", "\n").replace(breaks, "\n").replace('\t', " ")
 }
 
-fn is_space(c: char) -> bool {
+pub(super) fn is_space(c: char) -> bool {
     c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')
 }
 

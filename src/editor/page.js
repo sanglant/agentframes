@@ -34,7 +34,7 @@ function draw() {
   patch($("notices"), viewNotices());
   $("script").hidden = !isScript;
   for (const id of ["side", "stage", "panel", "time"]) $(id).hidden = isScript;
-  if (isScript) patch($("script"), viewScript());
+  if (isScript) { patch($("script"), viewScript()); document.body.style.setProperty("--sending", `${$("script").querySelector(".sending")?.offsetHeight ?? 0}px`); }
   else {
     patch($("side"), viewSide());
     patch($("over"), viewOver());
@@ -71,17 +71,23 @@ function draw() {
 }
 
 function drawPop() {
+  if (S.noting && S.pop?.kind !== "note") endNoting(true);
+  settleGallery();
   const view = S.pop ? viewPop() : null, own = $("pop");
   if (S.pop && !view) S.pop = null;
   own.hidden = !view;
   patch(own, view ?? []);
   if (!view) return;
   own.dataset.kind = S.pop.kind;
+  if (isGallery(S.pop)) return placeGallery(own);
+  unplaceGallery(own);
   // The window for a path lies over the list of scenes, so that the path itself stays in sight.
   own.style.left = S.pop.kind === "ease" ? "8px" : `${clamp(S.pop.x - own.offsetWidth / 2, 8, innerWidth - own.offsetWidth - 8)}px`;
   const above = S.pop.y - own.offsetHeight - 10;
   if (S.pop.kind === "menu") { own.style.left = `${Math.min(S.pop.x, innerWidth - own.offsetWidth - 8)}px`; own.style.top = `${Math.max(8, S.pop.y + own.offsetHeight > innerHeight - 8 ? S.pop.y - own.offsetHeight : S.pop.y)}px`; return; }
   if (S.pop.kind === "ease") { own.style.top = "48px"; return; }
+  // Beside its place, so that what the note is about stays in sight.
+  if (S.pop.kind === "note") { const { left, top } = placeNoting(own); own.style.left = `${left}px`; own.style.top = `${top}px`; return; }
   own.style.top = `${above >= 8 ? above : Math.min((S.pop.bottom ?? S.pop.y) + 10, Math.max(8, innerHeight - own.offsetHeight - 8))}px`;
 }
 
@@ -118,6 +124,7 @@ function viewBar() {
 
 function setMode(mode) {
   if (S.playing) stop();
+  if (S.tool === "note") setTool("select");
   S.mode = mode;
   S.pick = S.inside = null;
   remember();
@@ -237,7 +244,7 @@ function viewOver() {
   if (S.wantPlay && S.isSlow) {
     return [h("span", { class: "badge", role: "status" }, "Rendering the next seconds…")];
   }
-  return [viewAnimating(), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
+  return [viewNoting() ?? viewAnimating(), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
 }
 
 /** Says all the time that changes become keyframes, and where. */
@@ -260,6 +267,7 @@ const KEYS = [
   ["Animation", [["A", "Animate on or off: changes on the picture become keyframes"], ["K", "Add a keyframe at the playhead"], ["Shift K", "To the next keyframe"], ["J", "To the keyframe before"], ["Shift Space", "Play the selected move or cut over and over"], ["U", "Show only what moves"], ["G", "Values and speed as curves"], ["Shift click", "Select several keyframes"], ["Ctrl C V", "Copy keyframes, put them at the playhead"], ["Del", "Delete the selected keyframes"]]],
   ["Picture", [["← ↑ → ↓", "Move by a pixel, with Shift by ten"], ["Shift drag", "Keep to one direction"], ["Shift resize", "Free the shape of a picture, keep that of a box"], ["Shift turn", "In steps of 15°"], ["Double click", "Write in a text, or open a group"], ["PgUp PgDn", "One layer forward or backward"], ["V H", "Select things, or move the view"], ["T R O", "Draw a text, a rectangle, an ellipse"], ["L", "Draw a line, with Shift an arrow"], ["P", "Draw with the pen; Enter ends it"], ["Ctrl wheel", "Zoom at the pointer"], ["Space drag", "Move the view (also with the wheel or the middle button)"], ["Shift 1", "Show the whole picture"], ["Shift 2", "Zoom to the selection"], ["Shift 0", "Show it at 100%"], ["Alt", "Show the distances to what the pointer is over"], ["Ctrl click", "Select the thing itself, inside its groups"], ["Ctrl A", "Select everything"], ["Ctrl G", "Group, with Shift take apart"], ["Ctrl Shift L H", "Lock, hide"]]],
   ["Timeline", [["N", "Snapping on or off"], ["Alt drag", "No snapping for this drag"], ["+ −", "Zoom what the pointer is over"], ["Ctrl wheel", "Zoom at the pointer"], ["\\", "Show the whole film"], ["Ctrl I", "Import files"], ["Shift I O", "Begin or end the work area here; playing goes round in it"], ["X", "Take the work area away"], ["M", "Add a marker, also while playing"], ["Ctrl ← →", "To the marker before or after"]]],
+  ["Notes to the agent", [["C", "Write a note: then click what it is about, or drag over the timeline. In the script, to the note field of the scene"], ["Enter", "On what is selected instead of a click; later adds the note"], ["Shift Enter", "A new line in a note"], ["Ctrl Enter", "Send, in the message to the agent"], ["Esc", "Leave it"]]],
 ];
 function openHelp() {
   const close = () => $("help").close();
@@ -279,6 +287,7 @@ document.onkeydown = e => {
   if (isTyping) return;
   if (e.key === "?") return done(openHelp);
   if (!mod && !e.altKey && (key === "1" || key === "2")) return done(() => setMode(key === "1" ? "script" : "montage"));
+  if (S.mode === "script" && key === "c" && !mod && !e.altKey) return done(() => $(`new-${S.sel ?? ""}`)?.focus());
   if (S.mode === "script" || !total()) return;
   if (mod && key === "d") return done(() => copyItem());
   if (mod && e.altKey && ["c", "v"].includes(key)) return done(() => key === "c" ? copyLook() : pasteLook());
@@ -303,7 +312,7 @@ document.onkeydown = e => {
   if (e.repeat && !",.+-=".includes(e.key)) return;
   const does = {
     ",": () => seek(S.t - frame, !!S.pick), ".": () => seek(S.t + frame, !!S.pick), Home: () => seek(0, !!S.pick), End: () => seek(total(), !!S.pick),
-    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, v: () => setTool("select"), h: () => setTool("hand"), t: () => setTool("text"), r: () => setTool("rect"), o: () => e.shiftKey ? areaHere("to") : HAS_SHAPES && setTool("ellipse"), l: () => HAS_SHAPES && setTool(e.shiftKey ? "arrow" : "line"), p: () => HAS_SHAPES && setTool("pen"), a: toggleAnimate, m: addMarker, u: showMoves, g: toggleGraph, i: () => e.shiftKey && areaHere("from"), x: () => setArea(null), Enter: () => S.pen && endPen(true), k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
+    s: () => split(), n: () => { S.isSnapping = !S.isSnapping; remember(); toast(S.isSnapping ? "Snapping is on" : "Snapping is off", null, "snap"); }, v: () => setTool("select"), h: () => setTool("hand"), t: () => setTool("text"), r: () => setTool("rect"), o: () => e.shiftKey ? areaHere("to") : HAS_SHAPES && setTool("ellipse"), l: () => HAS_SHAPES && setTool(e.shiftKey ? "arrow" : "line"), p: () => HAS_SHAPES && setTool("pen"), a: toggleAnimate, m: addMarker, u: showMoves, g: toggleGraph, i: () => e.shiftKey && areaHere("from"), x: () => setArea(null), c: startNote, ...(S.pen && { Enter: () => endPen(true) }), k: () => e.shiftKey ? toKey(1) : keyHere(), j: () => toKey(-1),
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => e.shiftKey ? closeGap() : deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     // Zooms what the pointer is over.
@@ -320,7 +329,7 @@ document.addEventListener("keyup", e => {
   document.documentElement.classList.remove("spaced");
   if (!isUsed) { e.preventDefault(); play(); }
 });
-addEventListener("beforeunload", e => { if (S.drafts.size || S.imports.length) e.preventDefault(); });
+addEventListener("beforeunload", e => { if (S.drafts.size || S.imports.length || S.noting?.text.trim() || S.sendText.trim() || typedNotes().length) e.preventDefault(); });
 
 $("time").addEventListener("wheel", e => {
   if (!e.ctrlKey && !e.metaKey || !e.target.closest("#lanes")) return;
@@ -335,4 +344,5 @@ watch.observe($("time"));
 
 render();
 serial(load).then(poll);
+readKit();
 readAssets();

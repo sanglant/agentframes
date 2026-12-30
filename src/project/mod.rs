@@ -18,6 +18,7 @@ pub mod listen;
 pub mod media;
 mod motion;
 mod nodes;
+pub mod notes;
 pub mod ops;
 mod path;
 mod read;

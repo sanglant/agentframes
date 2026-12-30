@@ -88,10 +88,13 @@ function tellOthers(changes) {
 async function poll() {
   try {
     await serial(async () => {
-      const { revision } = await api("/api/revision");
+      const { revision, notes: notesKey } = await api("/api/revision");
       const wasAway = S.offline;
       S.offline = false;
       if (S.broken || wasAway || revision !== S.film?.revision) await load();
+      // Whether a note's scene is gone, and how much was changed by hand, follow from the film.
+      const known = `${notesKey}/${S.film?.revision}`;
+      if (known !== S.notesKey) await readNotes(known);
       if (wasAway) flush();
     });
   } catch (e) {

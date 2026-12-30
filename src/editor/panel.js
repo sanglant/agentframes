@@ -2,7 +2,7 @@
 
 "use strict";
 
-const TABS = [["props", "Properties"], ["styles", "Styles"], ["problems", "Problems"], ["history", "History"]];
+const TABS = [["props", "Properties"], ["styles", "Styles"], ["problems", "Problems"], ["history", "History"], ["notes", "Notes"]];
 function viewPanel() {
   const mark = markOf(S.findings);
   const turn = e => {
@@ -13,11 +13,11 @@ function viewPanel() {
     render();
     setTimeout(() => $(`tab-${S.tab}`).focus());
   };
-  const views = { props: viewProperties, styles: viewStyles, problems: viewProblems, history: viewHistory };
+  const views = { props: viewProperties, styles: viewStyles, problems: viewProblems, history: viewHistory, notes: viewNotes };
   return [
     h("div", { key: "tabs", class: "tabs", role: "tablist", onkeydown: turn }, TABS.map(([id, name]) => h("button", { key: id, id: `tab-${id}`, role: "tab", "aria-selected": String(S.tab === id), "aria-controls": "tab-body", tabindex: S.tab === id ? "0" : "-1", onclick: () => show(id) },
-      name, id === "problems" && S.findings.length > 0 && h("span", { class: "count num", "data-kind": mark.kind }, S.findings.length)))),
-    h("div", { key: `body-${S.tab}`, id: "tab-body", class: "scroll", role: "tabpanel", "aria-labelledby": `tab-${S.tab}` }, S.film && views[S.tab]()),
+      name, id === "problems" && S.findings.length > 0 && h("span", { class: "count num", "data-kind": mark.kind }, S.findings.length), id === "notes" && viewNoteCount()))),
+    h("div", { key: `body-${S.tab}`, id: "tab-body", class: S.tab === "notes" ? "notetab" : "scroll", role: "tabpanel", "aria-labelledby": `tab-${S.tab}` }, S.film && views[S.tab]()),
   ];
 }
 
@@ -184,7 +184,7 @@ function own(item, prop) {
   const { base, over } = homeOf(item);
   return { path: `${over && S.scope === "scene" ? over : base}/${prop}`, value: read(item, prop), look: () => read(item, prop), ops: value => writes(item, { [prop]: value }) };
 }
-const elementNumber = (item, prop, label, rest = {}) => numberField(label, { ...own(item, prop), ...rest });
+const elementNumber = (item, prop, label, rest = {}) => numberField(label, ["w", "h", "radius"].includes(prop) && isKeyed(item, prop) ? { path: `keys/${barKey(item)}/${prop}/${Math.round(S.t * fps())}/own`, value: tidy(prop, valueAt(motionModel(item), prop, S.t)), look: () => tidy(prop, valueAt(motionModel(item), prop, S.t)), ops: value => keyOps(item, { [prop]: value }), unit: "px", least: 0 } : { ...own(item, prop), ...rest });
 
 function choiceField(label, value, options, set, props = {}) {
   const id = `o-${label}`, known = options.some(([name]) => name === (value ?? ""));
@@ -195,7 +195,7 @@ function check(label, isOn, set, about) {
   return h("label", { key: label, class: "choice" }, h("input", { type: "checkbox", checked: isOn, onchange: e => set(e.target.checked) }), h("span", null, label, about && h("span", { class: "soft" }, ` ${about}`)));
 }
 
-const colorField = (item, prop, label, usual) => colorButton(label, { get: () => read(item, prop), make: value => writes(item, { [prop]: value }), style: usual, usual: usual ? "As the style" : undefined });
+const colorField = (item, prop, label, usual) => colorButton(label, colorHow(item, prop, { get: () => read(item, prop), make: value => writes(item, { [prop]: value }), style: usual, usual: usual ? "As the style" : undefined }));
 
 /** The point that stays visible when a video is cut to its box. */
 function focusField(src, value, inAt, set) {
@@ -228,16 +228,17 @@ function viewElement(item) {
         corner && elementNumber(item, corner, "Corner radius", { hint: "0", least: 0, isOptional: true })),
       !S.anim && isMine && viewAlign(1)]),
     part("look", "Look", [
-      h("div", { key: "numbers", class: "pair" }, !S.anim && elementNumber(item, "opacity", "Opacity", { unit: "%", factor: 100, hint: "100", least: 0, most: 100, isOptional: true }), ["rect", "ellipse", "path"].includes(kind) && colorButton("Fill", { get: () => read(item, "fill"), make: value => writes(item, { fill: value }), usual: "None" })),
+      h("div", { key: "numbers", class: "pair" }, !S.anim && elementNumber(item, "opacity", "Opacity", { unit: "%", factor: 100, hint: "100", least: 0, most: 100, isOptional: true }), ["rect", "ellipse", "path"].includes(kind) && colorButton("Fill", colorHow(item, "fill", { get: () => read(item, "fill"), make: value => writes(item, { fill: value }), usual: "None" }))),
       ["rect", "ellipse", "path"].includes(kind) && viewStroke(item, base, kind),
       kind === "cover" && h("div", { key: "cover", class: "pair" }, elementNumber(item, "amount", "Blur", { hint: "24", least: 0, isOptional: true })),
       kind === "image" && viewOutline(`${base}/outline`, () => read(item, "outline"), value => writes(item, { outline: value })),
       kind === "video" && viewLook(() => read(item, "look"), value => writes(item, { look: value })),
       kind === "video" && focusField(src, read(item, "focus"), read(item, "in") ?? 0, value => set({ focus: value }, "Change the focus"))]),
+    viewEffects(item),
     kind === "video" && part("sound", "Sound", viewSound(`${base}/sound`, () => read(item, "sound"), value => writes(item, { sound: value }), src)),
     part("time", "Time", h("div", { class: "pair" }, elementNumber(item, "from", "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: from the beginning.` }), elementNumber(item, "to", "Ends at", { unit: "s", hint: String(+(now.stop - now.start).toFixed(2)), least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: until the end.` }),
         kind === "video" && elementNumber(item, "in", "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }))),
-    part("motion", "Motion", [h("div", { key: "ways", class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), !S.anim && !pickedKeys().size && [viewMoveHint(item), viewPathShapes(item)]]),
+    part("motion", "Motion", [h("div", { key: "ways", class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), hasParts(item) && h("button", { key: "parts", onclick: e => openEntrances(item, e.currentTarget.getBoundingClientRect()) }, icon("stagger"), hasParts(item) === "text" ? "Letters, words or lines…" : "One after the other…"), !S.anim && !pickedKeys().size && [viewMoveHint(item), viewPathShapes(item)], viewMoveList(item)]),
     part("layer", "Layer", [i >= 0 && h("div", { key: "order", class: "acts" },
       h("button", { disabled: i >= stack.length - 1, title: "Page up", onclick: () => shiftLayer(item, 1) }, icon("up"), "Forward"), h("button", { disabled: i <= 0, title: "Page down", onclick: () => shiftLayer(item, -1) }, icon("down"), "Backward")),
       h("div", { key: "home", class: "acts" }, item.source === "film" ? h("button", { title: "Moves along with the scene, and is cut to its length", onclick: () => makeScene(item) }, "Put into a scene") : !over && h("button", { title: "Can then last over several scenes", onclick: () => makeFilm(item) }, "Show it over the film"),
@@ -332,6 +333,7 @@ function viewStyles() {
   return h("div", { class: "body" },
     h("p", { class: "soft" }, "These belong to the template and change every scene that uses them."),
     h("section", { key: "film-look" }, h("h3", { class: "title" }, "All videos"), viewLook(() => resolve("script/look").value, value => write("script/look", value), true)),
+    viewFilmBlur(),
     h("section", null, h("h3", { class: "title" }, "Colours"), Object.keys(colors).map(name => {
       const path = `template/tokens/colors/${name}`, spot = resolve(path), draft = S.drafts.get(spot.path), id = `c-${name}`, value = String(draft ? draft.raw : spot.value ?? "");
       const alpha = /^#[0-9a-f]{8}$/i.test(spot.value) ? spot.value.slice(7) : "", users = usersOf("colors", name);

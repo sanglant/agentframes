@@ -37,7 +37,7 @@ const scaleOfFrame = () => $("frame").clientWidth / (output()?.w || 1920);
 const point = (matrix, x, y) => ({ x: matrix.a * x + matrix.c * y + matrix.e, y: matrix.b * x + matrix.d * y + matrix.f });
 const turnOnly = (matrix, x, y) => ({ x: matrix.a * x + matrix.c * y, y: matrix.b * x + matrix.d * y });
 const cornersOf = ({ matrix, x, y, w, h }) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]].map(([x, y]) => point(matrix, x, y));
-const shapeOf = box => ({ matrix: new DOMMatrix(box.matrix), x: box.x, y: box.y, w: box.w, h: box.h });
+const shapeOf = box => ({ matrix: new DOMMatrix(box.matrix), x: box.x, y: box.y, w: box.state?.w ?? box.w, h: box.state?.h ?? box.h });
 const boundsOf = points => ({ l: Math.min(...points.map(p => p.x)), r: Math.max(...points.map(p => p.x)), t: Math.min(...points.map(p => p.y)), b: Math.max(...points.map(p => p.y)) });
 const coversAll = box => { const { l, r, t, b } = boundsOf(cornersOf(shapeOf(box))), out = output(); return l <= 1 && t <= 1 && r >= out.w - 1 && b >= out.h - 1; };
 
@@ -134,7 +134,7 @@ function dropChange(box, values, label, base) {
   S.ghost.isDone = true;
   choose(itemOfBox(box), { isKept: true });
   if (isKeyed) return keyValues(itemOfBox(box), values, label, base).then(seq => { S.trial = null; if (!seq) S.ghost = null; render(); });
-  return tryTo(() => writes(itemOfBox(box), values), label, null, base);
+  return tryTo(() => sizeOps(itemOfBox(box), values), label, null, base);
 }
 const cancelChange = () => { endLive(false); S.ghost = S.move = S.trial = null; S.guides = []; };
 function tellFixed(box) {
@@ -196,6 +196,7 @@ function dragHandle(e, box, [name, hx, hy]) {
   e.stopPropagation();
   e.preventDefault();
   if (isAnimating(itemOfBox(box))) return dragScale(e, box, hx, hy);
+  box = { ...box, w: box.state.w ?? box.w, h: box.state.h ?? box.h };
   if (!box.free && ![typeof read(itemOfBox(box), "w"), typeof read(itemOfBox(box), "h")].includes("number")) return follow(e, { end: () => tellFixed(box), click: () => tellFixed(box) });
   const start = shapeOf(box), item = itemOfBox(box), base = S.film.revision, matrix = start.matrix, back = matrix.inverse(), own = ownTurn(box), outer = outerOf(box), lines = linesFor(box);
   const origin = read(item, "origin"), isTurned = Math.abs(matrix.b) > 1e-4 || Math.abs(matrix.c) > 1e-4, isKept = isPicture(box.kind), at0 = { x: read(item, "x") ?? 0, y: read(item, "y") ?? 0 };
@@ -237,7 +238,7 @@ function dragHandle(e, box, [name, hx, hy]) {
       const around = o => new DOMMatrix().translate(box.x + o[0], box.y + o[1]).multiply(new DOMMatrix([own.a, own.b, own.c, own.d, 0, 0])).translate(-box.x - o[0], -box.y - o[1]);
       const next = outer.multiply(new DOMMatrix().translate(step.x + shift.x, step.y + shift.y)).multiply(around(o1));
       values = { ...(step.x && box.free && { x: at0.x + step.x }), ...(step.y && box.free && { y: at0.y + step.y }), ...(w !== Math.round(box.w) && { w }), ...(hasHeight || hy !== 0.5 && hx === 0.5 ? high !== Math.round(box.h) && { h: high } : {}), ...(isRound && isKept && (w !== Math.round(box.w)) && { radius: Math.ceil(Math.min(w, high) / 2) }) };
-      showChange(box, { matrix: next, x: box.x, y: box.y, w, h: high }, `${w} × ${high}${told}`, guides, () => writes(item, values));
+      showChange(box, { matrix: next, x: box.x, y: box.y, w, h: high }, `${w} × ${high}${told}`, guides, () => sizeOps(item, values));
     },
     end: () => dropChange(box, values && Object.keys(values).length ? values : null, "Resize", base),
   });
@@ -368,7 +369,7 @@ function viewMarks() {
   const hover = !S.isDragging && !ghost && S.hover && S.hover !== box && S.boxes.all.includes(S.hover) ? S.hover : null, open = S.inside && !ghost && S.boxes.all.find(one => one.id === S.inside), kids = [];
   if (S.drawing || S.pen) return [viewDrawing(k), h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, viewGuides(k).lines)].flat();
   const guides = viewGuides(k), moves = viewMoves(k, box);
-  kids.push(...moves.kids);
+  kids.push(...moves.kids, ...viewPins(k), ...viewEffectPoints(k, box));
   kids.push(h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, moves.lines,
     hover && h("path", { key: "hover", class: "hover", d: pathOf(cornersOf(lookOf(hover)), k) }),
     open && h("path", { key: "open", class: "open", d: pathOf(cornersOf(lookOf(open)), k) }),
