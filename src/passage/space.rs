@@ -6,7 +6,11 @@ use skia_safe::{
 };
 use skia_safe::{MipmapMode, Paint, Path, PathOp, Point, Rect, SamplingOptions, TileMode};
 
-use super::{corner, end, hill, painted, rest, seen, shader_of, shrunk, size, smooth, stretched, way, Spec, DIRECTIONS};
+use multiversion::multiversion;
+
+use super::light::covered;
+use super::{corner, end, hill, painted, rest, seen, shader_of, shrunk, size, smooth, way, Spec, Stretched, DIRECTIONS};
+use crate::effects::rows::{self, each_row, line, readable, taken, written, Beyond, Bytes, Points};
 use crate::effects::{choice, color, number, paint, Given, Param};
 
 pub const ZOOM: Spec = Spec {
@@ -21,65 +25,55 @@ pub const ZOOM: Spec = Spec {
         number("blur", [0.5, 0.0, 1.0], "", "how much the speed blurs"),
     ],
     run: |before, after, share, field, given| {
-        const RUSH: &str = "
-            uniform shader image;
-            uniform float2 middle;
-            uniform float4 ratios;
-            half4 main(float2 p) {
-                float2 q = p - middle;
-                half4 sum = image.eval(p);
-                sum += image.eval(middle + q * ratios.x);
-                sum += image.eval(middle + q * ratios.y);
-                sum += image.eval(middle + q * ratios.z);
-                sum += image.eval(middle + q * ratios.w);
-                return sum / 5;
-            }";
-        const JOINED: &str = "
-            uniform shader sharp;
-            uniform shader soft;
-            uniform float2 middle;
-            uniform float reach;
-            half4 main(float2 p) {
-                return mix(sharp.eval(p), soft.eval(p), smoothstep(2, 14, length(p - middle) * reach));
-            }";
         rest(before, after, share).or_else(|| {
             let middle = field.at(given.n("x"), given.n("y"));
             let depth = given.n("scale").ln() * if given.is("direction", "in") { 1.0 } else { -1.0 };
             let changed = smooth(0.3, 0.7, share);
-            let near = |image: &Image, scale: f32, alpha: f32| {
-                let mut place = Matrix::translate((middle[0], middle[1]));
-                place.pre_scale((scale, scale), None).pre_translate((-middle[0], -middle[1]));
-                let shader = if scale < 1.0 {
-                    let small = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
-                    image.with_default_mipmaps()?.to_shader((TileMode::Mirror, TileMode::Mirror), small, &place)?
-                } else {
-                    seen(image)?.with_local_matrix(&place)
-                };
-                let mut paint = Paint::default();
-                paint.set_shader(shader).set_alpha_f(alpha);
-                Some(paint)
-            };
-            let old = if changed < 1.0 { near(before, (depth * share).exp(), 1.0) } else { None };
-            let new = if changed > 0.0 { near(after, (depth * (share - 1.0)).exp(), changed) } else { None };
-            let sharp = paint(before, |canvas| {
-                for layer in [old, new].iter().flatten() {
-                    canvas.draw_paint(layer);
+            let size = [before.width(), before.height()];
+            let scales = [(depth * share).exp(), (depth * (share - 1.0)).exp()];
+            let old = if changed < 1.0 { Some(halved(before, scales[0])?) } else { None };
+            let new = if changed > 0.0 { Some(halved(after, scales[1])?) } else { None };
+            let mut old = old.as_ref().and_then(|image| Scaled::new(image, size, middle, scales[0], Beyond::Mirror));
+            let mut new = new.as_ref().and_then(|image| Scaled::new(image, size, middle, scales[1], Beyond::Mirror));
+            let mut above = Points::row(size[0]);
+            let sharp = written(size, false, |y, row| match (&mut old, &mut new) {
+                (Some(old), Some(new)) => {
+                    old.row(y, row);
+                    new.row(y, &mut above);
+                    covered(row, &above, changed);
                 }
+                (Some(only), None) | (None, Some(only)) => only.row(y, row),
+                (None, None) => {}
             })?;
             let reach = given.n("blur") * hill(share) * depth.abs() * 0.8;
             if reach * corner(before, middle) < field.k {
                 return Some(sharp);
             }
             let mut soft = shrunk(&sharp, (4.0 * field.k).max(1.0))?;
-            let ([w, h], small) = (size(&sharp), size(&soft));
-            let there = [middle[0] * small[0] / w, middle[1] * small[1] / h];
+            let small = [soft.width(), soft.height()];
+            let there = [0, 1].map(|i| middle[i] * small[i] as f32 / size[i] as f32);
             for part in [125.0, 25.0, 5.0] {
-                let ratios = [-2.0, -1.0, 1.0, 2.0].map(|i: f32| (i * reach / part).exp());
-                let shader = shader_of(&[("image", &seen(&soft)?)], RUSH, &[("middle", &there), ("ratios", &ratios)])?;
-                soft = painted(small, shader)?;
+                let scales = [-2.0, -1.0, 0.0, 1.0, 2.0].map(|i: f32| (-i * reach / part).exp());
+                let mut reads = Vec::new();
+                for scale in scales {
+                    reads.push(Scaled::new(&soft, small, there, scale, Beyond::Edge)?);
+                }
+                let mut one = Points::row(small[0]);
+                let next = written(small, false, |y, row| {
+                    row.fill(Points::default());
+                    for read in &mut reads {
+                        read.row(y, &mut one);
+                        added(row, &one, 0.2);
+                    }
+                })?;
+                soft = next;
             }
-            let both = [("sharp", &seen(&sharp)?), ("soft", &stretched(&soft, [w, h])?)];
-            painted([w, h], shader_of(&both, JOINED, &[("middle", &middle), ("reach", &[reach / field.k])])?)
+            let mut soft = Stretched::new(&soft, size)?;
+            let columns = line(size[0]).iter().enumerate().map(|(x, _)| (x as f32 + 0.5 - middle[0]).powi(2)).collect::<Vec<_>>();
+            each_row(&sharp, false, |y, row| {
+                soft.row(y, &mut above);
+                softened(row, &above, &columns, (y as f32 + 0.5 - middle[1]).powi(2), reach / field.k);
+            })
         })
     },
 };
@@ -389,3 +383,61 @@ pub const PAGE: Spec = Spec {
         })
     },
 };
+
+/// The picture at the nearest half, quarter … of its size to be read from where it is shown smaller.
+fn halved(image: &Image, scale: f32) -> Option<Image> {
+    let halves = (-scale.log2()).round().max(0.0) as i32;
+    let size = [image.width(), image.height()].map(|side| (side >> halves).max(1));
+    if halves == 0 {
+        return readable(image);
+    }
+    let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
+    let image = image.with_default_mipmaps()?;
+    let to = Rect::from_wh(size[0] as f32, size[1] as f32);
+    let mut surface = skia_safe::surfaces::raster_n32_premul((size[0], size[1]))?;
+    surface.canvas().draw_image_rect_with_sampling_options(image, None, to, sampling, &Paint::default());
+    readable(&surface.image_snapshot())
+}
+
+/// A picture of the size `to`, enlarged from `middle`. `image` may be a smaller copy of it.
+struct Scaled<'a> {
+    from: Bytes<'a>,
+    beyond: Beyond,
+    places: [Vec<f32>; 2],
+    first: f32,
+    step: f32,
+}
+
+impl<'a> Scaled<'a> {
+    fn new(image: &'a Image, to: [i32; 2], middle: [f32; 2], scale: f32, beyond: Beyond) -> Option<Scaled<'a>> {
+        let small = [image.width() as f32 / to[0] as f32, image.height() as f32 / to[1] as f32];
+        let mut places = [line(to[0]), line(to[0])];
+        for (x, place) in places[0].iter_mut().enumerate() {
+            *place = ((x as f32 + 0.5 - middle[0]) / scale + middle[0]) * small[0];
+        }
+        let step = small[1] / scale;
+        Some(Scaled { from: Bytes::of(image)?, beyond, places, first: middle[1] * small[1] + (0.5 - middle[1]) * step, step })
+    }
+
+    fn row(&mut self, y: usize, row: &mut [Points]) {
+        self.places[1].fill(self.first + y as f32 * self.step);
+        taken(row, &self.from, self.beyond, [&self.places[0], &self.places[1]]);
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn added(row: &mut [Points], more: &[Points], share: f32) {
+    Points::change_pair(row, more, [] as [&[f32]; 0], |now, more, _| {
+        [now[0] + more[0] * share, now[1] + more[1] * share, now[2] + more[2] * share, now[3] + more[3] * share]
+    });
+}
+
+/// The blurred picture where the speed is high, which it is far from the middle.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn softened(row: &mut [Points], soft: &[Points], columns: &[f32], down: f32, reach: f32) {
+    Points::change_pair(row, soft, [columns], |sharp, soft, [right]| {
+        let share = rows::smooth(2.0, 14.0, (right + down).sqrt() * reach);
+        let one = |sharp: f32, soft: f32| sharp + (soft - sharp) * share;
+        [one(sharp[0], soft[0]), one(sharp[1], soft[1]), one(sharp[2], soft[2]), one(sharp[3], soft[3])]
+    });
+}

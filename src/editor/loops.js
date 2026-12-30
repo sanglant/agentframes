@@ -41,12 +41,23 @@ function partsOf(item, by) {
   const style = S.film.template.tokens?.text?.[read(item, "style")];
   return Math.max(1, Math.round((boxOf(item)?.h ?? 0) / ((pick(style?.size) ?? 40) * (pick(style?.line_height) ?? 1.2))));
 }
+/** The turn of each part, in the order of the engine (`delays` in project/motion.rs), also the one that looks like chance. */
 function partSteps(n, from) {
   const all = Array.from({ length: n }, (_, i) => i), middle = (n - 1) / 2;
-  if (from === "random") { const chance = i => Math.abs(Math.sin(i * 12.9898 + 4.1) * 43758.5453) % 1, order = [...all].sort((a, b) => chance(a) - chance(b)); return all.map(i => order.indexOf(i)); }
+  if (from === "random") {
+    let seed = BigInt(n);
+    for (let i = n - 1; i > 0; i--) { seed = BigInt.asUintN(64, seed * 6364136223846793005n + 1442695040888963407n); const j = Number((seed >> 33n) % BigInt(i + 1)); [all[i], all[j]] = [all[j], all[i]]; }
+    return all;
+  }
   return all.map(i => from === "end" ? n - 1 - i : from === "middle" ? Math.floor(Math.abs(i - middle)) : i);
 }
-const staggerTail = (item, own) => { const stagger = staggerOf(own.entry); return stagger ? Math.max(0, ...partSteps(Math.min(500, partsOf(item, stagger.by)), stagger.from)) * stagger.each : 0; };
+/** By how many seconds each part comes later than its entry says. What counts from the end is done in time, so there the last
+ *  part keeps the time and the others go before it. */
+function delaysOf(item, own) {
+  const stagger = staggerOf(own.entry), steps = stagger ? partSteps(Math.min(500, partsOf(item, stagger.by)), stagger.from) : [0], lead = atEnd(own.entry) ? Math.max(0, ...steps) : 0;
+  return steps.map(step => (step - lead) * (stagger?.each ?? 0));
+}
+const staggerTail = (item, own) => Math.max(0, ...delaysOf(item, own));
 function endOf(item, own) {
   const all = Object.values(own.tracks).flat().map(key => key.at), loop = loopOf(own);
   return Math.min(own.until, (loop?.to ?? Math.max(own.from ?? 0, ...all)) + staggerTail(item, own));
@@ -110,8 +121,8 @@ function viewAgain(item, own, used, row, isMine) {
   const loop = loopOf(own), stagger = staggerOf(own.entry), pps = zoom(), keys = own.tracks[used[0]], first = Math.min(...used.map(prop => own.tracks[prop][0].at)), last = Math.max(...used.map(prop => own.tracks[prop].at(-1).at)), kids = [];
   if (isMine && (S.live?.keys || S.live?.preset)) return [];
   if (stagger && last > first) {
-    const n = Math.min(500, partsOf(item, stagger.by)), steps = partSteps(n, stagger.from), shown = Math.min(n, 8), wide = (last - first + Math.max(0, ...steps) * stagger.each) * pps, y = i => 3.5 + (shown > 1 ? i / (shown - 1) : 0.5) * (ROW - 8);
-    if (n > 1) kids.push(h("svg", { key: `parts-${own.id}`, class: "kparts", "aria-hidden": "true", style: `left:${(first * pps).toFixed(1)}px;width:${(wide + 2).toFixed(1)}px` }, h("path", { d: Array.from({ length: shown }, (_, i) => { const by = steps[Math.round(i * (n - 1) / Math.max(1, shown - 1))] * stagger.each * pps; return `M${by.toFixed(1)} ${y(i).toFixed(1)}h${((last - first) * pps).toFixed(1)}`; }).join("") })));
+    const delays = delaysOf(item, own), n = delays.length, shown = Math.min(n, 8), begin = Math.min(...delays), wide = (last - first + Math.max(...delays) - begin) * pps, y = i => 3.5 + (shown > 1 ? i / (shown - 1) : 0.5) * (ROW - 8);
+    if (n > 1) kids.push(h("svg", { key: `parts-${own.id}`, class: "kparts", "aria-hidden": "true", style: `left:${((first + begin) * pps).toFixed(1)}px;width:${(wide + 2).toFixed(1)}px` }, h("path", { d: Array.from({ length: shown }, (_, i) => { const by = (delays[Math.round(i * (n - 1) / Math.max(1, shown - 1))] - begin) * pps; return `M${by.toFixed(1)} ${y(i).toFixed(1)}h${((last - first) * pps).toFixed(1)}`; }).join("") })));
   }
   const after = last + (stagger ? staggerTail(item, own) : 0);
   if (loop?.times) {
@@ -171,7 +182,7 @@ function viewStagger(item, own, row) {
     choices("One after the other", !stagger ? "off" : isText ? stagger.by : "parts", [["off", "Together"], ...(isText ? [["letters", "Letters"], ["words", "Words"], ["lines", "Lines"]] : [["parts", read(item, "kind") === "repeat" ? "Row by row" : "Layer by layer"]])], begin),
     stagger && h("div", { key: "how", class: "playgrid" }, h("span", { class: "soft" }, "Every"), h("span", null, viewNumber({ key: `${key}/each`, value: stagger.each, unit: " s", digits: 3, step: 0.005, least: 0, most: 60, label: "Seconds between two parts", live: each => tryPlays(item, own.id, row, { stagger: json({ each }) }), set: each => set(json({ each })) })),
       h("span", { class: "soft" }, "From"), choices("Which part begins", stagger.from, FROMS, from => set(json({ from })))),
-    stagger && h("p", { key: "sum", class: "soft num" }, n > 1 ? `${partWord(item, stagger.by, n)}. The last one starts ${staggerTail(item, own).toFixed(2)} s after the first.` : `Only ${partWord(item, stagger.by, n)}, so nothing follows.`));
+    stagger && h("p", { key: "sum", class: "soft num" }, n > 1 ? `${partWord(item, stagger.by, n)}. The last one starts ${(Math.max(...delaysOf(item, own)) - Math.min(...delaysOf(item, own))).toFixed(2)} s after the first.` : `Only ${partWord(item, stagger.by, n)}, so nothing follows.`));
 }
 function viewPlaysPop() {
   const { item, id, row } = S.pop, own = item?.kind === "element" && isThere(item) ? motionModel(item).entries.find(own => own.id === id) : null;

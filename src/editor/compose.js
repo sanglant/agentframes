@@ -25,7 +25,7 @@ async function beginCompose(boxes) {
   const parts = canCompose(boxes), comp = S.comp = { gesture, isReady: false, from: boxes.map(box => new DOMMatrix(box.matrix)), boxes };
   if (!parts) return;
   const hide = boxes => boxes.map(box => ({ op: "set", path: hidePath(box), value: true })), w = liveWidth(), body = { output: S.out, t: S.t, w };
-  const get = async (ops, clear) => { const answer = await fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, ops, ...(clear && { clear }) }) }); if (!answer.ok) throw new Error("no picture"); return createImageBitmap(await answer.blob()); };
+  const get = async (ops, clear) => { const answer = await askDraft({ ...body, ops, ...(clear && { clear }) }); if (!answer) throw new Error("no picture"); return createImageBitmap(await answer.blob()); };
   try {
     const [below, own, above] = await Promise.all([get(hide([...parts.own, ...parts.above])), get(hide([...parts.below, ...parts.above]), true), parts.above.some(box => box.seen) ? get(hide([...parts.below, ...parts.own]), true) : null]);
     if (S.comp !== comp || !S.isDragging) return;

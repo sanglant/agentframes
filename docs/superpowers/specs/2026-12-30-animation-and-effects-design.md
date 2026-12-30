@@ -1,6 +1,6 @@
 # Animation and effects: design
 
-Status: chosen by the user on 2026-12-30 from the comparison with HyperFrames and Remotion; they asked to build all of it with several agents at once.
+Status: chosen by the user on 2026-12-30 from the comparison with HyperFrames and Remotion; they asked to build all of it with several agents at once. Built.
 
 ## Intent
 

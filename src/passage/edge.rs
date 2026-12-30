@@ -5,7 +5,11 @@ use skia_safe::{
     gradient_shader, shaders, BlendMode, BlurStyle, Color, MaskFilter, Matrix, Paint, Path, PathBuilder, Point, Rect, TileMode,
 };
 
-use super::{coarse, corner, end, mixed, noises, seen, size, Spec, X, Y};
+use multiversion::multiversion;
+
+use super::bend::spotted;
+use super::{coarse, corner, end, noises, seen, size, Spec, X, Y};
+use crate::effects::rows::{self, each_pair, exp, Points};
 use crate::effects::{choice, color, number, paint, switch, Given};
 
 pub const IRIS: Spec = Spec {
@@ -197,22 +201,15 @@ pub const DISSOLVE: Spec = Spec {
                 return half4(smoothstep(0.05, 0.95, cells(p / grain).x));
             }"
         );
-        const SOURCE: &str = "
-            uniform shader before;
-            uniform shader after;
-            uniform shader coarse;
-            uniform float to;
-            uniform float soft;
-            half4 main(float2 p) {
-                return mix(before.eval(p), after.eval(p), smoothstep(0, 1, (to - coarse.eval(p).x) / soft));
-            }";
         end(before, after, share).or_else(|| {
             let grain = given.n("grain") * field.k;
             // An edge of one pixel at least, or the spots would have steps.
             let soft = (given.n("softness") * 2.0).max(2.0 / grain).min(2.0);
             let source = if grain < 16.0 { FINE } else { SPOTS };
-            let spots = coarse(before, grain / 24.0, source, &[("grain", &[grain])]);
-            mixed(before, after, spots, SOURCE, &[("to", &[share * (1.0 + soft)]), ("soft", &[soft])])
+            let mut spots = coarse(before, grain / 24.0, source, &[("grain", &[grain])])?;
+            let to = share * (1.0 + soft);
+            let work = |y: usize, row: &mut [Points], new: &[Points]| spotted(row, new, spots.row(y)[0], to, soft);
+            each_pair(before, after, false, work)
         })
     },
 };
@@ -250,21 +247,6 @@ pub const BURN: Spec = Spec {
                 return half4(ahead, black, 0.65 + 0.7 * n.z, warm);
             }"
         );
-        const SOURCE: &str = "
-            uniform shader before;
-            uniform shader after;
-            uniform shader coarse;
-            uniform float4 color;
-            half4 main(float2 p) {
-                float4 fire = coarse.eval(p);
-                half4 old = before.eval(p);
-                old.rgb *= 1 - fire.y;
-                half4 c = mix(after.eval(p), old, smoothstep(-0.12, 0.12, fire.x));
-                float ember = exp(-abs(fire.x) * 3) * fire.z;
-                float white = ember * ember;
-                c.rgb += (color.rgb * (ember * 1.5 + fire.w) + float3(0.9, 0.76, 0.5) * white * white) * (c.a - c.rgb * 0.6);
-                return half4(min(c.rgb, c.a), c.a);
-            }";
         end(before, after, share).or_else(|| {
             let middle = field.at(given.n("x"), given.n("y"));
             let (far, grain, width) = (corner(before, middle), given.n("grain") * field.k, given.n("width") * field.k);
@@ -276,8 +258,25 @@ pub const BURN: Spec = Spec {
                 ("share", &[share]),
                 ("width", &[width / far]),
             ];
-            let fire = coarse(before, (grain / 60.0).min(width / 8.0), FIRE, &uniforms);
-            mixed(before, after, fire, SOURCE, &[("color", &given.rgba("color"))])
+            let mut fire = coarse(before, (grain / 60.0).min(width / 8.0), FIRE, &uniforms)?;
+            let color = given.rgba("color");
+            each_pair(before, after, false, |y, row, new| burnt(row, new, fire.row(y), color))
         })
     },
 };
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn burnt(row: &mut [Points], new: &[Points], lines: [&[f32]; 4], [red, green, blue, _]: [f32; 4]) {
+    Points::change_pair(row, new, lines, |old, new, [ahead, black, heat, warm]| {
+        let stays = rows::smooth(-0.12, 0.12, ahead);
+        let ember = exp(-3.0 * ahead.abs()) * heat;
+        let white = ember * ember * ember * ember;
+        let glow = ember * 1.5 + warm;
+        let a = new[3] + (old[3] - new[3]) * stays;
+        let one = |old: f32, new: f32, color: f32, shine: f32| {
+            let c = new + (old * (1.0 - black) - new) * stays;
+            c + (color * glow + shine * white) * (a - c * 0.6)
+        };
+        [one(old[0], new[0], red, 0.9), one(old[1], new[1], green, 0.76), one(old[2], new[2], blue, 0.5), a]
+    });
+}

@@ -7,7 +7,7 @@ use agentframes::app;
 use agentframes::model::{Fill, Node, Shape};
 use agentframes::project::check::Finding;
 use agentframes::project::compile::{self, Compiled};
-use agentframes::project::{variant, Project};
+use agentframes::project::{review, variant, Project};
 use common::{ffmpeg, TempDir};
 use serde_json::{json, Value};
 
@@ -57,6 +57,25 @@ fn refused(elements: Value, code: &str, parts: &[&str]) {
     assert_eq!(found.iter().map(|finding| finding.code).collect::<Vec<_>>(), [code], "{found:#?}");
     parts.iter().for_each(|part| assert!(found[0].message.contains(part), "no {part} in {}", found[0].message));
     assert!(found[0].fix.is_some(), "{found:#?}");
+}
+
+/// The warnings about parts that come too late, for a scene of 4 s.
+fn late(elements: Value, rest: Value) -> Vec<Finding> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts");
+    let project = Project { dir, script: script(rest), template: template(elements) };
+    late_in(&project)
+}
+
+fn late_in(project: &Project) -> Vec<Finding> {
+    let found = review::check(project, &variant::outputs(&project.script).unwrap());
+    assert!(!review::has_errors(&found), "{found:#?}");
+    found.into_iter().filter(|finding| finding.code == "stagger-too-long").collect()
+}
+
+#[track_caller]
+fn says(finding: &Finding, message: &[&str], fix: &str) {
+    message.iter().for_each(|part| assert!(finding.message.contains(part), "no {part} in {}", finding.message));
+    assert!(finding.fix.as_ref().unwrap().contains(fix), "no {fix} in {:?}", finding.fix);
 }
 
 fn rect(id: &str, rest: Value) -> Value {
@@ -540,4 +559,137 @@ fn the_timeline_tells_loops_and_parts() {
     // The box of the element does not move with its first letter.
     let boxes = app::boxes(dir.path(), None, 0.5).unwrap();
     assert_eq!(boxes["elements"][0]["state"]["y"], 0.0);
+}
+
+/// 37 letters in 7 words.
+const LONG: &str = "Forty small ones wait hereto comein atlasts";
+
+fn enter() -> Value {
+    json!({ "opacity": [[0, 0], [0.5, 1]], "y": [[0, 20], [0.3, 0]] })
+}
+
+fn letters(each: f64) -> Value {
+    json!({ "stagger": { "each": each, "by": "letters" } })
+}
+
+#[test]
+fn letters_that_never_arrive() {
+    let of = |each: f64, rest: Value| late(json!([text(LONG, with(moved(enter(), letters(each)), rest))]), json!({}));
+    // The last of them starts after 36 * 0.15 s and takes 0.5 s; there are 4 s, so 3.5 s for 36 steps.
+    let found = of(0.15, json!({}));
+    assert_eq!((found.len(), found[0].element.as_deref(), found[0].time), (1, Some("title"), Some(3.967)));
+    says(&found[0], &["motion/m", "the last of 37 letters", "5.9 s", "gone at 4 s"], "`each` 0.097 or less");
+    assert_eq!((of(0.097, json!({})), of(0.05, json!({}))), (vec![], vec![]));
+    says(&of(0.05, json!({ "to": 2 }))[0], &["2.3 s", "gone at 2 s"], "0.041");
+    // From the middle there are half as many steps.
+    let middle = |each: f64| with(moved(enter(), json!({ "stagger": { "each": each, "by": "letters", "from": "middle" } })), json!({}));
+    assert_eq!(late(json!([text(LONG, middle(0.15))]), json!({})), []);
+    says(&late(json!([text(LONG, middle(0.25))]), json!({}))[0], &["5 s"], "0.194");
+    // Without a delay none of them is late because of the others.
+    assert_eq!(late(json!([text(LONG, moved(json!({ "opacity": [[0, 0], [9, 1]] }), json!({})))]), json!({})), []);
+    // Even the first has no time to arrive.
+    says(&of(0.1, json!({ "to": 0.4 }))[0], &["gone at 0.4 s"], "show it longer");
+}
+
+#[test]
+fn children_that_never_arrive() {
+    let all = group(boxes(6), moved(json!({ "h": [[0, 0], [1, 50]] }), json!({ "stagger": 1 })));
+    says(&late(json!([all]), json!({}))[0], &["the last of 6 children", "6 s", "gone at 4 s"], "0.6 or less");
+}
+
+#[test]
+fn letters_that_leave_before_they_are_there() {
+    let entries = |out: Value| {
+        json!([with(json!({ "id": "in", "tracks": enter() }), letters(0.09)), with(json!({ "id": "out", "at": { "end": -0.5 } }), out)])
+    };
+    let of = |out: Value| late(json!([text(LONG, json!({ "motion": entries(out) }))]), json!({}));
+    let fade = json!({ "opacity": [[0, 1], [0.5, 0]] });
+    // The last letter is there at 3.74 s, and the text fades from 3.5 s on.
+    let found = of(json!({ "tracks": fade }));
+    assert_eq!(found.len(), 1);
+    says(&found[0], &["motion/in", "3.74 s", "begins to leave at 3.5 s"], "0.083 or less");
+    assert_eq!(of(json!({ "tracks": { "scale": [[0, 1], [0.5, 0]] } })).len(), 1);
+    // What does not hide it is no exit.
+    assert_eq!(of(json!({ "tracks": { "x": [[0, 0], [0.5, 40]], "opacity": [[0, 1], [0.5, 0.5]] } })), []);
+    // The words leave one after the other, and the last at 3.5 s. From the end the last word is the first, at 2.9 s.
+    assert_eq!(of(json!({ "tracks": fade, "stagger": 0.1 })).len(), 1);
+    says(&of(json!({ "tracks": fade, "stagger": { "each": 0.1, "from": "end" } }))[0], &["leave at 2.9 s"], "0.066");
+    // The group around it fades.
+    let around = with(moved(fade, json!({ "at": { "end": -1 } })), json!({ "id": "around" }));
+    let own = text(LONG, moved(enter(), letters(0.09)));
+    let found = late(json!([with(group(json!([own]), json!({ "w": 640, "h": 300 })), around)]), json!({}));
+    says(&found[0], &["begins to leave at 3 s"], "0.069");
+}
+
+#[test]
+fn what_is_not_late() {
+    let leave = json!({ "opacity": [[0, 1], [0.5, 0]] });
+    for motion in [
+        // Exits, colours and what sways without an end hide nothing.
+        moved(leave.clone(), with(letters(0.2), json!({ "at": 2 }))),
+        moved(leave, with(letters(0.05), json!({ "at": { "end": -0.5 } }))),
+        moved(json!({ "color": [[0, "ink"], [1, "accent"]] }), letters(0.2)),
+        moved(json!({ "y": [[0, 0], [0.5, -20]] }), with(letters(0.2), json!({ "repeat": "end", "yoyo": true }))),
+    ] {
+        assert_eq!(late(json!([text(LONG, motion.clone())]), json!({})), [], "{motion}");
+    }
+}
+
+#[test]
+fn what_a_morph_brings_does_not_come_in() {
+    let dir = TempDir::new();
+    std::fs::copy("tests/fixtures/fonts/Jost-VariableFont_wght.ttf", dir.join("Jost-VariableFont_wght.ttf")).unwrap();
+    let mut script = script(json!({}));
+    let next = json!({ "id": "b", "layout": "main", "length": 4, "transition": { "kind": "morph", "length": 0.5 } });
+    script["scenes"].as_array_mut().unwrap().push(next);
+    let line = |id: &str| json!({ "id": id, "kind": "path", "x": 0, "y": 0, "w": 100, "h": 100, "d": "M0 0L100 100", "stroke": { "width": 4, "color": "ink" } });
+    let lines = group(json!([line("one"), line("two")]), moved(json!({ "drawn": [[0, 0], [1, 1]] }), json!({ "stagger": 0.5 })));
+    let elements = json!([text(LONG, moved(enter(), letters(0.15))), lines]);
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    std::fs::write(dir.join("template.json"), template(elements).to_string()).unwrap();
+    let project = Project::open(dir.path()).unwrap();
+    // Only the first scene has an entrance that can be late, and bars for it.
+    let found = late_in(&project);
+    assert_eq!(found.iter().map(|finding| finding.scene.as_deref()).collect::<Vec<_>>(), [Some("a")], "{found:#?}");
+    let told = app::timeline(dir.path(), None).unwrap();
+    let bars = |scene: usize, element: usize| told["scenes"][scene]["elements"][element]["tweens"].as_array().unwrap().len();
+    assert_eq!([bars(0, 0), bars(0, 1), bars(1, 0), bars(1, 1)], [2, 1, 0, 0]);
+    let outputs = variant::outputs(&project.script).unwrap();
+    let compiled = compile::compile(&project, &outputs[0]).0.unwrap();
+    fn drawn(nodes: &[Node], t: f64) -> Vec<f32> {
+        let own = |node: &Node| match &node.shape {
+            Shape::Group { children } => drawn(children, t),
+            Shape::Path { .. } => vec![node.at(t).drawn],
+            _ => Vec::new(),
+        };
+        nodes.iter().flat_map(own).collect()
+    }
+    let last = compiled.film.scenes.last().unwrap();
+    assert_eq!(drawn(&last.under, 0.6), [1.0, 1.0]);
+}
+
+#[test]
+fn a_long_caption_and_the_film_itself() {
+    let dir = TempDir::new();
+    std::fs::copy("tests/fixtures/fonts/Jost-VariableFont_wght.ttf", dir.join("Jost-VariableFont_wght.ttf")).unwrap();
+    ffmpeg(&["-f", "lavfi", "-i", "sine=d=2:r=48000", dir.join("vo.wav").to_str().unwrap()]);
+    let timings = json!([[0.2, 0.4, "Add"], [0.4, 0.5, "a"], [0.5, 1.0, "filter."], [1.2, 1.5, "Save"], [1.5, 1.8, "it."]]);
+    std::fs::write(dir.join("vo.json"), timings.to_string()).unwrap();
+    let motion = moved(enter(), with(letters(0.05), json!({ "at": { "item": "start" } })));
+    let lines = with(json!({ "id": "lines", "kind": "captions", "style": "plain" }), motion);
+    let voice = json!({ "voice": { "src": "vo.wav", "timings": "vo.json" } });
+    let project = Project { dir: dir.path().into(), script: script(voice), template: template(json!([lines])) };
+    // "Add a filter." shows for 0.8 s with 11 letters, "Save it." for 0.6 s with 7: one warning, with what fits both.
+    let found = late_in(&project);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    says(&found[0], &["lines/2", "the last of 7 letters", "gone at 2.3 s"], "0.016");
+
+    // An element of the film counts in seconds of the film and is told once.
+    let mut script = script(json!({}));
+    script["scenes"].as_array_mut().unwrap().push(json!({ "id": "b", "layout": "main", "length": 2 }));
+    script["elements"] = json!([text(LONG, with(moved(enter(), with(letters(0.2), json!({ "at": 1 }))), json!({ "id": "over" })))]);
+    let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts");
+    let found = late_in(&Project { dir: fonts, script, template: template(json!([])) });
+    assert_eq!((found.len(), found[0].scene.as_deref(), found[0].element.as_deref()), (1, None, Some("over")), "{found:#?}");
+    says(&found[0], &["script/elements/over/motion/m", "8.7 s", "gone at 6 s"], "0.125");
 }

@@ -28,6 +28,10 @@ fn film(dir: &TempDir, scenes: Vec<Value>) {
     let layouts = json!({
         "photo": { "formats": ["wide"], "elements": [ground("#dfe6ee"), photo] },
         "dark": { "formats": ["wide"], "elements": [ground("#1b1f2a"), { "id": "box", "kind": "rect", "x": 40, "y": 30, "w": 120, "h": 80, "fill": "#f4a261", "radius": 12 }] },
+        "masked": { "formats": ["wide"], "elements": [ground("#dfe6ee"), { "id": "group", "kind": "group", "x": 40, "y": 20, "w": 240, "h": 140, "children": [
+            { "id": "photo", "kind": "image", "src": "photo.png", "x": 0, "y": 0, "w": 240, "h": 140 },
+            { "id": "window", "kind": "ellipse", "x": 40, "y": 20, "w": 150, "h": 100, "fill": "#ff9a50" },
+        ] }] },
     });
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
     std::fs::write(dir.join("template.json"), json!({ "tokens": {}, "layouts": layouts }).to_string()).unwrap();
@@ -108,4 +112,29 @@ fn an_effect_that_never_changes_is_made_once() {
     let frames = raw(&["-i", told["films"][0]["file"].as_str().unwrap()], "select=eq(n\\,0)");
     assert_eq!(frames, raw(&["-i", told["films"][0]["file"].as_str().unwrap()], "select=eq(n\\,80)"));
     assert!(Path::new(told["films"][0]["file"].as_str().unwrap()).is_file());
+}
+
+#[test]
+fn blending_masks_and_motion_blur_look_the_same_everywhere() {
+    let dir = TempDir::new();
+    let known = app::effects(None);
+    let blends: Vec<&str> = known["blends"].as_array().unwrap().iter().map(|blend| blend["name"].as_str().unwrap()).collect();
+    assert_eq!(blends.len(), 16);
+    let slide = json!([{ "id": "go", "tracks": { "x": [[0, -40], [0.14, 40, "none"]], "rotation": [[0, 0], [0.14, 25, "none"]] } }]);
+    let mut looks: Vec<(String, Value)> = blends.iter().map(|blend| (blend.to_string(), json!({ "photo": { "blend": blend } }))).collect();
+    looks.push(("motion blur".into(), json!({ "photo": { "motion": slide, "motion_blur": 360 } })));
+    looks.push(("motion blur and a blend".into(), json!({ "photo": { "motion": slide, "motion_blur": 180, "blend": "multiply" } })));
+    for by in ["alpha", "light"] {
+        for invert in [false, true] {
+            let mask = json!({ "child": "window", "by": by, "invert": invert });
+            looks.push((format!("a mask by {by}, inverted: {invert}"), json!({ "group": { "mask": mask } })));
+        }
+    }
+    let scene = |(i, (_, own)): (usize, &(String, Value))| {
+        let layout = if own.get("group").is_some() { "masked" } else { "photo" };
+        json!({ "id": format!("s{i}"), "layout": layout, "length": SHORT as f64 / 30.0, "overrides": own })
+    };
+    film(&dir, looks.iter().enumerate().map(scene).collect());
+    let moments: Vec<(String, usize)> = looks.iter().enumerate().map(|(i, (name, _))| (name.clone(), i * SHORT + 2)).collect();
+    compare(&dir, &moments);
 }

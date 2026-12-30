@@ -821,7 +821,7 @@ fn shadows_highlights(image: &Image, field: &Field, given: &Given) -> Option<Ima
         (1.4 * (shadows * (1.0 - smooth(0.0, 0.6, area)) + highlights * smooth(0.4, 1.0, area))).exp2()
     };
     let factors = lights.iter().zip(&opacities).map(factor).collect();
-    let mut factors = Coarse::new(factors, across, step, (step as f32 - 1.0) / 2.0, width);
+    let mut factors = Coarse::new(factors, across, step as f32, (step as f32 - 1.0) / 2.0, width);
     let mut now = line(image.width());
     each_row(image, true, |y, row| {
         factors.row(y, &mut now);

@@ -1,7 +1,7 @@
 //! Blurs, shadows and glows.
 
 use multiversion::multiversion;
-use skia_safe::{image_filters, Color4f, Image, Paint, TileMode};
+use skia_safe::{image_filters, Color4f, Image, Paint};
 
 use super::distort::towards;
 use super::transform::{lay, Points};
@@ -36,22 +36,9 @@ pub const EFFECTS: &[Spec] = &[
         section: Section::Blur,
         about: "Makes everything soft.",
         params: &[number("amount", [12.0, 0.0, 200.0], "px", "how soft"), EDGE],
-        reach: |given, _| if given.is("edge", "kept") { 0.0 } else { given.n("amount") * 3.0 },
+        reach: halo,
         moves: never,
-        run: |image, field, given| {
-            let sigma = given.n("amount") * field.k;
-            if sigma == 0.0 {
-                return Some(image.clone());
-            }
-            if given.is("edge", "kept") {
-                return graded(image, field, given, |_, _| 1.0);
-            }
-            let mut soft = Paint::default();
-            soft.set_image_filter(image_filters::blur((sigma, sigma), TileMode::Decal, None, None));
-            paint(image, |canvas| {
-                canvas.draw_image(image, (0, 0), Some(&soft));
-            })
-        },
+        run: |image, field, given| graded(image, field, given, |_, _| 1.0),
     },
     Spec {
         name: "lens-blur",
@@ -653,10 +640,13 @@ fn graded(image: &Image, field: &Field, given: &Given, strength: impl Fn(f32, f3
             }
             let read = |i: usize| of_row(&rows[i], x as f32, levels[i].scale);
             let next = sigmas.iter().position(|level| sigma <= *level).unwrap_or(sigmas.len() - 1);
-            let (below, least) = if next == 0 { (point.map(f32::from), 0.0) } else { (read(next - 1), sigmas[next - 1].powi(2)) };
-            let above = read(next);
-            let share = ((sigma * sigma - least) / (sigmas[next].powi(2) - least)).min(1.0);
-            let mixed: [f32; 4] = std::array::from_fn(|c| below[c] + (above[c] - below[c]) * share);
+            let least = if next == 0 { 0.0 } else { sigmas[next - 1].powi(2) };
+            let share = (sigma * sigma - least) / (sigmas[next].powi(2) - least);
+            let mut mixed = read(next);
+            if share < 1.0 {
+                let below = if next == 0 { point.map(f32::from) } else { read(next - 1) };
+                (0..4).for_each(|c| mixed[c] = below[c] + (mixed[c] - below[c]) * share);
+            }
             *point = if is_kept { kept(mixed, point[3]) } else { mixed.map(|v| (v + 0.5) as u8) };
         }
     }

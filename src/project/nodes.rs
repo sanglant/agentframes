@@ -535,9 +535,9 @@ impl<'a> Painter<'a> {
                     Target::Prop(prop) => prop.is_of_shape(),
                     Target::Effect { .. } => false,
                 };
-                let given = self.motion((placed, item, window), &entries, State::default(), &of_shape);
+                let given = self.part((placed, item, window), &entries, &of_shape);
                 made = self.element(child, item, window, given);
-                let moved = self.part((placed, item, window), &entries);
+                let moved = self.part((placed, item, window), &entries, &is_of_place);
                 for nodes in made.iter_mut().filter(|nodes| !nodes.is_empty()) {
                     *nodes = vec![self.moving(placed, std::mem::take(nodes), child.rect, &moved)];
                 }
@@ -592,11 +592,10 @@ impl<'a> Painter<'a> {
         *tweens = [kept, once].concat();
     }
 
-    /// The place, size, angle and opacity of one part at a time.
-    fn part(&mut self, around: Around, entries: &[(&Motion, f64)]) -> Moved {
+    /// How one part moves, as `motion`, but in a morph without its entrance and exit.
+    fn part(&mut self, around: Around, entries: &[(&Motion, f64)], takes: &dyn Fn(&Target) -> bool) -> Moved {
         let (placed, _, window) = around;
-        let mut moved =
-            self.motion(around, entries, State::default(), &|target| matches!(target, Target::Prop(prop) if !prop.is_of_shape()));
+        let mut moved = self.motion(around, entries, State::default(), takes);
         // The last of them may arrive long after the first, and the first may leave long before the last.
         let late = entries.iter().map(|(_, later)| later.abs()).fold(0.0, f64::max);
         self.stay(placed, State::default(), (&mut moved.state, &mut moved.tweens), (window.0 + late, window.1 - late));
@@ -625,7 +624,7 @@ impl<'a> Painter<'a> {
             if count == 0 {
                 continue;
             }
-            let Moved { tweens, turns, .. } = self.motion(around, &[(entry, first)], State::default(), &|_| true);
+            let Moved { tweens, turns, .. } = self.part(around, &[(entry, first)], &|_| true);
             let turns = turns.into_iter().flat_map(|(_, _, turns)| turns).collect();
             let (by, from) = (words_of::<By>()[by as usize], words_of::<StaggerFrom>()[from as usize]);
             all.push(Staggered { count, each, by: is_text.then_some(by), from, spread: last - first, tweens, turns });
@@ -670,7 +669,7 @@ impl<'a> Painter<'a> {
             let delays: Vec<Vec<f64>> = own.iter().map(|entry| motion::delays(entry, pieces.len())).collect();
             let moved = |(i, piece): (usize, Piece)| {
                 let entries: Vec<(&Motion, f64)> = own.iter().zip(&delays).map(|(entry, delays)| (*entry, delays[i])).collect();
-                (piece, self.part(around, &entries))
+                (piece, self.part(around, &entries, &is_of_place))
             };
             levels.push(Level { by, pieces: pieces.into_iter().enumerate().map(moved).collect() });
         }
@@ -985,6 +984,11 @@ impl Split<'_> {
             }
         }
     }
+}
+
+/// Whether it changes the place, size, angle or look of all that a part shows, and not its shape.
+fn is_of_place(target: &Target) -> bool {
+    matches!(target, Target::Prop(prop) if !prop.is_of_shape())
 }
 
 /// The children that a `stagger` moves one after the other: not the one that only says where the others are seen.

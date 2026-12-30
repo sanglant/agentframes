@@ -650,9 +650,10 @@ struct Flow {
 
 impl Flow {
     fn new(image: &Image, field: &Field, given: &Given) -> Flow {
+        const SMALLEST: f32 = 6.0;
         let size = given.n("size") * field.k;
         let detail = given.n("detail");
-        let step = (size / 2f32.powf(detail - 1.0) / 8.0).clamp(1.0, 32.0);
+        let step = (size / 2f32.powf(detail - 1.0) / 8.0).clamp(2.0 * field.k, 32.0 * field.k);
         let (wide, high) = ((image.width() as f32 / step) as usize + 3, (image.height() as f32 / step) as usize + 3);
         let seed = given.n("seed").round() as u32;
         let time = given.n("evolution") / 360.0 + given.n("speed") * field.t as f32;
@@ -664,7 +665,11 @@ impl Flow {
                 let (x, y) = (((i % (wide + 2)) as f32 - 1.0) * step - left, ((i / (wide + 2)) as f32 - 1.0) * step - top);
                 let (mut sum, mut scale, mut share) = (0.0, 1.0, 1.0);
                 for layer in 0..detail.ceil() as u32 {
-                    let part = (detail - layer as f32).min(1.0);
+                    let seen = (given.n("size") / scale / SMALLEST - 1.0).clamp(0.0, 1.0);
+                    let part = (detail - layer as f32).min(1.0) * if layer == 0 { 1.0 } else { seen };
+                    if part == 0.0 {
+                        break;
+                    }
                     sum += noise(x / size * scale, y / size * scale, time * scale.sqrt(), seed + 31 * layer) * share * part;
                     (scale, share) = (scale * 2.0, share * weaker);
                 }

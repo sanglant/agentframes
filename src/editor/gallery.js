@@ -57,7 +57,7 @@ function keepTiles(key) {
 /** The large picture comes before the small ones. */
 async function stageFirst() { for (let n = 0; n < 40 && S.mode === "montage" && !S.playing && (S.busy || S.picture.key !== wantedPicture().key); n++) await new Promise(done => setTimeout(done, 40)); }
 /** Draws the film with some operations. `make` is asked at the last moment, and answers nothing if the film has moved on. */
-const draftPicture = async make => { await stageFirst(); const body = make(); if (!body) return null; const answer = await fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }); return answer.ok ? answer.blob() : null; };
+const draftPicture = async make => { await stageFirst(); const body = make(); if (!body) return null; const answer = await askDraft(body); return answer && answer.blob(); };
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 function playTile(id) {
@@ -152,7 +152,7 @@ function viewGallery() {
   }
   const isBlend = pop.of === "blend", around = isBlend && parentGroupOf(item);
   return [h("div", { key: "gallery", class: "gallery", role: "dialog", "aria-label": isBlend ? "Blend modes" : "Effects to add", onpointerleave: leaveAll, onfocusin: e => { if (!e.target.closest(".tile")) leaveAll(); }, onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeGallery(); } } },
-    h("header", { class: "pophead" }, h("b", { class: "cut" }, isBlend ? "Blend " : "Add an effect to ", h("span", { translate: "no" }, item.id)), iconButton("x", "Close (Esc)", { onclick: closeGallery })),
+    h("header", { class: "pophead" }, h("b", { class: "cut" }, isBlend ? "Blend modes for " : "Add an effect to ", h("span", { translate: "no" }, item.id)), iconButton("x", "Close (Esc)", { onclick: closeGallery })),
     !hasPicture ? h("p", { key: "why", class: "note" }, "The film has errors, so there are no pictures to try things on. You can still choose.") : isUnseen && h("p", { key: "why", class: "note" }, `${item.id} does not show at the playhead. `, h("button", { class: "link", onclick: () => { const { begin, stop } = timesOfItem(item); seek((begin + stop) / 2, true); } }, "Go to where it does")),
     around && h("p", { key: "around", class: "note" }, `${item.id} is inside `, h("b", { translate: "no" }, around.id), ", so it mixes only with what lies below it in there."),
     viewGalleryBody(pop, groups, { placeholder: isBlend ? null : "Search effects…", about: isBlend ? "Point at one to see it on the picture." : "Point at one to see it on the picture, click it to add it.", none: "The list of effects is not there yet." }))];

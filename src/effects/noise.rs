@@ -263,7 +263,7 @@ impl Clouds {
             add_noise(&mut sum, across, from, step as f32 / cell, depth + own(2), seed, share, self.shape);
             (cell, share, depth) = (cell / 2.0, share / 2.0, depth * 1.6);
         }
-        Coarse::new(sum, across, step, 0.0, image.width() as usize)
+        Coarse::new(sum, across, step as f32, 0.0, image.width() as usize)
     }
 }
 

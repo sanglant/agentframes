@@ -168,7 +168,7 @@ function viewGuides(k) {
 
 /** A menu at the pointer. Each entry is `[name, work, keys, isOff]`, `null` for a line, or `{title}`. */
 function openMenu(entries, x, y) {
-  const all = entries.filter((entry, i, all) => entry !== undefined && entry !== false && (entry !== null || i && all.slice(i + 1).some(Boolean)));
+  const all = entries.filter(entry => entry !== undefined && entry !== false).filter((entry, i, all) => entry !== null || i && all[i - 1] !== null && all.slice(i + 1).some(Boolean));
   S.pop = { kind: "menu", entries: all, x, y, item: S.pick };
   render();
   setTimeout(() => $("pop").querySelector("button:not(:disabled)")?.focus({ preventScroll: true }));

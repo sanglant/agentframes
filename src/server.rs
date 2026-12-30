@@ -115,6 +115,10 @@ impl Editor {
     fn connection(self: &Arc<Self>, mut stream: &TcpStream) -> Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut reader = BufReader::new(stream);
+        // A browser connects before it has something to ask, and would take an answer to nothing for that to its next request.
+        if reader.fill_buf().map_or(true, |begun| begun.is_empty()) {
+            return Ok(());
+        }
         let request = match read(&mut reader) {
             Ok(request) => request,
             Err(e) => return send(&mut stream, json_answer("400 Bad Request", &app::failure(&e))),
@@ -231,16 +235,13 @@ impl Editor {
             }
             ("POST", "/api/draft") => {
                 let body = body()?;
-                let time = body["t"].as_f64().context("`t` is missing: seconds of the film")?;
-                let ops = if body["ops"].is_null() { json!([]) } else { body["ops"].clone() };
-                if body["boxes"] == true {
-                    return Ok(json_answer("200 OK", &app::draft_boxes(dir, body["output"].as_str(), time, ops)?));
-                }
-                let width = body["w"].as_u64().unwrap_or(1280) as usize;
-                let is_clear = body["clear"] == true;
-                let body =
-                    app::draft(dir, body["output"].as_str(), time, width, body["area"].as_str().map(area).transpose()?, is_clear, ops)?;
-                return Ok(Answer { status: "200 OK", kind: if is_clear { "image/png" } else { "image/jpeg" }, body });
+                return self.draft(&body).or_else(|e| match body["base"].as_str() {
+                    // Tried on a film that has changed meanwhile, it is late and not wrong.
+                    Some(base) if Store::open(dir)?.project()?.revision() != base => {
+                        Ok(Answer { status: "204 No Content", kind: "text/plain", body: Vec::new() })
+                    }
+                    _ => Err(e),
+                });
             }
             ("POST", "/api/undo") => app::undo(dir, body()?["seq"].as_u64().context("`seq` is missing")?, Author::Editor)?,
             ("POST", "/api/part") => {
@@ -298,6 +299,20 @@ impl Editor {
             _ => return Ok(json_answer("404 Not Found", &json!({ "error": "not_found", "message": "there is nothing here" }))),
         };
         Ok(json_answer("200 OK", &told))
+    }
+
+    /// The film with operations that are not written: its picture, or where its boxes are.
+    fn draft(&self, asked: &Value) -> Result<Answer> {
+        let (dir, output) = (&self.dir, asked["output"].as_str());
+        let time = asked["t"].as_f64().context("`t` is missing: seconds of the film")?;
+        let ops = if asked["ops"].is_null() { json!([]) } else { asked["ops"].clone() };
+        if asked["boxes"] == true {
+            return Ok(json_answer("200 OK", &app::draft_boxes(dir, output, time, ops)?));
+        }
+        let width = asked["w"].as_u64().unwrap_or(1280) as usize;
+        let is_clear = asked["clear"] == true;
+        let body = app::draft(dir, output, time, width, asked["area"].as_str().map(area).transpose()?, is_clear, ops)?;
+        Ok(Answer { status: "200 OK", kind: if is_clear { "image/png" } else { "image/jpeg" }, body })
     }
 
     /// The notes, and who can be sent some.

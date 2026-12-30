@@ -77,13 +77,19 @@ impl Editor {
     }
 
     fn ask(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let (status, told) = self.raw(method, path, body);
+        (status, serde_json::from_slice(&told).unwrap())
+    }
+
+    fn raw(&self, method: &str, path: &str, body: Value) -> (u16, Vec<u8>) {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         let body = if method == "GET" { String::new() } else { body.to_string() };
         let head = format!("Host: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}", self.port, body.len());
         write!(stream, "{method} {path} HTTP/1.1\r\n{head}\r\n\r\n{body}").unwrap();
-        let mut all = String::new();
-        stream.read_to_string(&mut all).unwrap();
-        (all[9..12].parse().unwrap(), serde_json::from_str(all.split_once("\r\n\r\n").unwrap().1).unwrap())
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).unwrap();
+        let begin = all.windows(4).position(|four| four == b"\r\n\r\n").unwrap() + 4;
+        (std::str::from_utf8(&all[9..12]).unwrap().parse().unwrap(), all.split_off(begin))
     }
 
     fn get(&self, path: &str) -> Value {
@@ -387,4 +393,30 @@ fn notes_over_the_command_line_and_mcp() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(Path::new(place).join("notes.json").is_file());
+}
+
+#[test]
+fn a_picture_that_is_asked_for_too_late_is_no_mistake() {
+    let dir = TempDir::new();
+    let film = film(&dir);
+    let editor = Editor::open(program(&dir, &["open", film.to_str().unwrap(), "--port", "0"]), 1);
+    let told = editor.get("/api/film");
+    let base = told["revision"].as_str().unwrap().to_string();
+    let late = json!({ "id": "late", "layout": told["script"]["scenes"][0]["layout"], "length": 1 });
+    let scene = json!([{ "op": "insert", "path": "script/scenes", "value": late }]);
+    let draft = |base: &str| editor.raw("POST", "/api/draft", json!({ "base": base, "t": 0.1, "w": 160, "ops": scene }));
+
+    let (status, picture) = draft(&base);
+    assert!(status == 200 && picture.starts_with(&[0xff, 0xd8]), "{status}");
+    let now = editor.post("/api/edit", json!({ "base": base, "ops": scene }))["revision"].as_str().unwrap().to_string();
+    // The film has the scene by now: for a picture of the film before that is late, for one of the present film it is wrong.
+    assert_eq!(draft(&base), (204, Vec::new()));
+    assert_eq!(draft(&now).0, 400);
+
+    // A browser opens connections ahead. One that asks nothing gets no answer that it could take for that to another question.
+    let mut silent = TcpStream::connect(("127.0.0.1", editor.port)).unwrap();
+    silent.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut told = Vec::new();
+    silent.read_to_end(&mut told).unwrap();
+    assert_eq!(told, b"");
 }

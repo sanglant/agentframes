@@ -1,25 +1,25 @@
 #![allow(deprecated)] // gradient_shader
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{ensure, Context, Result};
+use multiversion::multiversion;
 use skia_safe::canvas::{SaveLayerRec, SrcRectConstraint};
 use skia_safe::font_arguments::{variation_position::Coordinate, VariationPosition};
 use skia_safe::paint::{Cap as PaintCap, Join as PaintJoin, Style as PaintStyle};
 use skia_safe::textlayout::{FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider};
 use skia_safe::{
-    color_filters, dash_path_effect, gradient_shader, image_filters, surfaces, svg, BlendMode, Canvas, ClipOp, Color, CubicResampler, Data,
-    FilterMode, FontArguments, FontMgr, FourByteTag, IRect, Image, Matrix, MipmapMode, Paint, Path as SkPath, PathMeasure, Point, RRect,
-    Rect, RoundOut, SamplingOptions, TileMode, Typeface,
+    color_filters, dash_path_effect, gradient_shader, image_filters, images, luma_color_filter, surfaces, svg, BlendMode, Canvas, ClipOp,
+    Color, CubicResampler, Data, FilterMode, FontArguments, FontMgr, FourByteTag, IRect, Image, ImageInfo, Matrix, MipmapMode, Paint,
+    Path as SkPath, PathMeasure, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode, Typeface,
 };
 
 use crate::effects::{self, Field};
 use crate::live::Kept;
-use crate::model::{Effect, Fill, Font, Node, Reel, Shadow, Shape, Span, State, Stroke};
-use crate::model::{Line, Tip};
+use crate::model::{Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Reel, Shadow, Shape, Span, State, Stroke, Tip};
 use crate::passage;
 
 /// The longest side of a picture, a film or a surface drawn ahead.
@@ -71,6 +71,8 @@ pub struct Assets<'s> {
     /// Pictures with their effects done: those that never change, and those of one moment.
     done: RefCell<HashMap<String, Option<Image>>>,
     moment: RefCell<(f64, HashMap<String, Option<Image>>)>,
+    /// The time of the frame while something is painted at several times for it.
+    frame: Cell<Option<f64>>,
 }
 
 /// For colours that `render::validate` has already accepted.
@@ -218,6 +220,7 @@ impl<'s> Assets<'s> {
             shadows: Default::default(),
             done: Default::default(),
             moment: Default::default(),
+            frame: Cell::new(None),
         })
     }
 
@@ -354,12 +357,42 @@ fn grow_for_shadow(r: &mut Rect, shadow: &Shadow) {
 
 /// Device-space box that holds every pixel the node can touch at `t`.
 pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
-    let s = node.at(t);
-    if s.opacity <= 0.0 {
+    reached(node, t, ctm, false)
+}
+
+/// The same; `is_exposed` is for a node inside of one that is painted at several times, which shows only one time then.
+fn reached(node: &Node, t: f64, ctm: &Matrix, is_exposed: bool) -> Rect {
+    let at = |t: f64, is_exposed: bool| {
+        let s = node.at(t);
+        if s.opacity <= 0.0 {
+            return Rect::new_empty();
+        }
+        let r = unplaced(&node.now(t), &s, t, is_exposed);
+        Matrix::concat(ctm, &transform(node, &s)).map_rect(r).0
+    };
+    let Some(exposure) = Exposure::of(node, t).filter(|_| !is_exposed) else { return at(t, is_exposed) };
+    if node.at(t).opacity <= 0.0 {
         return Rect::new_empty();
     }
-    let node = &*node.now(t);
-    let mut r = content(node, &s, t);
+    let boxes = exposure.looks().map(|t| at(t, true));
+    let mut all = Rect::new_empty();
+    boxes.iter().for_each(|r| all.join(*r));
+    // Between two looks a turning corner swings out a little.
+    let step = |pair: &[Rect]| {
+        let [a, b] = [pair[0], pair[1]].map(|r| [r.left, r.top, r.right, r.bottom]);
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    };
+    let swing = boxes.windows(2).map(step).fold(0.0, f32::max) / 8.0;
+    if all.is_empty() {
+        all
+    } else {
+        all.with_outset((swing, swing))
+    }
+}
+
+/// The box of all that a node paints, before it is put in its place.
+fn unplaced(node: &Node, s: &State, t: f64, is_exposed: bool) -> Rect {
+    let mut r = content(node, s, t, is_exposed);
     if r.is_empty() {
         return r;
     }
@@ -370,7 +403,7 @@ pub fn bounds(node: &Node, t: f64, ctm: &Matrix) -> Rect {
     if let Some(shadow) = &node.drop {
         grow_for_shadow(&mut r, shadow);
     }
-    Matrix::concat(ctm, &transform(node, &s)).map_rect(r).0
+    r
 }
 
 /// What the effects of a node can paint on, if its content fills `r`.
@@ -381,12 +414,9 @@ fn affected(node: &Node, mut r: Rect, t: f64) -> Rect {
 }
 
 /// The box of what a node shows itself, in its own coordinates and without its effects.
-fn content(node: &Node, s: &State, t: f64) -> Rect {
+fn content(node: &Node, s: &State, t: f64, is_exposed: bool) -> Rect {
     let mut r = match &node.shape {
-        Shape::Group { children } => children.iter().fold(Rect::new_empty(), |mut acc, c| {
-            acc.join(bounds(c, t, &Matrix::default()));
-            acc
-        }),
+        Shape::Group { children } => all_of(children, t, is_exposed),
         Shape::Video(reel) if !reel.shows(t) => return Rect::new_empty(),
         _ => Rect::from_xywh(node.x, node.y, node.w, node.h),
     };
@@ -413,7 +443,18 @@ fn content(node: &Node, s: &State, t: f64) -> Rect {
     if clips(node, s) && !r.intersect(clip_rect(node, s)) {
         return Rect::new_empty();
     }
+    let mask = node.mask.as_ref().filter(|mask| !mask.invert);
+    if mask.is_some_and(|mask| !r.intersect(reached(&mask.node, t, &Matrix::default(), is_exposed))) {
+        return Rect::new_empty();
+    }
     r
+}
+
+fn all_of(nodes: &[Node], t: f64, is_exposed: bool) -> Rect {
+    nodes.iter().fold(Rect::new_empty(), |mut all, node| {
+        all.join(reached(node, t, &Matrix::default(), is_exposed));
+        all
+    })
 }
 
 /// Boxes that differ between two times.
@@ -426,9 +467,12 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
         let differs = a != b
             || node.turns.iter().any(|turn| turn.differs(before, now))
             || node.effects.iter().any(|effect| effect.differs(before, now))
-            || matches!(&node.shape, Shape::Video(reel) if reel.shows(before) || reel.shows(now));
+            || matches!(&node.shape, Shape::Video(reel) if reel.shows(before) || reel.shows(now))
+            // One that has just come to rest is still blurred in the picture before.
+            || Exposure::of(node, before).is_some()
+            || Exposure::of(node, now).is_some();
         // What is made from all of its content changes as a whole.
-        let is_whole = b.blur > 0.0 || node.drop.is_some() || !node.effects.is_empty() || node.mask.is_some() || node.shutter.is_some();
+        let is_whole = b.blur > 0.0 || node.drop.is_some() || !node.effects.is_empty() || node.mask.is_some();
         match &node.shape {
             Shape::Group { children } if !differs && !is_whole => {
                 damage(children, before, now, &Matrix::concat(ctm, &transform(node, &b)), into);
@@ -452,17 +496,20 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
 /// Where something is blurred that lies below, with how far the blur reads around it.
 pub fn covers(nodes: &[Node], t: f64, ctm: &Matrix, into: &mut Vec<(Rect, f32)>) {
     for node in nodes {
-        let state = node.at(t);
-        if state.opacity <= 0.0 {
+        if node.at(t).opacity <= 0.0 {
             continue;
         }
-        match &node.shape {
-            Shape::Cover { amount, .. } => {
-                let scale = ctm.map_radius(1.0).unwrap_or(1.0).max(1.0) * (state.scale * state.scale_x.max(state.scale_y)).max(1.0);
-                into.push((bounds(node, t, ctm), amount * 3.0 * scale + 2.0));
+        let times = Exposure::of(node, t).map_or(vec![t], |exposure| exposure.looks().to_vec());
+        for t in times {
+            let state = node.at(t);
+            match &node.shape {
+                Shape::Cover { amount, .. } => {
+                    let scale = ctm.map_radius(1.0).unwrap_or(1.0).max(1.0) * (state.scale * state.scale_x.max(state.scale_y)).max(1.0);
+                    into.push((bounds(node, t, ctm), amount * 3.0 * scale + 2.0));
+                }
+                Shape::Group { children } => covers(children, t, &Matrix::concat(ctm, &transform(node, &state)), into),
+                _ => {}
             }
-            Shape::Group { children } => covers(children, t, &Matrix::concat(ctm, &transform(node, &state)), into),
-            _ => {}
         }
     }
 }
@@ -618,10 +665,12 @@ impl Easel {
 
 /// The node with its effects.
 fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
-    let r = content(node, s, t);
+    let r = content(node, s, t, assets.frame.get().is_some());
     if r.is_empty() {
         return;
     }
+    // What runs by itself, such as grain, shows one picture for a frame, or it would add up to an even grey.
+    let clock = assets.frame.get().unwrap_or(t);
     let is_still =
         !matches!(node.shape, Shape::Video(_)) && node.inside().all(Node::is_static) && node.effects.iter().all(Effect::is_static);
     let Some(easel) = Easel::new(canvas, affected(node, r, t), is_still) else { return };
@@ -629,11 +678,11 @@ fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
         (&node.shape, &node.effects, [node.x, node.y, node.w, node.h], node.clip, &node.mask, [s.clip_right, s.clip_bottom, s.drawn]);
     let key = format!("{} {}", easel.key(), serde_json::to_string(&look).expect("nodes are plain data"));
     let made = assets.finished(key, Some(t).filter(|_| !is_still), || {
-        let field = easel.field(Rect::from_xywh(node.x, node.y, node.w, node.h), t);
+        let field = easel.field(Rect::from_xywh(node.x, node.y, node.w, node.h), clock);
         let mut image = easel.paint(|canvas| cut(canvas, assets, node, s, t))?;
         for effect in &node.effects {
             let Some(spec) = effects::named(&effect.kind) else { continue };
-            image = (spec.run)(&image, &field, &effect.given(t)).unwrap_or(image);
+            image = (spec.run)(&image, &field, &effect.given(clock)).unwrap_or(image);
         }
         Some(image)
     });
@@ -695,25 +744,83 @@ fn holds_slice(node: &Node) -> bool {
     }
 }
 
+/// How the node mixes with what lies below it. A node that only holds another one mixes as that one does.
+fn blend_of(node: &Node) -> Option<Blend> {
+    node.blend.or_else(|| {
+        if let Shape::Group { children } = &node.shape {
+            children.first().filter(|_| children.len() == 1).and_then(blend_of)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether children mix with each other, and so with nothing outside of the node.
+fn is_mixed(node: &Node) -> bool {
+    matches!(&node.shape, Shape::Group { children } if children.len() > 1 && children.iter().any(|child| blend_of(child).is_some()))
+}
+
+fn mode(blend: Blend) -> BlendMode {
+    match blend {
+        Blend::Multiply => BlendMode::Multiply,
+        Blend::Screen => BlendMode::Screen,
+        Blend::Overlay => BlendMode::Overlay,
+        Blend::Darken => BlendMode::Darken,
+        Blend::Lighten => BlendMode::Lighten,
+        Blend::ColorDodge => BlendMode::ColorDodge,
+        Blend::ColorBurn => BlendMode::ColorBurn,
+        Blend::HardLight => BlendMode::HardLight,
+        Blend::SoftLight => BlendMode::SoftLight,
+        Blend::Difference => BlendMode::Difference,
+        Blend::Exclusion => BlendMode::Exclusion,
+        Blend::Hue => BlendMode::Hue,
+        Blend::Saturation => BlendMode::Saturation,
+        Blend::Color => BlendMode::Color,
+        Blend::Luminosity => BlendMode::Luminosity,
+        Blend::Add => BlendMode::Plus,
+    }
+}
+
 pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
-    let s = node.at(t);
+    let exposure = Exposure::of(node, t).filter(|_| assets.frame.get().is_none());
+    if let Some(exposure) = exposure {
+        assets.frame.set(Some(t));
+        let is_done = expose(canvas, assets, node, t, &exposure);
+        assets.frame.set(None);
+        if is_done {
+            return;
+        }
+    }
+    layer(canvas, assets, node, &node.at(t), t);
+}
+
+/// The node as this state places it.
+fn layer(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     if s.opacity <= 0.0 {
         return;
     }
     let node = &*node.now(t);
+    let is_exposed = assets.frame.get().is_some();
     let depth = canvas.save();
-    canvas.concat(&transform(node, &s));
+    canvas.concat(&transform(node, s));
     // A layer of its own would have nothing below that could be blurred.
-    let layered = (s.opacity < 1.0 || s.blur > 0.0) && !matches!(node.shape, Shape::Cover { .. });
-    if layered {
+    let is_cover = matches!(node.shape, Shape::Cover { .. });
+    let is_faded = s.opacity < 1.0 || s.blur > 0.0;
+    let blend = if is_faded { blend_of(node) } else { node.blend };
+    let is_apart = blend.is_some() || is_mixed(node);
+    if (is_faded || is_apart) && !is_cover {
         let mut paint = Paint::default();
-        paint.set_alpha_f(s.opacity);
+        paint.set_alpha_f(s.opacity).set_blend_mode(blend.map_or(BlendMode::SrcOver, mode));
         if s.blur > 0.0 {
             paint.set_image_filter(image_filters::blur((s.blur, s.blur), TileMode::Decal, None, None));
         }
         // A layer as large as the screen for every letter of a text would take most of the time.
         let is_bare = node.drop.is_none() && node.effects.is_empty();
-        let room = (is_bare && holds_slice(node)).then(|| content(node, &s, t));
+        let room = if is_apart && s.blur <= 0.0 {
+            Some(unplaced(node, s, t, is_exposed))
+        } else {
+            (is_bare && holds_slice(node)).then(|| content(node, s, t, is_exposed))
+        };
         let mut layer = SaveLayerRec::default().paint(&paint);
         if let Some(room) = &room {
             layer = layer.bounds(room);
@@ -721,10 +828,7 @@ pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
         canvas.save_layer(&layer);
     }
     if let (Some(d), Shape::Group { children }) = (&node.drop, &node.shape) {
-        let content = children.iter().fold(Rect::new_empty(), |mut acc, c| {
-            acc.join(bounds(c, t, &Matrix::default()));
-            acc
-        });
+        let content = all_of(children, t, is_exposed);
         if !content.is_empty() {
             if let Some((image, area)) = cast(d, content, device_scale(canvas), |c| children.iter().for_each(|n| draw(c, assets, n, t))) {
                 put(canvas, &image, area);
@@ -732,21 +836,272 @@ pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
         }
     }
     if node.effects.is_empty() {
-        cut(canvas, assets, node, &s, t);
+        cut(canvas, assets, node, s, t);
     } else {
-        affect(canvas, assets, node, &s, t);
+        affect(canvas, assets, node, s, t);
     }
     canvas.restore_to_count(depth);
 }
 
-/// The shape of the node, cut to its box if it has to be.
+/// The shape of the node, cut to its box and to its mask if it has to be.
 fn cut(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
+    let depth = canvas.save();
+    let room = node.mask.as_ref().map(|_| content(node, s, t, assets.frame.get().is_some()));
+    if let Some(room) = &room {
+        if room.is_empty() {
+            return;
+        }
+        canvas.save_layer(&SaveLayerRec::default().bounds(room));
+    }
+    let inner = canvas.save();
     if clips(node, s) {
         let r = clip_rect(node, s);
         let radius = node.clip.unwrap_or(0.0);
         canvas.clip_rrect(RRect::new_rect_xy(r, radius, radius), ClipOp::Intersect, true);
     }
     shape(canvas, assets, node, t);
+    canvas.restore_to_count(inner);
+    if let (Some(room), Some(mask)) = (&room, &node.mask) {
+        let mut keep = Paint::default();
+        keep.set_blend_mode(if mask.invert { BlendMode::DstOut } else { BlendMode::DstIn });
+        if mask.by == MaskBy::Light {
+            keep.set_color_filter(luma_color_filter::new());
+        }
+        canvas.save_layer(&SaveLayerRec::default().bounds(room).paint(&keep));
+        draw(canvas, assets, &mask.node, t);
+    }
+    canvas.restore_to_count(depth);
+}
+
+/// The time for which a node is exposed that moves in it.
+#[derive(Clone, Copy, Debug)]
+struct Exposure {
+    from: f64,
+    to: f64,
+}
+
+impl Exposure {
+    /// `None` for a node that stands still or has no shutter. What it holds has shutters of its own.
+    fn of(node: &Node, t: f64) -> Option<Exposure> {
+        let half = node.shutter.filter(|seconds| *seconds > 0.0)? / 2.0;
+        if node.tweens.is_empty() && node.turns.is_empty() || matches!(node.shape, Shape::Cover { .. }) {
+            return None;
+        }
+        let (mut from, mut to) = (t - half, t + half);
+        jumps(node, (from, to), &mut |at| {
+            if at <= t {
+                from = from.max(at);
+            } else {
+                to = to.min(at - 1e-6);
+            }
+        });
+        let exposure = Exposure { from, to };
+        exposure.moves(node).then_some(exposure)
+    }
+
+    fn at(&self, share: f64) -> f64 {
+        self.from + (self.to - self.from) * share
+    }
+
+    /// Some moments of it, with both ends.
+    fn looks(&self) -> [f64; 9] {
+        std::array::from_fn(|i| self.at(i as f64 / 8.0))
+    }
+
+    /// Whether the node gets another place or another shape in this time. Fading alone needs no more than one picture.
+    fn moves(&self, node: &Node) -> bool {
+        let outline = |t: f64| State { opacity: 1.0, blur: 0.0, ..node.at(t) };
+        let first = outline(self.from);
+        !node.tweens.is_empty() && self.looks()[1..].iter().any(|t| outline(*t) != first) || self.turns(node)
+    }
+
+    fn turns(&self, node: &Node) -> bool {
+        node.turns.iter().any(|turn| turn.part == Part::D && turn.differs(self.from, self.to))
+    }
+
+    /// Whether something in the node moves in it, or the node changes its shape.
+    fn is_loose(&self, node: &Node) -> bool {
+        let sizes = |t: f64| resting_state(&node.at(t));
+        let first = sizes(self.from);
+        self.looks()[1..].iter().any(|t| sizes(*t) != first) || self.turns(node) || node.inside().any(|inner| self.shifts(inner))
+    }
+
+    fn shifts(&self, node: &Node) -> bool {
+        self.moves(node) || node.inside().any(|inner| self.shifts(inner))
+    }
+
+    /// The longest way in pixels that a corner of the node, or of something in it, takes from one place to the next.
+    fn way(&self, node: &Node, places: &[Matrix; 9]) -> f32 {
+        let looks = self.looks();
+        let states = looks.map(|t| node.at(t));
+        let placed: [Matrix; 9] = std::array::from_fn(|i| Matrix::concat(&places[i], &transform(node, &states[i])));
+        let corners: [[Point; 4]; 9] = std::array::from_fn(|i| {
+            let [w, h, _] = states[i].sizes();
+            let (w, h) = (w.unwrap_or(node.w) - states[i].clip_right, h.unwrap_or(node.h) - states[i].clip_bottom);
+            placed[i].map_rect_to_quad(Rect::from_xywh(node.x, node.y, w, h))
+        });
+        let side = Point::distance(corners[0][0], corners[0][1]).max(Point::distance(corners[0][1], corners[0][2]));
+        let mut way = (0..4).map(|i| corners.windows(2).map(|two| Point::distance(two[0][i], two[1][i])).sum()).fold(0.0, f32::max);
+        way += states.windows(2).map(|two| (two[0].drawn - two[1].drawn).abs() * side).sum::<f32>();
+        for turn in node.turns.iter().filter(|turn| turn.part == Part::D && turn.differs(self.from, self.to)) {
+            way += side * ((self.to - self.from) / turn.dur.max(1e-6)).min(1.0) as f32;
+        }
+        node.inside().map(|inner| self.way(inner, &placed)).fold(way, f32::max)
+    }
+}
+
+/// The state without what only puts the picture of a node somewhere.
+fn resting_state(s: &State) -> State {
+    State { opacity: 1.0, x: 0.0, y: 0.0, scale: 1.0, scale_x: 1.0, scale_y: 1.0, rotation: 0.0, blur: 0.0, ..*s }
+}
+
+/// Finds when something in the node changes at once: it appears, an ease makes a step, a loop starts again. Such a change is
+/// no way that could be blurred, so no exposure goes over it.
+fn jumps(node: &Node, (from, to): (f64, f64), found: &mut dyn FnMut(f64)) {
+    let mut entry = |at: f64, dur: f64, ease: Ease, again: Option<Again>| {
+        let steps = if let Ease::Steps(n) = ease { u32::from(n) } else { 0 };
+        let own = |i: u32| if dur <= 0.0 { at } else { at + dur * f64::from(i) / f64::from(steps + 1) };
+        let owns = if dur <= 0.0 { 0..1 } else { 1..steps + 1 };
+        let Some(again) = again.filter(|again| again.length + again.pause > 0.0) else { return owns.for_each(|i| found(own(i))) };
+        let span = again.length + again.pause;
+        let play = |t: f64| ((t - again.at) / span).floor().clamp(0.0, f64::from(again.times)) as u32;
+        for n in play(from)..=play(to) {
+            let start = again.at + f64::from(n) * span;
+            let is_back = again.yoyo && n % 2 == 1;
+            owns.clone().for_each(|i| found(if is_back { start + again.length - (own(i) - again.at) } else { start + own(i) - again.at }));
+            if n > 0 && !again.yoyo {
+                found(start);
+            }
+        }
+    };
+    node.tweens.iter().for_each(|tween| entry(tween.at, tween.dur, tween.ease, tween.again));
+    node.turns.iter().for_each(|turn| entry(turn.at, turn.dur, turn.ease, turn.again));
+    if let Shape::Video(reel) = &node.shape {
+        entry(reel.at, 0.0, Ease::None, None);
+        entry(reel.at + reel.seconds, 0.0, Ease::None, None);
+    }
+    node.inside().for_each(|inner| jumps(inner, (from, to), found));
+}
+
+/// The node painted once, to be moved, turned and scaled as a picture: with its matrix, and the box that it fills.
+struct Still {
+    image: Image,
+    back: Matrix,
+    room: Rect,
+}
+
+impl Still {
+    /// A picture of more pixels than this would cost more than it saves.
+    const MOST: i64 = 1 << 25;
+
+    fn new(canvas: &Canvas, assets: &Assets, node: &Node, t: f64, exposure: &Exposure) -> Option<Still> {
+        let now = node.at(t);
+        let s = State { blur: now.blur, ..resting_state(&now) };
+        // With a clear border the edges stay soft when it is turned.
+        let room = unplaced(&node.now(t), &s, t, true).with_outset((2.0, 2.0));
+        let size = |s: &State| (s.scale * s.scale_x.abs().max(s.scale_y.abs())).abs();
+        let largest = exposure.looks().map(|t| node.at(t)).into_iter().max_by(|a, b| size(a).total_cmp(&size(b)))?;
+        canvas.save();
+        canvas.concat(&transform(node, &largest));
+        let easel = Easel::new(canvas, room, true);
+        canvas.restore();
+        let easel = easel.filter(|easel| i64::from(easel.size.0) * i64::from(easel.size.1) <= Still::MOST)?;
+        Some(Still { image: easel.paint(|canvas| layer(canvas, assets, node, &s, t))?, back: easel.to.invert()?, room })
+    }
+}
+
+/// Whether something in the node blurs what lies below it.
+fn holds_cover(node: &Node) -> bool {
+    match &node.shape {
+        Shape::Cover { .. } => true,
+        Shape::Group { children } => children.iter().any(holds_cover),
+        _ => false,
+    }
+}
+
+/// What has been painted in this area of the screen so far.
+fn painted(canvas: &Canvas, area: IRect) -> Option<Vec<u8>> {
+    let below = canvas.access_top_layer_pixels()?;
+    let (left, width) = ((area.left - below.origin.x) as usize * 4, area.width() as usize * 4);
+    let rows = (area.top..area.bottom).map(|y| (y - below.origin.y) as usize * below.row_bytes + left);
+    Some(rows.flat_map(|row| below.pixels[row..row + width].iter().copied()).collect())
+}
+
+/// Paints the node at many moments of its exposure and shows the mean of these pictures. `false` if it moves so little that
+/// one picture is enough.
+fn expose(canvas: &Canvas, assets: &Assets, node: &Node, t: f64, exposure: &Exposure) -> bool {
+    let ctm = canvas.local_to_device_as_3x3();
+    let way = exposure.way(node, &[ctm; 9]);
+    if way < 0.5 {
+        return false;
+    }
+    let all: IRect = bounds(node, t, &ctm).round_out();
+    let Some(area) = canvas.device_clip_bounds().and_then(|clip| IRect::intersect(&clip, &all.with_outset((1, 1)))) else { return true };
+    // What blurs needs its ground, so that is part of every picture then.
+    let below = if holds_cover(node) { painted(canvas, area) } else { None };
+    let still = if below.is_none() && !exposure.is_loose(node) { Still::new(canvas, assets, node, t, exposure) } else { None };
+    let (w, h) = (area.width() as usize, area.height() as usize);
+    let info = ImageInfo::new_n32_premul((area.width(), area.height()), None);
+    let (mut px, mut sums) = (vec![0; w * h * 4], vec![0; w * h * 4]);
+    // One for every pixel of the way, but as many as a sum of 16 bits and the time allow.
+    let count = way.ceil().clamp(8.0, 64.0) as usize;
+    for i in 0..count {
+        let t = exposure.at((i as f64 + 0.5) / count as f64);
+        let s = node.at(t);
+        let mut part = area;
+        if let Some(still) = &still {
+            let seen: IRect = Matrix::concat(&ctm, &transform(node, &s)).map_rect(still.room).0.round_out();
+            let Some(seen) = IRect::intersect(&seen, &area) else { continue };
+            part = seen;
+        }
+        let part = part.with_offset((-area.left, -area.top));
+        if let Some(below) = &below {
+            px.copy_from_slice(below);
+        }
+        let mut surface = surfaces::wrap_pixels(&info, &mut px, w * 4, None).expect("the pixels have the size of the area");
+        let c = surface.canvas();
+        c.clip_irect(part, None);
+        if below.is_none() {
+            c.clear(Color::TRANSPARENT);
+        }
+        c.translate((-area.left as f32, -area.top as f32)).concat(&ctm);
+        if let Some(still) = &still {
+            let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+            c.concat(&transform(node, &s)).concat(&still.back);
+            c.draw_image_with_sampling_options(&still.image, (0, 0), smooth, Some(Paint::default().set_alpha_f(s.opacity)));
+        } else {
+            layer(c, assets, node, &s, t);
+        }
+        drop(surface);
+        add(&px, &mut sums, w, part);
+    }
+    mean(&sums, count as u32, &mut px);
+    let Some(image) = images::raster_from_data(&info, Data::new_copy(&px), w * 4) else { return false };
+    let mut paint = Paint::default();
+    paint.set_blend_mode(if below.is_some() { BlendMode::Src } else { blend_of(node).map_or(BlendMode::SrcOver, mode) });
+    canvas.save();
+    canvas.reset_matrix();
+    canvas.draw_image(&image, (area.left, area.top), Some(&paint));
+    canvas.restore();
+    true
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn add(px: &[u8], sums: &mut [u16], w: usize, part: IRect) {
+    for y in part.top as usize..part.bottom as usize {
+        let row = (y * w + part.left as usize) * 4..(y * w + part.right as usize) * 4;
+        for (sum, n) in sums[row.clone()].iter_mut().zip(&px[row]) {
+            *sum += u16::from(*n);
+        }
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn mean(sums: &[u16], count: u32, px: &mut [u8]) {
+    let share = (65536 + count / 2) / count;
+    for (n, sum) in px.iter_mut().zip(sums) {
+        *n = ((u32::from(*sum) * share + 32768) >> 16) as u8;
+    }
 }
 
 /// The paint of a line around letters. Half of a stroke lies inside them, hidden by the letters themselves.

@@ -30,14 +30,16 @@ async function load() {
     return render();
   }
   const first = !S.film, wasAt = S.changes.at(-1)?.seq ?? 0, before = timesOf(S.sel), changed = S.film?.revision !== film.revision;
-  Object.assign(S, { film, line, findings: check.findings, changes: history.changes, broken: null, offline: false });
-  if (changed) { S.blocked.clear(); S.playError = null; }
+  S.changes = history.changes;
   // Every undo adds an entry, so a long chain of them reaches back behind the ones that were read. More are slow to read.
   const seqs = new Set(S.changes.map(change => change.seq));
   if (S.changes.length >= S.reach && S.reach < 1000 && (S.changes.some(change => change.undoes != null && !seqs.has(change.undoes)) || !nextUndo(steps()))) {
     S.reach = 1000;
     S.changes = (await api(`/api/history?count=${S.reach}`).catch(() => history)).changes;
   }
+  // From here to the choice of the output nothing may wait, or a picture would be asked of an output that is not there.
+  Object.assign(S, { film, line, findings: check.findings, broken: null, offline: false });
+  if (changed) { S.blocked.clear(); S.playError = null; }
   // Selecting something new waits for the film that has it.
   const landing = S.landing;
   S.landing = null;
@@ -142,7 +144,7 @@ async function saving(path, isRetry) {
   try {
     const ops = draft.ops ? draft.ops(sent) : [sent === undefined ? { op: "remove", path } : { op: "set", path, value: sent }];
     const told = ops.length ? await api("/api/edit", { base: S.film.revision, ops }) : null;
-    if (told) S.own.add(told.seq);
+    if (told) { S.own.add(told.seq); fields.set(told.seq, path); }
     Object.assign(draft, { was: sent, state: "typing" });
     await load();
     tellSlipped(told?.slipped);
@@ -184,6 +186,7 @@ const bare = message => message.replace(/^(script|template)\/\S+: (?=\S)/, "");
 /** A change by a button or a pointer. `make` gets the newest film and returns the operations. A pointer gives as `base` the
  *  revision it started from, so that nobody else's change of the same value is overwritten. */
 async function act(make, label, after, base) {
+  const active = document.activeElement, field = active?.matches("input:not([type=checkbox])") ? active : {};
   S.busy++;
   await flush();
   return serial(async () => {
@@ -201,6 +204,7 @@ async function act(make, label, after, base) {
         told = await send(S.film.revision);
       }
       S.own.add(told.seq);
+      fields.set(told.seq, field);
       S.clash = null;
       S.landing = after;
       await load();
@@ -270,6 +274,8 @@ const show = tab => { S.tab = tab; render(); };
 
 // ---------- History. Saves of one field while typing are one step for the user.
 
+/** What each save of this page came from: the path of what was typed, the slider or field in use, or else something of its own. */
+const fields = new Map();
 function steps() {
   const by = new Map(S.changes.map(change => [change.seq, change]));
   const undoers = seq => S.changes.filter(change => change.undoes === seq);
@@ -279,8 +285,8 @@ function steps() {
   const group = new Map(), found = [];
   S.changes.forEach((change, i) => {
     const last = S.changes[i - 1];
-    const isTyping = last && [last, change].every(({ author, undoes, ops }) => author === "editor" && undoes == null && ops.length === 1 && ops[0].op === "set")
-      && same(last.touched, change.touched) && change.at - last.at < 20000;
+    const isTyping = last && [last, change].every(({ author, undoes }) => author === "editor" && undoes == null) && change.at - last.at < 20000 && fields.get(last.seq) === fields.get(change.seq)
+      && (typeof fields.get(change.seq) === "string" || [last, change].every(({ ops }) => ops.length === 1 && ops[0].op === "set") && same(last.touched, change.touched));
     group.set(change.seq, isTyping ? group.get(last.seq) : change.seq);
   });
   for (const change of S.changes) {
@@ -302,10 +308,12 @@ function nextRedo(all) {
   }
 }
 
-async function takeBack(step) {
-  if (!step) return;
+/** Takes back a step, or the one that a function finds once all changes before have been read: two quick undos are two steps. */
+async function takeBack(given) {
   await flush();
   await serial(async () => {
+    const step = typeof given === "function" ? given(steps()) : given;
+    if (!step) return;
     S.busy++;
     render();
     for (const seq of step.active.toReversed()) {
@@ -328,8 +336,8 @@ async function takeBack(step) {
     wantPicture();
   });
 }
-const undo = () => takeBack(nextUndo(steps()));
-const redo = () => takeBack(nextRedo(steps()));
+const undo = () => takeBack(nextUndo);
+const redo = () => takeBack(nextRedo);
 
 /** A path in the words of the page. */
 function place(path) {

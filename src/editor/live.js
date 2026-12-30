@@ -2,6 +2,12 @@
 
 // ---------- The real picture while something is being changed. The server draws the film as it would be; nothing is written.
 
+/** The film with operations that are not written, as a picture or as boxes. `base` is the revision they were made for: if it has
+ *  changed since and they no longer fit, nothing comes back. */
+async function askDraft(body) {
+  const answer = await fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ base: S.film.revision, ...body }) });
+  return answer.status === 200 ? answer : null;
+}
 let isAsking_ = false, wantedOps = null, liveRound = 0, liveUrl = null;
 /** Shows the film with these operations. One request at a time, always with the newest values. */
 function tryLive(make) {
@@ -12,25 +18,25 @@ function tryLive(make) {
   if (!ops) return;
   S.isLive = true;
   S.hold = false;
-  wantedOps = ops;
+  wantedOps = { ops, base: S.film.revision };
   askLive();
 }
 const liveWidth = () => Math.min(output()?.w || 1920, 1280, Math.ceil(($("frame").clientWidth || 960) * devicePixelRatio / 160) * 160);
 async function askLive() {
   if (isAsking_ || !wantedOps) return;
   isAsking_ = true;
-  const ops = wantedOps, round = liveRound, body = { output: S.out, t: S.t, ops }, send = more => fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...body, ...more }) });
+  const round = liveRound, body = { output: S.out, t: S.t, ...wantedOps }, send = more => askDraft({ ...body, ...more });
   wantedOps = null;
   try {
     const area = sharpArea(), answer = await send(area ? { w: area.px, area: areaText(area) } : { w: liveWidth() });
-    if (answer.ok) {
+    if (answer) {
       const url = URL.createObjectURL(await answer.blob());
       if (round === liveRound) await (area ? showSharp(url, area) : showLive(url)); else URL.revokeObjectURL(url);
     }
     // A text changes its own height, and in a column the place of others.
     if (round === liveRound && (S.writing || S.ghost?.isText) && !S.trial) {
       const told = await send({ boxes: true });
-      if (told.ok && round === liveRound) followBoxes((await told.json()).elements);
+      if (told && round === liveRound) followBoxes((await told.json()).elements);
     }
   } catch { /* the last picture stays */ }
   isAsking_ = false;

@@ -59,59 +59,25 @@ function numberControl(param, how) {
     h("label", { for: id, class: "drag cut", onpointerdown: e => { if (e.button) return; document.activeElement?.blur?.(); dragNumber(e, { value: round(now * factor), step: Math.max(10 ** -digits, round(reach.step * factor / 2)), digits, least: least * factor, most: most * factor, live: shown => live(kept(shown)), commit: shown => act(() => ops(kept(shown)), `Change ${label.toLowerCase()}`), click: () => $(id)?.select() }); } }, label),
     h("input", { type: "range", min: "0", max: "1", step: "0.001", tabindex: "-1", "aria-hidden": "true", value: reach.at(now).toFixed(3), oninput: e => live(kept(round(reach.value(Number(e.target.value)) * factor))), onchange: e => set(kept(round(reach.value(Number(e.target.value)) * factor))), onkeydown: nudge, ondblclick: () => set(undefined) }),
     h("span", { class: "unit" }, h("input", { id, class: "num", inputmode: "decimal", autocomplete: "off", "aria-label": `${label}${how.of ? ` of ${how.of}` : ""}`, value: draft && S.scrub?.key !== key ? String(draft.raw) : String(round(now * factor)), ...described(isOpen ? null : draft, id), oninput: e => type(path, e.target.value, how_), onblur: () => S.drafts.has(path) && save(path), onkeydown: e => e.key === "Enter" ? e.target.blur() : nudge(e) }), unit && h("span", null, unit)),
-    how.track && keyControl(how.item, how.track(name)), !isOpen && draft?.problem && underField(null, null, draft, id));
+    how.track && keyButton(how.item, how.track(name)), !isOpen && draft?.problem && underField(null, null, draft, id));
 }
 const SIGNS = { left: "←", right: "→", up: "↑", down: "↓" };
 function paramControl(param, how) {
   const { name, takes, about, words } = param, label = kitName(name), set = value => act(() => how.ops(name, value), `Change ${label.toLowerCase()}`);
   if (takes === "number") return numberControl(param, how);
-  if (takes === "color") return h("div", { key: name, class: "fxline", title: `${label}: ${about}` }, colorButton(label, { get: () => how.get(name), make: value => how.ops(name, value) }), how.track && keyControl(how.item, how.track(name)));
+  if (takes === "color") return h("div", { key: name, class: "fxline", title: `${label}: ${about}` }, colorButton(label, { get: () => how.get(name), make: value => how.ops(name, value) }), how.track && keyButton(how.item, how.track(name)));
   if (takes === "switch") return h("div", { key: name, class: "fxline", title: about }, check(label, how.get(name) === true, isOn => set(isOn)));
   if (list(words).every(word => word in SIGNS)) return h("div", { key: name, class: "ways", role: "group", "aria-label": label, title: about }, h("span", null, label), words.map(word => h("button", { key: word, class: "icon", "aria-pressed": String(how.get(name) === word), "aria-label": `${label}: ${word}`, title: nameOf(word), onclick: () => set(word) }, SIGNS[word])));
   return h("div", { key: name, class: "fxline", title: about }, choiceField(label, how.get(name), list(words).map(word => [word, kitName(word)]), set, { id: `fx-${how.key}/${name}` }));
 }
 const paramControls = (spec, how) => list(spec?.params).map(param => paramControl(param, how));
 
-// ---------- Keyframes of a value. The tools of the motion part do this when they are there.
+// ---------- Keyframes of a value
 
 /** The keyframes of one track in seconds of the film, with the entry of `motion` that each stands in. */
 function fxKeys(item, track) {
   const raw = list(read(item, "motion"));
   return motionModel(item).entries.flatMap((own, i) => own.from == null ? [] : list(pick(raw[i]?.tracks)?.[track]).map(([t, v, ease]) => ({ i, at: own.from + t * own.stretch, v, ease }))).sort((a, b) => a.at - b.at);
-}
-function fxValueAt(item, track, t = S.t) {
-  const keys = fxKeys(item, track), next = keys.findIndex(key => key.at > t + 1e-6);
-  if (!keys.length) return undefined;
-  if (next <= 0) return keys.at(next).v;
-  const [a, b] = [keys[next - 1], keys[next]];
-  return typeof a.v === "number" && typeof b.v === "number" ? a.v + (b.v - a.v) * curve(b.ease ?? "power1Out")((t - a.at) / (b.at - a.at)) : a.v;
-}
-const fxIsKeyed = (item, track) => typeof isKeyed === "function" ? isKeyed(item, track) : isAnimating(item) || fxKeys(item, track).length > 0;
-/** Writes a value as a keyframe at the playhead, or with `undefined` takes the one there away. */
-function fxKeyOps(item, track, value, before) {
-  if (typeof keyOps === "function" && value !== undefined) return keyOps(item, { [track]: value });
-  const model = motionModel(item), motion = structuredClone(list(read(item, "motion"))), keys = fxKeys(item, track), put = (t, v) => {
-    let i = keys.length ? keys.toSorted((a, b) => Math.abs(a.at - t) - Math.abs(b.at - t))[0].i : motion.findIndex(entry => entry.id === "keys" && !entry.preset);
-    if (i < 0) { i = motion.push({ id: freeId("keys", new Set(motion.map(entry => entry.id))), tracks: {} }) - 1; }
-    const own = model.entries[i] ?? { from: model.win.from, stretch: 1 }, at = ms((t - own.from) / own.stretch), track_ = list(motion[i].tracks[track]).filter(([t]) => Math.abs(t - at) * own.stretch >= near());
-    if (v !== undefined) track_.push([at, v, USUAL_EASE]);
-    track_.sort((a, b) => a[0] - b[0]);
-    // The first one has nothing to come from.
-    if (track_[0]) track_[0] = track_[0].slice(0, 2);
-    if (track_.length) motion[i].tracks[track] = track_; else delete motion[i].tracks[track];
-  };
-  const anchor = value !== undefined && !keys.length ? anchorFor(item) : null;
-  if (anchor != null && Math.abs(anchor - S.t) > near()) put(anchor, before);
-  put(S.t, value);
-  const rest = motion.filter(entry => entry.preset || Object.keys(entry.tracks ?? {}).length);
-  return writes(item, { motion: rest.length ? rest : undefined });
-}
-/** Adds or deletes a keyframe of one value at the playhead. */
-function keyControl(item, track) {
-  if (typeof keyButton === "function") return keyButton(item, track);
-  const keys = fxKeys(item, track), here = keys.some(key => Math.abs(key.at - S.t) < near()), name = kitName(track.split(".")[1]).toLowerCase();
-  return h("button", { key: `key-${track}`, class: "icon bare tiny fxkey", "data-on": here, "data-moves": keys.length > 0, "aria-pressed": String(here), "aria-label": here ? `Delete the keyframe of ${name} here` : `Add a keyframe of ${name} here`, title: here ? "Delete the keyframe at the playhead" : keys.length ? "Add a keyframe at the playhead" : "Animate this value: a keyframe at the playhead",
-    onclick: () => { const span = windowOf(item); if (S.t < span.from - near() || S.t > span.to + near()) return toast(`Move the playhead to where ${item.id} shows first.`); const [effect, value] = track.split("."); act(() => fxKeyOps(item, track, here ? undefined : fxNow(item, effect, value)), here ? "Delete the keyframe" : "Add a keyframe"); } }, icon("key"));
 }
 /** The motion without the keyframes of an effect, or with them under its new name. `null` if nothing has to change. */
 function motionAfter(item, id, next) {
@@ -139,14 +105,13 @@ function fxValueOps(item, id, name, value) {
 /** A value of an effect as the picture shows it at the playhead. */
 function fxNow(item, id, name) {
   const effect = effectsOf(item).find(own => own.id === id), usual = effectSpec(effect?.kind)?.params.find(param => param.name === name)?.usual, own = pick(effect?.[name]) ?? usual, track = `${id}.${name}`;
-  if (!fxKeys(item, track).length) return own;
-  return (typeof isKeyed === "function" ? valueAt(motionModel(item), track, S.t) : fxValueAt(item, track)) ?? own;
+  return fxKeys(item, track).length ? valueAt(motionModel(item), track, S.t) : own;
 }
 const fxHow = (item, id) => ({
   key: `${barKey(item)}/${id}`, of: id, item, track: name => `${id}.${name}`, get: name => fxNow(item, id, name),
   // A value that moves belongs to its moment, and so does what somebody is typing for it.
-  path: name => `${fxHome(item)}/${id}/${name}${fxIsKeyed(item, `${id}.${name}`) ? `@${Math.round(S.t * fps())}` : ""}`,
-  ops: (name, value) => { const spec = effectSpec(effectsOf(item).find(own => own.id === id)?.kind)?.params.find(param => param.name === name), track = `${id}.${name}`; return ["number", "color"].includes(spec?.takes) && value !== undefined && fxIsKeyed(item, track) ? fxKeyOps(item, track, value, fxNow(item, id, name)) : fxValueOps(item, id, name, value); },
+  path: name => `${fxHome(item)}/${id}/${name}${isKeyed(item, `${id}.${name}`) ? `@${Math.round(S.t * fps())}` : ""}`,
+  ops: (name, value) => { const spec = effectSpec(effectsOf(item).find(own => own.id === id)?.kind)?.params.find(param => param.name === name), track = `${id}.${name}`; return ["number", "color"].includes(spec?.takes) && value !== undefined && isKeyed(item, track) ? keyOps(item, { [track]: value }) : fxValueOps(item, id, name, value); },
 });
 
 const fxKey = (item, id) => `${barKey(item)}/${id}`;
@@ -235,19 +200,26 @@ function viewMotionBlur(how, hint, about) {
   return h("div", { key: "blur", class: "f" }, numberField("Motion blur", { ...how, value, unit: "°", hint, least: 0, most: 720, step: 5, isOptional: true, title: about }),
     value !== FILM_CAMERA && h("button", { class: "link", title: "How far the shutter of a film camera is open: 180°", onclick: () => act(() => how.ops(FILM_CAMERA), "Blur what moves") }, "As a film camera"));
 }
+/** Where the others of a group are seen, in words. */
+const seenWhere = ({ by, invert }) => by === "light" ? `where it is ${invert ? "dark" : "light"}` : invert ? "outside of it" : "inside it";
+/** What a mask tells about itself, because on the picture only its shape is seen. */
+function viewIsMask(item, group) {
+  return h("div", { key: "is", class: "f" }, h("p", { class: "soft" }, `${item.id} is the mask of ${group.id}. It is not shown itself: the others in there are seen only ${seenWhere(read(group, "mask"))}. `, h("button", { class: "link", onclick: () => choose(group) }, `Select ${group.id}`)),
+    h("button", { onclick: () => act(() => writes(group, { mask: undefined }), "Take the mask away") }, "Show it as a layer again"));
+}
 /** Effects, blending, motion blur and the mask, for the properties of an element. */
 function viewEffects(item) {
   if (!canHaveEffects(item)) return null;
-  const all = effectsOf(item), blend = read(item, "blend"), mask = read(item, "mask"), kids = list(elementOf(item)?.children).map(child => child.id), film = pick(S.film.script.motion_blur);
+  const all = effectsOf(item), blend = read(item, "blend"), mask = read(item, "mask"), kids = list(elementOf(item)?.children).map(child => child.id), film = pick(S.film.script.motion_blur), group = parentGroupOf(item), isMask = isMaskOf(item, group);
   const setMask = (change, label) => act(() => writes(item, { mask: change ? { ...read(item, "mask"), ...change } : undefined }), label);
   return [part("effects", all.length ? `Effects (${all.length})` : "Effects", [
     all.length > 0 && h("ul", { key: "list", class: "fxlist", "aria-label": `Effects of ${item.id}, the first one runs first` }, all.map((effect, i) => viewEffect(item, effect, i, all))),
     h("button", { key: "add", id: "fx-add", "aria-haspopup": "dialog", disabled: !S.kit, onclick: () => openGallery("effects", item) }, icon("plus"), "Add an effect"),
     h("div", { key: "mix", class: "pair" }, h("div", { class: "f inline" }, h("span", { class: "lab" }, "Blend"), h("button", { id: "fx-blend", class: "colorfield", "aria-haspopup": "dialog", "aria-label": `Blend: ${blend ? kitName(blend) : "Normal"}`, title: "How its colours mix with what lies below", disabled: !S.kit, onclick: () => openGallery("blend", item) }, h("span", { class: "cut" }, blend ? kitName(blend) : "Normal"))),
       viewMotionBlur(own(item, "motion_blur"), film != null ? String(film) : "0", film != null ? `Blurs it while it moves. Empty: as the film, ${film}°.` : "Blurs it while it moves. 0 to 720°: how far the shutter is open."))]),
-  canHaveMask(item) && part("mask", "Mask", h("div", { class: "f" }, choiceField("Shown inside", mask?.child, [["", "No mask"], ...kids.map(id => [id, id])], child => setMask(child ? { child } : null, child ? "Set the mask" : "Take the mask away")),
+  (isMask || canHaveMask(item)) && part("mask", "Mask", [isMask && viewIsMask(item, group), canHaveMask(item) && h("div", { key: "own", class: "f" }, choiceField("Shown inside", mask?.child, [["", "No mask"], ...kids.map(id => [id, id])], child => setMask(child ? { child } : null, child ? "Set the mask" : "Take the mask away")),
     mask && [h("div", { key: "how", class: "pair" }, choiceField("By its", mask.by ?? "alpha", [["alpha", "Shape"], ["light", "Light"]], by => setMask({ by }, "Change the mask")), check("Invert", mask.invert === true, isOn => setMask({ invert: isOn }, "Turn the mask round"))),
-      kids.includes(mask.child) ? h("p", { key: "about", class: "soft" }, `${mask.child} is not shown itself: the others are seen only ${mask.invert ? "outside of it" : "inside it"}. `, h("button", { class: "link", onclick: () => { S.inside = item.id; choose({ ...item, id: mask.child }, { isKept: true }); } }, `Select ${mask.child}`)) : h("p", { key: "about", class: "fault" }, `${mask.child} is not in this group any more. Choose another one.`)]))];
+      kids.includes(mask.child) ? h("p", { key: "about", class: "soft" }, kids.length > 1 ? `${mask.child} is not shown itself: the others are seen only ${seenWhere(mask)}. ` : `${mask.child} is not shown itself, and there is nothing else in here to see. `, h("button", { class: "link", onclick: () => { S.inside = item.id; choose({ ...item, id: mask.child }, { isKept: true }); } }, `Select ${mask.child}`)) : h("p", { key: "about", class: "fault" }, `${mask.child} is not in this group any more. Choose another one.`)])])];
 }
 /** Motion blur for everything in the film, with the styles. */
 function viewFilmBlur() {
@@ -299,19 +271,10 @@ function viewEffectPoints(k, box) {
       } });
   });
 }
-/** Two values in one edit. Keyframes are written one after the other into the same motion. */
+/** Two values in one edit. */
 function fxPointOps(item, id, pairs) {
-  if (!pairs.some(([name]) => fxIsKeyed(item, `${id}.${name}`))) return Array.isArray(at(fxHome(item))) ? pairs.flatMap(([name, value]) => fxValueOps(item, id, name, value)) : writes(item, { effects: effectsOf(item).map(own => own.id === id ? { ...structuredClone(own), ...Object.fromEntries(pairs) } : own) });
-  if (typeof keyOps === "function") return keyOps(item, Object.fromEntries(pairs.map(([name, value]) => [`${id}.${name}`, value])));
-  return fxKeysTogether(item, pairs.map(([name, value]) => [`${id}.${name}`, value, fxNow(item, id, name)]));
-}
-function fxKeysTogether(item, all) {
-  const motion = structuredClone(list(read(item, "motion")));
-  for (const [track, value, before] of all) {
-    const [last] = fxKeyOps(item, track, value, before).filter(op => /motion(\/[^/]+)?$/.test(op.path)), own = list(pick(last?.value));
-    for (const entry of own) { const old = motion.find(one => one.id === entry.id); if (!old) motion.push(structuredClone(entry)); else if (entry.tracks?.[track]) old.tracks = { ...old.tracks, [track]: entry.tracks[track] }; }
-  }
-  return writes(item, { motion });
+  if (pairs.some(([name]) => isKeyed(item, `${id}.${name}`))) return keyOps(item, Object.fromEntries(pairs.map(([name, value]) => [`${id}.${name}`, value])));
+  return Array.isArray(at(fxHome(item))) ? pairs.flatMap(([name, value]) => fxValueOps(item, id, name, value)) : writes(item, { effects: effectsOf(item).map(own => own.id === id ? { ...structuredClone(own), ...Object.fromEntries(pairs) } : own) });
 }
 
 // ---------- Something is used that is not there

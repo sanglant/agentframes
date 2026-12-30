@@ -6,14 +6,14 @@ use skia_safe::Color;
 
 use super::accept::loose_ends;
 use super::check::{merged, rounded, Finding, Severity, Site};
-use super::compile::Compiled;
+use super::compile::{Compiled, Moves, Staggered};
 use super::format::{Cue, Kind, Role, Rules, Scene, Script, Template};
 use super::layout::{Placed, Rect};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
 use super::{film, media, sound, subtitles, voice, Project};
 use crate::color;
-use crate::model::Fill;
+use crate::model::{Fill, Prop, State, Tween};
 
 /// Text of this size and above needs less contrast.
 const LARGE: f32 = 40.0;
@@ -28,6 +28,7 @@ pub fn check(p: &Project, outputs: &[Output]) -> Vec<Finding> {
             own.extend(sound::inspect(p, &script, &compiled));
             own.extend(scenes(&script, &template, &compiled, output));
             own.extend(pace(&script, &template.rules, &compiled));
+            own.extend(late(&script, &compiled, output));
         }
         found.extend(own.into_iter().map(|finding| named(finding, output)));
     }
@@ -167,6 +168,135 @@ fn pace(script: &Script, rules: &Rules, compiled: &Compiled) -> Vec<Finding> {
         note("chapters-unusable", "script/scenes".into(), message, "start one with the first scene, and have at least 3 of 10 s or more");
     }
     found
+}
+
+/// Parts that are still on their way when the element goes. A longer translation has more letters than the first text.
+fn late(script: &Script, compiled: &Compiled, output: &Output) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let film = compiled.placed.iter().zip(&compiled.over).zip(&compiled.moves);
+    for ((scene, time), ((placed, over), [moves, over_moves])) in script.scenes.iter().zip(&compiled.scenes).zip(film) {
+        let site = Site { output: &output.name, scene: &scene.id };
+        let (begin, seconds) = (time.first as f64 / script.fps, time.frames as f64 / script.fps);
+        let mut told = Tardy::default();
+        parts(placed, &mut moves.iter(), (f64::INFINITY, f64::INFINITY), &mut told);
+        found.extend(told.0.into_values().map(|(id, part)| {
+            let (message, fix) = part.told(0.0);
+            let finding = site.error("stagger-too-long", &format!("elements/{id}/motion/{}", part.entry), Some(id), message, fix);
+            // The last picture in which it can be seen that some are missing.
+            warning(Finding { time: Some(rounded((part.limit() - 1.0 / script.fps).max(0.0))), ..finding })
+        }));
+        // An element of the film is told in the scene in which its first part starts.
+        let mut told = Tardy::default();
+        parts(over, &mut over_moves.iter(), (f64::INFINITY, f64::INFINITY), &mut told);
+        let is_here = |part: &Part| part.start >= -1e-6 && part.start < seconds - 1e-6;
+        found.extend(told.0.into_values().filter(|(_, part)| is_here(part)).map(|(id, part)| {
+            let (message, fix) = part.told(begin);
+            let path = format!("script/elements/{id}/motion/{}", part.entry);
+            let finding = Finding::error("stagger-too-long", &path, format!("{path}: {message}"), Some(fix));
+            warning(Finding { element: Some(id.into()), ..finding })
+        }));
+    }
+    found
+}
+
+/// The last part of a staggered entrance, in seconds of the scene.
+struct Part<'a> {
+    entry: &'a str,
+    count: usize,
+    /// What the parts are called.
+    name: &'a str,
+    start: f64,
+    arrives: f64,
+    gone: f64,
+    leaves: f64,
+    /// The largest `each` with which it arrives in time.
+    fits: f64,
+}
+
+/// By element and entry the part that misses most, with the id of its element. The texts of captions share both.
+#[derive(Default)]
+struct Tardy<'a>(BTreeMap<(&'a str, &'a str), (&'a str, Part<'a>)>);
+
+impl Part<'_> {
+    fn limit(&self) -> f64 {
+        self.gone.min(self.leaves)
+    }
+
+    /// The message and the fix, with times that count from `begin` seconds earlier.
+    fn told(&self, begin: f64) -> (String, String) {
+        let Part { count, name, arrives, gone, leaves, fits, .. } = self;
+        let (end, longer) = if leaves < gone { ("it begins to leave", "let it leave later") } else { ("it is gone", "show it longer") };
+        let (arrives, limit) = (rounded(begin + arrives), rounded(begin + self.limit()));
+        let message = format!("the last of {count} {name} arrives at {arrives} s, but {end} at {limit} s");
+        let fix = if *fits >= 0.001 {
+            format!("use `each` {fits} or less, or {longer}")
+        } else {
+            format!("let each part arrive sooner, or {longer}")
+        };
+        (message, fix)
+    }
+}
+
+/// `gone` and `leaves` are when the elements around these are gone, and when they begin to fade.
+fn parts<'a>(placed: &'a [Placed], moves: &mut std::slice::Iter<'a, Moves>, (gone, leaves): (f64, f64), told: &mut Tardy<'a>) {
+    for element in placed {
+        let Some(own) = moves.next() else { return };
+        let shown = element.item.map_or(own.window.1, |(_, to)| to.min(own.window.1));
+        let (gone, leaves) = (gone.min(shown), leaves.min(leaving(&own.tweens).unwrap_or(f64::INFINITY)));
+        let entries = element.element.motion.iter().filter(|entry| entry.stagger.is_some());
+        for (entry, stagger) in entries.zip(&own.staggered).filter(|(_, stagger)| stagger.spread > 0.0) {
+            let Some((start, first)) = arriving(&stagger.tweens) else { continue };
+            let leaves = own.staggered.iter().filter_map(|other| hides(other, stagger)).fold(leaves, f64::min);
+            let steps = stagger.spread / stagger.each;
+            let fits = (((gone.min(leaves) - first) / steps + 1e-9) * 1000.0).floor() / 1000.0;
+            let name = stagger.by.unwrap_or("children");
+            let part = Part { entry: &entry.id, count: stagger.count, name, start, arrives: first + stagger.spread, gone, leaves, fits };
+            // Nobody sees the last hundredth of a second of an ease.
+            if part.arrives <= part.limit() + 0.01 {
+                continue;
+            }
+            let key = (element.element.id.as_str(), entry.id.as_str());
+            if told.0.get(&key).is_none_or(|(_, known)| part.fits < known.fits) {
+                told.0.insert(key, (&element.id, part));
+            }
+        }
+        parts(&element.children, moves, (gone, leaves), told);
+    }
+}
+
+/// When the first part starts and when it is at rest, if it comes from somewhere else.
+fn arriving(tweens: &[Tween]) -> Option<(f64, f64)> {
+    let props: BTreeSet<Prop> = tweens.iter().map(|tween| tween.prop).collect();
+    let arrives = props.into_iter().filter_map(|prop| {
+        let own: Vec<&Tween> = tweens.iter().filter(|tween| tween.prop == prop).collect();
+        let calm = *State::default().of(prop);
+        // A size has no rest that is known here, but what grows from nothing was not there before.
+        let is_there = |n: f32| if matches!(prop, Prop::W | Prop::H) { n > 0.0 } else { n == calm };
+        let end = own.iter().find(|tween| is_there(tween.to)).filter(|_| !is_there(own[0].from))?;
+        Some((own[0].at, end.at + end.dur))
+    });
+    arrives.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// When something begins to fade or to shrink that is hidden in the end.
+fn leaving(tweens: &[Tween]) -> Option<f64> {
+    let hiding = [Prop::Opacity, Prop::Scale, Prop::ScaleX, Prop::ScaleY].into_iter().filter_map(|prop| {
+        let own: Vec<&Tween> = tweens.iter().filter(|tween| tween.prop == prop).collect();
+        own.last().filter(|tween| tween.to <= 0.0 && tween.again.is_none())?;
+        let way = own.iter().rev().take_while(|tween| tween.from > tween.to && tween.again.is_none());
+        way.last().map(|tween| tween.at)
+    });
+    hiding.reduce(f64::min)
+}
+
+/// When an exit begins to hide the part that arrives last. Between other orders of the parts nothing sure can be said.
+fn hides(exit: &Staggered, entrance: &Staggered) -> Option<f64> {
+    let first = leaving(&exit.tweens)?;
+    match (entrance.from, exit.from) {
+        ("start", "end") | ("end", "start") => Some(first),
+        (one, other) if one == other && (one != "random" || exit.count == entrance.count) => Some(first + exit.spread),
+        _ => None,
+    }
 }
 
 fn shows_captions(placed: &Placed) -> bool {

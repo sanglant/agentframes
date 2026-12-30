@@ -118,8 +118,8 @@ function previewArea(thing) {
 const lookKey = () => code(JSON.stringify([S.film.template.tokens, S.out]));
 /** One picture of a thing, `t` seconds after it came. */
 const previewOf = (thing, t) => wish(`thing|${thing.group}/${thing.name}|${t.toFixed(2)}|${lookKey()}`, async () => {
-  const answer = await fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ output: S.out, t: total() + t, w: SHOWN[0], area: previewArea(thing).join(","), clear: true, ops: previewOps(thing) }) });
-  return answer.ok ? URL.createObjectURL(await answer.blob()) : null;
+  const answer = await askDraft({ output: S.out, t: total() + t, w: SHOWN[0], area: previewArea(thing).join(","), clear: true, ops: previewOps(thing) });
+  return answer && URL.createObjectURL(await answer.blob());
 });
 let playTimer = 0;
 /** Plays the entrance of a thing in its tile while the pointer is on it. */

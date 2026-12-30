@@ -1,10 +1,10 @@
 //! Light, colour or the lens hides the moment in which the pictures change.
 
-use std::sync::LazyLock;
-
+use multiversion::multiversion;
 use skia_safe::{Color, Color4f, Image, Paint};
 
-use super::{coarse, end, mixed, noises, painted, seen, shader_of, shrunk, size, smooth, stretched, Spec};
+use super::{coarse, end, noises, shrunk, size, smooth, Spec, Stretched};
+use crate::effects::rows::{add, each_pair, each_row, line, readable, written, Bytes, Points, LANES};
 use crate::effects::{color, number, paint};
 
 pub const BLUR: Spec = Spec {
@@ -34,12 +34,17 @@ pub const BLUR: Spec = Spec {
                     canvas.draw_image(disc, (0, 0), Some(Paint::default().set_alpha_f(if discs.len() > 1 { **alpha } else { 1.0 })));
                 }
             })?;
-            let soft = stretched(&soft, size(before))?;
-            paint(before, |canvas| {
-                // The small picture is not sharp enough for a small blur, so the large one shows through it.
-                let amount = if discs.len() > 1 { 1.0 } else { smooth(0.0, shrink * 1.5, radius) };
-                canvas.draw_image(sides[0].0, (0, 0), None);
-                canvas.draw_paint(Paint::default().set_shader(soft).set_alpha_f(amount));
+            let soft = readable(&soft)?;
+            let mut soft = Stretched::new(&soft, [before.width(), before.height()])?;
+            if discs.len() > 1 {
+                return written([before.width(), before.height()], false, |y, row| soft.row(y, row));
+            }
+            // The small picture is not sharp enough for a small blur, so the large one shows through it.
+            let amount = smooth(0.0, shrink * 1.5, radius);
+            let mut above = Points::row(before.width());
+            each_row(sides[0].0, false, |y, row| {
+                soft.row(y, &mut above);
+                covered(row, &above, amount);
             })
         })
     },
@@ -47,34 +52,57 @@ pub const BLUR: Spec = Spec {
 
 /// The picture through a lens that is not in focus: every point becomes a disc.
 fn unfocused(image: &Image, radius: f32, bright: f32) -> Option<Image> {
-    const LIGHTS: &str = "
-        uniform shader image;
-        half4 main(float2 p) {
-            half4 c = image.eval(p);
-            float light = dot(c.rgb, half3(0.3, 0.59, 0.11));
-            light *= light;
-            return c * light * light;
-        }";
-    // Bright points count for more than white, so that they still stand out when they are spread. The points are written out,
-    // because a loop takes more than twice the time.
-    fn disc(count: usize) -> String {
-        let point = |i: usize| {
-            let ((sin, cos), far) = ((i as f32 * 2.399_963).sin_cos(), ((i as f32 + 0.5) / count as f32).sqrt());
-            format!("at = p + radius * float2({:.5}, {:.5}); sum += image.eval(at); more += lights.eval(at);\n", cos * far, sin * far)
-        };
-        let points: String = (0..count).map(point).collect();
-        let head = "uniform shader image; uniform shader lights; uniform float radius; uniform float bright;";
-        let start = "float2 at; float4 sum = float4(0); float4 more = float4(0);";
-        let end = format!("sum /= {count}; return half4(min(sum.rgb + more.rgb * bright / {count}, sum.a), sum.a);");
-        format!("{head} half4 main(float2 p) {{ {start}\n{points}{end} }}")
+    let count = if radius < 4.5 { 22 } else { 40 };
+    let room = radius.ceil() as usize + 2;
+    let (width, height) = (image.width() as usize, image.height() as usize);
+    let wide = (width + 2 * room).next_multiple_of(LANES);
+    let source = readable(image)?;
+    let source = Bytes::of(&source)?;
+    // Red, green, blue and opacity on their own, with the edges going on around them.
+    let mut planes = [(); 4].map(|_| vec![0.0; wide * (height + 2 * room)]);
+    for y in 0..height + 2 * room {
+        let from = source.row(y.saturating_sub(room).min(height - 1)).as_chunks::<4>().0;
+        for x in 0..wide {
+            let [b, g, r, a] = from[x.saturating_sub(room).min(width - 1)].map(|part| part as f32 / 255.0);
+            let light = 0.3 * r + 0.59 * g + 0.11 * b;
+            // Bright points count for more than white, so that they still stand out when they are spread.
+            let gain = 1.0 + bright * 2.0 * light.powi(4);
+            [planes[0][y * wide + x], planes[1][y * wide + x], planes[2][y * wide + x], planes[3][y * wide + x]] =
+                [r * gain, g * gain, b * gain, a];
+        }
     }
-    static SMALL: LazyLock<String> = LazyLock::new(|| disc(22));
-    static LARGE: LazyLock<String> = LazyLock::new(|| disc(40));
-    let picture = seen(image)?;
-    let lights = seen(&painted(size(image), shader_of(&[("image", &picture)], LIGHTS, &[])?)?)?;
-    let source = if radius < 4.5 { &SMALL } else { &LARGE };
-    let uniforms: [(&str, &[f32]); 2] = [("radius", &[radius]), ("bright", &[bright * 2.0])];
-    painted(size(image), shader_of(&[("image", &picture), ("lights", &lights)], source, &uniforms)?)
+    let mut lines = [(); 4].map(|_| line(image.width()));
+    written([image.width(), image.height()], false, |y, row| {
+        for (plane, line) in planes.iter().zip(&mut lines) {
+            line.fill(0.0);
+            for i in 0..count {
+                let ((sin, cos), far) = ((i as f32 * 2.399_963).sin_cos(), ((i as f32 + 0.5) / count as f32).sqrt());
+                let (x, y) = ((room as f32) + radius * cos * far, (y + room) as f32 + radius * sin * far);
+                let (right, down) = (x - x.floor(), y - y.floor());
+                let at = y as usize * wide + x as usize;
+                for (at, share) in [(at, 1.0 - down), (at + wide, down)] {
+                    add(line, &plane[at..at + width], share * (1.0 - right) / count as f32);
+                    add(line, &plane[at + 1..at + 1 + width], share * right / count as f32);
+                }
+            }
+        }
+        colored(row, [&lines[0], &lines[1], &lines[2], &lines[3]]);
+    })
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn colored(row: &mut [Points], lines: [&[f32]; 4]) {
+    Points::change_with(row, lines, |_, color| color);
+}
+
+/// A picture with this much opacity over the row.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+pub(super) fn covered(row: &mut [Points], above: &[Points], amount: f32) {
+    Points::change_pair(row, above, [] as [&[f32]; 0], |now, above, _| {
+        let left = 1.0 - above[3] * amount;
+        let one = |now: f32, above: f32| now * left + above * amount;
+        [one(now[0], above[0]), one(now[1], above[1]), one(now[2], above[2]), one(now[3], above[3])]
+    });
 }
 
 pub const FLASH: Spec = Spec {
@@ -87,33 +115,21 @@ pub const FLASH: Spec = Spec {
         number("glow", [0.6, 0.0, 1.0], "", "how much bright parts shine out"),
     ],
     run: |before, after, share, _, given| {
-        const SOURCE: &str = "
-            uniform shader image;
-            uniform shader soft;
-            uniform float4 color;
-            uniform float gain;
-            uniform float glow;
-            uniform float full;
-            half4 main(float2 p) {
-                half4 c = image.eval(p);
-                half4 halo = soft.eval(p);
-                c.rgb = min(c.rgb * gain + halo.rgb * halo.rgb * color.rgb * glow, c.a);
-                return mix(c, half4(color.rgb, 1), full);
-            }";
         end(before, after, share).or_else(|| {
             let peak = given.n("peak");
             let (image, power) = if share < peak { (before, share / peak) } else { (after, (1.0 - share) / (1.0 - peak)) };
             let power = power * power;
             let color = given.rgba("color");
             let soft = shrunk(&shrunk(image, size(image)[0] / 60.0)?, 2.0)?;
-            let uniforms: [(&str, &[f32]); 4] = [
-                ("color", &color),
-                ("gain", &[1.0 + 1.6 * power]),
-                ("glow", &[given.n("glow") * power * 2.0]),
-                ("full", &[smooth(0.25, 1.0, power) * color[3]]),
-            ];
-            let both = [("image", &seen(image)?), ("soft", &stretched(&soft, size(image))?)];
-            painted(size(image), shader_of(&both, SOURCE, &uniforms)?)
+            let light =
+                Flash { color, gain: 1.0 + 1.6 * power, glow: given.n("glow") * power * 2.0, full: smooth(0.25, 1.0, power) * color[3] };
+            let soft = readable(&soft)?;
+            let mut soft = Stretched::new(&soft, [image.width(), image.height()])?;
+            let mut halo = Points::row(image.width());
+            each_row(image, false, |y, row| {
+                soft.row(y, &mut halo);
+                flashed(row, &halo, &light);
+            })
         })
     },
 };
@@ -178,16 +194,6 @@ pub const LIGHT_LEAK: Spec = Spec {
                 return half4(1 - exp(-lit * lit * 0.9 - lit), smoothstep(-0.45, 0.45, at - x));
             }"
         );
-        const SOURCE: &str = "
-            uniform shader before;
-            uniform shader after;
-            uniform shader coarse;
-            half4 main(float2 p) {
-                half4 light = coarse.eval(p);
-                half4 c = mix(before.eval(p), after.eval(p), light.a);
-                float a = max(c.a, light.r);
-                return half4(min(c.rgb + light.rgb * (1 - c.rgb), a), a);
-            }";
         end(before, after, share).or_else(|| {
             let ([w, h], (sin, cos)) = (size(before), given.n("angle").to_radians().sin_cos());
             let half = (w * cos).abs().max((h * sin).abs()).max(h) / 2.0;
@@ -200,7 +206,41 @@ pub const LIGHT_LEAK: Spec = Spec {
                 ("color", &given.rgba("color")),
                 ("core_color", &given.rgba("core_color")),
             ];
-            mixed(before, after, coarse(before, half / 80.0, LIGHT, &uniforms), SOURCE, &[])
+            let mut light = coarse(before, half / 80.0, LIGHT, &uniforms)?;
+            each_pair(before, after, false, |y, row, new| leaked(row, new, light.row(y)))
         })
     },
 };
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn leaked(row: &mut [Points], new: &[Points], lines: [&[f32]; 4]) {
+    Points::change_pair(row, new, lines, |old, new, [r, g, b, changed]| {
+        let a = (old[3] + (new[3] - old[3]) * changed).max(r);
+        let one = |old: f32, new: f32, light: f32| {
+            let c = old + (new - old) * changed;
+            c + light * (1.0 - c)
+        };
+        [one(old[0], new[0], r), one(old[1], new[1], g), one(old[2], new[2], b), a]
+    });
+}
+
+struct Flash {
+    color: [f32; 4],
+    gain: f32,
+    glow: f32,
+    full: f32,
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn flashed(row: &mut [Points], halo: &[Points], light: &Flash) {
+    let [red, green, blue, _] = light.color;
+    Points::change_pair(row, halo, [] as [&[f32]; 0], |now, halo, _| {
+        let now_a = now[3];
+        let one = |now: f32, halo: f32, color: f32| {
+            let c = (now * light.gain + halo * halo * color * light.glow).min(now_a);
+            c + (color - c) * light.full
+        };
+        let a = now[3] + (1.0 - now[3]) * light.full;
+        [one(now[0], halo[0], red), one(now[1], halo[1], green), one(now[2], halo[2], blue), a]
+    });
+}

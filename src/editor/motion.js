@@ -388,7 +388,7 @@ function loopMove() {
   const chosen = chosenKeys().map(key => key.at), model = motionModel(item), all = chosen.length > 1 ? chosen : momentsOf(model);
   if (!all.length) return loopRange(Math.max(model.win.from - 0.3, S.t - 1), Math.min(model.win.to + 0.3, S.t + 1.5));
   const last = chosen.length > 1 ? all.at(-1) : Math.max(all.at(-1), ...model.entries.filter(own => own.from != null).map(own => endOf(item, own)));
-  loopRange(Math.max(0, all[0] - 0.3), last + 0.5);
+  loopRange(Math.max(0, all[0] + (chosen.length > 1 ? 0 : Math.min(0, ...model.entries.filter(own => own.from != null).flatMap(own => delaysOf(item, own)))) - 0.3), last + 0.5);
 }
 
 // ---------- The rows on the timeline

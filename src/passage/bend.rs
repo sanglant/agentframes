@@ -3,7 +3,10 @@
 use skia_safe::canvas::SrcRectConstraint;
 use skia_safe::{FilterMode, Image, Matrix, MipmapMode, Paint, Rect, SamplingOptions, TileMode};
 
-use super::{coarse, corner, end, hill, mixed, noises, painted, pinned, rest, seen, shader_of, size, smooth, Dice, Spec, X, Y};
+use multiversion::multiversion;
+
+use super::{coarse, corner, end, hill, noises, painted, pinned, rest, size, smooth, Both, Dice, Spec, X, Y};
+use crate::effects::rows::{self, cos, each_row, line, sin, taken, Beyond, Points, LANES};
 use crate::effects::{number, paint};
 
 pub const RIPPLE: Spec = Spec {
@@ -40,18 +43,6 @@ pub const RIPPLE: Spec = Spec {
                 return half4(q / r * swing * amplitude * pinned(p, amplitude * 1.5 + 1), shine, smoothstep(0.1, 0.75, behind));
             }"
         );
-        const SOURCE: &str = "
-            uniform shader before;
-            uniform shader after;
-            uniform shader coarse;
-            half4 main(float2 p) {
-                float4 wave = coarse.eval(p);
-                float2 at = p - wave.xy;
-                half4 c = mix(before.eval(at), after.eval(at), wave.a);
-                float glint = max(wave.z, 0);
-                c.rgb = min(c.rgb * (1 + 0.45 * wave.z) + glint * glint * glint * 1.4 * c.a, c.a);
-                return c;
-            }";
         end(before, after, share).or_else(|| {
             let middle = field.at(given.n("x"), given.n("y"));
             let (wave, count) = (given.n("wave") * field.k, given.n("count").round());
@@ -64,7 +55,16 @@ pub const RIPPLE: Spec = Spec {
                 ("count", &[count]),
                 ("light", &[given.n("light")]),
             ];
-            mixed(before, after, coarse(before, wave / 36.0, WAVES, &uniforms), SOURCE, &[])
+            let mut waves = coarse(before, wave / 36.0, WAVES, &uniforms)?;
+            let mut places = [line(before.width()), line(before.width())];
+            Both::joined(before, after, |y, row, both| {
+                let [right, down, shine, changed] = waves.row(y);
+                shifted(&mut places, y, [right, down], -1.0);
+                let places = [places[0].as_slice(), &places[1]];
+                taken(row, &both.old, Beyond::Edge, places);
+                taken(&mut both.second, &both.new, Beyond::Edge, places);
+                shining(row, &both.second, [shine, changed]);
+            })
         })
     },
 };
@@ -80,44 +80,24 @@ pub const SWIRL: Spec = Spec {
         number("radius", [1.0, 0.05, 2.0], "", "how much of the picture turns, as a share of the way to the farthest corner"),
     ],
     run: |before, after, share, field, given| {
-        // Where a point of the old and of the new picture comes from.
-        const TURNED: &str = "
-            uniform float2 middle;
-            uniform float radius;
-            uniform float2 angles;
-            half4 main(float2 p) {
-                float2 q = p - middle;
-                float near = max(1 - length(q) / radius, 0);
-                float2 turn = near * near * angles;
-                float2 s = sin(turn);
-                float2 c = cos(turn);
-                return half4(q.x * c - q.y * s, q.x * s + q.y * c).xzyw + middle.xyxy;
-            }";
-        const SOURCE: &str = "
-            uniform shader before;
-            uniform shader after;
-            uniform shader coarse;
-            uniform float2 size;
-            uniform float changed;
-            half4 main(float2 p) {
-                float4 at = size.xyxy - abs(abs(coarse.eval(p)) - size.xyxy);
-                half4 c = half4(0);
-                if (changed < 1) {
-                    c = before.eval(at.xy) * (1 - changed);
-                }
-                if (changed > 0) {
-                    c += after.eval(at.zw) * changed;
-                }
-                return c;
-            }";
         rest(before, after, share).or_else(|| {
             let middle = field.at(given.n("x"), given.n("y"));
             // Four times as far when the way is done, so that half of the way is the angle itself.
             let angles = [-share, 1.0 - share].map(|way| given.n("angle").to_radians() * 4.0 * way * way.abs());
             let radius = corner(before, middle) * given.n("radius");
-            let uniforms: [(&str, &[f32]); 3] = [("middle", &middle), ("radius", &[radius]), ("angles", &angles)];
-            let turned = coarse(before, 3.0 * field.k, TURNED, &uniforms);
-            mixed(before, after, turned, SOURCE, &[("size", &size(before)), ("changed", &[smooth(0.38, 0.62, share)])])
+            let mut places = [line(before.width()), line(before.width())];
+            let changed = smooth(0.38, 0.62, share);
+            Both::joined(before, after, |y, row, both| {
+                if changed < 1.0 {
+                    turned(&mut places, y, middle, radius, angles[0]);
+                    taken(row, &both.old, Beyond::Mirror, [&places[0], &places[1]]);
+                }
+                if changed > 0.0 {
+                    turned(&mut places, y, middle, radius, angles[1]);
+                    taken(&mut both.second, &both.new, Beyond::Mirror, [&places[0], &places[1]]);
+                    faded(row, &both.second, changed);
+                }
+            })
         })
     },
 };
@@ -145,29 +125,22 @@ pub const WARP: Spec = Spec {
                 return half4((n.xy - 0.5) * pinned(p, reach), 0, n.z);
             }"
         );
-        const SOURCE: &str = "
-            uniform shader before;
-            uniform shader after;
-            uniform shader coarse;
-            uniform float2 flows;
-            uniform float to;
-            uniform float soft;
-            half4 main(float2 p) {
-                float4 flow = coarse.eval(p);
-                half4 old = before.eval(p + flow.xy * flows.x);
-                half4 new = after.eval(p - flow.xy * flows.y);
-                return mix(old, new, smoothstep(0, 1, (to - flow.a) / soft));
-            }";
         end(before, after, share).or_else(|| {
             let (amount, scale) = (given.n("amount") * 2.0 * field.k, given.n("scale") * field.k);
             let soft = (given.n("softness") * 2.0).max(4.0 / scale);
             let flow: [(&str, &[f32]); 3] = [("size", &size(before)), ("scale", &[scale]), ("reach", &[amount / 2.0 + 1.0])];
-            let uniforms: [(&str, &[f32]); 3] = [
-                ("flows", &[amount * share * share, amount * (1.0 - share) * (1.0 - share)]),
-                ("to", &[smooth(0.1, 0.9, share) * (1.0 + soft)]),
-                ("soft", &[soft]),
-            ];
-            mixed(before, after, coarse(before, scale / 40.0, FLOW, &flow), SOURCE, &uniforms)
+            let flows = [amount * share * share, -amount * (1.0 - share) * (1.0 - share)];
+            let to = smooth(0.1, 0.9, share) * (1.0 + soft);
+            let mut flow = coarse(before, scale / 40.0, FLOW, &flow)?;
+            let mut places = [line(before.width()), line(before.width())];
+            Both::joined(before, after, |y, row, both| {
+                let [right, down, _, last] = flow.row(y);
+                shifted(&mut places, y, [right, down], flows[0]);
+                taken(row, &both.old, Beyond::Edge, [&places[0], &places[1]]);
+                shifted(&mut places, y, [right, down], flows[1]);
+                taken(&mut both.second, &both.new, Beyond::Edge, [&places[0], &places[1]]);
+                spotted(row, &both.second, last, to, soft);
+            })
         })
     },
 };
@@ -184,15 +157,6 @@ pub const GLITCH: Spec = Spec {
         number("seed", [0.0, 0.0, 1000.0], "", "another number breaks other places"),
     ],
     run: |before, after, share, field, given| {
-        const SPLIT: &str = "
-            uniform shader image;
-            uniform float2 far;
-            half4 main(float2 p) {
-                half4 c = image.eval(p);
-                half4 red = image.eval(p - far);
-                half4 blue = image.eval(p + far);
-                return half4(red.r, c.g, blue.b, max(c.a, max(red.a, blue.a)));
-            }";
         end(before, after, share).or_else(|| {
             // Counted in seconds, so that it jumps as often at every number of frames a second.
             let jump = (field.t * f64::from(given.n("rate")) + 1e-3).floor() as i32;
@@ -224,25 +188,18 @@ pub const GLITCH: Spec = Spec {
                     canvas.draw_image_rect(image, Some((&from, SrcRectConstraint::Fast)), to, &Paint::default());
                 }
             })?;
-            let image = seen(&broken)?;
             let mut bands = Vec::new();
             let mut top = 0.0;
             while top < h {
-                let tall = (block * (1.0 + 3.0 * dice.roll())).ceil();
-                let far = [(dice.roll() * 1.2 - 0.2) * given.n("split") * field.k * power, 0.0];
-                bands.push((Rect::from_xywh(0.0, top, w, tall), shader_of(&[("image", &image)], SPLIT, &[("far", &far)])?));
-                top += tall;
+                top += (block * (1.0 + 3.0 * dice.roll())).ceil();
+                bands.push((top, (dice.roll() * 1.2 - 0.2) * given.n("split") * field.k * power));
             }
-            paint(before, |canvas| {
-                for (band, shader) in bands {
-                    canvas.draw_rect(band, Paint::default().set_shader(shader));
-                }
-                let line = (2.0 * field.k).round().max(1.0);
-                let mut dark = Paint::default();
-                dark.set_alpha_f(0.22 * strength);
-                for i in 0..(h / line / 2.0).ceil() as i32 {
-                    canvas.draw_rect(Rect::from_xywh(0.0, i as f32 * line * 2.0, w, line), &dark);
-                }
+            let thick = (2.0 * field.k).round().max(1.0) as usize;
+            let room = (given.n("split") * field.k).ceil() as usize + 2;
+            let mut lines = [(); 3].map(|_| vec![0.0; line(before.width()).len() + 2 * room]);
+            each_row(&broken, false, |y, row| {
+                let far = bands[bands.partition_point(|band| band.0 <= y as f32)].1;
+                split(row, &mut lines, w as usize, far, if (y / thick).is_multiple_of(2) { 0.22 * strength } else { 0.0 });
             })
         })
     },
@@ -283,3 +240,89 @@ pub const PIXELATE: Spec = Spec {
         })
     },
 };
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn turned(places: &mut [Vec<f32>; 2], y: usize, middle: [f32; 2], radius: f32, angle: f32) {
+    let [xs, ys] = places;
+    let down = y as f32 + 0.5 - middle[1];
+    for (x, (place_x, place_y)) in xs.iter_mut().zip(ys).enumerate() {
+        let right = x as i32 as f32 + 0.5 - middle[0];
+        let near = (1.0 - (right * right + down * down).sqrt() / radius).max(0.0);
+        let turn = near * near * angle;
+        let (sin, cos) = (sin(turn), cos(turn));
+        (*place_x, *place_y) = (right * cos - down * sin + middle[0], right * sin + down * cos + middle[1]);
+    }
+}
+
+/// The places of a row, each moved by `far` times its way to the right and down.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn shifted(places: &mut [Vec<f32>; 2], y: usize, [right, down]: [&[f32]; 2], far: f32) {
+    let [xs, ys] = places;
+    for (x, (place, way)) in xs.iter_mut().zip(right).enumerate() {
+        *place = x as i32 as f32 + 0.5 + way * far;
+    }
+    for (place, way) in ys.iter_mut().zip(down) {
+        *place = y as f32 + 0.5 + way * far;
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn shining(row: &mut [Points], new: &[Points], lines: [&[f32]; 2]) {
+    Points::change_pair(row, new, lines, |old, new, [shine, changed]| {
+        let glint = shine.max(0.0);
+        let (gain, more) = (1.0 + 0.45 * shine, glint * glint * glint * 1.4);
+        let a = old[3] + (new[3] - old[3]) * changed;
+        let one = |old: f32, new: f32| (old + (new - old) * changed) * gain + more * a;
+        [one(old[0], new[0]), one(old[1], new[1]), one(old[2], new[2]), a]
+    });
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn faded(row: &mut [Points], new: &[Points], changed: f32) {
+    Points::change_pair(row, new, [] as [&[f32]; 0], |old, new, _| mix(old, new, changed));
+}
+
+/// The new picture where `to` has gone past the number of a point.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+pub(super) fn spotted(row: &mut [Points], new: &[Points], line: &[f32], to: f32, soft: f32) {
+    Points::change_pair(row, new, [line], |old, new, [at]| mix(old, new, rows::smooth(0.0, 1.0, (to - at) / soft)));
+}
+
+#[inline(always)]
+fn mix(a: [f32; 4], b: [f32; 4], share: f32) -> [f32; 4] {
+    [a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share, a[2] + (b[2] - a[2]) * share, a[3] + (b[3] - a[3]) * share]
+}
+
+/// Red comes from the left by `far` and blue from the right, and `dark` lies over all of it.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn split(row: &mut [Points], [red, blue, opacity]: &mut [Vec<f32>; 3], width: usize, far: f32, dark: f32) {
+    let edge = (red.len() - row.len() * LANES) / 2;
+    for (block, points) in row.iter().enumerate() {
+        let at = edge + block * LANES;
+        red[at..at + LANES].copy_from_slice(&points.r);
+        blue[at..at + LANES].copy_from_slice(&points.b);
+        opacity[at..at + LANES].copy_from_slice(&points.a);
+    }
+    for line in [&mut *red, blue, opacity] {
+        let (first, last) = (line[edge], line[edge + width - 1]);
+        line[..edge].fill(first);
+        line[edge + width..].fill(last);
+    }
+    let (left, right) = (-far - (-far).floor(), far - far.floor());
+    let [from_left, from_right] = [-far, far].map(|far| (edge as i32 + far.floor() as i32) as usize);
+    let lines = [
+        &red[from_left..],
+        &red[from_left + 1..],
+        &blue[from_right..],
+        &blue[from_right + 1..],
+        &opacity[from_left..],
+        &opacity[from_left + 1..],
+        &opacity[from_right..],
+        &opacity[from_right + 1..],
+    ];
+    Points::change_with(row, lines, |[_, g, _, a], [r0, r1, b0, b1, a0, a1, a2, a3]| {
+        let a = a.max(a0 + (a1 - a0) * left).max(a2 + (a3 - a2) * right);
+        let light = 1.0 - dark;
+        [(r0 + (r1 - r0) * left) * light, g * light, (b0 + (b1 - b0) * right) * light, dark + a * light]
+    });
+}

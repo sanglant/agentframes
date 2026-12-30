@@ -1,6 +1,6 @@
 # Notes to the agent: design
 
-Status: approved by the user. Step 1 is built. Step 2 needs a design of its own.
+Status: approved by the user. Both steps are built; step 2 has a design of its own, `2026-12-30-animation-and-effects-design.md`.
 
 ## Intent
 

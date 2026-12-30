@@ -287,6 +287,15 @@ pub(crate) fn moved(image: &Image, beyond: Beyond, mut places: impl FnMut(usize,
 const PLAIN: f32 = 1.5;
 const JUMP: f32 = 24.0;
 
+/// Reads each point once, from places as those of a `Reader`.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+pub(crate) fn taken(row: &mut [Points], from: &Bytes, beyond: Beyond, places: [&[f32]; 2]) {
+    for (block, points) in row.iter_mut().enumerate() {
+        let [xs, ys] = blocks(places, block);
+        read_block(points, from, beyond, xs, ys);
+    }
+}
+
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
 fn read(row: &mut [Points], from: &Bytes, beyond: Beyond, now: [&[f32]; 2], next: [&[f32]; 2]) {
     for (block, points) in row.iter_mut().enumerate() {
@@ -417,36 +426,75 @@ fn split_places(at: &[f32; LANES], last: f32, kept: impl Fn(f32) -> f32) -> ([i3
 pub(crate) struct Coarse {
     numbers: Vec<f32>,
     width: usize,
-    columns: Vec<(u32, f32)>,
+    cells: Vec<Cell>,
     step: f32,
     first: f32,
     between: Vec<f32>,
 }
 
+struct Cell {
+    start: usize,
+    end: usize,
+    before: usize,
+    share: f32,
+    slope: f32,
+}
+
 impl Coarse {
-    pub(crate) fn new(numbers: Vec<f32>, width: usize, step: usize, first: f32, points: usize) -> Coarse {
-        let (step, last) = (step as f32, width as f32 - 1.0);
-        let column = |x: usize| {
-            let at = ((x as f32 - first) / step).clamp(0.0, last);
-            let before = at.floor().min(last - 1.0).max(0.0);
-            (before as u32, at - before)
-        };
-        let points = points.next_multiple_of(LANES);
-        Coarse { numbers, width, columns: (0..points).map(column).collect(), step, first, between: vec![0.0; width + 1] }
+    pub(crate) fn new(numbers: Vec<f32>, width: usize, step: f32, first: f32, points: usize) -> Coarse {
+        let last = width as f32 - 1.0;
+        let mut cells: Vec<Cell> = Vec::new();
+        for x in 0..points.next_multiple_of(LANES) {
+            let at = (x as f32 - first) / step;
+            let inside = at.clamp(0.0, last);
+            let before = inside.floor().min(last - 1.0).max(0.0);
+            let (before, share, slope) = (before as usize, inside - before, if at == inside { 1.0 / step } else { 0.0 });
+            match cells.last_mut() {
+                Some(cell) if (cell.before, cell.slope) == (before, slope) => cell.end = x + 1,
+                _ => cells.push(Cell { start: x, end: x + 1, before, share, slope }),
+            }
+        }
+        Coarse { numbers, width, cells, step, first, between: vec![0.0; width + 1] }
     }
 
     pub(crate) fn row(&mut self, y: usize, to: &mut [f32]) {
         let height = self.numbers.len() / self.width;
         let at = ((y as f32 - self.first) / self.step).clamp(0.0, height as f32 - 1.0);
-        let (above, share) = (at.floor() as usize, at - at.floor());
+        let above = at.floor() as usize;
         let below = (above + 1).min(height - 1);
         let line = |y: usize| &self.numbers[y * self.width..][..self.width];
-        for ((to, above), below) in self.between.iter_mut().zip(line(above)).zip(line(below)) {
-            *to = above + (below - above) * share;
-        }
-        for (to, (before, share)) in to.iter_mut().zip(&self.columns) {
-            let pair = &self.between[*before as usize..][..2];
-            *to = pair[0] + (pair[1] - pair[0]) * share;
+        mean_of(&mut self.between, line(above), line(below), at - at.floor());
+        spread(to, &self.between, &self.cells);
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn mean_of(to: &mut [f32], above: &[f32], below: &[f32], share: f32) {
+    for ((to, above), below) in to.iter_mut().zip(above).zip(below) {
+        *to = above + (below - above) * share;
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn spread(to: &mut [f32], from: &[f32], cells: &[Cell]) {
+    let mut ramp = [0.0; LANES];
+    for (i, ramp) in ramp.iter_mut().enumerate() {
+        *ramp = i as f32;
+    }
+    for cell in cells {
+        let (now, way) = (from[cell.before], from[cell.before + 1] - from[cell.before]);
+        for start in (cell.start..cell.end).step_by(LANES) {
+            let share = cell.share + (start - cell.start) as f32 * cell.slope;
+            // More than the cell is written, because a fixed number is fast; the next cell corrects it.
+            if let Some(chunk) = to[start..].first_chunk_mut::<LANES>() {
+                for i in 0..LANES {
+                    chunk[i] = now + way * (share + ramp[i] * cell.slope);
+                }
+            } else {
+                for (to, i) in to[start..].iter_mut().zip(ramp) {
+                    *to = now + way * (share + i * cell.slope);
+                }
+            }
         }
     }
 }
@@ -504,20 +552,6 @@ pub(crate) fn sin(x: f32) -> f32 {
 #[inline(always)]
 pub(crate) fn cos(x: f32) -> f32 {
     sin(x + std::f32::consts::FRAC_PI_2)
-}
-
-#[inline(always)]
-pub(crate) fn atan2(y: f32, x: f32) -> f32 {
-    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-    let (long, short) = (x.abs().max(y.abs()).max(1e-30), x.abs().min(y.abs()));
-    let share = short / long;
-    let is_steep = share > 0.414_213_57;
-    let t = if is_steep { (share - 1.0) / (share + 1.0) } else { share };
-    let s = t * t;
-    let sum = 1.0 - s * (1.0 / 3.0 - s * (0.2 - s * (1.0 / 7.0 - s * (1.0 / 9.0 - s * (1.0 / 11.0 - s / 13.0)))));
-    let turn = t * sum + if is_steep { FRAC_PI_4 } else { 0.0 };
-    let turn = if y.abs() > x.abs() { FRAC_PI_2 - turn } else { turn };
-    (if x < 0.0 { PI - turn } else { turn }).copysign(y)
 }
 
 #[inline(always)]
@@ -627,10 +661,7 @@ mod tests {
             near(sin(x), x.sin(), "sin", x, 0.0);
             near(cos(x), x.cos(), "cos", x, 0.0);
             near(exp(x), x.exp(), "exp", x, 0.0);
-            near(atan2(x, 1.3), x.atan2(1.3), "atan2", x, 1.3);
-            near(atan2(x, -0.7), x.atan2(-0.7), "atan2", x, -0.7);
         }
-        near(atan2(0.0, 0.0), 0.0, "atan2", 0.0, 0.0);
         for x in [1e-6, 0.003, 0.2, 0.5, 0.75, 1.0, 1.7, 4.0] {
             for y in [0.05, 0.3, 0.5, 1.0, 2.2] {
                 near(power(x, y), x.powf(y), "power", x, y);

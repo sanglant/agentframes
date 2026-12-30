@@ -15,6 +15,7 @@ use skia_safe::runtime_effect::RuntimeShaderBuilder;
 use skia_safe::{images, surfaces, AlphaType, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint};
 use skia_safe::{RuntimeEffect, SamplingOptions, Shader, TileMode};
 
+use crate::effects::rows::{line, readable, taken, written, Beyond, Bytes, Coarse, Points};
 use crate::effects::{number, told_params, Field, Given, Param};
 
 pub struct Spec {
@@ -118,12 +119,6 @@ fn seen(image: &Image) -> Option<Shader> {
     image.to_shader((TileMode::Clamp, TileMode::Clamp), linear(), None)
 }
 
-/// The same for a smaller picture that stands for one of the size `to`.
-fn stretched(image: &Image, to: [f32; 2]) -> Option<Shader> {
-    let [w, h] = size(image);
-    Some(seen(image)?.with_local_matrix(&Matrix::scale((to[0] / w, to[1] / h))))
-}
-
 /// As `effects::shade_with`, which paints only pictures of one kind and one size, and shows nothing outside of their edges.
 /// The noise comes along if the shader reads it.
 fn shader_of(children: &[(&str, &Shader)], source: &'static str, uniforms: &[(&str, &[f32])]) -> Option<Shader> {
@@ -156,23 +151,76 @@ fn painted_as(kind: ColorType, size: [f32; 2], place: &Matrix, shader: Shader) -
     Some(surface.image_snapshot())
 }
 
-/// Both pictures through a shader that reads them as `before` and `after`, and `more` beside them.
-fn mixed(before: &Image, after: &Image, more: Option<Shader>, source: &'static str, uniforms: &[(&str, &[f32])]) -> Option<Image> {
-    let (old, new) = (seen(before)?, seen(after)?);
-    let mut children = vec![("before", &old), ("after", &new)];
-    children.extend(more.iter().map(|more| ("coarse", more)));
-    painted(size(before), shader_of(&children, source, uniforms)?)
+/// Both pictures, ready to be read by rows, and room for a row of the second one.
+struct Both<'a> {
+    old: Bytes<'a>,
+    new: Bytes<'a>,
+    second: Vec<Points>,
 }
 
-/// Numbers that change slowly over the picture, worked out for one point in `by` times `by` and read in between: a shader
-/// with noise in it takes about 30 ms for each layer of it otherwise.
-fn coarse(of: &Image, by: f32, source: &'static str, uniforms: &[(&str, &[f32])]) -> Option<Shader> {
+impl Both<'_> {
+    /// The new picture row by row. `work` puts it into its first row, with the help of the second one.
+    fn joined(before: &Image, after: &Image, mut work: impl FnMut(usize, &mut [Points], &mut Both)) -> Option<Image> {
+        let (old, new) = (readable(before)?, readable(after)?);
+        let mut both = Both { old: Bytes::of(&old)?, new: Bytes::of(&new)?, second: Points::row(before.width()) };
+        written([before.width(), before.height()], false, |y, row| work(y, row, &mut both))
+    }
+}
+
+/// Four numbers that change slowly over the picture, worked out for one point in `by` times `by` and read in between.
+struct Slow {
+    parts: [Coarse; 4],
+    lines: [Vec<f32>; 4],
+}
+
+impl Slow {
+    fn row(&mut self, y: usize) -> [&[f32]; 4] {
+        self.parts.iter_mut().zip(&mut self.lines).for_each(|(part, line)| part.row(y, line));
+        self.lines.each_ref().map(|line| line.as_slice())
+    }
+}
+
+fn coarse(of: &Image, by: f32, source: &'static str, uniforms: &[(&str, &[f32])]) -> Option<Slow> {
     let by = by.max(1.0);
     // One more point on every side, to read from up to the edge.
     let mut place = Matrix::translate((1.0, 1.0));
     place.pre_scale((1.0 / by, 1.0 / by), None);
     let points = painted_as(ColorType::RGBAF32, size(of).map(|side| (side / by).ceil() + 2.0), &place, shader_of(&[], source, uniforms)?)?;
-    Some(seen(&points)?.with_local_matrix(&place.invert()?))
+    let pixels = points.peek_pixels()?;
+    let numbers: Vec<f32> = pixels.bytes()?.as_chunks::<4>().0.iter().map(|bytes| f32::from_ne_bytes(*bytes)).collect();
+    let part = |i: usize| {
+        let own = numbers.iter().skip(i).step_by(4).copied().collect();
+        Coarse::new(own, points.width() as usize, by, -0.5 * by - 0.5, of.width() as usize)
+    };
+    Some(Slow { parts: [part(0), part(1), part(2), part(3)], lines: [(); 4].map(|_| line(of.width())) })
+}
+
+/// Every point read once from its place in the picture.
+fn resized(image: &Image, to: [i32; 2]) -> Option<Image> {
+    let image = readable(image)?;
+    let mut from = Stretched::new(&image, to)?;
+    written(to, false, |y, row| from.row(y, row))
+}
+
+/// A picture that is read row by row as if it had another size.
+struct Stretched<'a> {
+    from: Bytes<'a>,
+    places: [Vec<f32>; 2],
+    step: f32,
+}
+
+impl<'a> Stretched<'a> {
+    fn new(image: &'a Image, to: [i32; 2]) -> Option<Stretched<'a>> {
+        let steps = [image.width() as f32 / to[0] as f32, image.height() as f32 / to[1] as f32];
+        let mut places = [line(to[0]), line(to[0])];
+        places[0].iter_mut().enumerate().for_each(|(x, place)| *place = (x as f32 + 0.5) * steps[0]);
+        Some(Stretched { from: Bytes::of(image)?, places, step: steps[1] })
+    }
+
+    fn row(&mut self, y: usize, row: &mut [Points]) {
+        self.places[1].fill((y as f32 + 0.5) * self.step);
+        taken(row, &self.from, Beyond::Edge, [&self.places[0], &self.places[1]]);
+    }
 }
 
 /// A copy that is `by` times smaller. Every step halves at most, so that no point is left out.
@@ -181,7 +229,7 @@ fn shrunk(image: &Image, by: f32) -> Option<Image> {
     let mut now = image.clone();
     while [now.width(), now.height()] != to {
         let next = [to[0].max((now.width() + 1) / 2), to[1].max((now.height() + 1) / 2)];
-        now = painted(next.map(|side| side as f32), stretched(&now, next.map(|side| side as f32))?)?;
+        now = resized(&now, next)?;
     }
     Some(now)
 }
