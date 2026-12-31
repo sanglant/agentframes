@@ -55,7 +55,8 @@ function shownAt(item, prop, model = motionModel(item), t = S.t) {
 function stillOps(item, values) {
   const own = {}, effects = structuredClone(list(read(item, "effects")));
   for (const [prop, value] of Object.entries(values)) {
-    if (isOfEffect(prop)) { const [id, name] = prop.split("."), effect = effects.find(effect => effect.id === id); if (effect) { effect[name] = tidy(prop, value); own.effects = effects; } }
+    if (prop.startsWith("mask.") && maskOf(item)?.shape) own.mask = { ...(own.mask ?? maskOf(item)), [prop.slice(5)]: tidy(prop, value) };
+    else if (isOfEffect(prop)) { const [id, name] = prop.split("."), effect = effects.find(effect => effect.id === id); if (effect) { effect[name] = tidy(prop, value); own.effects = effects; } }
     else if (prop === "stroke") own.stroke = { ...read(item, "stroke"), color: value };
     else own[prop] = tidy(prop, value);
   }
@@ -322,7 +323,7 @@ function openedRows() {
 function fitHeight() {
   if (S.sized || !S.line) return S.height;
   const packs = S.line.scenes.map(scene => packBars(scene.elements)), layers = Math.max(0, ...packs.map(all => all.length)), isTall = bars => bars.some(bar => isTallKind(bar?.kind));
-  let sum = RULER + TALL + 2 + 44 + 14 + noteLaneHeight();
+  let sum = RULER + TALL + 2 + 44 + 14 + noteLaneHeight() + cameraLaneHeight();
   for (const bars of packBars(S.line.elements)) sum += isTall(bars) ? TALL : LOW;
   if (!S.line.elements.length) sum += LOW;
   for (let n = 0; n < layers; n++) sum += packs.some(all => all[n] && isTall(all[n])) ? TALL : LOW;

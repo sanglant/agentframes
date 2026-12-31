@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use agentframes::project::film::{self, Export};
 use agentframes::project::{review, variant, Project};
+use agentframes::video;
 use common::{ffmpeg, TempDir};
 use serde_json::{json, Value};
 
@@ -29,15 +30,9 @@ fn export(p: &Project) -> PathBuf {
 
 /// Every frame as red, green and blue.
 fn frames(file: &Path) -> Vec<Vec<u8>> {
-    let raw = ffmpeg(&[
-        "-i",
-        file.to_str().unwrap(),
-        "-vf",
-        "scale=flags=neighbor+accurate_rnd+full_chroma_int,format=rgb24",
-        "-f",
-        "rawvideo",
-        "-",
-    ]);
+    // The colours lie where the engine puts them, whatever this ffmpeg takes a file for.
+    let filter = format!("scale=flags=neighbor+accurate_rnd+full_chroma_int{},format=rgb24", video::middle("in", "yuv420p"));
+    let raw = ffmpeg(&["-i", file.to_str().unwrap(), "-vf", &filter, "-f", "rawvideo", "-"]);
     raw.chunks_exact(320 * 180 * 3).map(<[u8]>::to_vec).collect()
 }
 

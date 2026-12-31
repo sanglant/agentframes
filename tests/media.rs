@@ -1,7 +1,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentframes::model::{Ease, Film, Prop, Scene, Tween, VideoLayer};
@@ -45,6 +44,12 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
         w,
         h,
         focus: (0.5, 0.5),
+        steer: None,
+        paced: None,
+        rect: Default::default(),
+        entry: Default::default(),
+        cutout: None,
+        is_matte: false,
         scale: Vec::new(),
         sound: None,
         look: None,
@@ -93,6 +98,7 @@ fn compiled(job: &ClipJob, size: (usize, usize)) -> Compiled {
         over: Vec::new(),
         moves: Vec::new(),
         sounds: Vec::new(),
+        cameras: Vec::new(),
     }
 }
 
@@ -304,8 +310,11 @@ fn full_range_becomes_limited() {
 #[test]
 fn bt2020_becomes_bt709() {
     let dir = TempDir::new();
-    let tags = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "bt2020-10"];
-    source(&dir, "wide.mp4", "color=c=0x808080:s=320x180:r=30:d=0.5,format=yuv420p10le", &tags);
+    // Old versions of ffmpeg write what the options of the output say, new ones what the picture itself does.
+    let tags = "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=bt2020-10";
+    let more = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "bt2020-10"];
+    source(&dir, "wide.mp4", &format!("color=c=0x808080:s=320x180:r=30:d=0.5,format=yuv420p10le,{tags}"), &more);
+    assert_eq!(video::probe(&dir.join("wide.mp4")).unwrap().primaries, "bt2020");
     let layer = prepared(&dir, &job("wide.mp4", 0.0, 15, (320, 180)), 30.0);
     about(lumas(&dir.join(&layer.src), 320, 180)[0][0], 126.0, 3.0);
 }
@@ -313,8 +322,10 @@ fn bt2020_becomes_bt709() {
 #[test]
 fn hdr_is_tone_mapped_or_refused() {
     let dir = TempDir::new();
-    let tags = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "smpte2084"];
-    source(&dir, "hdr.mp4", "color=c=0x808080:s=320x180:r=30:d=0.5,format=yuv420p10le", &tags);
+    let tags = "setparams=colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084";
+    let more = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "smpte2084"];
+    source(&dir, "hdr.mp4", &format!("color=c=0x808080:s=320x180:r=30:d=0.5,format=yuv420p10le,{tags}"), &more);
+    assert_eq!(video::probe(&dir.join("hdr.mp4")).unwrap().transfer, "smpte2084");
     let filters = std::process::Command::new("ffmpeg").args(["-hide_banner", "-filters"]).output().unwrap().stdout;
     let filters = String::from_utf8(filters).unwrap();
     let has = |name: &str| filters.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
@@ -334,7 +345,7 @@ fn cached() {
     let job = job("in.mp4", 0.0, 15, (160, 90));
     let first = prepared(&dir, &job, 30.0);
     let file = dir.join(&first.src);
-    let stamp = |p: &Path| std::fs::metadata(p).map(|m| (m.ino(), m.mtime(), m.mtime_nsec())).unwrap();
+    let stamp = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
     let before = stamp(&file);
     assert_eq!(prepared(&dir, &job, 30.0).src, first.src);
     assert_eq!(stamp(&file), before);

@@ -290,6 +290,181 @@ pub(super) fn warp<T: Copy>(
     }
 }
 
+/// A new picture of a part of another one that is moved, turned and of another size: the middle of its first point lies at `first` of the
+/// old picture, and `right` and `down` lead to the next ones. What lies outside of the old picture is mirrored at its edge.
+pub fn window(image: &Image, (w, h): (usize, usize), first: [f32; 2], right: [f32; 2], down: [f32; 2]) -> Option<Image> {
+    // Only what is seen of it is read, with room for what one point covers.
+    let corner = |x: f32, y: f32| [0, 1].map(|i| first[i] + right[i] * x + down[i] * y);
+    let corners = [(0.0, 0.0), (w as f32, 0.0), (0.0, h as f32), (w as f32, h as f32)].map(|(x, y)| corner(x, y));
+    let room = 4.0 + 2.0 * length(right).max(length(down));
+    let ends = |i: usize, most: i32| {
+        let (least, far) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), corner| (a.min(corner[i]), b.max(corner[i])));
+        // Its mirrored parts can come from anywhere.
+        let is_inside = least >= 0.0 && far <= most as f32;
+        if is_inside {
+            ((least - room).floor().max(0.0) as i32, ((far + room).ceil() as i32).min(most))
+        } else {
+            (0, most)
+        }
+    };
+    let ((left, end), (top, low)) = (ends(0, image.width()), ends(1, image.height()));
+    let points = Points::part(image, IRect::new(left, top, end, low))?;
+    let first = [first[0] - left as f32, first[1] - top as f32];
+    let reader = Reader::new(&points, [Around::Mirrored; 2]);
+    let mut new = Points::empty(w, h);
+    let put = |to: &mut [u8; 4], color: [f32; 4]| {
+        let opacity = color[3].clamp(0.0, 255.0);
+        *to = [0, 1, 2, 3].map(|c| (color[c].clamp(0.0, opacity) + 0.5) as u8);
+    };
+    let covered = [0, 1].map(|i| right[i] * right[i] + down[i] * down[i]);
+    if covered[0].max(covered[1]) > 4.0 {
+        let at = |x: f32, y: f32| Some(([0, 1].map(|i| first[i] + right[i] * (x - 0.5) + down[i] * (y - 0.5)), ()));
+        warp(&mut new, &reader, at, |to, color, ()| put(to, color));
+        return new.image();
+    }
+    let soft = covered.map(softness);
+    let (mut places, mut colors) = (vec![[0.0; 4]; w], vec![[0.0; 4]; w]);
+    for (y, line) in new.all.chunks_exact_mut(w).enumerate() {
+        let start = [0, 1].map(|i| first[i] + down[i] * y as f32);
+        for (x, place) in places.iter_mut().enumerate() {
+            let [x, y] = reader.inside([start[0] + right[0] * x as f32, start[1] + right[1] * x as f32]);
+            *place = [x, y, soft[0], soft[1]];
+        }
+        read(reader.level(0), &places, &mut colors);
+        line.iter_mut().zip(&colors).for_each(|(to, color)| put(to, *color));
+    }
+    new.image()
+}
+
+/// A picture of a part of another one in another size, not turned: point `n` across shows the place `first[0] + n * step[0]` of the old
+/// picture, for `n` from `from.0` on, and the same down. One direction is made after the other, which takes a tenth of the time of
+/// `window`. What lies outside of the old picture is mirrored at its edge.
+pub fn scaled(image: &Image, (w, h): (usize, usize), from: (i32, i32), first: [f64; 2], step: [f64; 2]) -> Option<Image> {
+    let size = [image.width(), image.height()];
+    if w == 0 || h == 0 || size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let across = Taps::new(w, from.0, first[0], step[0], size[0]);
+    let down = Taps::new(h, from.1, first[1], step[1], size[1]);
+    let ends = |taps: &Taps| (*taps.places.iter().min().unwrap_or(&0), taps.places.iter().max().unwrap_or(&0) + 1);
+    let ((left, right), (top, low)) = (ends(&across), ends(&down));
+    let points = Points::part(image, IRect::new(left as i32, top as i32, right as i32, low as i32))?;
+    let across = Taps { places: across.places.iter().map(|place| place - left).collect(), ..across };
+    let mut new = Points::empty(w, h);
+    // Rows that are ready across, each with its number, for as many as one new row is made of.
+    let mut ready: Vec<(usize, Vec<[f32; 4]>)> = Vec::new();
+    let mut spare: Vec<Vec<[f32; 4]>> = Vec::new();
+    let mut wide = vec![[0.0; 4]; points.w];
+    let mut sum = vec![[0.0; 4]; w];
+    for (n, line) in new.all.chunks_exact_mut(w).enumerate() {
+        let (rows, weights) = down.of(n);
+        let mut i = 0;
+        while i < ready.len() {
+            if rows.contains(&ready[i].0) {
+                i += 1;
+            } else {
+                spare.push(ready.swap_remove(i).1);
+            }
+        }
+        for row in rows {
+            if ready.iter().all(|(known, _)| known != row) {
+                let mut made = spare.pop().unwrap_or_else(|| vec![[0.0; 4]; w]);
+                widen(&points.all[(row - top) * points.w..][..points.w], &mut wide);
+                along(&wide, &across.places, &across.weights, across.count, &mut made);
+                ready.push((*row, made));
+            }
+        }
+        sum.fill([0.0; 4]);
+        for (row, weight) in rows.iter().zip(weights) {
+            let made = ready.iter().find(|(known, _)| known == row).map(|(_, made)| made)?;
+            add(&mut sum, made, *weight);
+        }
+        narrow(&sum, line);
+    }
+    new.image()
+}
+
+/// The old points of which each new one is made, and how much of each.
+struct Taps {
+    places: Vec<usize>,
+    weights: Vec<f32>,
+    count: usize,
+}
+
+impl Taps {
+    fn new(new: usize, from: i32, first: f64, step: f64, old: i32) -> Taps {
+        // As in `CubicResampler::catmull_rom`, and over as much more as the picture gets smaller.
+        let cubic = |x: f64| match x.abs() {
+            x if x < 1.0 => 1.0 + x * x * (1.5 * x - 2.5),
+            x if x < 2.0 => 2.0 + x * (-4.0 + x * (2.5 - 0.5 * x)),
+            _ => 0.0,
+        };
+        let wide = step.abs().max(1.0);
+        let count = (4.0 * wide).ceil() as usize;
+        let (mut places, mut weights) = (Vec::with_capacity(new * count), Vec::with_capacity(new * count));
+        let old = i64::from(old);
+        for n in 0..new {
+            // The middle of the first old point lies at 0.5.
+            let middle = first + (f64::from(from) + n as f64) * step - 0.5;
+            let begin = (middle - 2.0 * wide).floor() as i64 + 1;
+            let own: Vec<f64> = (0..count as i64).map(|i| cubic(((begin + i) as f64 - middle) / wide)).collect();
+            let whole: f64 = own.iter().sum();
+            weights.extend(own.iter().map(|weight| (weight / whole) as f32));
+            places.extend((0..count as i64).map(|i| {
+                let place = (begin + i).rem_euclid(2 * old);
+                place.min(2 * old - 1 - place) as usize
+            }));
+        }
+        Taps { places, weights, count }
+    }
+
+    fn of(&self, n: usize) -> (&[usize], &[f32]) {
+        let part = n * self.count..(n + 1) * self.count;
+        (&self.places[part.clone()], &self.weights[part])
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn widen(row: &[[u8; 4]], to: &mut [[f32; 4]]) {
+    for (to, point) in to.iter_mut().zip(row) {
+        *to = point.map(f32::from);
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn along(row: &[[f32; 4]], places: &[usize], weights: &[f32], count: usize, to: &mut [[f32; 4]]) {
+    for ((to, places), weights) in to.iter_mut().zip(places.chunks_exact(count)).zip(weights.chunks_exact(count)) {
+        let mut sum = [0.0f32; 4];
+        for (place, weight) in places.iter().zip(weights) {
+            let point = &row[*place];
+            for c in 0..4 {
+                sum[c] += point[c] * weight;
+            }
+        }
+        *to = sum;
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn add(sum: &mut [[f32; 4]], row: &[[f32; 4]], weight: f32) {
+    for (sum, point) in sum.iter_mut().zip(row) {
+        for c in 0..4 {
+            sum[c] += point[c] * weight;
+        }
+    }
+}
+
+/// No colour is brighter than its opacity allows.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn narrow(row: &[[f32; 4]], to: &mut [[u8; 4]]) {
+    for (to, point) in to.iter_mut().zip(row) {
+        let opacity = point[3].clamp(0.0, 255.0);
+        for c in 0..4 {
+            to[c] = (point[c].max(0.0).min(opacity) + 0.5) as u8;
+        }
+    }
+}
+
 fn mean(colors: &[[f32; 4]]) -> [f32; 4] {
     let sum = colors.iter().fold([0.0; 4], |sum: [f32; 4], color| std::array::from_fn(|c| sum[c] + color[c]));
     sum.map(|v| v / colors.len() as f32)
@@ -646,5 +821,27 @@ pub(super) mod tests {
             let done = bytes(&(spec.run)(&image, &field, &given).unwrap());
             assert!(done.iter().zip(bytes(&image)).all(|(a, b)| a.abs_diff(b) <= 1), "{what}");
         }
+    }
+
+    #[test]
+    fn a_part_in_another_size_is_what_a_window_shows() {
+        let (image, _) = layer(1.0, 0.0, Color::from_rgb(200, 100, 50));
+        let (wide, high) = (image.width() as f32, image.height() as f32);
+        for (step, first) in [([1.0, 1.0], [0.5, 0.5]), ([0.61, 0.61], [20.3, 11.7]), ([1.7, 1.6], [3.0, 5.0])] {
+            let size = (((wide / 2.0) / step[0]) as usize, ((high / 2.0) / step[1]) as usize);
+            let old = window(&image, size, first, [step[0], 0.0], [0.0, step[1]]).unwrap();
+            let new = scaled(&image, size, (0, 0), first.map(f64::from), step.map(f64::from)).unwrap();
+            let (old, new) = (bytes(&old), bytes(&new));
+            let off = old.iter().zip(&new).map(|(a, b)| f64::from(a.abs_diff(*b)).powi(2)).sum::<f64>() / old.len() as f64;
+            assert!(off < 30.0, "{step:?}: {off}");
+            // Painted in two parts it is the same.
+            let half = (size.0 / 2, size.1);
+            let part = scaled(&image, half, (size.0 as i32 - half.0 as i32, 0), first.map(f64::from), step.map(f64::from)).unwrap();
+            let rows =
+                |all: &[u8], w: usize, from: usize| all.chunks_exact(w * 4).flat_map(|row| row[from * 4..].to_vec()).collect::<Vec<_>>();
+            assert_eq!(rows(&new, size.0, size.0 - half.0), bytes(&part));
+        }
+        let same = scaled(&image, (wide as usize, high as usize), (0, 0), [0.5, 0.5], [1.0, 1.0]).unwrap();
+        assert_eq!(bytes(&same), bytes(&image));
     }
 }

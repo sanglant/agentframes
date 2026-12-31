@@ -120,7 +120,7 @@ const looksSame = (a, b) => { let most = 0; for (let i = 0; i < a.length; i++) m
 /** The element with an effect of no strength: any effect draws it as a picture of its own, a part of a pixel beside its place. */
 function withNothing(item) { const weak = kitOf("effects").find(({ params }) => params.some(({ name, unit, least, most }) => name === "amount" && !unit && least === 0 && most === 1)); return weak ? triedEffect(item, weak, { amount: 0 }) : []; }
 function effectPicture(key, item, spec) {
-  const isWhole = ["transform", "distort"].includes(spec.section), area = tileArea(item, isWhole).join(","), body = { output: S.out, t: S.t, w: Math.round(TILE[0] * Math.min(2, devicePixelRatio)), area };
+  const isWhole = ["transform", "distort", "motion"].includes(spec.section), area = tileArea(item, isWhole).join(","), body = { output: S.out, t: S.t, w: Math.round(TILE[0] * Math.min(2, devicePixelRatio)), area };
   return wish(`tile|${key}|${spec.name}`, async () => {
     const tried = () => key.startsWith(`${S.film.revision}/`) && isThere(item) ? { ...body, ops: triedEffect(item, spec) } : null;
     if (S.tilePlain?.key !== key) S.tilePlain = { key };
@@ -134,7 +134,7 @@ function effectPicture(key, item, spec) {
 const blendPicture = (key, item, blend) => { const area = tileArea(item).join(","); return wish(`tile|${key}|${blend ?? "normal"}`, async () => { const blob = await draftPicture(() => key.startsWith(`${S.film.revision}/`) && isThere(item) ? { output: S.out, t: S.t, w: Math.round(TILE[0] * Math.min(2, devicePixelRatio)), area, ops: writes(item, { blend }) } : null); return blob && URL.createObjectURL(blob); }); };
 const tryOn = make => { if (S.busy) return; S.isTrying = true; tryLive(make); };
 
-const FX_SECTIONS = [["color", "Colour"], ["blur", "Blur"], ["transform", "Transform"], ["distort", "Distort"], ["noise", "Noise"]];
+const FX_SECTIONS = [["color", "Colour"], ["blur", "Blur"], ["transform", "Transform"], ["distort", "Distort"], ["noise", "Noise"], ["motion", "Motion"], ["style", "Style"]];
 function viewGallery() {
   const { pop } = S, { item } = pop;
   if (!isThere(item)) return null;

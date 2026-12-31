@@ -2,11 +2,11 @@
 //! they tell about their work.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -14,14 +14,16 @@ use serde_json::{json, Value};
 
 use crate::app;
 use crate::project::notes::{self, Desk};
+use crate::system::{self, Ends, Group};
 
 /// How many steps of the work are kept.
 const STEPS: usize = 50;
 /// Characters of a step, and of what went wrong.
 const SHORT: usize = 90;
 const LONG: usize = 600;
-/// How long a program may take to end by itself once it was told to.
-const GRACE: Duration = Duration::from_secs(3);
+/// How long it is taken for granted which programs are installed. The editor asks every second, and looking through the `PATH` is
+/// slow on Windows and slower from a Linux inside of it.
+const FRESH: Duration = Duration::from_secs(5);
 /// What an agent sets for the commands it runs. A program that is started from here is not inside of that agent.
 const MARKS: [&str; 11] = [
     "CLAUDECODE",
@@ -76,12 +78,26 @@ impl Program {
     }
 
     fn file(self) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path).map(|folder| folder.join(self.key())).find(|file| file.is_file())
+        // The installer of Claude Code for Windows leaves its folder out of the `PATH` and says so in a line that is easy to miss.
+        let own = system::home().filter(|_| cfg!(windows)).map(|home| home.join(".local").join("bin"));
+        // The `PATH` of a Linux inside of Windows goes on with the one of Windows. A program from there does not see this one or the
+        // film under their names, and to look into these folders takes long.
+        let is_near = |folder: &PathBuf| !(system::is_wsl() && is_drive_of_windows(folder));
+        system::program_in(system::paths().into_iter().filter(is_near).chain(own), self.key())
     }
 
     pub fn installed() -> Vec<Program> {
         PROGRAMS.into_iter().filter(|program| program.file().is_some()).collect()
+    }
+
+    /// The same as it was at most `FRESH` ago.
+    pub fn known() -> Vec<Program> {
+        static KNOWN: Mutex<Option<(Instant, Vec<Program>)>> = Mutex::new(None);
+        let mut known = KNOWN.lock().unwrap();
+        if known.as_ref().is_none_or(|(at, _)| at.elapsed() >= FRESH) {
+            *known = Some((Instant::now(), Program::installed()));
+        }
+        known.as_ref().map(|(_, programs)| programs.clone()).unwrap_or_default()
     }
 
     pub fn named(key: &str) -> Result<Program> {
@@ -95,7 +111,7 @@ impl Program {
         let own = std::env::current_exe().context("the path of this program")?;
         let (own, folder) = (own.to_string_lossy(), dir.to_string_lossy());
         let servers = json!({ "mcpServers": { "agentframes": { "command": own, "args": ["mcp", folder] } } });
-        let mut command = Command::new(file);
+        let mut command = system::command(file);
         for mark in MARKS {
             command.env_remove(mark);
         }
@@ -104,7 +120,14 @@ impl Program {
         match self {
             Program::Claude => {
                 command.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"]);
-                command.args(["--mcp-config", &servers.to_string(), "--allowedTools", "mcp__agentframes"]);
+                let mut config = servers.to_string();
+                if cfg!(windows) {
+                    // Installed with npm it is a `.cmd` file there, and quotes do not survive every such file.
+                    let file = dir.join(".agentframes").join("agent").join("claude.json");
+                    std::fs::write(&file, config).with_context(|| file.display().to_string())?;
+                    config = file.to_string_lossy().into_owned();
+                }
+                command.args(["--mcp-config", &config, "--allowedTools", "mcp__agentframes"]);
                 command.args(conversation.iter().flat_map(|id| ["--resume", id]));
             }
             Program::Codex => {
@@ -202,14 +225,20 @@ impl Program {
     }
 }
 
+/// `/mnt/c/...`
+fn is_drive_of_windows(folder: &Path) -> bool {
+    let rest = folder.to_str().and_then(|folder| folder.strip_prefix("/mnt/")).unwrap_or_default();
+    rest.split('/').next().is_some_and(|drive| drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
+}
+
 /// A step of the work in words, `None` for what only the program itself needs.
 fn step(tool: &str, given: &Value) -> Option<String> {
     let own = tool.strip_prefix("mcp__agentframes__").or(tool.strip_prefix("agentframes/"));
     let text_of = |keys: &[&str]| keys.iter().find_map(|key| given[*key].as_str());
     let first = |keys: &[&str]| text_of(keys).map(|text| short(text.lines().next().unwrap_or(""), SHORT));
     // What Antigravity reads there describes its own tools.
-    let path = |keys: &[&str]| text_of(keys).filter(|path| !path.contains("/.gemini/antigravity-cli/"));
-    let file = |keys: &[&str]| path(keys).map(|path| short(path.rsplit('/').next().unwrap_or(path), SHORT));
+    let path = |keys: &[&str]| text_of(keys).filter(|path| !path.replace('\\', "/").contains("/.gemini/antigravity-cli/"));
+    let file = |keys: &[&str]| path(keys).map(|path| short(path.rsplit(['/', '\\']).next().unwrap_or(path), SHORT));
     if let Some(own) = own {
         return Some(match own {
             "guide" => "Reads how a film is written".into(),
@@ -346,7 +375,26 @@ pub struct Run {
     /// The last thing it said, or why it failed.
     pub text: Option<String>,
     #[serde(skip)]
-    process: Option<u32>,
+    process: Option<Arc<Group>>,
+    /// Tells it from the next one, which can begin before one that was stopped has ended.
+    #[serde(skip)]
+    number: u64,
+}
+
+/// The run that a thread works for, as long as no other has taken its place.
+struct Own {
+    runs: Runs,
+    number: u64,
+}
+
+impl Own {
+    fn change<T>(&self, work: impl FnOnce(&mut Run) -> T) -> Option<T> {
+        self.runs.lock().unwrap().as_mut().filter(|run| run.number == self.number).map(work)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.change(|run| run.state == RunState::Stopped).unwrap_or(true)
+    }
 }
 
 /// The last run. One works at a time.
@@ -368,6 +416,8 @@ pub fn start(dir: &Path, program: Program, ids: &[String], message: Option<&str>
     let told = app::send_notes(dir, program.name(), program.key(), ids, message)?;
     let request = request(&told, true);
     let (agent, name) = (program.key(), program.name());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let own = Own { runs: runs.clone(), number: NEXT.fetch_add(1, Ordering::Relaxed) };
     *run = Some(Run {
         agent,
         name,
@@ -377,27 +427,28 @@ pub fn start(dir: &Path, program: Program, ids: &[String], message: Option<&str>
         steps: vec![],
         text: None,
         process: None,
+        number: own.number,
     });
-    let (dir, ids, runs) = (dir.to_path_buf(), ids.to_vec(), runs.clone());
+    let (dir, ids) = (dir.to_path_buf(), ids.to_vec());
     std::thread::spawn(move || {
-        let work = std::panic::AssertUnwindSafe(|| work(&dir, program, &request, &runs));
+        let work = std::panic::AssertUnwindSafe(|| work(&dir, program, &request, &own));
         let done = std::panic::catch_unwind(work).unwrap_or_else(|_| bail!("this went wrong unexpectedly; the terminal shows why"));
         // What nobody answered can be sent again.
         let opened = app::unsent(&dir, &ids);
-        if let Some(run) = runs.lock().unwrap().as_mut() {
+        own.change(|run| {
             run.process = None;
             match done.and_then(|text| opened.map(|()| text)) {
                 _ if run.state == RunState::Stopped => {}
                 Ok(text) => (run.state, run.text) = (RunState::Done, text),
                 Err(e) => (run.state, run.text) = (RunState::Failed, Some(short(&format!("{e:#}"), LONG))),
             }
-        }
+        });
     });
     Ok(())
 }
 
 /// Lets the program work and answers with the last thing it said.
-fn work(dir: &Path, program: Program, request: &str, runs: &Runs) -> Result<Option<String>> {
+fn work(dir: &Path, program: Program, request: &str, own: &Own) -> Result<Option<String>> {
     let past = |change: &dyn Fn(&mut notes::Past)| -> Result<notes::Past> {
         let desk = Desk::open(dir)?;
         let mut past = desk.past();
@@ -407,16 +458,15 @@ fn work(dir: &Path, program: Program, request: &str, runs: &Runs) -> Result<Opti
     };
     let known = past(&|_| ())?.conversations.get(program.key()).cloned();
     let mut is_begun = false;
-    let done = follow(dir, program, known.as_deref(), request, runs, &mut |id| {
+    let done = follow(dir, program, known.as_deref(), request, own, &mut |id| {
         is_begun = true;
         // Without it the next notes start a new conversation, which works as well.
         let _ = past(&|past| drop(past.conversations.insert(program.key().into(), id.clone())));
     });
-    let is_stopped = runs.lock().unwrap().as_ref().is_none_or(|run| run.state == RunState::Stopped);
-    if known.is_some() && done.is_err() && !is_begun && !is_stopped {
+    if known.is_some() && done.is_err() && !is_begun && !own.is_stopped() {
         // The program has forgotten the conversation.
         past(&|past| drop(past.conversations.remove(program.key())))?;
-        return work(dir, program, request, runs);
+        return work(dir, program, request, own);
     }
     done
 }
@@ -426,20 +476,16 @@ fn follow(
     program: Program,
     conversation: Option<&str>,
     request: &str,
-    runs: &Runs,
+    own: &Own,
     begun: &mut dyn FnMut(String),
 ) -> Result<Option<String>> {
     let (mut command, input) = program.command(dir, conversation, request)?;
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // A group of its own, so that everything it starts can be stopped with it. It ends when the editor does.
-    command.process_group(0);
-    end_with_this(&mut command);
-    let mut child = command.spawn().with_context(|| program.name().to_string())?;
-    if let Some(run) = runs.lock().unwrap().as_mut() {
-        run.process = Some(child.id());
-        if run.state == RunState::Stopped {
-            end(child.id());
-        }
+    let (mut child, group) = system::start(&mut command, Ends::WithAll).with_context(|| program.name().to_string())?;
+    let group = Arc::new(group);
+    own.change(|run| run.process = Some(group.clone()));
+    if own.is_stopped() {
+        group.end();
     }
     let errors = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -456,17 +502,17 @@ fn follow(
             match heard {
                 Heard::Conversation(id) if !id.is_empty() => begun(id),
                 Heard::Step(step) => {
-                    if let Some(run) = runs.lock().unwrap().as_mut().filter(|run| run.steps.last() != Some(&step)) {
-                        run.steps.push(step);
-                        let extra = run.steps.len().saturating_sub(STEPS);
-                        run.steps.drain(..extra);
-                    }
+                    own.change(|run| {
+                        if run.steps.last() != Some(&step) {
+                            run.steps.push(step);
+                            let extra = run.steps.len().saturating_sub(STEPS);
+                            run.steps.drain(..extra);
+                        }
+                    });
                 }
                 Heard::Said(text) if !text.trim().is_empty() => {
                     let text = short(&text, LONG);
-                    if let Some(run) = runs.lock().unwrap().as_mut() {
-                        run.text = Some(text.clone());
-                    }
+                    own.change(|run| run.text = Some(text.clone()));
                     said = Some(text);
                 }
                 Heard::Trouble(text) => trouble = Some(text),
@@ -476,6 +522,9 @@ fn follow(
         }
     }
     let status = child.wait().context("waiting for the program")?;
+    if !own.is_stopped() {
+        group.release();
+    }
     let errors = errors.and_then(|reader| reader.join().ok()).unwrap_or_default();
     drop(writer.map(|writer| writer.join()));
     if failure.is_none() && status.success() {
@@ -483,35 +532,27 @@ fn follow(
     }
     let last = errors.lines().rev().find(|line| !line.trim().is_empty()).map(String::from);
     let reason = failure.filter(|text| !text.is_empty()).or(trouble).or(last).unwrap_or_else(|| format!("it ended with {status}"));
-    bail!("{reason}")
+    bail!("{}", advised(program, reason))
 }
 
-/// Ends a program when the thread that starts it does, and with it this process.
-pub fn end_with_this(command: &mut Command) {
-    // SAFETY: only a system call that may be made between fork and exec.
-    unsafe {
-        command.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
+/// What went wrong, with what a person can do about it here: "Please run /login" means nothing to somebody who sees no terminal.
+fn advised(program: Program, reason: String) -> String {
+    let small = reason.to_lowercase();
+    if program != Program::Claude || !(small.contains("not logged in") || small.contains("/login")) {
+        return reason;
     }
-}
-
-/// Tells a program and all it started to end, and makes them if they do not.
-fn end(process: u32) {
-    let group = -(process as i32);
-    // SAFETY: a signal to the group that was made for this program.
-    unsafe { libc::kill(group, libc::SIGTERM) };
-    std::thread::spawn(move || {
-        std::thread::sleep(GRACE);
-        unsafe { libc::kill(group, libc::SIGKILL) };
-    });
+    // The page shows the first line or two, so what to do comes first.
+    let (place, other) = match system::is_wsl() {
+        true => ("a WSL terminal", "The logins of Windows and of the Claude app do not count here"),
+        false => ("a terminal", "The login of the Claude app does not count here"),
+    };
+    format!("Claude Code is not logged in. In {place} run `claude`, type `/login`, and send this again. {other}. It said: {reason}")
 }
 
 pub fn stop(runs: &Runs) {
     if let Some(run) = runs.lock().unwrap().as_mut().filter(|run| run.state == RunState::Running) {
         run.state = RunState::Stopped;
-        run.process.into_iter().for_each(end);
+        run.process.iter().for_each(|process| process.end());
     }
 }
 
@@ -597,6 +638,22 @@ mod tests {
                 failed("no quota")
             ]
         );
+    }
+
+    #[test]
+    fn a_step_names_a_file_of_windows() {
+        assert_eq!(step("Read", &json!({ "file_path": r"C:\Users\Ann\film\plan.md" })).unwrap(), "Reads plan.md");
+        assert_eq!(
+            ["/mnt/c/Users/me/npm", "/mnt/c", "/mnt/data/bin", "/usr/bin"].map(|folder| is_drive_of_windows(Path::new(folder))),
+            [true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn who_is_not_logged_in_learns_where_to_do_it() {
+        let told = advised(Program::Claude, "Not logged in · Please run /login".into());
+        assert!(told.contains("run `claude`") && told.contains("terminal") && told.contains("Not logged in"), "{told}");
+        assert_eq!(advised(Program::Claude, "usage limit".into()), "usage limit");
     }
 
     #[test]

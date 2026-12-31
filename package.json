@@ -4,8 +4,8 @@
   "description": "Films from data: agents write them, people correct them in an editor, and Rust renders them",
   "repository": "github:sanglant/agentframes",
   "bin": { "agentframes": "npm/agentframes" },
-  "files": ["npm/agentframes"],
-  "os": ["linux"],
+  "files": ["npm/agentframes", "npm/agentframes.exe"],
+  "os": ["linux", "win32"],
   "cpu": ["x64"],
   "scripts": { "prepare": "node npm/build.mjs" }
 }

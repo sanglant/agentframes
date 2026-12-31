@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use skia_safe::Matrix;
+use skia_safe::{Matrix, Rect};
 
 use crate::draw::turned;
 use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
@@ -15,16 +15,20 @@ use crate::project::check::{Finding, Severity};
 use crate::project::compile::{Moves, Staggered};
 use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
-use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt};
+use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt, TransitionKind};
 use crate::project::grow;
-use crate::project::history::{Author, EditError, Entry, Store};
+use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
 use crate::project::ops::{apply, Op};
+use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
+use crate::stencil;
+use crate::system;
 use crate::video;
+use crate::vision;
 
 const GUIDE: &str = include_str!("project/guide.md");
 /// How many changes the history shows unless asked for more.
@@ -33,7 +37,7 @@ const STARTER: [(&str, &str); 2] =
     [("script.json", include_str!("project/starter/script.json")), ("template.json", include_str!("project/starter/template.json"))];
 
 fn open(dir: &Path) -> Result<Project> {
-    Store::open(dir)?.project()
+    Ok(history::read(dir)?.0)
 }
 
 /// The outputs of this name, or all of them.
@@ -86,7 +90,7 @@ pub fn create(dir: &Path) -> Result<Value> {
 
 /// Whether nothing lies in a folder, apart from what git and other tools keep there.
 pub fn is_empty(dir: &Path) -> bool {
-    let is_hidden = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with('.');
+    let is_hidden = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with('.') || system::is_hidden(entry);
     std::fs::read_dir(dir).map_or(true, |mut entries| entries.all(|entry| entry.is_ok_and(|entry| is_hidden(&entry))))
 }
 
@@ -120,6 +124,14 @@ pub fn get(dir: &Path, path: Option<&str>) -> Result<Value> {
         Some(path) => Ok(json!({ "revision": p.revision(), "path": path, "value": p.value(path)? })),
         None => outline(&p),
     }
+}
+
+/// All of the film that the editor shows, of one revision.
+pub fn film(dir: &Path) -> Result<Value> {
+    let p = open(dir)?;
+    let mut told = outline(&p)?;
+    (told["template"], told["script"]) = (p.template, p.script);
+    Ok(told)
 }
 
 fn outline(p: &Project) -> Result<Value> {
@@ -182,7 +194,7 @@ fn shown_fields(value: &Value, fields: &mut Vec<String>) {
                     Some(name) if name != "caption" && !fields.iter().any(|known| known == name) => fields.push(name.into()),
                     Some(_) => {}
                     // What a repeat over rows reads belongs to the rows.
-                    None if key == "item" && map["items"]["field"].is_string() => {}
+                    None if key == "item" && map.get("items").is_some_and(|items| items["field"].is_string()) => {}
                     None => shown_fields(inside, fields),
                 }
             }
@@ -269,7 +281,9 @@ fn after(store: &Store, entry: &Entry) -> Result<Value> {
         told["notice"] = json!(format!("the notes do not follow the new names: {e:#}"));
     }
     // The change is written; a film that cannot be checked is told, not taken for a failed edit.
-    let found = store.project().and_then(|p| Ok(review::check(&p, &variant::outputs(&p.script)?)));
+    // The editor asks for the whole check by itself and goes on meanwhile; an agent reads this answer.
+    let check = if entry.author == Author::Editor { review::check_quickly } else { review::check };
+    let found = store.project().and_then(|p| Ok(check(&p, &variant::outputs(&p.script)?)));
     match found {
         Ok(found) => told["findings"] = json!(found),
         Err(e) => told["notice"] = json!(format!("the film cannot be checked: {e:#}")),
@@ -347,6 +361,10 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
     }
     let into: PathBuf = into.map_or_else(|| p.dir.join("out"), Path::to_path_buf);
     let files = outputs.iter().map(|output| target(&p, &into, output, how, outputs.len() > 1, other_fps)).collect::<Result<Vec<_>>>()?;
+    // Before the work: at its end the old film could not give way to the new one.
+    if let Some(held) = files.iter().find(|file| file.is_file() && !system::can_replace(file)) {
+        bail!("another program has {} open; close it there first, or choose another name", held.display());
+    }
     let mut films = Vec::new();
     let mut later: Vec<Finding> = Vec::new();
     let frames =
@@ -377,7 +395,7 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
     let name = match how.name.as_deref().map(|name| name.trim().trim_end_matches(".mp4").trim()) {
         Some(name) => {
             let is_plain = !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0']) && name.len() <= 200;
-            ensure!(is_plain, "\"{name}\" cannot be the name of a file");
+            ensure!(is_plain && system::is_file_name(&format!("{name}.mp4")), "\"{name}\" cannot be the name of a file");
             if is_one_of_many {
                 format!("{name}-{}", output.name)
             } else {
@@ -387,7 +405,10 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
         None => fps.map_or_else(|| output.name.clone(), |fps| format!("{}-{fps}fps", output.name)),
     };
     let file = into.join(format!("{name}.mp4"));
-    let is_same = |src: &str| matches!((p.dir.join(src).canonicalize(), file.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let own = system::full(&file).ok();
+    // Any text can stand there, and Windows looks for some of them in the network.
+    let is_near = |src: &str| !cfg!(windows) || src.to_lowercase().ends_with(".mp4");
+    let is_same = |src: &str| own.is_some() && is_near(src) && system::full(&p.dir.join(src)).ok() == own;
     let mut sources = Vec::new();
     texts(&p.script, &mut sources);
     texts(&p.template, &mut sources);
@@ -410,11 +431,11 @@ fn texts<'a>(value: &'a Value, into: &mut Vec<&'a str>) {
 pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
     let folder = place(dir, path.unwrap_or("out"));
     // The one that is asked for may not be made yet.
-    let folder = folder.ancestors().find(|folder| folder.is_dir()).context("there is no such folder")?.canonicalize()?;
+    let folder = system::full(folder.ancestors().find(|folder| folder.is_dir()).context("there is no such folder")?)?;
     let mut names: Vec<String> = std::fs::read_dir(&folder)
         .with_context(|| folder.display().to_string())?
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| entry.path().is_dir() && !system::is_hidden(entry))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| !name.starts_with('.'))
         .collect();
@@ -422,19 +443,26 @@ pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
     let films: Vec<String> = std::fs::read_dir(&folder)?
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".mp4") && !name.starts_with('.'))
+        .filter(|name| (name.ends_with(".mp4") || cfg!(windows) && name.to_lowercase().ends_with(".mp4")) && !name.starts_with('.'))
         .collect();
-    let home = std::env::var("HOME").ok();
-    Ok(json!({ "path": folder, "parent": folder.parent(), "home": home, "folders": names, "films": films }))
+    let home = system::home();
+    let mut told = json!({ "path": folder, "parent": folder.parent(), "home": home, "folders": names, "films": films });
+    let drives = system::drives();
+    if !drives.is_empty() {
+        told["drives"] = json!(drives);
+    }
+    Ok(told)
 }
 
 /// A folder as a person writes it: `~` is home, and a path without a start begins at the film's folder.
 pub fn place(dir: &Path, path: &str) -> PathBuf {
     let path = path.trim();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = system::home();
     match (path.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
-        _ => dir.join(path),
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
+            home.join(rest.trim_start_matches(std::path::is_separator))
+        }
+        _ => dir.join(system::given(path)),
     }
 }
 
@@ -491,14 +519,14 @@ pub fn change(dir: &Path, seq: u64) -> Result<Value> {
 pub fn history(dir: &Path, since: Option<&str>, count: usize) -> Result<Value> {
     let store = Store::open(dir)?;
     let entries = match since {
-        Some(revision) => store.since(revision)?,
-        None => store.recent(count.min(1000))?,
+        Some(revision) => store.since(revision)?.into_iter().map(Brief::from).collect(),
+        None => store.briefs(count.min(1000))?,
     };
-    let told = |entry: &Entry| {
-        let Entry { seq, revision, author, at, ops, touched, undoes, .. } = entry;
+    let told = |entry: &Brief| {
+        let Brief { seq, revision, author, at, ops, touched, undoes } = entry;
         json!({ "seq": seq, "revision": revision, "author": author, "at": at, "ops": ops, "touched": touched, "undoes": undoes })
     };
-    Ok(json!({ "revision": store.project()?.revision(), "changes": entries.iter().map(told).collect::<Vec<_>>() }))
+    Ok(json!({ "revision": history::read(dir)?.1, "changes": entries.iter().map(told).collect::<Vec<_>>() }))
 }
 
 // ---------- What a film can use
@@ -524,10 +552,11 @@ pub fn guide() -> String {
         .replace("{effects}", &effects.join("\n"))
         .replace("{transitions}", &listed(&crate::passage::told()))
         .replace("{eases}", &eases.join(", "))
+        .replace("{masks}", &listed(&crate::stencil::told()))
         .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
 }
 
-/// Every effect, transition, ease and way to blend, or those whose names contain a word: what each does and takes.
+/// Every effect, transition, mask, ease and way to blend, or those whose names contain a word: what each does and takes.
 pub fn effects(word: Option<&str>) -> Value {
     let (word, mut told) = (word.unwrap_or_default().to_lowercase(), Map::new());
     let has = |value: &Value| {
@@ -536,6 +565,7 @@ pub fn effects(word: Option<&str>) -> Value {
     let kept = |all: Value| Value::Array(all.as_array().into_iter().flatten().filter(|value| has(value)).cloned().collect());
     told.insert("effects".into(), kept(crate::effects::told()));
     told.insert("transitions".into(), kept(transitions()));
+    told.insert("masks".into(), kept(crate::stencil::told()));
     let mut eases = crate::ease::told();
     for family in eases.as_array_mut().into_iter().flatten() {
         if !family["family"].as_str().is_some_and(|name| name.to_lowercase().contains(&word)) {
@@ -557,12 +587,28 @@ fn transitions() -> Value {
         way["usual"] = json!(usual);
         json!([way])
     };
+    let own = |kind: TransitionKind| json!(crate::effects::told_params(kind.params()));
     let plain = [
         ("cut", "Nothing: the next one is there at once.", 0.0, json!([])),
         ("crossfade", "The next one fades in over this one.", 0.5, json!([])),
         ("slide", "Both move, one pushes the other away.", 0.5, way("left")),
         ("wipe", "An edge uncovers the next one.", 0.5, way("right")),
         ("morph", "What is in both scenes travels to its new place, the rest fades. Between scenes only.", 0.5, json!([])),
+        ("punch-in", "A hard cut to a closer view, which stays until the next cut.", 0.12, own(TransitionKind::PunchIn)),
+        (
+            "match",
+            "A cut on which a face, or the thing in two boxes, stays in its place and size; then the new picture goes to its own framing.",
+            0.8,
+            json!([]),
+        ),
+        ("j-cut", "The picture cuts, and the new sound was heard before.", 0.6, json!([])),
+        ("l-cut", "The picture cuts, and the old sound goes on.", 0.6, json!([])),
+        (
+            "cutout",
+            "The person in the next picture jumps in first, cut out and with a line around, then the rest of it comes.",
+            0.9,
+            own(TransitionKind::Cutout),
+        ),
     ];
     let mut all: Vec<Value> = plain
         .into_iter()
@@ -867,7 +913,10 @@ pub fn wait_for_notes(dir: &Path, name: &str, until: Option<Instant>, is_over: &
         if is_over() {
             return Ok(None);
         }
-        let taken = {
+        // A letter comes whole, so there is no need to keep others from the desk to see that there is none.
+        let taken = if !notes::has_letter(dir) {
+            None
+        } else {
             let desk = Desk::open(dir)?;
             let letter = desk.letter();
             if letter.is_some() {
@@ -1024,7 +1073,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         let source = source(laid.placed.id.as_str());
         json!({
             "id": laid.placed.id, "kind": own.kind.name(), "source": source, "from": rounded(begin + from), "to": rounded(begin + to),
-            "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "sound": own.sound,
+            "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "speed": own.speed, "sound": own.sound,
             "children": laid.placed.children.len(), "moves": own.motion.len(), "base": laid.moves.state, "tweens": tweens, "inside": inside,
         })
     }
@@ -1042,10 +1091,11 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
             .iter()
             .map(|clip| {
                 let start = *starts.get(clip.slot.as_str()).unwrap_or(&0.0);
-                let end = clip.out.map_or(time.frames as f64 / fps, |out| start + (out - clip.r#in).max(0.0));
+                let speed = Speed::used(&clip.speed);
+                let end = clip.out.map_or(time.frames as f64 / fps, |out| start + pace::takes(speed, clip.r#in, out).max(0.0));
                 starts.insert(&clip.slot, end);
                 json!({ "id": clip.id, "slot": clip.slot, "src": clip.src, "in": clip.r#in, "out": clip.out, "sound": clip.sound, "transition": clip.transition,
-                    "from": rounded(begin + start), "to": rounded(begin + end) })
+                    "from": rounded(begin + start), "to": rounded(begin + end), "pace": pace::told(speed, clip.r#in, end - start) })
             })
             .collect();
         let voice = compiled.voices.iter().find(|voice| voice.scene == scene.id).map(|voice| {
@@ -1085,11 +1135,12 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                     compiled.scenes.iter().find(|time| time.id == *scene).map(|time| time.first as f64 / fps + offset)
                 }
             };
-            let used = track.out.or(seconds).map(|out| (out - track.r#in).max(0.0));
+            let used = track.out.or(seconds).map(|out| pace::takes(Speed::used(&track.speed), track.r#in, out).max(0.0));
+            let paced = used.and_then(|used| pace::told(Speed::used(&track.speed), track.r#in, used));
             let to = from.zip(used).map(|(from, used)| if track.r#loop { length } else { (from + used).min(length) });
             let role = if track.role == Role::Music { "music" } else { "effect" };
             json!({ "id": track.id, "role": role, "src": track.src, "from": from.map(rounded), "to": to.map(rounded), "in": track.r#in, "out": track.out,
-                "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }) })
+                "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }), "pace": paced })
         })
         .collect();
     Ok(json!({
@@ -1142,6 +1193,11 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
     let (time, scene) = (&compiled.scenes[i], &script.scenes[i]);
     let t = n.saturating_sub(time.first).min(time.frames - 1) as f64 / fps;
     let own = ids(scene.elements.iter().map(|extra| &extra.element));
+    let middle = (compiled.film.width as f32 / 2.0, compiled.film.height as f32 / 2.0);
+    let camera = compiled.cameras.get(i).into_iter().flatten().fold(Matrix::default(), |outer, own| {
+        let node = Node { base: own.base, tweens: own.tweens.clone(), ..bare() };
+        Matrix::concat(&outer, &turned(middle, &node.at(t)))
+    });
     let mut all = Vec::new();
     for (placed, moves, is_film) in [(&compiled.placed[i], &compiled.moves[i][0], false), (&compiled.over[i], &compiled.moves[i][1], true)]
     {
@@ -1155,18 +1211,25 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
                 node.at(t)
             };
             let origin = element.origin.unwrap_or((r.w / 2.0, r.h / 2.0));
-            let (outer, is_seen) = parent.map_or((Matrix::default(), true), |parent| around[parent]);
+            let (outer, is_seen) = parent.map_or_else(
+                || (if is_film || review::shows_captions(placed) { Matrix::default() } else { camera }, true),
+                |parent| around[parent],
+            );
             let m = Matrix::concat(&outer, &turned((r.x + origin.0, r.y + origin.1), &state));
             let shows = t >= moves.window.0 - 1e-6 && t < moves.window.1 - 1e-6 && placed.item.is_none_or(|(from, to)| t >= from && t < to);
             let is_seen = is_seen && shows && state.opacity > 0.0;
             around.push((m, is_seen));
             let id = placed.id.as_str();
+            // A shape that changes its size takes its mask along.
+            let [w, h, _] = if element.children.is_empty() { state.sizes() } else { [None; 3] };
+            let own_box = Rect::from_xywh(r.x, r.y, w.unwrap_or(r.w), h.unwrap_or(r.h));
+            let mask = moves.stencil.as_ref().map(|stencil| stencil::Placed::of(stencil, own_box, t).told(own_box));
             all.push(json!({
                 "id": id, "kind": element.kind.name(), "source": if is_film { "film" } else if own.contains(id) { "scene" } else { "layout" },
                 "parent": parent.map(|parent| parent + before), "x": r.x, "y": r.y, "w": r.w, "h": r.h, "seen": is_seen, "opacity": state.opacity, "state": state,
                 "matrix": [m.scale_x(), m.skew_y(), m.skew_x(), m.scale_y(), m.translate_x(), m.translate_y()],
                 "free": parent.is_none_or(|parent| !arranges(&laid[parent].placed.element)), "rotation": element.rotation.unwrap_or(0.0),
-                "field": element.field, "style": element.style, "src": element.src, "text": words(placed),
+                "field": element.field, "style": element.style, "src": element.src, "text": words(placed), "mask": mask,
             }));
         }
     }
@@ -1175,7 +1238,9 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
         Field::Rows(_) => None,
     });
     let fields: Map<String, Value> = fields.collect();
-    Ok(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "elements": all }))
+    // Leads from the scene to the picture, where its own camera has gone closer.
+    let camera = [camera.scale_x(), camera.skew_y(), camera.skew_x(), camera.scale_y(), camera.translate_x(), camera.translate_y()];
+    Ok(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "camera": camera, "elements": all }))
 }
 
 fn bare() -> Node {
@@ -1185,6 +1250,26 @@ fn bare() -> Node {
 /// A small picture of a file of the project, or how loud it is over its length.
 pub fn thumb(dir: &Path, src: &str, seconds: f64, width: usize) -> Result<Vec<u8>> {
     files::thumb(&source(dir, src)?, seconds, width)
+}
+
+/// The faces in a video or picture at a second of the file, to write a `focus` for them. Boxes are shares of width and height.
+pub fn look(dir: &Path, src: &str, seconds: f64) -> Result<Value> {
+    ensure!(seconds.is_finite() && seconds >= 0.0, "a time must be 0 or more seconds of the file");
+    let path = source(dir, src)?;
+    let media = video::glance(&path)?;
+    ensure!(media.w > 0, "\"{src}\" has no picture");
+    let faces = vision::faces_at(&path, &media, seconds)?;
+    let told: Vec<Value> = faces.iter().map(|[x, y, w, h, sure]| json!({ "box": [x, y, w, h], "sure": rounded(*sure) })).collect();
+    Ok(json!({ "src": src, "at": seconds, "size": [(media.w as f64 * media.sar).round(), media.h], "faces": told }))
+}
+
+/// The same as a picture, with a scale at its edges.
+pub fn looked(dir: &Path, src: &str, seconds: f64, width: usize) -> Result<(Value, Vec<u8>)> {
+    let told = look(dir, src, seconds)?;
+    let boxes: Vec<[f64; 4]> =
+        told["faces"].as_array().into_iter().flatten().filter_map(|face| serde_json::from_value(face["box"].clone()).ok()).collect();
+    let picture = film::measured(&thumb(dir, src, seconds, width)?, &boxes)?;
+    Ok((told, picture))
 }
 
 pub fn peaks(dir: &Path, src: &str, count: usize) -> Result<Value> {
@@ -1234,6 +1319,54 @@ pub fn beats(dir: &Path, track: &str, every: usize, output: Option<&str>, author
     let heard = listen::heard(dir, &source(dir, own["src"].as_str().unwrap_or_default())?)?;
     let length = seen["seconds"].as_f64().unwrap_or(0.0);
     grown(dir, author, |p| cutting::beats(p, track, &heard, every, starts, length))
+}
+
+/// Lets a clip or a video element of a scene play slow on the beats of a track and fast between them.
+pub fn velocity(dir: &Path, scene: &str, video: &str, track: &str, how: Velocity, output: Option<&str>, author: Author) -> Result<Value> {
+    ensure!((1..=64).contains(&how.every), "`every` must be from 1 to 64");
+    let seen = timeline(dir, output)?;
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let music =
+        list(&seen["audio"]).into_iter().find(|item| item["id"] == track).with_context(|| format!("there is no track \"{track}\""))?;
+    let starts = music["from"].as_f64().context("the track does not play in this output")?;
+    let heard = listen::heard(dir, &source(dir, music["src"].as_str().unwrap_or_default())?)?;
+    ensure!(!heard.beats.is_empty(), "no beat can be heard in \"{track}\"");
+    let own =
+        list(&seen["scenes"]).into_iter().find(|item| item["id"] == scene).with_context(|| format!("there is no scene \"{scene}\""))?;
+    let clip = list(&own["clips"]).into_iter().find(|item| item["id"] == video).map(|bar| ("clips", bar));
+    let element =
+        || list(&own["elements"]).into_iter().find(|bar| bar["id"] == video && bar["kind"] == "video").map(|bar| ("elements", bar));
+    let (kind, bar) = clip.or_else(element).with_context(|| format!("the scene \"{scene}\" has no clip or video \"{video}\""))?;
+    ensure!(kind == "clips" || bar["source"] == "scene", "\"{video}\" belongs to the layout, so every scene would change");
+    let second = |value: &Value| value.as_f64().unwrap_or_default();
+    let (begin, end, from) = (second(&bar["from"]), second(&bar["to"]).min(second(&own["to"])), second(&bar["in"]));
+    let p = open(dir)?;
+    let (script, _) = p.typed(&film::output(&p, output)?).map_err(Refused)?;
+    let track = script.audio.iter().find(|item| item.id == track).context("the track is gone")?;
+    // Beats after the end of the track are not heard, but the film may go on.
+    let (speed, first, last) = (Speed::used(&track.speed), second(&music["in"]), track.out.unwrap_or(f64::INFINITY));
+    let beats = heard.beats.iter().filter(|beat| (first..=last).contains(*beat)).map(|beat| starts + pace::takes(speed, first, *beat));
+    let beats: Vec<f64> = beats.step_by(how.every).collect();
+    let file = video::glance(&source(dir, bar["src"].as_str().context("the video has no file")?)?)?.seconds;
+    let home = script.scenes.iter().find(|item| item.id == scene).context("the scene is gone")?;
+    let clip = home.clips.iter().find(|clip| kind == "clips" && clip.id == video).map(|clip| &clip.speed);
+    let element = || home.elements.iter().find(|extra| extra.element.id == video).map(|extra| &extra.element.speed);
+    // As much of the file as it shows now, at the speed it has now, and only as long as there is something of it to show.
+    let speed = clip.or_else(element).and_then(Speed::used);
+    let end = end.min(begin + pace::takes(speed, from, file).max(0.0));
+    let whole = pace::reaches(speed, from, end - begin).min(file) - from;
+    let points = cutting::velocity(from, (begin, end), whole, bar["out"].is_null(), &beats, how.slow)?;
+    let speed = json!({ "rate": points, "frames": how.frames });
+    let op = json!([{ "op": "set", "path": format!("script/scenes/{scene}/{kind}/{video}/speed"), "value": speed }]);
+    let ops: Vec<Op> = serde_json::from_value(op)?;
+    grown(dir, author, |_| Ok(ops.clone()))
+}
+
+pub struct Velocity {
+    /// How fast it is on the beat, and on which of them.
+    pub slow: f64,
+    pub every: usize,
+    pub frames: pace::Frames,
 }
 
 /// The programs that write down speech, whether each is installed, and which one this film uses.

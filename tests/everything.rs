@@ -6,7 +6,7 @@ use std::path::Path;
 
 use agentframes::app;
 use agentframes::project::film::Export;
-use agentframes::{effects, passage};
+use agentframes::{effects, passage, stencil};
 use common::{ffmpeg, TempDir};
 use serde_json::{json, Value};
 
@@ -99,6 +99,26 @@ fn every_transition_looks_the_same_everywhere() {
         moments.push((spec.name.to_string(), (i + 1) * FRAMES + JOINED / 2));
     }
     film(&dir, scenes);
+    compare(&dir, &moments);
+}
+
+#[test]
+fn every_mask_looks_the_same_everywhere() {
+    let dir = TempDir::new();
+    let mut looks: Vec<(String, Value)> = Vec::new();
+    for spec in stencil::SHAPES {
+        for (feather, angle, invert) in [(0, 0, false), (24, 20, false), (3, 0, true)] {
+            let mut mask =
+                json!({ "shape": spec.name, "x": 0.45, "w": 0.6, "h": 0.7, "angle": angle, "feather": feather, "invert": invert });
+            if spec.name == "path" {
+                mask["d"] = json!("M0 0H100V60H40L10 90V60H0Z");
+            }
+            looks.push((format!("{} with {feather} px", spec.name), json!({ "photo": { "mask": mask, "rotation": angle / 4 } })));
+        }
+    }
+    let scene = |(i, (_, own)): (usize, &(String, Value))| json!({ "id": format!("s{i}"), "layout": "photo", "length": SHORT as f64 / 30.0, "overrides": own });
+    film(&dir, looks.iter().enumerate().map(scene).collect());
+    let moments: Vec<(String, usize)> = looks.iter().enumerate().map(|(i, (name, _))| (name.clone(), i * SHORT + 2)).collect();
     compare(&dir, &moments);
 }
 

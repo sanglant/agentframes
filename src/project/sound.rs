@@ -8,16 +8,18 @@ use std::process::{Command, Stdio};
 use anyhow::{ensure, Context, Result};
 
 use super::check::{Finding, Severity};
-use super::compile::Compiled;
+use super::compile::{Compiled, Paced};
 use super::format::{Master, Role, Script, SoundRole, Track, TrackAt};
 use super::listen::heard;
-use super::media::{content_hash, part_of, CLIPS};
-use super::Project;
+use super::media::{content_hash, each, part_of, AT_ONCE, CLIPS};
+use super::pace::{self, Pitch, Speed};
+use super::{stretch, Project};
+use crate::system;
 use crate::video::{self, literal};
 
 const SOUND: &str = ".agentframes/cache/sound";
 /// Goes into every key: raise it when the same film would sound different.
-const RECIPE: u32 = 2;
+const RECIPE: u32 = 4;
 const RATE: f64 = 48000.0;
 /// Loudness of speech and of music on its own before the master level is set, in LUFS.
 const SPEECH: f64 = -15.0;
@@ -54,9 +56,11 @@ type Stereo = Vec<f32>;
 /// A sound with its place in the film.
 struct Piece {
     src: PathBuf,
-    /// Where it starts in the source, and how much is used at most.
+    /// Where it starts in the source, and how long it plays at most.
     from: f64,
     seconds: f64,
+    /// Where it does not play as fast as it was recorded.
+    paced: Option<Paced>,
     /// Seconds of the film.
     at: f64,
     /// In dB, on top of the level its role gives it.
@@ -94,12 +98,17 @@ pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<
         let hash = content_hash(&p.dir.join(CLIPS), &piece.src).with_context(|| piece.src.display().to_string())?;
         let Piece { from, seconds, at, volume, fade_in, fade_out, role, .. } = piece;
         what += &format!(" {hash} {from} {seconds} {at} {volume} {fade_in} {fade_out} {role:?}");
+        if let Some(Paced { speed, played, .. }) = &piece.paced {
+            what += &format!(" {} {played}", serde_json::to_string(speed)?);
+        }
     }
     let name = format!("{SOUND}/{}.wav", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let file = p.dir.join(&name);
     if !file.is_file() {
         let mixed = mixed(&pieces, &talk, total, script.master)?;
         save(&file, &mixed)?;
+    } else {
+        system::touch(&file);
     }
     Ok((Some(name), found))
 }
@@ -108,11 +117,14 @@ pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<
 fn talk(p: &Project, pieces: &[Piece], voices: &[(f64, f64, String)]) -> Vec<(f64, f64, String)> {
     let mut all = voices.to_vec();
     for (n, piece) in pieces.iter().enumerate().filter(|(_, piece)| piece.role == Part::Clip(SoundRole::Speech)) {
-        let end = piece.from + piece.seconds;
+        let end = piece.paced.as_ref().map_or(piece.from + piece.seconds, |paced| paced.file_at(piece.seconds));
         // A file that cannot be heard now is told where it is decoded.
         let speech = heard(&p.dir, &piece.src).map(|heard| heard.speech).unwrap_or_default();
         let inside = speech.into_iter().filter(|(from, to)| *from < end && *to > piece.from);
-        let moved = |second: f64| piece.at + second.clamp(piece.from, end) - piece.from;
+        let moved = |second: f64| {
+            let second = second.clamp(piece.from.min(end), end);
+            piece.at + piece.paced.as_ref().map_or(second - piece.from, |paced| paced.pace.played_at(second) - paced.played)
+        };
         all.extend(inside.map(|(from, to)| (moved(from), moved(to), format!("clip {n}"))));
     }
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -126,8 +138,17 @@ pub fn inspect(p: &Project, script: &Script, compiled: &Compiled) -> Vec<Finding
 
 fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec<Finding>) {
     let (mut pieces, mut found) = (Vec::new(), Vec::new());
-    let plain =
-        |src: PathBuf, from, seconds, at, volume, role| Piece { src, from, seconds, at, volume, fade_in: EDGE, fade_out: EDGE, role };
+    let plain = |src: PathBuf, from, seconds, at, volume, role| Piece {
+        src,
+        from,
+        seconds,
+        paced: None,
+        at,
+        volume,
+        fade_in: EDGE,
+        fade_out: EDGE,
+        role,
+    };
     for voice in &compiled.voices {
         let Some(audio) = voice.spoken.audio.clone() else { continue };
         let piece = plain(audio, voice.spoken.from, voice.spoken.seconds, voice.at, 0.0, Part::Voice);
@@ -137,13 +158,15 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec
         // What is wrong with the file is told when the video itself is prepared.
         let src = p.dir.join(&sound.src);
         let Ok(media) = video::probe(&src) else { continue };
-        let seconds = sound.seconds.min(media.seconds - sound.from);
+        let left = sound.paced.as_ref().map_or(media.seconds - sound.from, |paced| paced.pace.played_at(media.seconds) - paced.played);
+        let seconds = sound.seconds.min(left);
         if media.channels > 0 && seconds > 0.0 {
             let role = sound.sound.role.map_or(Part::Plain, Part::Clip);
             let piece = plain(src, sound.from, seconds, sound.at, sound.sound.volume, role);
             // Where only the scene changes, the sound goes on.
             let edge = |is_there: bool| if is_there { EDGE } else { 0.0 };
-            pieces.push(Piece { fade_in: edge(sound.starts), fade_out: edge(sound.ends), ..piece });
+            let (fade_in, fade_out) = (sound.fades.0.unwrap_or(edge(sound.starts)), sound.fades.1.unwrap_or(edge(sound.ends)));
+            pieces.push(Piece { fade_in, fade_out, paced: sound.paced.clone(), ..piece });
         }
     }
     let scenes = p.script["scenes"].as_array();
@@ -248,10 +271,14 @@ fn piece(track: &Track, src: PathBuf, seconds: f64, at: f64) -> Piece {
     };
     let out = track.out.unwrap_or(seconds).min(seconds);
     // What would play before the film starts is skipped.
-    let skipped = (-at).max(0.0);
-    let (from, at) = (track.r#in + if track.r#loop { 0.0 } else { skipped }, at.max(0.0));
+    let skipped = if track.r#loop { 0.0 } else { (-at).max(0.0) };
+    let at = at.max(0.0);
+    let speed = Speed::used(&track.speed);
+    let paced = Paced::of(&track.speed, track.r#in, skipped, f64::MAX);
+    let from = pace::reaches(speed, track.r#in, skipped);
+    let seconds = (pace::takes(speed, track.r#in, out) - skipped).max(0.0);
     let (volume, fade_in, fade_out) = (track.volume, track.fade_in, track.fade_out);
-    Piece { src, from, seconds: (out - from).max(0.0), at, volume, fade_in, fade_out, role }
+    Piece { src, from, seconds, paced, at, volume, fade_in, fade_out, role }
 }
 
 /// How many dB something goes down while someone speaks.
@@ -270,32 +297,13 @@ fn amplitude(db: f64) -> f32 {
 fn mixed(pieces: &[Piece], talk: &[(f64, f64, String)], total: usize, master: Option<Master>) -> Result<Stereo> {
     let mut sum: Stereo = vec![0.0; total * 2];
     let mut voices: Stereo = vec![0.0; total * 2];
-    for piece in pieces {
-        let at = (piece.at * RATE).round() as usize;
-        if at >= total || piece.seconds <= 0.0 {
-            continue;
-        }
-        let room = total - at;
-        let mut sound = decode(piece)?;
-        if let Part::Music { is_loop: true, .. } = piece.role {
-            sound = looped(&sound, room);
-        }
-        sound.truncate(room * 2);
-        // Without a master level nobody asked for other levels than those of the files.
-        let level = match piece.role {
-            Part::Music { .. } if master.is_some() => loudness(&sound)?.map_or(0.0, |(lufs, _)| MUSIC - lufs),
-            Part::Clip(role) if master.is_some() => {
-                // Raising a very quiet recording further would mostly raise its noise.
-                let (wanted, most) = match role {
-                    SoundRole::Speech => (SPEECH, 20.0),
-                    SoundRole::Ambience => (AMBIENCE, 12.0),
-                    SoundRole::Background => (BACKGROUND, 12.0),
-                };
-                loudness(&sound)?.map_or(0.0, |(lufs, _)| (wanted - lufs).min(most))
-            }
-            _ => 0.0,
-        };
-        fade(&mut sound, piece.fade_in, piece.fade_out);
+    let start = |piece: &Piece| (piece.at * RATE).round() as usize;
+    let heard: Vec<&Piece> = pieces.iter().filter(|piece| start(piece) < total && piece.seconds > 0.0).collect();
+    // Some at a time, because a program decodes each, and not all, because they lie in memory. They are added in their order.
+    let made = heard.chunks(AT_ONCE).flat_map(|some| some.iter().zip(each(some, |piece| levelled(piece, total - start(piece), master))));
+    for (piece, made) in made {
+        let (sound, level) = made?;
+        let at = start(piece);
         let gain = amplitude(level + piece.volume);
         let into = if piece.role == Part::Voice { &mut voices } else { &mut sum };
         let into = &mut into[at * 2..];
@@ -322,6 +330,31 @@ fn mixed(pieces: &[Piece], talk: &[(f64, f64, String)], total: usize, master: Op
         Some(master) => mastered(sum, master),
         None => Ok(sum),
     }
+}
+
+/// The sound of a piece in the room that is left for it, and how many dB it has to be raised.
+fn levelled(piece: &Piece, room: usize, master: Option<Master>) -> Result<(Stereo, f64)> {
+    let mut sound = decode(piece)?;
+    if let Part::Music { is_loop: true, .. } = piece.role {
+        sound = looped(&sound, room);
+    }
+    sound.truncate(room * 2);
+    // Without a master level nobody asked for other levels than those of the files.
+    let level = match piece.role {
+        Part::Music { .. } if master.is_some() => loudness(&sound)?.map_or(0.0, |(lufs, _)| MUSIC - lufs),
+        Part::Clip(role) if master.is_some() => {
+            // Raising a very quiet recording further would mostly raise its noise.
+            let (wanted, most) = match role {
+                SoundRole::Speech => (SPEECH, 20.0),
+                SoundRole::Ambience => (AMBIENCE, 12.0),
+                SoundRole::Background => (BACKGROUND, 12.0),
+            };
+            loudness(&sound)?.map_or(0.0, |(lufs, _)| (wanted - lufs).min(most))
+        }
+        _ => 0.0,
+    };
+    fade(&mut sound, piece.fade_in, piece.fade_out);
+    Ok((sound, level))
 }
 
 /// How loud music is at every sample, as a factor: `solo` dB on its own, `under` dB while someone speaks.
@@ -388,12 +421,27 @@ fn fade(sound: &mut [f32], fade_in: f64, fade_out: f64) {
 }
 
 fn decode(piece: &Piece) -> Result<Stereo> {
+    let Some(paced) = &piece.paced else { return decoded(piece, piece.from, piece.seconds) };
+    // With a little more on both sides, which the methods look at.
+    let begin = (paced.file_at(0.0) - 0.25).max(0.0);
+    let end = paced.file_at(piece.seconds) + 0.25;
+    let sound = decoded(piece, begin, end - begin)?;
+    let count = (piece.seconds * RATE).round() as usize;
+    let place = |n: usize| paced.file_at((n * stretch::STEP) as f64 / RATE) - begin;
+    let places: Vec<f64> = (0..=count.div_ceil(stretch::STEP) + 1).map(place).collect();
+    Ok(match paced.speed.pitch {
+        Pitch::Keep => stretch::keep(&sound, &places, count),
+        Pitch::Follow => stretch::follow(&sound, &places, count),
+    })
+}
+
+fn decoded(piece: &Piece, from: f64, seconds: f64) -> Result<Stereo> {
     let name = || piece.src.display().to_string();
     let channels = video::probe(&piece.src).with_context(name)?.channels;
     // ffmpeg's own step from mono to stereo lowers the sound by 3 dB.
     let stereo = if channels == 1 { "pan=stereo|c0=c0|c1=c0" } else { "aformat=channel_layouts=stereo" };
     let mut c = video::ffmpeg();
-    c.args(["-ss", &format!("{:.6}", piece.from), "-t", &format!("{:.6}", piece.seconds), "-i"]).arg(literal(&piece.src));
+    c.args(["-ss", &format!("{from:.6}"), "-t", &format!("{seconds:.6}"), "-i"]).arg(literal(&piece.src));
     c.args(["-map", "0:a:0", "-af", &format!("aresample=48000,{stereo}"), "-f", "f32le", "-"]);
     let (bytes, _) = pipe(c, &[]).with_context(name)?;
     Ok(samples(&bytes))
@@ -442,7 +490,7 @@ pub fn loudness(sound: &[f32]) -> Result<Option<(f64, f64)>> {
     if sound.iter().all(|s| *s == 0.0) {
         return Ok(None);
     }
-    let mut c = Command::new("ffmpeg");
+    let mut c = system::command("ffmpeg");
     c.args(["-hide_banner", "-nostats"]);
     from_samples(&mut c);
     c.args(["-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"]);
@@ -505,6 +553,6 @@ fn save(file: &Path, sound: &[f32]) -> Result<()> {
     let mut c = video::ffmpeg();
     from_samples(&mut c);
     c.args(["-c:a", "pcm_s24le"]).arg(literal(&part));
-    let saved = pipe(c, sound).and_then(|_| std::fs::rename(&part, file).with_context(|| file.display().to_string()));
+    let saved = pipe(c, sound).and_then(|_| system::settle(&part, file).with_context(|| file.display().to_string()));
     saved.inspect_err(|_| drop(std::fs::remove_file(&part)))
 }

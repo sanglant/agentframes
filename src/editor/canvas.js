@@ -12,7 +12,7 @@ async function wantBoxes() {
   isAsking = true;
   try {
     const told = await api(url);
-    S.boxes = { key, scene: told.scene, all: told.elements.map(box => markEnded(box, told.scene)) };
+    S.boxes = { key, scene: told.scene, camera: told.camera, all: told.elements.map(box => markEnded(box, told.scene)) };
   } catch {
     S.boxes = { key, scene: null, all: [] };
   }
@@ -109,7 +109,8 @@ function nearest(values, lines) {
 
 // ---------- Moving, resizing, turning
 
-const outerOf = box => { const parent = parentOf(box); return parent ? new DOMMatrix(parent.matrix) : new DOMMatrix(); };
+/** What an element lies in: a group, or the scene, which its camera may have brought closer. */
+const outerOf = box => { const parent = parentOf(box); return parent ? new DOMMatrix(parent.matrix) : box.source === "film" || box.kind === "captions" ? new DOMMatrix() : cameraNow(); };
 /** The turn and scale of an element by itself, without what is around it. */
 const ownTurn = box => outerOf(box).inverse().multiply(new DOMMatrix(box.matrix));
 
@@ -369,7 +370,8 @@ function viewMarks() {
   const hover = !S.isDragging && !ghost && S.hover && S.hover !== box && S.boxes.all.includes(S.hover) ? S.hover : null, open = S.inside && !ghost && S.boxes.all.find(one => one.id === S.inside), kids = [];
   if (S.drawing || S.pen) return [viewDrawing(k), h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, viewGuides(k).lines)].flat();
   const guides = viewGuides(k), moves = viewMoves(k, box);
-  kids.push(...moves.kids, ...viewPins(k), ...viewEffectPoints(k, box));
+  kids.push(...moves.kids, ...viewPins(k), ...viewEffectPoints(k, box), ...viewCameraMarks(k));
+  if (isMasking(box)) return [kids, viewMaskHandles(k, box)].flat(Infinity).filter(Boolean);
   kids.push(h("svg", { key: "lines", class: "lines", "aria-hidden": "true" }, moves.lines,
     hover && h("path", { key: "hover", class: "hover", d: pathOf(cornersOf(lookOf(hover)), k) }),
     open && h("path", { key: "open", class: "open", d: pathOf(cornersOf(lookOf(open)), k) }),

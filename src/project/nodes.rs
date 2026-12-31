@@ -3,17 +3,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use std::sync::Arc;
+
+use super::camera::Punch;
 use super::check::Finding;
-use super::compile::Part;
-use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
+use super::compile::{Paced, Part, ROUNDED};
+use super::cutout::{Cutout, Subject};
+use super::focus::Steer;
+use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
+use super::media;
 use super::motion::{self, Moments, Moved};
+use super::pace::{self, Speed};
 use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg, Assets, Letter};
 use crate::model::{
-    Amount, Change, Ease, Effect, Fill, Mask, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stroke, Turn, Tween,
+    Amount, Change, Ease, Effect, Fill, Mask, MaskBy, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stencil,
+    Stroke, Turn, Tween,
 };
 use crate::validate;
 use crate::video::Matrix;
@@ -58,6 +66,15 @@ pub struct Wanted {
     pub frames: usize,
     pub size: (usize, usize),
     pub focus: (f32, f32),
+    pub steer: Option<Steer>,
+    /// How fast it plays, counted from `at` on.
+    pub paced: Option<Paced>,
+    /// The box in the film, and what the cut before it does.
+    pub rect: Rect,
+    pub entry: Entry,
+    /// What stays of it, and whether this is the picture of where that is.
+    pub cutout: Option<Cutout>,
+    pub is_matte: bool,
     pub sound: Option<Sound>,
     /// Its own colours, instead of the film's.
     pub look: Option<Colours>,
@@ -68,6 +85,115 @@ pub struct Wanted {
     /// Whether it starts and ends in this scene, or goes on in the ones before and after.
     pub starts: bool,
     pub ends: bool,
+}
+
+/// What a cut does to the video that comes with it.
+#[derive(Clone, Debug, Default)]
+pub struct Entry {
+    pub punch: Option<Punch>,
+    pub matched: Option<Arc<Matched>>,
+    /// Seconds that have passed since the cut where this part begins.
+    pub since: f64,
+}
+
+/// A cut on which a thing stays in its place.
+#[derive(Clone, Debug)]
+pub struct Matched {
+    pub old: Last,
+    /// Where the thing is in both recordings, in shares of them; a face without that.
+    pub boxes: (Option<[f64; 4]>, Option<[f64; 4]>),
+    /// The second of the new file that shows first.
+    pub second: f64,
+    pub length: f64,
+    pub ease: Ease,
+}
+
+/// The last picture of a video.
+#[derive(Clone, Debug)]
+pub struct Last {
+    pub src: String,
+    pub second: f64,
+    pub rect: Rect,
+    pub focus: (f32, f32),
+    pub steer: Option<Steer>,
+    /// The cut before it that came closer, and the seconds since then.
+    pub punch: Option<(Punch, f64)>,
+}
+
+impl Matched {
+    pub fn of(transition: Option<&Transition>, old: Last, second: f64) -> Option<Matched> {
+        let how = transition.filter(|how| how.kind == TransitionKind::Match)?;
+        let (length, ease) = (how.length.unwrap_or(0.8).max(0.0), how.ease.unwrap_or(Ease::Power2InOut));
+        Some(Matched { old, boxes: (how.old, how.new), second, length, ease })
+    }
+}
+
+impl Wanted {
+    /// What it shows last.
+    pub fn last(&self, fps: f64) -> Last {
+        let after = self.frames.saturating_sub(1) as f64 / fps;
+        let second = self.paced.as_ref().map_or(self.from + after, |paced| paced.file_at(after));
+        let punch = self.entry.punch.map(|punch| (punch, self.entry.since + after));
+        Last { src: self.src.clone(), second, rect: self.rect, focus: self.focus, steer: self.steer.clone(), punch }
+    }
+}
+
+/// The largest video or picture in these nodes alone, where it lies in them and without its background, and what has to be prepared
+/// for that. `None` if there is none.
+pub fn subject(dir: &Path, nodes: &[Node], wanted: &[&Wanted], on: &Subject) -> Option<anyhow::Result<(Vec<Node>, Vec<Wanted>)>> {
+    fn largest(nodes: &[Node], way: &mut Vec<usize>, best: &mut (f32, Vec<usize>)) {
+        for (i, node) in nodes.iter().enumerate() {
+            way.push(i);
+            match &node.shape {
+                Shape::Video(_) | Shape::Image { .. } if node.w * node.h > best.0 => *best = (node.w * node.h, way.clone()),
+                Shape::Group { children } => largest(children, way, best),
+                _ => {}
+            }
+            way.pop();
+        }
+    }
+    let mut best = (0.0, Vec::new());
+    largest(nodes, &mut Vec::new(), &mut best);
+    let cutout = Cutout { on: on.clone(), grow: 0.0 };
+    let mut more = Vec::new();
+    fn alone(nodes: &[Node], way: &[usize], cut: &mut dyn FnMut(&Node) -> anyhow::Result<Node>) -> anyhow::Result<Node> {
+        let node = &nodes[way[0]];
+        match &node.shape {
+            Shape::Group { children } => {
+                let children = vec![alone(children, &way[1..], cut)?];
+                Ok(Node { shape: Shape::Group { children }, ..node.clone() })
+            }
+            _ => cut(node),
+        }
+    }
+    let mut cut = |node: &Node| match &node.shape {
+        Shape::Image { src, outline } => {
+            let cut = media::cut_picture(dir, src, &cutout)?;
+            anyhow::ensure!(!media::nothing_left(&dir.join(&cut)).is_file(), "nobody or nothing stands out in \"{src}\"");
+            let shape = Shape::Image { src: cut, outline: outline.clone() };
+            Ok(Node { shape, ..node.clone() })
+        }
+        Shape::Video(reel) => {
+            let Some(own) = wanted.iter().find(|own| own.key == reel.src).filter(|own| own.cutout.is_none()) else {
+                return Ok(node.clone());
+            };
+            let named = |what: &str| Reel { src: format!("{} {what}", reel.src), ..reel.clone() };
+            let (picture, matte) = (named("cut"), named("cut matte"));
+            let part =
+                |src: &str, is_matte| Wanted { key: src.into(), is_matte, cutout: Some(cutout.clone()), sound: None, ..(*own).clone() };
+            more.extend([part(&picture.src, false), part(&matte.src, true)]);
+            let plain = |reel| Node::new(Shape::Video(reel), [node.x, node.y, node.w, node.h]);
+            let mask = Mask { node: plain(matte), by: MaskBy::Light, invert: false };
+            let inside = Node { mask: Some(Box::new(mask)), ..plain(picture) };
+            Ok(Node { shape: Shape::Group { children: vec![inside] }, ..node.clone() })
+        }
+        _ => Ok(node.clone()),
+    };
+    if best.1.is_empty() {
+        return None;
+    }
+    let node = alone(nodes, &best.1, &mut cut);
+    Some(node.map(|node| (vec![node], more)))
 }
 
 /// What of a scene is painted.
@@ -94,6 +220,8 @@ pub struct Moves {
     pub turns: Vec<Turn>,
     /// Values of effects that change, by the id of the effect.
     pub changes: Vec<(String, Change)>,
+    /// The shape in which it is seen, with what changes about it.
+    pub stencil: Option<Stencil>,
     /// What only parts of it do. The box of the element does not move with them.
     pub staggered: Vec<Staggered>,
 }
@@ -118,6 +246,10 @@ pub type Files = BTreeMap<(String, bool), Option<(&'static str, String)>>;
 
 type Item = Option<(f64, f64)>;
 type Window = (f64, f64);
+
+/// Seconds after the end of a clip for which its crop is planned as well, and the longest video that is steered.
+const AFTER: f64 = 2.0;
+const LONGEST: f64 = 3600.0;
 
 /// The element whose motion is read, the caption around it, and when it shows.
 type Around<'p> = (&'p Placed, Item, Window);
@@ -151,6 +283,8 @@ pub struct Painter<'a> {
     pub pass: Pass<'a>,
     /// Degrees for which the shutter is open, unless an element says otherwise.
     pub motion_blur: Option<f64>,
+    /// Whether a camera moves the whole scene, so that no pixel can be copied.
+    pub is_moved: bool,
     /// Something blurs what lies below, so that must not be copied in afterwards.
     pub has_cover: bool,
     pub shown: Option<Shown>,
@@ -199,6 +333,7 @@ impl<'a> Painter<'a> {
             slots,
             pass,
             motion_blur: None,
+            is_moved: false,
             has_cover: false,
             shown: None,
             wanted,
@@ -259,12 +394,14 @@ impl<'a> Painter<'a> {
         let Moved { mut state, mut tweens, mut turns, changes, .. } = self.motion(around, &whole, own_state, &|_| true);
         self.stay(placed, own_state, (&mut state, &mut tweens), window);
         let staggered = if is_split { self.staggered(around) } else { Vec::new() };
+        let stencil = stencil(placed, &changes);
         self.moves.push(Moves {
             state,
             tweens: tweens.clone(),
             window,
             turns: turns.iter().flat_map(|(_, _, turns)| turns.clone()).collect(),
             changes: changes.iter().flat_map(|(id, _, _, all)| all.iter().map(|change| (id.clone(), change.clone()))).collect(),
+            stencil: stencil.clone(),
             staggered,
         });
         // What the element says about its shape itself counts more than what is given.
@@ -300,10 +437,10 @@ impl<'a> Painter<'a> {
         let state = State { drawn, w, h, radius, ..state };
         let effects = self.effects(placed, &changes);
         let shutter = self.shutter(placed, &tweens);
-        let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false, effects, shutter, mask: None, is_split };
+        let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false, effects, shutter, mask: None, stencil, is_split };
         look.is_cut = (state.clip_right, state.clip_bottom) != (0.0, 0.0) || look.tweens.iter().any(|t| is_cut(t.prop));
         // The engine draws the shadow of a box itself, but it would cut that too.
-        let of_box = if own.kind == Kind::Rect && !look.is_cut { look.shadow.take() } else { None };
+        let of_box = if own.kind == Kind::Rect && !look.is_cut && look.stencil.is_none() { look.shadow.take() } else { None };
 
         let first = self.side();
         let mut content = Sides::default();
@@ -342,13 +479,13 @@ impl<'a> Painter<'a> {
             return None;
         }
         let Placed { element: own, rect, children, .. } = placed;
-        let Look { state, tweens, shadow, is_cut: cuts, effects, shutter, mask, is_split } = look;
+        let Look { state, tweens, shadow, is_cut: cuts, effects, shutter, mask, stencil, is_split } = look;
         let is_group = matches!(own.kind, Kind::Group | Kind::Repeat | Kind::Captions);
         // A line of text is smaller than the box that a cut is measured from.
         let is_alone = !is_group
             && children.is_empty()
             && content.len() == 1
-            && !(own.kind == Kind::Text && (cuts || is_split || !effects.is_empty()));
+            && !(own.kind == Kind::Text && (cuts || is_split || !effects.is_empty() || stencil.is_some()));
         let mut whole = if is_alone { content.remove(0) } else { group(content, *rect) };
         let (x, y) = own.origin.unwrap_or((rect.w / 2.0, rect.h / 2.0));
         whole.origin = (rect.x + x, rect.y + y);
@@ -356,8 +493,8 @@ impl<'a> Painter<'a> {
             Kind::Clip | Kind::Video => own.radius.filter(|radius| *radius > 0.0),
             kind => own.clip.filter(|_| kind != Kind::Rect && kind.uses("clip")),
         };
-        let is_changed = !effects.is_empty() || mask.is_some();
-        (whole.effects, whole.mask) = (effects, mask.map(Box::new));
+        let is_changed = !effects.is_empty() || mask.is_some() || stencil.is_some();
+        (whole.effects, whole.mask, whole.stencil) = (effects, mask.map(Box::new), stencil.map(Box::new));
         // A node that is the shape itself keeps what changes the shape.
         let State { drawn, w, h, radius, .. } = whole.base;
         let of_shape = std::mem::take(&mut whole.tweens);
@@ -441,6 +578,26 @@ impl<'a> Painter<'a> {
                 if own.kind == Kind::Svg {
                     Shape::Svg { src }
                 } else {
+                    let src = match Cutout::used(&own.cutout).map(|cutout| media::cut_picture(self.dir, &src, cutout)) {
+                        Some(Ok(cut)) => {
+                            if media::nothing_left(&self.dir.join(&cut)).is_file() {
+                                let message = format!("nothing in \"{src}\" stands out from its background, so the cutout is empty");
+                                let place = format!("elements/{}", placed.id);
+                                let finding =
+                                    self.moments.site.error("cutout-lost", &place, Some(&placed.id), message, media::EMPTY.into());
+                                self.add(placed, super::review::warning(finding));
+                            }
+                            cut
+                        }
+                        Some(Err(e)) => {
+                            return self.lacks(
+                                placed,
+                                &format!("its background cannot be taken away: {e:#}"),
+                                "use another picture, or remove `cutout`",
+                            )
+                        }
+                        None => src,
+                    };
                     Shape::Image { src, outline: own.outline.clone() }
                 }
             }
@@ -511,7 +668,7 @@ impl<'a> Painter<'a> {
 
     /// The children, without the one that says where the others are seen.
     fn children(&mut self, (placed, item, window): Around<'a>, is_split: bool) -> (Sides, Option<Mask>) {
-        let own = &placed.element.mask;
+        let own = placed.element.mask.as_ref();
         let count = parts(placed).len();
         let mut entries = Vec::new();
         if is_split {
@@ -519,10 +676,10 @@ impl<'a> Painter<'a> {
         }
         let (mut sides, mut mask, mut i) = (Sides::default(), None, 0);
         for child in &placed.children {
-            if let Some(own) = own.as_ref().filter(|own| child.element.id == own.child) {
+            if let Some(format::Mask::Child { by, invert, .. }) = own.filter(|own| own.child() == Some(child.element.id.as_str())) {
                 let made = self.element(child, item, window, Moved::default());
                 let node = group(made.into_iter().flatten().collect(), placed.rect);
-                mask = Some(Mask { node, by: own.by, invert: own.invert });
+                mask = Some(Mask { node, by: *by, invert: *invert });
                 continue;
             }
             let mut made;
@@ -546,11 +703,14 @@ impl<'a> Painter<'a> {
             }
             sides.iter_mut().zip(made).for_each(|(side, nodes)| side.extend(nodes));
         }
-        let Some(own) = own else { return (sides, None) };
-        if mask.is_none() {
+        let Some(own) = own.and_then(format::Mask::child) else { return (sides, None) };
+        if mask.is_none() && !placed.element.kind.uses("children") {
+            let message = format!("an element of the kind \"{}\" has no children to be its mask", placed.element.kind.name());
+            self.note(placed, "kind-mismatch", message, format::NO_CHILD);
+        } else if mask.is_none() {
             let known = placed.children.iter().map(|child| child.element.id.as_str()).collect();
             let place = format!("elements/{}/mask", placed.id);
-            self.add(placed, self.moments.site.unknown(&place, Some(&placed.id), "child", &own.child, known));
+            self.add(placed, self.moments.site.unknown(&place, Some(&placed.id), "child", own, known));
         }
         (sides, mask)
     }
@@ -570,6 +730,7 @@ impl<'a> Painter<'a> {
             kind: placed.element.kind,
             parts: &parts,
             effects: &placed.element.effects,
+            mask: placed.element.mask.as_ref(),
             colors: &self.template.tokens.colors,
         };
         let mut moved = motion::moved(entries, &cx, takes);
@@ -746,6 +907,7 @@ impl<'a> Painter<'a> {
             || own.shadow.is_some()
             || own.origin.is_some() && is_moved(Prop::Scale)
             || own.blend.is_some()
+            || own.mask.is_some()
             || own.effects.iter().any(|effect| effect.on);
         let Rect { x, y, w, h } = placed.rect;
         let (wide, high) = self.format;
@@ -754,7 +916,17 @@ impl<'a> Painter<'a> {
         let has_joins = self.slots[own.id.as_str()]
             .iter()
             .any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps, &self.template.tokens.colors).is_some());
+        let is_cut_in = |how: &Transition| matches!(how.kind, TransitionKind::PunchIn | TransitionKind::Match);
+        let is_changed = |part: &Part| {
+            steer(part, self.moments.fps).is_some()
+                || Speed::used(&part.clip.speed).is_some()
+                || part.clip.cutout.is_some()
+                || part.clip.transition.as_ref().is_some_and(is_cut_in)
+        };
+        let is_steered = self.slots[own.id.as_str()].iter().any(is_changed);
         let is_alone = !self.pass.is_drawn
+            && !is_steered
+            && !self.is_moved
             && !self.has_cover
             && !has_joins
             && self.shown.is_none()
@@ -772,12 +944,16 @@ impl<'a> Painter<'a> {
         let fps = self.moments.fps;
         let parts = &self.slots[placed.element.id.as_str()];
         let mut nodes = Vec::new();
-        let mut before: Option<&Part> = None;
+        let mut before: Option<(&Part, Entry)> = None;
         for part in parts.iter().filter(|part| part.end > part.first) {
             let (at, end) = (part.first as f64 / fps, part.end as f64 / fps);
             let join = Join::of(part.clip.transition.as_ref(), fps, &self.template.tokens.colors);
             let join = join.map(|join| Join { at, seconds: join.seconds.min(end - at), ..join });
-            let below = before.replace(part).zip(join.as_ref()).and_then(|(old, join)| {
+            // What the cut before did to the old one, counted until now.
+            let (cut_from, old_entry) = before
+                .take()
+                .map_or((None, Entry::default()), |(old, entry)| (Some(old), Entry { since: at - old.first as f64 / fps, ..entry }));
+            let below = cut_from.zip(join.as_ref()).and_then(|(old, join)| {
                 let wanted = Wanted {
                     key: String::new(),
                     element: placed.id.clone(),
@@ -787,7 +963,13 @@ impl<'a> Painter<'a> {
                     at,
                     frames: 0,
                     size: (0, 0),
-                    focus: old.clip.focus,
+                    focus: old.clip.focus.point(),
+                    steer: steer(old, fps),
+                    paced: paced(old, fps, at),
+                    rect: placed.rect,
+                    entry: old_entry.clone(),
+                    cutout: Cutout::used(&old.clip.cutout).cloned(),
+                    is_matte: false,
                     sound: None,
                     look: old.clip.look,
                     is_loose: false,
@@ -797,6 +979,18 @@ impl<'a> Painter<'a> {
                 };
                 self.reel(placed, wanted, (window.0.max(at), window.1.min(at + join.seconds)))
             });
+            let transition = part.clip.transition.as_ref().filter(|_| cut_from.is_some());
+            let second = pace::reaches(Speed::used(&part.clip.speed), part.clip.r#in, (at - part.start).max(0.0));
+            let matched = cut_from.and_then(|old| {
+                let second_of = pace::reaches(Speed::used(&old.clip.speed), old.clip.r#in, (at - 1.0 / fps - old.start).max(0.0));
+                let (focus, steer) = (old.clip.focus.point(), steer(old, fps));
+                let punch = old_entry.punch.map(|punch| (punch, old_entry.since - 1.0 / fps));
+                let last = Last { src: old.clip.src.clone(), second: second_of, rect: placed.rect, focus, steer, punch };
+                Matched::of(transition, last, second)
+            });
+            let punch = transition.and_then(Punch::of).map(|punch| punch.after(old_entry.punch));
+            let entry = Entry { punch, matched: matched.map(Arc::new), since: 0.0 };
+            before = Some((part, entry.clone()));
             let wanted = Wanted {
                 key: String::new(),
                 element: placed.id.clone(),
@@ -806,7 +1000,13 @@ impl<'a> Painter<'a> {
                 at,
                 frames: 0,
                 size: (0, 0),
-                focus: part.clip.focus,
+                focus: part.clip.focus.point(),
+                steer: steer(part, fps),
+                paced: paced(part, fps, at),
+                rect: placed.rect,
+                entry,
+                cutout: Cutout::used(&part.clip.cutout).cloned(),
+                is_matte: false,
                 sound: part.clip.sound,
                 look: part.clip.look,
                 is_loose: false,
@@ -816,6 +1016,17 @@ impl<'a> Painter<'a> {
             };
             let node = self.reel(placed, wanted, (window.0.max(at), window.1.min(end)));
             match join.filter(|_| below.is_some()) {
+                Some(join) if join.kind == TransitionKind::Cutout => {
+                    let (before, after): (Vec<Node>, Vec<Node>) = (below.into_iter().collect(), node.into_iter().collect());
+                    let on = transition.and_then(|how| how.on.clone()).unwrap_or(Subject::Person);
+                    match subject(self.dir, &after, &self.wanted.iter().collect::<Vec<_>>(), &on) {
+                        Some(Ok((alone, more))) => {
+                            self.wanted.extend(more);
+                            nodes.extend(join.cut_out(before, alone, after, placed.rect));
+                        }
+                        _ => nodes.extend(join.mix(before, after, placed.rect)),
+                    }
+                }
                 Some(join) => nodes.extend(join.mix(below.into_iter().collect(), node.into_iter().collect(), placed.rect)),
                 None => nodes.extend(node),
             }
@@ -831,16 +1042,24 @@ impl<'a> Painter<'a> {
         if placed.rect.w <= 0.0 || placed.rect.h <= 0.0 {
             return self.lacks(placed, "the video has no size", "give it `w` and `h`");
         }
+        let (focus, from) = (own.focus.clone().unwrap_or_default(), own.r#in.unwrap_or_default());
+        let seconds = (window.1 - window.0).min(LONGEST);
         let wanted = Wanted {
             key: String::new(),
             element: placed.id.clone(),
             clip: None,
             src,
-            from: own.r#in.unwrap_or_default(),
+            from,
             at: window.0,
             frames: 0,
             size: (0, 0),
-            focus: own.focus.unwrap_or((0.5, 0.5)),
+            focus: focus.point(),
+            steer: Steer::of(&focus, own.stabilize, (from, pace::reaches(Speed::used(&own.speed), from, seconds))),
+            paced: Paced::of(&own.speed, from, 0.0, seconds),
+            rect: placed.rect,
+            entry: Entry::default(),
+            cutout: Cutout::used(&own.cutout).cloned(),
+            is_matte: false,
             sound: own.sound,
             look: own.look,
             is_loose: own.to.is_none(),
@@ -854,10 +1073,10 @@ impl<'a> Painter<'a> {
     /// A node for the part of a video that shows in this window and in the scene, starting on a frame.
     fn reel(&mut self, placed: &Placed, wanted: Wanted, window: Window) -> Option<Node> {
         let fps = self.moments.fps;
-        let frame = |seconds: f64| (seconds * fps - 1e-6).ceil().max(0.0) as usize;
+        let frame = |seconds: f64| (seconds * fps - ROUNDED).ceil().max(0.0) as usize;
         let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
         let from_at = |at: f64| {
-            let from = wanted.from + (at - wanted.at);
+            let from = wanted.paced.as_ref().map_or(wanted.from + (at - wanted.at), |paced| paced.file_at(at - wanted.at));
             // Sums of times differ by rounding errors, and a file has nothing before its start.
             if from.abs() < 1e-6 {
                 0.0
@@ -868,7 +1087,8 @@ impl<'a> Painter<'a> {
         if wanted.sound.is_some() {
             let (first, end) = (frame(window.0), frame(window.1.min(self.moments.end)));
             let at = first as f64 / fps;
-            let part = Wanted { at, from: from_at(at), frames: end.saturating_sub(first), starts, ends, ..wanted.clone() };
+            let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));
+            let part = Wanted { at, from: from_at(at), paced, frames: end.saturating_sub(first), starts, ends, ..wanted.clone() };
             self.heard.extend((end > first).then_some(part));
         }
         // What lasts to the end of the scene goes on under the next one, with its last frame if there is no more.
@@ -882,11 +1102,31 @@ impl<'a> Painter<'a> {
         let even = |side: f32| ((side / 2.0).round() as usize).max(1) * 2;
         let size = (even(placed.rect.w), even(placed.rect.h));
         let key = format!("video {} of scene {}{}", self.wanted.len() + 1, self.moments.scene.id, self.pass.name);
-        let reel =
-            Reel { src: key.clone(), at, seconds: frames as f64 / fps, size, first: 0, crop: None, matrix: Matrix::Bt709, plays: None };
+        let reel = Reel {
+            src: key.clone(),
+            at,
+            seconds: frames as f64 / fps,
+            size,
+            first: 0,
+            crop: None,
+            matrix: Matrix::Bt709,
+            plays: None,
+            views: Vec::new(),
+        };
         let from = from_at(at);
-        self.wanted.push(Wanted { key, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
-        self.drawable(placed, node(Shape::Video(reel), placed.rect))
+        let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));
+        let entry = Entry { since: wanted.entry.since + at - wanted.at, ..wanted.entry.clone() };
+        self.wanted.push(Wanted { key, entry, paced, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
+        let Some(last) = self.wanted.last().filter(|wanted| wanted.cutout.is_some()).cloned() else {
+            return self.drawable(placed, node(Shape::Video(reel), placed.rect));
+        };
+        // Light where something stays, dark where the background was: a second video that masks the first.
+        let key = format!("{} matte", last.key);
+        let matte = node(Shape::Video(Reel { src: key.clone(), ..reel.clone() }), placed.rect);
+        self.wanted.push(Wanted { key, is_matte: true, sound: None, ..last });
+        let cut = Mask { node: matte, by: MaskBy::Light, invert: false };
+        let cut = Node { mask: Some(Box::new(cut)), ..node(Shape::Video(reel), placed.rect) };
+        self.drawable(placed, group(vec![cut], placed.rect))
     }
 
     fn lacks(&mut self, placed: &Placed, message: &str, fix: &str) -> Vec<Node> {
@@ -905,6 +1145,19 @@ impl<'a> Painter<'a> {
             self.found.push(finding);
         }
     }
+}
+
+/// How the crop of a clip changes, planned for all the time in which it shows, and a little more for the clip or scene that comes
+/// over it.
+fn steer(part: &Part, fps: f64) -> Option<Steer> {
+    let from = part.clip.r#in;
+    let end = pace::reaches(Speed::used(&part.clip.speed), from, part.end as f64 / fps - part.start + AFTER);
+    Steer::of(&part.clip.focus, part.clip.stabilize, (from, end))
+}
+
+/// How fast a clip plays from this second of the scene on.
+fn paced(part: &Part, fps: f64, at: f64) -> Option<Paced> {
+    Paced::of(&part.clip.speed, part.clip.r#in, (at - part.start).max(0.0), part.end as f64 / fps - part.start + AFTER)
 }
 
 impl Piece {
@@ -993,8 +1246,18 @@ fn is_of_place(target: &Target) -> bool {
 
 /// The children that a `stagger` moves one after the other: not the one that only says where the others are seen.
 fn parts(placed: &Placed) -> Vec<&Placed> {
-    let mask = placed.element.mask.as_ref().map(|mask| mask.child.as_str());
+    let mask = placed.element.mask.as_ref().and_then(format::Mask::child);
     placed.children.iter().filter(|child| Some(child.element.id.as_str()) != mask).collect()
+}
+
+/// The shape in which the element is seen, with what changes about it.
+fn stencil(placed: &Placed, changes: &[(String, String, Amount, Vec<Change>)]) -> Option<Stencil> {
+    let mut own = placed.element.mask.as_ref()?.stencil()?.clone();
+    for (_, name, first, all) in changes.iter().filter(|(id, ..)| id == format::Mask::ID) {
+        own.how.values.insert(name.clone(), first.clone());
+        own.how.changes.extend(all.clone());
+    }
+    Some(own)
 }
 
 /// Puts the first colour or path into a shape, and lets it change.
@@ -1014,6 +1277,7 @@ struct Look {
     effects: Vec<Effect>,
     shutter: Option<f64>,
     mask: Option<Mask>,
+    stencil: Option<Stencil>,
     state: State,
     tweens: Vec<Tween>,
     /// Cast by everything the element shows.

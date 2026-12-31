@@ -238,7 +238,7 @@ function prepare() {
 }
 
 /** Seconds: how long an edit has to be past before a preview is rendered, and how long Play waits for one. */
-const REST = 3, PATIENCE = 8;
+const CALM = 3, PATIENCE = 8;
 let atRest = 0, atRestKey = null;
 const filmKey = () => `${S.film?.revision}|${S.out}`;
 /** Renders the preview while nobody does anything. Only scenes that have changed are rendered again. */
@@ -252,5 +252,5 @@ function renderAtRest() {
     if (isBusy) { atRest = setTimeout(soon, 1000); return; }
     startRender({ export: false, output: S.out });
   };
-  atRest = setTimeout(soon, REST * 1000);
+  atRest = setTimeout(soon, CALM * 1000);
 }

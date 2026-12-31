@@ -1,11 +1,13 @@
 //! Every change of a project, who made it and how to take it back. All writes to a project go through `Store`.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -21,9 +23,13 @@ use super::read::id_of;
 use super::refs::Kind;
 use super::variant::Names;
 use super::{same, text, Project};
+use crate::system;
 
 /// How often an edit starts again because someone else wrote a file at that moment.
 const TRIES: usize = 5;
+
+/// How old a change must be before its time tells it from the next one.
+const SETTLED: Duration = Duration::from_millis(2100);
 
 /// How many entries back a number of a clip or motion entry stays taken, even if nobody is known to work from such an old state.
 const REMEMBERED: usize = 100;
@@ -143,12 +149,61 @@ struct Plan {
     undoes: Option<u64>,
 }
 
+/// Size and time of change of both files.
+type Stamps = [(u64, SystemTime); 2];
+
+fn stamps(dir: &Path) -> Option<Stamps> {
+    let of = |name: &str| fs::metadata(dir.join(name)).and_then(|data| Ok((data.len(), data.modified()?))).ok();
+    Some([of("script.json")?, of("template.json")?])
+}
+
+/// Whether a file with this time that is changed again now would get another time. Some file systems count in steps of two seconds.
+fn is_settled(changed: SystemTime) -> bool {
+    changed.elapsed().is_ok_and(|age| age > SETTLED)
+}
+
+/// The film as it is now, and its revision. The editor asks for them with every picture, so they are read again only when one of
+/// the files has changed.
+pub fn read(dir: &Path) -> Result<(Project, String)> {
+    type Known = HashMap<PathBuf, (Stamps, Project, String)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let before = stamps(dir);
+    if let Some((_, project, revision)) = KNOWN.lock().unwrap().get(dir).filter(|(stamps, ..)| before.as_ref() == Some(stamps)) {
+        return Ok((project.clone(), revision.clone()));
+    }
+    let project = Store::open(dir)?.project()?;
+    let revision = project.revision();
+    if let Some(before) = before.filter(|before| stamps(dir).as_ref() == Some(before) && before.iter().all(|(_, time)| is_settled(*time))) {
+        KNOWN.lock().unwrap().insert(dir.into(), (before, project.clone(), revision.clone()));
+    }
+    Ok((project, revision))
+}
+
+/// A change without the film after it.
+#[derive(Clone)]
+pub struct Brief {
+    pub seq: u64,
+    pub revision: String,
+    pub author: Author,
+    pub at: u64,
+    pub ops: Vec<Op>,
+    pub touched: Vec<String>,
+    pub undoes: Option<u64>,
+}
+
+impl From<Entry> for Brief {
+    fn from(entry: Entry) -> Brief {
+        let Entry { seq, revision, author, at, ops, touched, undoes, .. } = entry;
+        Brief { seq, revision, author, at, ops, touched, undoes }
+    }
+}
+
 impl Store {
     /// Finishes or drops a write that was interrupted. Files that cannot be read are reported by the first edit.
     pub fn open(dir: &Path) -> Result<Store> {
         let is_project = ["script.json", "template.json"].iter().any(|name| dir.join(name).symlink_metadata().is_ok());
         ensure!(is_project, "{}: there is no script.json", dir.display());
-        let dir = dir.canonicalize().with_context(|| dir.display().to_string())?;
+        let dir = system::full(dir).with_context(|| dir.display().to_string())?;
         let store = Store { journal: Journal::new(&dir), dir };
         let mut lock = store.lock()?;
         let _ = store.sync(&mut lock);
@@ -243,6 +298,28 @@ impl Store {
         Ok(entries)
     }
 
+    /// The same in brief. Each entry holds the whole film, so what was read once is kept: the editor asks after every change.
+    pub fn briefs(&self, count: usize) -> Result<Vec<Brief>> {
+        type Known = HashMap<PathBuf, ((u64, SystemTime), Brief)>;
+        static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+        let _lock = self.lock()?;
+        let brief = |seq: u64| {
+            let file = self.journal.entry(seq);
+            let stamp = fs::metadata(&file).and_then(|data| Ok((data.len(), data.modified()?))).ok()?;
+            if let Some((_, brief)) = KNOWN.lock().unwrap().get(&file).filter(|(known, _)| *known == stamp) {
+                return Some(brief.clone());
+            }
+            let brief = Brief::from(self.load(seq)?);
+            if is_settled(stamp.1) {
+                KNOWN.lock().unwrap().insert(file, (stamp, brief.clone()));
+            }
+            Some(brief)
+        };
+        let mut briefs: Vec<Brief> = self.numbers().into_iter().take(count).filter_map(brief).collect();
+        briefs.reverse();
+        Ok(briefs)
+    }
+
     /// One change in full, if the history still has it.
     pub fn entry(&self, seq: u64) -> Result<Entry> {
         let _lock = self.lock()?;
@@ -297,7 +374,8 @@ impl Store {
         let names = Names::of(&after.script).unwrap_or_default();
         let olds = [&state.project.script, &state.project.template];
         let news = [&after.script, &after.template];
-        let patched: Vec<Option<String>> = (0..2).map(|i| text::patch(&state.texts[i], olds[i], news[i], &names)).collect();
+        let patched: Vec<Option<String>> =
+            (0..2).map(|i| text::patch(system::unmarked(&state.texts[i]), olds[i], news[i], &names)).collect();
         let whole = |i: usize| format!("{:#}\n", news[i]);
         let mut texts = [0, 1].map(|i| if is_same[i] { state.texts[i].clone() } else { patched[i].clone().unwrap_or_else(|| whole(i)) });
         let reads_back = |texts: &[String; 2]| {
@@ -321,7 +399,7 @@ impl Store {
         let own = self.dir.join(".agentframes");
         let history = own.join("history");
         if fs::metadata(&history).is_ok_and(|found| !found.is_dir()) {
-            fs::rename(&history, own.join("history.damaged"))?;
+            system::rename(&history, &own.join("history.damaged"))?;
         }
         fs::create_dir_all(&history).with_context(|| history.display().to_string())?;
         let ignore = own.join(".gitignore");

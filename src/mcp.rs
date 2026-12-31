@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use crate::app;
 use crate::project::film::Export;
 use crate::project::history::Author;
 use crate::project::notes::{self, By};
+use crate::system::{self, Ends, Group};
 
 /// Newest first. A client that asks for another one gets the first and decides.
 const VERSIONS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
@@ -33,8 +34,8 @@ struct Session {
     client: String,
     /// Waits for notes that have not been answered, by their message, and whether the client gave up.
     waits: BTreeMap<String, Arc<AtomicBool>>,
-    /// The editor that was opened from here. It ends with this process.
-    editor: Option<Child>,
+    /// The editors that were opened from here, one for each film. They end with this process.
+    editors: Vec<(Child, Group)>,
 }
 
 fn write(message: &Value) -> Result<()> {
@@ -65,7 +66,7 @@ pub fn serve(project: Option<&Path>) -> Result<()> {
             write(&answer)?;
         }
     }
-    if let Some(mut editor) = session.editor {
+    for (mut editor, _group) in session.editors {
         let _ = editor.kill();
         let _ = editor.wait();
     }
@@ -133,11 +134,10 @@ impl Session {
         if let Some(port) = notes::editor(dir) {
             return Ok(told(port));
         }
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = system::command(std::env::current_exe()?);
         command.arg("open").arg(dir).env("AGENTFRAMES_AGENT", &self.client);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        agents::end_with_this(&mut command);
-        let mut child = command.spawn().context("the editor")?;
+        let (mut child, group) = system::start(&mut command, Ends::Alone).context("the editor")?;
         let mut lines = BufReader::new(child.stdout.take().context("the editor's output")?).lines();
         let port = lines.next().and_then(Result::ok).and_then(|line| line.split("127.0.0.1:").nth(1)?.split('/').next()?.parse().ok());
         let Some(port) = port else {
@@ -148,14 +148,14 @@ impl Session {
         };
         // It writes one line more, which would fail if nobody could read it.
         lines.next();
-        self.editor = Some(child);
+        self.editors.push((child, group));
         Ok(told(port))
     }
 }
 
 /// The film that a call is about.
 fn folder(project: Option<&Path>, arguments: &Value) -> Result<PathBuf> {
-    let given = arguments["project"].as_str().map(|given| project.map_or_else(|| PathBuf::from(given), |project| project.join(given)));
+    let given = arguments["project"].as_str().map(system::given).map(|given| project.map_or(given.clone(), |project| project.join(&given)));
     given.or_else(|| project.map(Path::to_path_buf)).context("`project` is missing: the folder of the film")
 }
 
@@ -304,6 +304,14 @@ fn tools(has_project: bool) -> Vec<Value> {
             true,
         ),
         tool(
+            "look",
+            "A frame of a video or picture as it was recorded, with a scale of shares along its edges, and the boxes of the faces in it: what a `focus` that follows a face, or a `box` around any other thing, is written from.",
+            json!({ "file": { "type": "string", "description": "Path in the film's folder, such as assets/talk.mp4" },
+                "at": { "type": "number", "description": "Second of the file; 0 without it" } }),
+            &["file"],
+            true,
+        ),
+        tool(
             "tighten",
             "Cuts long pauses in speech out of a clip, which becomes several clips, and shortens the scene by as much.",
             json!({ "scene": { "type": "string" }, "clip": { "type": "string" },
@@ -316,6 +324,18 @@ fn tools(has_project: bool) -> Vec<Value> {
             "Puts markers on the beat of a music track, to line cuts up with, in place of those made before.",
             json!({ "track": { "type": "string" }, "every": { "type": "integer", "minimum": 1, "description": "4 marks every fourth beat" }, "output": output }),
             &["track"],
+            false,
+        ),
+        tool(
+            "velocity",
+            "Writes speed ramps for a clip or video of a scene from the beats of a track: slow on the beat, fast between, over at the same second of its file as before. For edits to music.",
+            json!({ "scene": { "type": "string" }, "video": { "type": "string", "description": "Id of a clip or of a video element of the scene" },
+                "track": { "type": "string", "description": "Id of the music in script/audio" },
+                "slow": { "type": "number", "description": "Speed on the beat, 0.1 to 0.95; 0.4 without it" },
+                "every": { "type": "integer", "description": "2 for every second beat" },
+                "frames": { "type": "string", "enum": ["sharp", "blend", "flow"], "description": "flow, the usual one, makes new frames for the slow parts and takes longest" },
+                "output": output }),
+            &["scene", "video", "track"],
             false,
         ),
         tool(
@@ -356,7 +376,7 @@ fn tools(has_project: bool) -> Vec<Value> {
                 "name": { "type": "string", "description": "Name of the file; the name of the output without it" },
                 "fps": { "type": "number", "description": "Frames per second, such as 60; those of the film without it" },
                 "scale": { "type": "integer", "minimum": 1, "description": "2 turns 1920x1080 into 4K" },
-                "encoder": { "type": "string", "enum": ["x264-quick", "x264", "vaapi", "lossless"] },
+                "encoder": { "type": "string", "enum": if cfg!(windows) { json!(["x264-quick", "x264", "lossless"]) } else { json!(["x264-quick", "x264", "vaapi", "lossless"]) } },
             }),
             &[],
             false,
@@ -377,7 +397,7 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "effects",
-            "Every effect, transition, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
+            "Every effect, transition, mask, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
             json!({ "word": { "type": "string" } }),
             &[],
             true,
@@ -439,7 +459,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "get" => app::get(&dir, word("path"))?,
         "edit" => app::edit(&dir, word("base").context("`base` is missing")?, arguments["ops"].clone(), Author::Agent)?,
         "check" => app::check(&dir, output)?,
-        "import" => app::import(&dir, Path::new(word("file").context("`file` is missing")?))?,
+        "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?))?,
         "assets" => app::assets(&dir)?,
         "add_language" => app::add_language(&dir, word("name").context("`name` is missing")?, word("from"), Author::Agent)?,
         "add_format" => {
@@ -447,6 +467,11 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             app::add_format(&dir, word("name").context("`name` is missing")?, (side("w")?, side("h")?), word("from"), Author::Agent)?
         }
         "listen" => app::listen(&dir, word("file").context("`file` is missing")?)?,
+        "look" => {
+            let (told, picture) =
+                app::looked(&dir, word("file").context("`file` is missing")?, arguments["at"].as_f64().unwrap_or(0.0), WIDTH)?;
+            return Ok(vec![text(&told), json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" })]);
+        }
         "tighten" => {
             let (scene, clip) = (word("scene").context("`scene` is missing")?, word("clip").context("`clip` is missing")?);
             app::tighten(&dir, scene, clip, arguments["pause"].as_f64().unwrap_or(app::PAUSE), Author::Agent)?
@@ -454,6 +479,13 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "beats" => {
             let every = arguments["every"].as_u64().unwrap_or(1) as usize;
             app::beats(&dir, word("track").context("`track` is missing")?, every, output, Author::Agent)?
+        }
+        "velocity" => {
+            let given = |key: &str| word(key).with_context(|| format!("`{key}` is missing"));
+            let frames = serde_json::from_value(json!(word("frames").unwrap_or("flow"))).context("`frames` is sharp, blend or flow")?;
+            let every = arguments["every"].as_u64().unwrap_or(1) as usize;
+            let how = app::Velocity { slow: arguments["slow"].as_f64().unwrap_or(0.4), every, frames };
+            app::velocity(&dir, given("scene")?, given("video")?, given("track")?, how, output, Author::Agent)?
         }
         "transcribe" => app::transcribe(&dir, app::spoken(word("file"), word("scene"))?, word("language"), word("with"), Author::Agent)?,
         "speech_programs" => app::programs(Some(&dir))?,

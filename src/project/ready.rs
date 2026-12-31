@@ -113,6 +113,7 @@ fn prepare(p: &Project, ready: &Ready, (i, keys): &Which) -> Result<(Arc<Shot>, 
         over: Vec::new(),
         moves: Vec::new(),
         sounds: Vec::new(),
+        cameras: Vec::new(),
     };
     let is_whole = !has_errors(&media::fill(&p.dir, &mut only, fps));
     render::checked(&only.film, &p.dir)?;

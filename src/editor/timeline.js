@@ -27,7 +27,7 @@ const barKey = item => `${item.scene ?? ""}/${item.kind}/${item.id}`;
 function layClips(scene, clips) {
   const ends = {};
   return clips.map(clip => {
-    const start = ends[clip.slot] ?? 0, from = clip.in ?? 0, end = clip.out != null ? start + Math.max(0, clip.out - from) : scene.to - scene.from;
+    const start = ends[clip.slot] ?? 0, from = clip.in ?? 0, end = clip.out != null ? start + Math.max(0, lastsFor(pick(clip.speed), from, clip.out)) : scene.to - scene.from;
     ends[clip.slot] = end;
     return { ...clip, in: from, from: scene.from + start, to: Math.min(scene.from + end, scene.to) };
   });
@@ -84,14 +84,14 @@ const thumbOf = (src, t = 0, w = 160) => {
 const peaksOf = src => wish(`peaks|${src}|${assetOf(src)?.bytes}`, async () => (await api(`/api/peaks?src=${encodeURIComponent(src)}&n=${clamp(Math.round((assetOf(src)?.seconds ?? 10) * 25), 200, 6000)}`)).peaks);
 
 const waves = new Map();
-function wavePath(src, from, seconds, isLoop, volume = 0) {
+function wavePath(src, from, seconds, isLoop, volume = 0, speed) {
   const peaks = peaksOf(src), length = assetOf(src)?.seconds;
   if (!peaks || !length || !(seconds > 0)) return null;
-  const key = [src, assetOf(src).bytes, from.toFixed(2), seconds.toFixed(2), isLoop, volume].join("|");
+  const key = [src, assetOf(src).bytes, from.toFixed(2), seconds.toFixed(2), isLoop, volume, paceOf(speed) ? JSON.stringify(speed) : ""].join("|");
   if (waves.has(key)) return waves.get(key);
-  const n = clamp(Math.ceil(seconds * 25), 40, 1500), gain = 10 ** (volume / 20) / Math.max(0.2, ...peaks), top = [], round = length - from;
+  const n = clamp(Math.ceil(seconds * 25), 40, 1500), gain = 10 ** (volume / 20) / Math.max(0.2, ...peaks), top = [], round = lastsFor(speed, from, length);
   for (let i = 0; i <= n; i++) {
-    const t = i / n * seconds, own = from + (isLoop && round > 0 ? t % round : t), j = Math.floor(own / length * peaks.length);
+    const t = i / n * seconds, own = fileAfter(speed, from, isLoop && round > 0 ? t % round : t), j = Math.floor(own / length * peaks.length);
     top.push(Math.min(1, (peaks[j] ?? 0) * gain));
   }
   const path = `M0 50${top.map((v, i) => `L${(i / n * 1000).toFixed(1)} ${(50 - v * 48).toFixed(1)}`).join("")}${top.map((v, i) => `L${(1000 - i / n * 1000).toFixed(1)} ${(50 + top[n - i] * 48).toFixed(1)}`).join("")}Z`;
@@ -99,19 +99,20 @@ function wavePath(src, from, seconds, isLoop, volume = 0) {
   waves.set(key, path);
   return path;
 }
-const viewWave = (src, from, seconds, isLoop, volume) => {
-  const d = wavePath(src, from, seconds, isLoop, volume);
+const viewWave = (src, from, seconds, isLoop, volume, speed) => {
+  const d = wavePath(src, from, seconds, isLoop, volume, speed);
   return h("svg", { key: "wave", class: "wave", viewBox: "0 0 1000 100", preserveAspectRatio: "none", "aria-hidden": "true" }, d && h("path", { d }));
 };
 
 /** Pictures of a video along its bar, at times that stay the same while the bar moves. */
-function viewTiles(src, kind, inAt, from, to, height) {
+function viewTiles(src, kind, inAt, from, to, height, speed) {
   const asset = assetOf(src), [w, hgt] = asset?.size ?? [16, 9], wide = clamp(height * w / hgt, 24, 140), pps = zoom(), width = (to - from) * pps;
   if (kind !== "video") { const url = thumbOf(src); return h("div", { key: "tiles", class: "tiles" }, h("i", { style: `left:0;width:${wide}px;${url ? `background-image:url(${url})` : ""}` })); }
-  const each = [0.25, 0.5, 1, 2, 4, 8, 15, 30, 60, 120].find(step => step >= wide / pps) ?? 300, tiles = [];
+  // Seconds of the file in one of them.
+  const passes = (fileAfter(speed, inAt, to - from) - inAt) / Math.max(to - from, 1e-3) * wide / pps, each = [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60, 120].find(step => step >= passes) ?? 300, tiles = [];
   const left = from * pps, first = Math.max(0, Math.floor((S.view.x - left - wide) / wide)), last = Math.min(Math.ceil(width / wide), Math.ceil((S.view.x + room() - left) / wide));
   for (let i = first; i < last; i++) {
-    const t = Math.round((inAt + (i + 0.5) * wide / pps) / each) * each, url = thumbOf(src, t);
+    const t = Math.round(fileAfter(speed, inAt, (i + 0.5) * wide / pps) / each) * each, url = thumbOf(src, t);
     tiles.push(h("i", { key: i, style: `left:${(i * wide).toFixed(1)}px;width:${Math.ceil(wide)}px;${url ? `background-image:url(${url})` : ""}` }));
   }
   return h("div", { key: "tiles", class: "tiles" }, tiles);
@@ -167,7 +168,7 @@ function spotAt(clientX, clientY, moment) {
 
 function dragElement(e, item, edge) {
   const pps = zoom(), now = timesOfItem(item), key = barKey(item), sticky = edges(key), base = S.film.revision, { start, end, begin, stop } = now;
-  const inAt = read(item, "in") ?? 0, isVideo = read(item, "kind") === "video", isLayout = !!homeOf(item).over || barsTo(item).length > 1, isAlways = now.from == null && now.to == null && !isVideo;
+  const inAt = read(item, "in") ?? 0, speed = speedAt(item), isVideo = read(item, "kind") === "video", isLayout = !!homeOf(item).over || barsTo(item).length > 1, isAlways = now.from == null && now.to == null && !isVideo;
   const isNested = barsTo(item).length > 1, isOpen = now.to == null && !(isVideo && stop < end - 1e-3), frame = 1 / fps(), box = $("lanes").getBoundingClientRect();
   const others = !edge && S.more.length && isPicked(item) ? allPicked().filter(other => !isSame(other, item)).map(other => ({ other, now: timesOfItem(other) })).filter(({ now }) => now.from != null || now.to != null) : [];
   let next = { from: begin, to: stop }, spot = null, note = "", target = null;
@@ -179,11 +180,11 @@ function dragElement(e, item, edge) {
       let d = dx / pps, guide = null;
       if (edge) {
         const from = edge === "from", stuck = stick([(from ? begin : stop) + d], sticky, e);
-        const least = from ? Math.max(start, isVideo ? begin - inAt : start) : begin + frame, most = from ? stop - frame : Math.min(end, isVideo ? begin + leftIn(read(item, "src"), inAt) : end);
+        const least = from ? Math.max(start, isVideo ? begin - lastsFor(speed, 0, inAt) : start) : begin + frame, most = from ? stop - frame : Math.min(end, isVideo ? begin + leftIn(read(item, "src"), inAt, speed) : end);
         const t = clamp((from ? begin : stop) + d + stuck.by, least, most);
         next = from ? { from: t, to: stop } : { from: begin, to: t };
         guide = stuck.guide != null && Math.abs(stuck.guide - t) < 1e-6 ? stuck.guide : null;
-        S.live = { bars: { [key]: { ...next, ...(from && isVideo && { in: inAt + t - begin }) } }, guide, tip: `${short(next.from)} – ${short(next.to)}, ${(next.to - next.from).toFixed(2)} s` };
+        S.live = { bars: { [key]: { ...next, ...(from && isVideo && { in: fileAfter(speed, inAt, t - begin) }) } }, guide, tip: `${short(next.from)} – ${short(next.to)}, ${(next.to - next.from).toFixed(2)} s` };
         tryLive(() => trimOps(item, edge, next[edge], now, inAt));
         return paint();
       }
@@ -240,20 +241,20 @@ function intoScene(item, scene, { from, to }, above) {
   if (elementIn(sceneOf(scene).elements, item.id) || elementIn(S.film.template.layouts?.[pick(sceneOf(scene).layout)]?.elements, item.id)) throw new Error(`${scene} has a ${item.id} already. Rename one of them first.`);
   if (from - home.from > 1e-3) element.from = ms(from - home.from); else delete element.from;
   if (home.to - to > 1e-3 && now.to != null || element.to != null) element.to = ms(to - home.from);
-  return [...unfollow(item.scene, item.id), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` }, { op: "insert", path: `script/scenes/${scene}/elements`, value: { ...(after && { after }), element }, ...(before && { before }) }];
+  return [...unfollow(item.scene, item.id), ...forgetViews([item]), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` }, { op: "insert", path: `script/scenes/${scene}/elements`, value: { ...(after && { after }), element }, ...(before && { before }) }];
 }
 const moveOps = (item, { from, to }, now) => writes(item, { from: from - now.start < 1e-3 && now.from == null ? undefined : ms(from - now.start), ...(now.to != null && { to: ms(to - now.start) }) });
 function trimOps(item, edge, t, now = timesOfItem(item), inAt = read(item, "in") ?? 0) {
   const isVideo = read(item, "kind") === "video";
   if (edge === "from") {
     const motion = list(read(item, "motion")), moved = later(motion, t - now.begin);
-    return writes(item, { from: t - now.start < 1e-3 ? undefined : ms(t - now.start), ...(isVideo && { in: ms(Math.max(0, inAt + t - now.begin)) }), ...(!same(motion, moved) && { motion: moved }) });
+    return writes(item, { from: t - now.start < 1e-3 ? undefined : ms(t - now.start), ...(isVideo && { in: ms(Math.max(0, fileAfter(speedAt(item), inAt, t - now.begin))) }), ...(!same(motion, moved) && { motion: moved }) });
   }
   return writes(item, { to: t > now.end - 1e-3 ? undefined : ms(t - now.start) });
 }
 
 function dragTrack(e, id, edge) {
-  const item = { kind: "audio", id }, bar = S.line.audio.find(track => track.id === id), pps = zoom(), key = barKey(item), sticky = edges(key), base = S.film.revision, frame = 1 / fps();
+  const item = { kind: "audio", id }, bar = S.line.audio.find(track => track.id === id), pps = zoom(), key = barKey(item), sticky = edges(key), base = S.film.revision, frame = 1 / fps(), speed = speedAt(item);
   if (bar.from == null) return choose(item);
   let next = { from: bar.from, to: bar.to, in: bar.in };
   follow(e, {
@@ -262,9 +263,9 @@ function dragTrack(e, id, edge) {
     cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
       const d = dx / pps, stuck = stick(edge === "to" ? [bar.to + d] : edge || bar.loop ? [bar.from + d] : [bar.from + d, bar.to + d], sticky, e), by = d + stuck.by;
-      if (edge === "from") { const t = clamp(bar.from + by, Math.max(0, bar.from - bar.in), bar.to - frame); next = { from: t, to: bar.to, in: bar.in + t - bar.from }; }
-      else if (edge === "to") next = { from: bar.from, to: clamp(bar.to + by, bar.from + frame, Math.min(total(), bar.from + (bar.seconds ?? Infinity) - bar.in)), in: bar.in };
-      else { const t = clamp(bar.from + by, 0, total() - frame), length = (bar.out ?? bar.seconds ?? 0) - bar.in; next = { from: t, to: bar.loop ? bar.to : Math.min(total(), t + length), in: bar.in }; }
+      if (edge === "from") { const t = clamp(bar.from + by, Math.max(0, bar.from - lastsFor(speed, 0, bar.in)), bar.to - frame); next = { from: t, to: bar.to, in: fileAfter(speed, bar.in, t - bar.from) }; }
+      else if (edge === "to") next = { from: bar.from, to: clamp(bar.to + by, bar.from + frame, Math.min(total(), bar.from + lastsFor(speed, bar.in, bar.seconds ?? Infinity))), in: bar.in };
+      else { const t = clamp(bar.from + by, 0, total() - frame), length = lastsFor(speed, bar.in, bar.out ?? bar.seconds ?? 0); next = { from: t, to: bar.loop ? bar.to : Math.min(total(), t + length), in: bar.in }; }
       S.live = { bars: { [key]: next }, guide: stuck.guide, tip: `${short(next.from)} – ${short(next.to)}${edge === "from" ? `, from ${next.in.toFixed(2)} s of the file` : ""}` };
       paint();
     },
@@ -279,7 +280,7 @@ function trackOps(id, edge, next, bar) {
   const path = `script/audio/${id}`, track = at(path), ops = [];
   if (edge !== "to" && Math.abs(next.from - bar.from) > 1e-3) ops.push({ op: "set", path: isObject(track.at) ? `${path}/at/offset` : `${path}/at`, value: ms((isObject(track.at) ? (track.at.offset ?? 0) - bar.from : 0) + next.from) });
   if (edge === "from") ops.push({ op: "set", path: `${path}/in`, value: ms(next.in) });
-  if (edge === "to") ops.push({ op: "set", path: `${path}/out`, value: ms(next.in + next.to - next.from) });
+  if (edge === "to") ops.push({ op: "set", path: `${path}/out`, value: ms(fileAfter(speedAt({ kind: "audio", id }), next.in, next.to - next.from)) });
   return ops;
 }
 
@@ -306,7 +307,7 @@ function moveClip(scene, id, to, base) {
   return tryTo(() => {
     const all = list(at(path)), own = all.find(clip => clip.id === id), order = all.filter(clip => clip.slot === own.slot && clip !== own), before = order[to]?.id;
     order.splice(to, 0, own);
-    const ends = order.slice(0, -1).filter(clip => clip.out == null).map(clip => { const bar = bars.find(other => other.id === clip.id); return { op: "set", path: `${path}/${clip.id}/out`, value: ms(bar.in + bar.to - bar.from) }; });
+    const ends = order.slice(0, -1).filter(clip => clip.out == null).map(clip => { const bar = bars.find(other => other.id === clip.id); return { op: "set", path: `${path}/${clip.id}/out`, value: ms(fileAfter(speedAt({ kind: "clip", id: clip.id, scene }), bar.in, bar.to - bar.from)) }; });
     return [...ends, { op: "move", path: `${path}/${id}`, ...(before && { before }) }];
   }, "Move the clip", null, base);
 }
@@ -319,7 +320,7 @@ function shiftClip({ scene, id }, by) {
 function dragClip(e, scene, id, edge) {
   const item = { kind: "clip", id, scene }, home = lineScene(scene), path = `script/scenes/${scene}/clips`, all = structuredClone(list(at(path))), own = all.find(clip => clip.id === id);
   const queue = all.filter(clip => clip.slot === own.slot), i = queue.indexOf(own), before = queue[i - 1], bar = home.clips.find(clip => clip.id === id), pps = zoom(), base = S.film.revision, frame = 1 / fps();
-  const sticky = edges(barKey(item)), inAt = own.in ?? 0, length = leftIn(own.src);
+  const sticky = edges(barKey(item)), inAt = own.in ?? 0, speed = pick(own.speed), before_ = pick(before?.speed), left = leftIn(own.src, inAt, speed), early = lastsFor(speed, 0, inAt);
   let ops = [], next = null;
   follow(e, {
     scroller: $("lanes"),
@@ -337,18 +338,18 @@ function dragClip(e, scene, id, edge) {
       const stuck = stick([(edge === "from" ? bar.from : bar.to) + d], sticky, e);
       d += stuck.by;
       if (edge === "from") {
-        d = clamp(d, before ? Math.max(-inAt, frame - ((before.out ?? 0) - (before.in ?? 0))) : -inAt, Math.min((own.out ?? (before ? Infinity : length)) - inAt, bar.to - bar.from, length - inAt) - frame);
-        if (before) d = Math.min(d, leftIn(before.src, before.out ?? 0));
-        clip.in = ms(inAt + d);
+        d = clamp(d, before ? Math.max(-early, frame - lastsFor(before_, before.in ?? 0, before.out ?? 0)) : -early, Math.min(own.out != null ? lastsFor(speed, inAt, own.out) : Infinity, bar.to - bar.from, left) - frame);
+        if (before) d = Math.min(d, leftIn(before.src, before.out ?? 0, before_));
+        clip.in = ms(Math.max(0, fileAfter(speed, inAt, d)));
         ops = [{ op: "set", path: `${path}/${id}/in`, value: clip.in }];
-        if (before?.out != null) { const last = clips.find(other => other.id === before.id); last.out = ms(before.out + d); ops.push({ op: "set", path: `${path}/${before.id}/out`, value: last.out }); }
+        if (before?.out != null) { const last = clips.find(other => other.id === before.id); last.out = ms(fileAfter(before_, before.out, d)); ops.push({ op: "set", path: `${path}/${before.id}/out`, value: last.out }); }
       } else {
-        const t = clamp(bar.to + d, bar.from + frame, Math.min(home.to, bar.from + length - inAt));
-        clip.out = i === queue.length - 1 && t > home.to - 1e-3 ? undefined : ms(inAt + t - bar.from);
+        const t = clamp(bar.to + d, bar.from + frame, Math.min(home.to, bar.from + left));
+        clip.out = i === queue.length - 1 && t > home.to - 1e-3 ? undefined : ms(fileAfter(speed, inAt, t - bar.from));
         ops = clip.out == null ? own.out == null ? [] : [{ op: "remove", path: `${path}/${id}/out` }] : [{ op: "set", path: `${path}/${id}/out`, value: clip.out }];
       }
       tryLive(() => ops);
-      S.live = { clips: { scene, all: clips }, guide: before || edge === "to" ? stuck.guide : null, tip: edge === "from" ? `starts at ${clip.in.toFixed(2)} s of the file` : `ends at ${(clip.out ?? inAt + home.to - bar.from).toFixed(2)} s of the file` };
+      S.live = { clips: { scene, all: clips }, guide: before || edge === "to" ? stuck.guide : null, tip: edge === "from" ? `starts at ${clip.in.toFixed(2)} s of the file` : `ends at ${(clip.out ?? fileAfter(speed, inAt, home.to - bar.from)).toFixed(2)} s of the file` };
       paint();
     },
     end: () => {
@@ -410,13 +411,13 @@ function trimToPlayhead(edge) {
   if (item.kind === "audio") {
     const bar = S.line.audio.find(track => track.id === item.id);
     if (edge === "to" && bar.loop) return toast("Music that repeats runs to the end of the film. Turn off “Repeat” first.");
-    if (edge === "from" ? t >= bar.to || t < bar.from - bar.in : t <= bar.from) return toast(`${item.id} cannot ${edge === "from" ? "start" : "end"} here.`);
-    return tryTo(() => trackOps(item.id, edge, edge === "from" ? { from: t, to: bar.to, in: bar.in + t - bar.from } : { from: bar.from, to: t, in: bar.in }, bar), "Trim the sound");
+    if (edge === "from" ? t >= bar.to || t < bar.from - lastsFor(speedAt(item), 0, bar.in) : t <= bar.from) return toast(`${item.id} cannot ${edge === "from" ? "start" : "end"} here.`);
+    return tryTo(() => trackOps(item.id, edge, edge === "from" ? { from: t, to: bar.to, in: fileAfter(speedAt(item), bar.in, t - bar.from) } : { from: bar.from, to: t, in: bar.in }, bar), "Trim the sound");
   }
   if (item.kind === "clip") {
     const bar = clipBar(item), path = `script/scenes/${item.scene}/clips/${item.id}`;
     if (!isInside(t, bar.from, bar.to)) return toast(TOO_NEAR);
-    return tryTo(() => [{ op: "set", path: `${path}/${edge === "from" ? "in" : "out"}`, value: ms(bar.in + t - bar.from) }], "Trim the clip");
+    return tryTo(() => [{ op: "set", path: `${path}/${edge === "from" ? "in" : "out"}`, value: ms(fileAfter(speedAt(item), bar.in, t - bar.from)) }], "Trim the clip");
   }
   toast(item.kind === "voice" ? "A voice is as long as its recording." : "Select a layer, a clip or a sound first.");
 }
@@ -425,7 +426,7 @@ function trimToPlayhead(edge) {
 
 const slotsOf = scene => [...new Set([...allElements(S.film.template.layouts?.[pick(sceneOf(scene.id)?.layout)]?.elements), ...allElements(sceneOf(scene.id)?.elements)].filter(element => element.kind === "clip").map(element => element.id).concat(scene.clips.map(clip => clip.slot)))];
 
-function barView(item, bar, { label, title, height, tiles, wave, onpointerdown, edges = ["from", "to"], isOpen, extra }) {
+function barView(item, bar, { label, title, height, tiles, wave, speed, onpointerdown, edges = ["from", "to"], isOpen, extra }) {
   const pps = zoom(), lift = S.live?.lift?.key === barKey(item) ? S.live.lift.dy : 0, width = Math.max(3, (bar.to - bar.from) * pps), isOn = isPicked(item);
   return h("div", {
     key: barKey(item), class: "bar", role: "button", tabindex: "0", "aria-pressed": String(isOn), "aria-label": title, title: S.isDragging ? null : title, "data-kind": item.kind === "element" ? bar.kind : item.kind, "data-from": item.source, "data-on": isOn, "data-lift": !!lift,
@@ -434,7 +435,7 @@ function barView(item, bar, { label, title, height, tiles, wave, onpointerdown, 
     onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); choose(item); } },
     oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isPicked(item)) choose(item); openMenu(barEntries(item), e.clientX, e.clientY); },
   },
-    tiles, wave, width > 34 && h("span", { key: "name", class: "name", translate: "no" }, h("span", { style: `left:${Math.max(0, S.view.x - bar.from * pps).toFixed(0)}px` }, label)),
+    tiles, wave, width > 34 && h("span", { key: "name", class: "name", translate: "no" }, h("span", { style: `left:${Math.max(0, S.view.x - bar.from * pps).toFixed(0)}px` }, label)), width > 72 && viewSpeedMark(speed),
     width > 14 && edges.map(edge => h("b", { key: edge, class: `edge ${edge}`, "data-edge": edge })));
 }
 
@@ -447,12 +448,12 @@ function barEntries(item) {
 const sceneEntries = id => [["Split at the playhead", () => split(null), "S"], ["Duplicate", () => duplicate(id), "Ctrl D"], ["Delete the scene", () => remove(id), "Del"], null, ["Earlier", () => step(id, -1), "Alt ↑"], ["Later", () => step(id, 1), "Alt ↓"], null, ["Work area on this scene", () => { const time = timesOf(id); setArea(time.start, time.start + time.seconds); }], ["Zoom the timeline to it", () => { const time = timesOf(id); S.zoom = Math.min(LARGEST_ZOOM, (room() - 40) / time.seconds); draw(); $("lanes").scrollLeft = time.start * zoom() - 20; }], null, ["Note to the agent", () => beginNote(placeAt({ scene: id })), "C"]];
 
 function viewElementBar(item, bar, height) {
-  const src = bar.src, isVideo = bar.kind === "video", to = isVideo && src ? Math.min(bar.to, bar.from + leftIn(src, bar.in ?? 0)) : bar.to, inner = height - 4;
+  const src = bar.src, isVideo = bar.kind === "video", speed = isVideo ? speedAt(item) : null, to = isVideo && src ? Math.min(bar.to, bar.from + leftIn(src, bar.in ?? 0, speed)) : bar.to, inner = height - 4;
   const from = { film: "Over the film", scene: `Only in scene ${item.scene}`, layout: "From the template" }[item.source];
   return barView(item, { ...bar, to }, {
     label: [bar.id, bar.text && h("em", null, ` ${bar.text}`)], height, title: `${bar.id} (${bar.kind}). ${from}. ${short(bar.from)} – ${short(to)}`,
-    tiles: src && isPicture(bar.kind) && height > LOW && viewTiles(src, bar.kind, bar.in ?? 0, bar.from, to, inner),
-    wave: isVideo && bar.sound != null && viewWave(src, bar.in ?? 0, to - bar.from, false, loudness(bar.sound)), onpointerdown: (e, edge) => dragElement(e, item, edge),
+    tiles: src && isPicture(bar.kind) && height > LOW && viewTiles(src, bar.kind, bar.in ?? 0, bar.from, to, inner, speed), speed,
+    wave: isVideo && bar.sound != null && viewWave(src, bar.in ?? 0, to - bar.from, false, loudness(bar.sound), speed), onpointerdown: (e, edge) => dragElement(e, item, edge),
   });
 }
 
@@ -524,6 +525,7 @@ function viewTime() {
     }).concat(live?.scene || live?.liftScene ? [] : line.scenes.slice(1).map((scene, i) => viewJoin(sceneCut(scene.id), Math.min(scene.to - scene.from, line.scenes[i].to - line.scenes[i].from) * pps))), { isStuck: true, top: RULER }),
     viewNoteLane(pps, cuts),
     ...(isGraph ? [viewGraph(chosen, Math.max(170, ($("lanes")?.clientHeight || S.height - 44) - RULER - TALL - 5 - noteLaneHeight()))] : [
+    viewCameraLane(pps, cuts, line.scenes),
     film.length ? film.map((bars, i) => {
       const stack = line.elements.map(bar => bar.id), order = bars.map(bar => stack.indexOf(bar.id)), bar = bars.find(bar => isSame(S.pick, ofFilm(bar.id))) ?? bars[0], item = ofFilm(bar.id), height = isTall(bar) ? TALL : LOW, isHidden = read(item, "hidden") === true;
       return [lane("film", `film-${bars[0].id}`, height, [viewTwisty(item), icon(KIND_ICON[bar.kind] ?? "rect"), h("span", { class: "cut grow", translate: "no" }, bars.length > 1 && !isSame(S.pick, item) ? bars.map(bar => bar.id).join(", ") : bar.id),
@@ -539,9 +541,9 @@ function viewTime() {
       const slot = slotsOf(scene)[n], clips = scene.clips.filter(clip => clip.slot === slot);
       if (slot && !clips.length) return h("span", { key: `none-${scene.id}`, class: "gap", style: `left:${(scene.from * pps).toFixed(1)}px;width:${((scene.to - scene.from) * pps).toFixed(1)}px` }, `Drop a video for “${slot}”`);
       return clips.map(clip => {
-        const lift = live?.liftClip?.id === clip.id ? live.liftClip.dx : 0;
-        return barView({ kind: "clip", id: clip.id, scene: scene.id }, clip, { label: fileName(clip.src), title: `Clip ${clip.id} in “${slot}” of ${scene.id}: ${fileName(clip.src)}, ${clip.in.toFixed(2)} – ${(clip.in + clip.to - clip.from).toFixed(2)} s of the file`,
-          tiles: viewTiles(clip.src, "video", clip.in, clip.from, clip.to, TALL - 2), wave: clip.sound != null && viewWave(clip.src, clip.in, clip.to - clip.from, false, loudness(clip.sound)), onpointerdown: (e, edge) => dragClip(e, scene.id, clip.id, edge), extra: lift ? { "data-lift": true, style: `left:${clip.from * pps + lift}px;width:${(clip.to - clip.from) * pps}px` } : {} });
+        const lift = live?.liftClip?.id === clip.id ? live.liftClip.dx : 0, speed = speedAt({ kind: "clip", id: clip.id, scene: scene.id });
+        return barView({ kind: "clip", id: clip.id, scene: scene.id }, clip, { label: fileName(clip.src), title: `Clip ${clip.id} in “${slot}” of ${scene.id}: ${fileName(clip.src)}, ${clip.in.toFixed(2)} – ${fileAfter(speed, clip.in, clip.to - clip.from).toFixed(2)} s of the file`, speed,
+          tiles: viewTiles(clip.src, "video", clip.in, clip.from, clip.to, TALL - 2, speed), wave: clip.sound != null && viewWave(clip.src, clip.in, clip.to - clip.from, false, loudness(clip.sound), speed), onpointerdown: (e, edge) => dragClip(e, scene.id, clip.id, edge), extra: lift ? { "data-lift": true, style: `left:${clip.from * pps + lift}px;width:${(clip.to - clip.from) * pps}px` } : {} });
       }).concat(live?.clips || live?.liftClip ? [] : clips.slice(1).map((clip, i) => viewJoin(clipCut(scene.id, clip.id), Math.min(clip.to - clip.from, clips[i].to - clips[i].from) * pps)));
     })], { "data-n": n, "data-first": n === 0, labelProps: { title: "Videos in the places that the layouts keep for them" } })),
     lane("voice", "voice", TALL - 6, [icon("voice"), "Voice"], [cuts, line.scenes.map(scene => scene.voice && barView({ kind: "voice", id: "voice", scene: scene.id }, scene.voice, {
@@ -549,7 +551,7 @@ function viewTime() {
       wave: !scene.voice.planned && !/\.json$/.test(scene.voice.src) && viewWave(scene.voice.src, 0, scene.voice.to - scene.voice.from), onpointerdown: e => dragVoice(e, scene.id), edges: [], extra: { "data-planned": scene.voice.planned },
     }))], { "data-first": true }),
     line.audio.length ? packBars(S.line.audio, true).map(all => all.map(own => line.audio.find(bar => bar.id === own.id))).map(bars => bars[0].from != null && lane("audio", `audio-${bars[0].id}`, TALL, [icon("sound"), h("span", { class: "cut grow", translate: "no" }, bars.map(bar => bar.id).join(", "))], [cuts, bars.map(bar => barView({ kind: "audio", id: bar.id }, bar, {
-      label: fileName(bar.src), title: `${bar.id}, ${bar.role}${bar.loop ? ", repeats" : ""}. ${short(bar.from)} – ${short(bar.to)}`, wave: [viewWave(bar.src, bar.in, bar.to - bar.from, bar.loop, bar.volume), viewBeats(bar)], onpointerdown: (e, edge) => dragTrack(e, bar.id, edge), edges: bar.loop ? ["from"] : ["from", "to"],
+      label: fileName(bar.src), title: `${bar.id}, ${bar.role}${bar.loop ? ", repeats" : ""}. ${short(bar.from)} – ${short(bar.to)}`, speed: speedAt({ kind: "audio", id: bar.id }), wave: [viewWave(bar.src, bar.in, bar.to - bar.from, bar.loop, bar.volume, speedAt({ kind: "audio", id: bar.id })), viewBeats(bar)], onpointerdown: (e, edge) => dragTrack(e, bar.id, edge), edges: bar.loop ? ["from"] : ["from", "to"],
     }))], { labelProps: { "data-on": bars.some(bar => isSame(S.pick, { kind: "audio", id: bar.id })), onclick: () => choose({ kind: "audio", id: bars[0].id }) } }))
       : lane("audio", "audio-none", LOW, [icon("sound"), h("span", { class: "soft" }, "Sound")], [cuts, h("span", { key: "hint", class: "hint soft" }, "Drag music or an effect here")]),
     ]),
@@ -583,9 +585,9 @@ function viewTransport() {
   const ratio = Math.log(zoom() / fitZoom()) / Math.log(LARGEST_ZOOM / fitZoom());
   return [
     h("div", { key: "edit", class: "tools" },
-      h("button", { class: "bare", disabled: isOff, title: `Split ${item ? item.id : "the scene"} at the playhead (S)`, onclick: () => split() }, icon("split"), "Split"),
-      iconButton("copy", `Duplicate ${item ? item.id : "the scene"} (Ctrl+D)`, { disabled: isOff || item?.kind === "voice", onclick: () => copyItem() }),
-      iconButton("bin", `Delete ${item ? allPicked().length > 1 ? "the selected layers" : item.kind === "marker" ? "the marker" : item.id : "the scene"} (Del)`, { disabled: isOff, onclick: () => deleteItem() }),
+      h("button", { class: "bare", disabled: isOff, title: `Split ${item && item.kind !== "view" ? item.id : "the scene"} at the playhead (S)`, onclick: () => split() }, icon("split"), "Split"),
+      iconButton("copy", `Duplicate ${item && item.kind !== "view" ? item.id : "the scene"} (Ctrl+D)`, { disabled: isOff || ["voice", "view"].includes(item?.kind), onclick: () => copyItem() }),
+      iconButton("bin", `Delete ${item ? allPicked().length > 1 ? "the selected layers" : item.kind === "marker" ? "the marker" : item.kind === "view" ? "the camera move" : item.id : "the scene"} (Del)`, { disabled: isOff, onclick: () => deleteItem() }),
       ["clip", "element"].includes(item?.kind) && S.more.length === 0 && iconButton("close", `Delete ${item.id} and close the gap (Shift Del)`, { disabled: isOff, onclick: () => closeGap() }),
       h("button", { class: "bare", "aria-pressed": String(S.isSnapping), title: "Bars and pictures stick to edges (N). Hold Alt to turn it off for one drag.", onclick: () => { S.isSnapping = !S.isSnapping; remember(); render(); } }, icon("magnet"), "Snap"), h("button", { class: "bare", "aria-pressed": String(!!S.graph), disabled: isOff, title: "Values and speed over time as curves (G)", onclick: toggleGraph }, icon("graph"), "Graph"), iconButton("mark", "Add a marker at the playhead, also while playing (M)", { disabled: isOff, onclick: addMarker })),
     h("div", { key: "play", class: "tools middle" },

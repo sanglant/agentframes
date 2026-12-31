@@ -9,8 +9,9 @@ use skia_safe::Path as SkPath;
 use crate::color;
 use crate::draw::{load_face, load_image, load_svg, LARGEST};
 use crate::effects;
-use crate::model::{Fill, Film, Font, Node, Part, Reel, Scene, Shadow, Shape, Stroke};
+use crate::model::{Fill, Film, Font, Node, Part, Reel, Scene, Shadow, Shape, Stencil, Stroke};
 use crate::passage;
+use crate::stencil;
 use crate::video::{self, Matrix, Media};
 
 struct Check<'a> {
@@ -58,6 +59,12 @@ impl<'a> Check<'a> {
         self.colour(at, &line.color);
         if !(0.0..=200.0).contains(&line.width) {
             self.found.push(format!("{at}: line width {} must be from 0 to 200", line.width));
+        }
+    }
+
+    fn view(&mut self, at: &str, view: Option<(f32, f32)>) {
+        if view.is_some_and(|(w, h)| !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite())) {
+            self.found.push(format!("{at}: `view` needs a width and a height above 0"));
         }
     }
 
@@ -124,6 +131,18 @@ impl<'a> Check<'a> {
                 self.found.push(format!("{at}: there is no effect \"{}\"", effect.kind));
             }
             self.found.extend(effect.faults(effect.params()).into_iter().map(|(_, message)| format!("{at}: {message}")));
+        }
+        if let Some(Stencil { how, d, view }) = node.stencil.as_deref() {
+            if stencil::named(&how.kind).is_none() {
+                self.found.push(format!("{at}: there is no mask \"{}\"", how.kind));
+            }
+            self.found.extend(how.faults(stencil::PARAMS).into_iter().map(|(_, message)| format!("{at}: {message}")));
+            match d {
+                None if how.kind == "path" => self.found.push(format!("{at}: a mask in the shape of a \"path\" needs `d`")),
+                Some(d) if SkPath::from_svg(d).is_none() => self.found.push(format!("{at}: bad path data \"{d}\"")),
+                _ => {}
+            }
+            self.view(at, *view);
         }
         for turn in &node.turns {
             let [from, to] = [&turn.from, &turn.to];
@@ -198,9 +217,7 @@ impl<'a> Check<'a> {
             }
             Shape::Path { d, fill, view, stroke, line } => {
                 self.outline(at, stroke.as_ref());
-                if view.is_some_and(|(w, h)| !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite())) {
-                    self.found.push(format!("{at}: `view` needs a width and a height above 0"));
-                }
+                self.view(at, *view);
                 if line.and_then(|line| line.dash).is_some_and(|(on, off)| !(on > 0.0 && off > 0.0)) {
                     self.found.push(format!("{at}: `dash` needs two lengths above 0"));
                 }

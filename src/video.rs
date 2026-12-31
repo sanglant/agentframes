@@ -1,10 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -15,10 +14,12 @@ use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
 use crate::live;
 use crate::model::{Film, Reel, VideoLayer};
+use crate::project::media::part_of;
+use crate::system::{self, widen};
 use crate::tiles::Tiles;
 
 pub(crate) fn ffmpeg() -> Command {
-    let mut c = Command::new("ffmpeg");
+    let mut c = system::command("ffmpeg");
     c.args(["-y", "-nostats", "-loglevel", "error"]);
     c
 }
@@ -74,6 +75,8 @@ pub struct Media {
     pub channels: u32,
     pub alpha: bool,
     pub rotation: i32,
+    /// The file also asks to be shown as in a mirror.
+    pub mirrored: bool,
 }
 
 pub fn probe(path: &Path) -> Result<Media> {
@@ -87,24 +90,29 @@ pub fn glance(path: &Path) -> Result<Media> {
 
 /// The editor asks for the same files again with every picture, so what ffprobe said is kept until a file changes.
 fn look(path: &Path, counts: bool) -> Result<Media> {
-    type Known = HashMap<(PathBuf, bool), ((u64, SystemTime), Media)>;
-    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    type Told = Option<((u64, SystemTime), Media)>;
+    static KNOWN: LazyLock<Mutex<HashMap<(PathBuf, bool), Arc<Mutex<Told>>>>> = LazyLock::new(Mutex::default);
     let stamp = std::fs::metadata(path).and_then(|metadata| Ok((metadata.len(), metadata.modified()?)));
-    let key = (path.to_path_buf(), counts);
-    if let (Ok(stamp), Some((known, media))) = (&stamp, KNOWN.lock().unwrap().get(&key)) {
-        if known == stamp {
-            return Ok(media.clone());
-        }
+    let Ok(stamp) = stamp else { return ask(path, counts) };
+    let slot = |counts: bool| KNOWN.lock().unwrap().entry((path.to_path_buf(), counts)).or_default().clone();
+    let of = |told: &Told| told.as_ref().filter(|(at, _)| *at == stamp).map(|(_, media)| media.clone());
+    // An answer with the frames counted is one for a glance, too, but nobody waits here until a long file is counted.
+    if let Some(media) = slot(true).try_lock().ok().and_then(|told| of(&told)) {
+        return Ok(media);
+    }
+    let known = slot(counts);
+    // Others that ask for the same file meanwhile wait for this answer, and need no program of their own.
+    let mut known = known.lock().unwrap();
+    if let Some(media) = of(&known) {
+        return Ok(media);
     }
     let media = ask(path, counts)?;
-    if let Ok(stamp) = stamp {
-        KNOWN.lock().unwrap().insert(key, (stamp, media.clone()));
-    }
+    *known = Some((stamp, media.clone()));
     Ok(media)
 }
 
 fn ask(path: &Path, counts: bool) -> Result<Media> {
-    let out = Command::new("ffprobe")
+    let out = system::command("ffprobe")
         .args(["-v", "error"])
         .args(counts.then_some("-count_packets"))
         .args(["-show_streams", "-show_format", "-of", "json"])
@@ -146,11 +154,16 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
         channels: of("audio").next().and_then(|s| s["channels"].as_u64()).unwrap_or(0) as u32,
         alpha: false,
         rotation: 0,
+        mirrored: false,
     };
     // Cover art in a sound file is listed as a video stream.
     if let Some(s) = of("video").find(|s| s["disposition"]["attached_pic"] != 1) {
         let turned = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["rotation"].as_i64());
         media.rotation = turned.unwrap_or_else(|| number(&s["tags"]["rotate"]) as i64) as i32;
+        // Its lines begin with their number and a colon.
+        let matrix = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["displaymatrix"].as_str()).unwrap_or("");
+        let matrix: Vec<f64> = matrix.split_whitespace().filter_map(|word| word.parse().ok()).collect();
+        media.mirrored = matrix.len() == 9 && matrix[0] * matrix[4] < matrix[1] * matrix[3];
         media.w = s["width"].as_u64().unwrap_or(0) as usize;
         media.h = s["height"].as_u64().unwrap_or(0) as usize;
         if media.rotation.rem_euclid(180) == 90 {
@@ -181,6 +194,50 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
         media.alpha = with_alpha.iter().any(|p| format.starts_with(p)) || s["tags"]["alpha_mode"] == "1";
     }
     Ok(media)
+}
+
+/// How many pixels beside and below each other share a colour.
+pub fn shared(pix_fmt: &str) -> (usize, usize) {
+    let is = |names: &[&str]| names.iter().any(|name| pix_fmt.contains(name));
+    match () {
+        _ if is(&["420", "nv12", "nv21", "p01"]) => (2, 2),
+        _ if is(&["422", "nv16", "nv20", "p21", "y21"]) => (2, 1),
+        _ if is(&["440"]) => (1, 2),
+        _ if is(&["yuv411", "yuvj411", "yyvyy411"]) => (4, 1),
+        _ if is(&["yuv410"]) => (4, 4),
+        _ => (1, 1),
+    }
+}
+
+/// Options for ffmpeg's `scale`: where it finds (`in`) or puts (`out`) the colours of a picture that has fewer of them than pixels.
+/// They lie in the middle of the pixels they are for, as `frame::to_yuv` puts them. Every conversion between fewer colours and all
+/// of them has to say so, because ffmpeg 9 goes by what a file says, for H.264 the left pixel, and may have lost that on the way
+/// back: each time the colours would move by half a pixel. Older versions take the middle by themselves.
+/// A picture with a colour for every pixel gets none, or version 6 would move its colours.
+pub fn middle(side: &str, pix_fmt: &str) -> String {
+    let (across, down) = shared(pix_fmt);
+    // In 256ths of a pixel.
+    let option = |axis: char, n: usize| if n > 1 { format!(":{side}_{axis}_chr_pos={}", (n - 1) * 128) } else { String::new() };
+    option('h', across) + &option('v', down)
+}
+
+/// What the program writes says that it is BT.709 of limited range. These are for the input and the output of an encoder that reads
+/// raw 4:2:0: since ffmpeg 7 a picture that says nothing takes the primaries and the transfer away from the output.
+pub const TAGS: [&str; 8] = ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
+/// The same at the end of a chain of filters.
+pub const TAGGED: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
+/// The filters from limited-range YUV to pixels.
+pub fn to_rgb(matrix: Matrix, from: &str, to: &str) -> String {
+    let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
+    let place = middle("in", from);
+    format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int{place},format={to}")
+}
+
+/// The filters from pixels to the 4:2:0 that the engine reads.
+pub fn from_rgb() -> String {
+    let place = middle("out", "yuv420p");
+    format!("scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int{place},format=yuv420p,{TAGGED}")
 }
 
 pub struct Decoder {
@@ -219,6 +276,12 @@ impl Decoder {
         // One thread: many decoders run side by side.
         c.args(["-threads", "1"]).arg("-i").arg(src);
         c.args(frames.into_iter().flat_map(|frames| ["-frames:v".into(), frames.to_string()]));
+        let format = glance(src)?.pix_fmt;
+        if format != "yuv420p" {
+            // What ffmpeg does by itself for `-pix_fmt`, with the places.
+            let places = middle("in", &format) + &middle("out", "yuv420p");
+            c.args(["-vf", &format!("scale=flags=bicubic{places},format=yuv420p")]);
+        }
         c.args(["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]);
         if frames.is_none() {
             c.stderr(Stdio::null());
@@ -262,12 +325,13 @@ pub struct Player {
     child: Child,
     pipe: ChildStdout,
     size: (usize, usize),
+    pixels: Vec<u8>,
 }
 
 impl Player {
     pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
         let (child, pipe) = Self::start(src, reel.matrix, first, fps, false)?;
-        Ok(Player { child, pipe, size: reel.size })
+        Ok(Player { child, pipe, size: reel.size, pixels: vec![0; reel.size.0 * reel.size.1 * 4] })
     }
 
     /// One frame, which may still be in memory.
@@ -283,9 +347,7 @@ impl Player {
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
         c.args(["-threads", "1"]).arg("-i").arg(src);
-        let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
-        let to_rgb = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgra");
-        c.args(["-vf", &to_rgb, "-f", "rawvideo", "-"]);
+        c.args(["-vf", &to_rgb(matrix, &glance(src)?.pix_fmt, "bgra"), "-f", "rawvideo", "-"]);
         if is_live {
             c.stderr(Stdio::null());
         }
@@ -296,10 +358,8 @@ impl Player {
     }
 
     pub fn frame(&mut self) -> Result<Image> {
-        let (w, h) = self.size;
-        let mut pixels = vec![0; w * h * 4];
-        self.pipe.read_exact(&mut pixels).context("a video ended before the scene")?;
-        picture(&pixels, self.size)
+        self.pipe.read_exact(&mut self.pixels).context("a video ended before the scene")?;
+        picture(&self.pixels, self.size)
     }
 }
 
@@ -313,12 +373,6 @@ impl Drop for Player {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// A frame is megabytes; the default pipe holds 64 KB and would switch processes for each piece.
-pub(crate) fn widen(pipe: &impl AsRawFd) {
-    // SAFETY: plain fcntl on a descriptor we own. A refusal only leaves the pipe small.
-    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
 }
 
 /// x11grab recordings are untagged BT.601 and the film is BT.709: a 3x3 matrix on YUV, in 16.16 fixed point.
@@ -381,6 +435,7 @@ impl Encoder {
             "x264" => Encoder::X264("medium".into()),
             "x264-quick" => Encoder::Quick,
             "x264-preview" => Encoder::Preview,
+            "vaapi" if cfg!(windows) => bail!("vaapi exists only on Linux; use x264-quick"),
             "vaapi" => Encoder::Vaapi,
             "lossless" => Encoder::Lossless,
             "null" => Encoder::Null,
@@ -449,9 +504,8 @@ impl Encoder {
             c.args(["-vaapi_device", "/dev/dri/renderD128"]);
         }
         c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
-        c.args(["-color_range", "tv", "-colorspace", "bt709", "-i", "-"]);
-        c.args(self.args()).args(["-threads", &threads.to_string()]);
-        c.args(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]).arg(out);
+        c.args(TAGS).args(["-i", "-"]);
+        c.args(self.args()).args(["-threads", &threads.to_string()]).args(TAGS).arg(out);
         // Keep the 12 MB frame buffers instead of returning them to the kernel after each frame.
         c.env("MALLOC_MMAP_THRESHOLD_", "1000000000").env("MALLOC_TRIM_THRESHOLD_", "1000000000");
         let mut child = c.stdin(Stdio::piped()).spawn().context("ffmpeg")?;
@@ -503,26 +557,28 @@ pub fn mix_audio(film: &Film, base: &Path, out: &Path) -> Result<()> {
         let inputs: String = (0..film.audio.len()).map(|i| format!("[a{i}]")).collect();
         graph += &format!("{inputs}amix=inputs={}:normalize=0,apad,atrim=end={seconds}", film.audio.len());
     }
-    let part = out.with_extension("part.m4a");
+    let part = part_of(out, ".m4a");
     c.args(["-filter_complex", &graph, "-c:a", "aac", "-b:a", "192k"]).arg(&part);
     run(c, "audio mix").inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    std::fs::rename(part, out)?;
+    system::settle(&part, out)?;
     Ok(())
 }
 
 pub fn concat(segments: &[PathBuf], audio: &Path, out: &Path) -> Result<()> {
-    let list = segments.first().context("no segments to join")?.with_extension(format!("{}.txt", std::process::id()));
+    let list = segments.first().context("no segments to join")?;
+    let list = part_of(list, ".txt");
     let mut lines = String::new();
     for segment in segments {
         // Inside the list's quotes, an apostrophe has to close them, stand escaped and open them again.
-        lines += &format!("file '{}'\n", segment.canonicalize()?.to_string_lossy().replace('\'', r"'\''"));
+        lines += &format!("file '{}'\n", system::full(segment)?.to_string_lossy().replace('\'', r"'\''"));
     }
     std::fs::write(&list, lines)?;
     let mut c = ffmpeg();
     c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list).arg("-i").arg(audio);
     c.args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart"]).arg(literal(out));
     let joined = run(c, "concat");
-    std::fs::remove_file(list)?;
+    // One that stays is cleared away later and is no reason to lose the film.
+    let _ = system::remove(&list);
     joined
 }
 
@@ -531,15 +587,9 @@ pub fn write_png(pixels: &[u8], png: &Path, w: usize, h: usize) -> Result<()> {
     let mut c = ffmpeg();
     c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-i", "-"]);
     // `-update` keeps a `%` in the name from being read as a frame number.
-    c.args([
-        "-vf",
-        "scale=in_color_matrix=bt709:in_range=tv:flags=neighbor+accurate_rnd+full_chroma_int,format=rgb24",
-        "-frames:v",
-        "1",
-        "-update",
-        "1",
-    ])
-    .arg(literal(png));
+    let to_rgb = "scale=in_color_matrix=bt709:in_range=tv:flags=neighbor+accurate_rnd+full_chroma_int";
+    let to_rgb = format!("{to_rgb}{},format=rgb24", middle("in", "yuv420p"));
+    c.args(["-vf", &to_rgb, "-frames:v", "1", "-update", "1"]).arg(literal(png));
     let mut child = c.stdin(Stdio::piped()).spawn().context("ffmpeg")?;
     let sent = child.stdin.take().context("no pipe to ffmpeg")?.write_all(pixels);
     ensure!(child.wait()?.success(), "writing {} failed", png.display());

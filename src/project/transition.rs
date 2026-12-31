@@ -3,14 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use super::format::{Align, Direction, Element, Kind, Transition, TransitionKind};
+use super::format::{name_colors, Align, Direction, Element, Kind, Transition, TransitionKind};
 use super::layout::{Placed, Rect};
 use crate::draw::turned;
-use crate::model::{Again, Ease, Effect, Node, Prop, Shape, State, Tween};
+use crate::model::{Again, Amount, Ease, Effect, Node, Prop, Shape, State, Tween};
 use crate::passage;
 
 /// Seconds, unless the transition says otherwise.
 const LENGTH: f64 = 0.5;
+const CUTOUT: f64 = 0.9;
+/// Pixels of the line around what comes first in a cutout.
+const OUTLINE: f32 = 10.0;
 /// Seconds at the ends of a scene in which a move from or to nowhere is an entrance or an exit.
 const EDGE: f64 = 1.5;
 
@@ -29,11 +32,15 @@ pub struct Join {
 impl Join {
     /// `None` for a plain cut. The length is a whole number of frames.
     pub fn of(transition: Option<&Transition>, fps: f64, colors: &BTreeMap<String, String>) -> Option<Join> {
-        let transition = transition.filter(|transition| transition.kind != TransitionKind::Cut)?;
-        let usual = passage::named(transition.kind.name()).map_or(LENGTH, |spec| spec.length);
+        let transition = transition.filter(|transition| !transition.kind.is_cut())?;
+        let usual = match transition.kind {
+            TransitionKind::Cutout => CUTOUT,
+            kind => passage::named(kind.name()).map_or(LENGTH, |spec| spec.length),
+        };
         let frames = (transition.length.unwrap_or(usual) * fps).round().max(1.0);
         let ease = transition.ease.unwrap_or(Ease::Power2InOut);
-        let (kind, direction, how) = (transition.kind, transition.direction, transition.how(colors));
+        let (kind, direction) = (transition.kind, transition.direction);
+        let how = if kind == TransitionKind::Cutout { Some(line(transition, colors)) } else { transition.how(colors) };
         Some(Join { kind, direction, ease, at: 0.0, seconds: frames / fps, how })
     }
 
@@ -49,7 +56,7 @@ impl Join {
             let tweens = vec![self.tween(Prop::X, from.0, to.0), self.tween(Prop::Y, from.1, to.1)];
             Node { base, tweens, ..group(nodes, area) }
         };
-        if let Some(how) = self.how.clone() {
+        if let Some(how) = self.how.clone().filter(|_| self.kind != TransitionKind::Cutout) {
             let base = State { drawn: 0.0, ..State::default() };
             let shape = Shape::Passage { how, before, after };
             return vec![Node {
@@ -72,6 +79,33 @@ impl Join {
             }
             _ => vec![group(before, area), self.faded(group(after, area), 0.0, 1.0)],
         }
+    }
+
+    /// `subject`, which is a part of `after`, jumps in over `before`, with a line around it; then the rest comes behind it.
+    pub fn cut_out(&self, before: Vec<Node>, subject: Vec<Node>, after: Vec<Node>, area: Rect) -> Vec<Node> {
+        let part = |prop, from, to, begin: f64, end: f64, ease| {
+            let (at, dur) = (self.at - 1e-9 + self.seconds * begin, self.seconds * (end - begin));
+            Tween { prop, from, to, at, dur, ease, through: Vec::new(), again: None }
+        };
+        let middle = (area.x + area.w / 2.0, area.y + area.h / 2.0);
+        // On top until the whole picture is there, or its line would show through.
+        let jump = Node {
+            origin: (middle.0 - area.x, middle.1 - area.y),
+            base: State { scale: 1.35, opacity: 0.0, ..State::default() },
+            tweens: vec![
+                part(Prop::Scale, 1.35, 1.0, 0.0, 0.3, Ease::Power3Out),
+                part(Prop::Opacity, 0.0, 1.0, 0.0, 0.12, Ease::None),
+                part(Prop::Opacity, 1.0, 0.0, 0.88, 1.0, Ease::None),
+            ],
+            effects: self.how.clone().into_iter().collect(),
+            ..group(subject, area)
+        };
+        let rest = Node {
+            base: State { opacity: 0.0, ..State::default() },
+            tweens: vec![part(Prop::Opacity, 0.0, 1.0, 0.6, 0.88, self.ease)],
+            ..group(after, area)
+        };
+        vec![group(before, area), rest, Node { clip: Some(0.0), ..group(vec![jump], area) }]
     }
 
     fn faded(&self, node: Node, from: f32, to: f32) -> Node {
@@ -138,6 +172,16 @@ impl Join {
     }
 }
 
+/// The line around what comes first in a cutout.
+fn line(transition: &Transition, colors: &BTreeMap<String, String>) -> Effect {
+    let mut values = BTreeMap::from([("width".to_string(), Amount::Number(OUTLINE))]);
+    let given = [("outline", "width"), ("outline_color", "color")];
+    values.extend(given.into_iter().filter_map(|(own, name)| Some((name.to_string(), transition.values.get(own)?.clone()))));
+    let mut line = Effect { kind: "outline".into(), values, changes: Vec::new() };
+    name_colors(&mut line, crate::effects::named("outline").map_or(&[], |spec| spec.params), colors);
+    line
+}
+
 /// The same angle, turned at most half a circle from the other one.
 fn nearest(angle: f32, other: f32) -> f32 {
     angle - ((angle - other) / 360.0).round() * 360.0
@@ -200,8 +244,10 @@ fn is_same(a: &Placed, b: &Placed) -> bool {
 /// Whether nothing but its place, size and angle differs.
 fn looks_alike(a: &Placed, b: &Placed) -> bool {
     let plain = |placed: &Placed| {
-        let Element { style, color, fill, stroke, radius, shadow, opacity, src, d, layers, effects, blend, .. } = &placed.element;
-        let look = format!("{style:?}{color:?}{fill:?}{stroke:?}{radius:?}{shadow:?}{opacity:?}{src:?}{d:?}{layers:?}{effects:?}{blend:?}");
+        let Element { style, color, fill, stroke, radius, shadow, opacity, src, d, layers, effects, blend, mask, .. } = &placed.element;
+        let look = format!(
+            "{style:?}{color:?}{fill:?}{stroke:?}{radius:?}{shadow:?}{opacity:?}{src:?}{d:?}{layers:?}{effects:?}{blend:?}{mask:?}"
+        );
         format!("{look}{:?}", placed.words())
     };
     // Two moments of a video are two pictures.
@@ -293,7 +339,8 @@ pub fn shift(nodes: &mut [Node], seconds: f64) {
             turn.at += seconds;
             move_loop(&mut turn.again);
         }
-        for change in node.effects.iter_mut().flat_map(|effect| &mut effect.changes) {
+        let of_mask = node.stencil.iter_mut().map(|stencil| &mut stencil.how);
+        for change in node.effects.iter_mut().chain(of_mask).flat_map(|effect| &mut effect.changes) {
             change.at += seconds;
             move_loop(&mut change.again);
         }

@@ -10,6 +10,7 @@ use skia_safe::Path as SkPath;
 use crate::color;
 pub use crate::ease::Ease;
 use crate::effects::{self, Given, Param, Takes};
+use crate::stencil;
 use crate::video::Matrix;
 
 #[derive(Deserialize, Serialize)]
@@ -242,6 +243,22 @@ pub struct Reel {
     /// How many frames of the file play; the last of them stays for the rest of the time. All that are asked for without this.
     #[serde(default)]
     pub plays: Option<usize>,
+    /// The part of the picture that fills the box in every frame, from the first one that shows on; the last one stays. It takes the
+    /// place of `crop`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<View>,
+}
+
+/// A part of a picture that can be turned. What lies outside of the picture is mirrored at its edge.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// Its middle and its size in pixels of the file.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Degrees, clockwise.
+    pub turn: f32,
 }
 
 fn bt709() -> Matrix {
@@ -249,6 +266,12 @@ fn bt709() -> Matrix {
 }
 
 impl Reel {
+    /// The part that shows at a time of the scene. `fps` is the film's.
+    pub fn view(&self, t: f64, fps: f64) -> Option<View> {
+        let n = ((t - self.at) * fps).round().max(0.0) as usize;
+        self.views.get(n.min(self.views.len().saturating_sub(1))).copied()
+    }
+
     pub fn shows(&self, t: f64) -> bool {
         t >= self.at - 1e-6 && t < self.at + self.seconds - 1e-6
     }
@@ -387,6 +410,11 @@ impl Effect {
 
     pub fn given(&self, t: f64) -> Given {
         self.values_at(self.params(), t)
+    }
+
+    /// Whether the film gives this value, or changes it.
+    pub fn has(&self, name: &str) -> bool {
+        self.values.contains_key(name) || self.changes.iter().any(|change| change.name == name)
     }
 
     /// The values at a moment, with the usual ones for the rest.
@@ -542,6 +570,26 @@ impl Blend {
         Blend::Luminosity,
         Blend::Add,
     ];
+}
+
+/// Of the content of a node only what lies in this shape is seen. `stencil` has the table of the shapes.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Stencil {
+    /// The name of the shape with its values.
+    #[serde(flatten)]
+    pub how: Effect,
+    /// The shape itself, for a `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+    /// The size in which `d` is written: it is stretched to the shape's box. Without it the path fills that itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<(f32, f32)>,
+}
+
+impl Stencil {
+    pub fn differs(&self, before: f64, now: f64) -> bool {
+        !self.how.changes.is_empty() && self.how.values_at(stencil::PARAMS, before) != self.how.values_at(stencil::PARAMS, now)
+    }
 }
 
 /// The content of a node is seen only where this node is.
@@ -705,6 +753,9 @@ pub struct Node {
     pub blend: Option<Blend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Box<Mask>>,
+    /// Comes before the effects, as `mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stencil: Option<Box<Stencil>>,
     /// Seconds for which a frame is exposed: what moves in that time is blurred along its way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<f64>,
@@ -727,6 +778,7 @@ impl Node {
             effects: Vec::new(),
             blend: None,
             mask: None,
+            stencil: None,
             shutter: None,
         }
     }
@@ -797,6 +849,7 @@ impl Node {
             && self.turns.is_empty()
             && !matches!(self.shape, Shape::Video(_))
             && self.effects.iter().all(Effect::is_static)
+            && self.stencil.as_ref().is_none_or(|stencil| stencil.how.changes.is_empty())
             && self.inside().all(Node::is_static)
     }
 
@@ -871,9 +924,8 @@ pub fn asset_digests(film: &Film, base: &Path) -> Result<Digests> {
 }
 
 fn key(parts: &[&str]) -> String {
-    // A rebuilt engine may draw differently, so its own binary is part of the key. This path leads to the program that runs,
-    // also after its file was replaced.
-    static OWN: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(&std::fs::read("/proc/self/exe").expect("the running program")));
+    // A rebuilt engine may draw differently, so its own binary is part of the key.
+    static OWN: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(&crate::system::own_file().expect("the running program")));
     let mut hasher = blake3::Hasher::new();
     hasher.update(OWN.as_bytes());
     for part in parts {

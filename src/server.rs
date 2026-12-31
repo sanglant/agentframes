@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,8 +13,9 @@ use serde_json::{json, Value};
 use crate::agents::{self, Program, Runs};
 use crate::app;
 use crate::project::film::{Export, PREVIEW};
-use crate::project::history::{Author, EditError, Store};
+use crate::project::history::{self, Author, EditError, Store};
 use crate::project::notes::{self, By, Desk};
+use crate::system;
 
 const PORT: u16 = 7878;
 const PAGE: &str = include_str!("editor/index.html");
@@ -25,7 +25,7 @@ macro_rules! parts {
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
     "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
-    "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
+    "speed.js" "focus.js" "cutout.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
@@ -75,15 +75,18 @@ fn json_answer(status: &'static str, told: &Value) -> Answer {
 /// Serves the editor until the program is stopped, and opens it in the browser.
 pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     Store::open(dir)?;
+    system::give_back_memory();
     let listener = match port {
         Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| format!("port {port}"))?,
         None => (PORT..PORT + 20)
+            // Windows can keep whole ranges for itself; then any other will do.
+            .chain([0])
             .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
             .with_context(|| format!("no free port from {PORT} on"))?,
     };
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
-    let dir = dir.canonicalize()?;
+    let dir = system::full(dir)?;
     let opener = agents::around();
     // Before the address is told, or another one could be opened for the same film.
     notes::mark_editor(&dir, port)?;
@@ -91,14 +94,16 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     let mut output = std::io::stdout();
     let _ = writeln!(output, "The editor is at {url} - stop it with Ctrl+C.");
     if let Some(name) = &opener {
+        // Every shell of Windows takes `/`, and some read `\` as a sign of their own.
+        let place = if cfg!(windows) { format!("\"{}\"", system::as_written(&dir).unwrap_or_default()) } else { format!("{dir:?}") };
         let _ = writeln!(
             output,
-            "{name}: there the person can write notes to you. Wait for them with `agentframes notes {dir:?} --wait`, in the background: \
+            "{name}: there the person can write notes to you. Wait for them with `agentframes notes {place} --wait`, in the background: \
              it ends when they send some. Do them, answer each, and wait again."
         );
     }
     if std::env::var_os("AGENTFRAMES_NO_BROWSER").is_none() {
-        let _ = Command::new("xdg-open").arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let _ = system::show(url.as_ref());
     }
     let editor = Arc::new(Editor { dir, port, job: Mutex::default(), opener, runs: Runs::default() });
     for stream in listener.incoming().flatten() {
@@ -147,6 +152,9 @@ impl Editor {
         let host = request.head.get("host").map(String::as_str).unwrap_or_default();
         ensure!(names.iter().any(|name| name == host), "this server is not \"{host}\"");
         if request.method == "GET" {
+            // They cannot read the answer, but on Windows even a look at `//host/folder` sends the login of the person there.
+            let is_foreign = request.path != "/" && request.head.get("sec-fetch-site").is_some_and(|site| site == "cross-site");
+            ensure!(!is_foreign, "this page may not ask for the film");
             return Ok(());
         }
         let origin = request.head.get("origin");
@@ -185,15 +193,10 @@ impl Editor {
                 return Ok(Answer { status: "200 OK", kind, body: (*text).into() });
             }
             ("GET", "/api/revision") => {
-                let revision = Store::open(dir)?.project()?.revision();
+                let revision = history::read(dir)?.1;
                 json!({ "notes": self.trace(&revision), "revision": revision })
             }
-            ("GET", "/api/film") => {
-                let mut told = app::get(dir, None)?;
-                told["template"] = app::get(dir, Some("template"))?["value"].take();
-                told["script"] = app::get(dir, Some("script"))?["value"].take();
-                told
-            }
+            ("GET", "/api/film") => app::film(dir)?,
             ("GET", "/api/check") => app::check(dir, word("output"))?,
             ("GET", "/api/boxes") => app::boxes(dir, word("output"), number("t").context("`t` is missing: seconds of the film")?)?,
             ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
@@ -213,6 +216,7 @@ impl Editor {
             ("GET", "/api/folders") => app::folders(dir, word("path"))?,
             ("POST", "/api/reveal") => self.reveal()?,
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
+            ("GET", "/api/look") => app::look(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0))?,
             ("GET", "/api/effects") => app::effects(None),
             ("GET", "/api/ease") => app::curve(word("name").context("`name` is missing")?)?,
             ("GET", "/api/speech") => app::programs(Some(dir))?,
@@ -237,7 +241,7 @@ impl Editor {
                 let body = body()?;
                 return self.draft(&body).or_else(|e| match body["base"].as_str() {
                     // Tried on a film that has changed meanwhile, it is late and not wrong.
-                    Some(base) if Store::open(dir)?.project()?.revision() != base => {
+                    Some(base) if history::read(dir)?.1 != base => {
                         Ok(Answer { status: "204 No Content", kind: "text/plain", body: Vec::new() })
                     }
                     _ => Err(e),
@@ -258,6 +262,15 @@ impl Editor {
                 let body = body()?;
                 let every = body["every"].as_u64().unwrap_or(1) as usize;
                 app::beats(dir, body["track"].as_str().context("`track` is missing")?, every, body["output"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/velocity") => {
+                let body = body()?;
+                let name = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                let frames =
+                    serde_json::from_value(json!(body["frames"].as_str().unwrap_or("flow"))).context("`frames` is sharp, blend or flow")?;
+                let every = body["every"].as_u64().unwrap_or(1) as usize;
+                let how = app::Velocity { slow: body["slow"].as_f64().unwrap_or(0.4), every, frames };
+                app::velocity(dir, name("scene")?, name("video")?, name("track")?, how, body["output"].as_str(), Author::Editor)?
             }
             ("POST", "/api/transcribe") => {
                 let body = body()?;
@@ -338,7 +351,7 @@ impl Editor {
     /// Differs whenever `notes` would answer something else. A change of the film can take a note its scene.
     fn trace(&self, revision: &str) -> String {
         let run = json!(*self.runs.lock().unwrap()).to_string();
-        let programs: Vec<&str> = Program::installed().into_iter().map(Program::key).collect();
+        let programs: Vec<&str> = Program::known().into_iter().map(Program::key).collect();
         let whole = format!("{revision} {} {} {run}", notes::trace(&self.dir), programs.join(" "));
         blake3::hash(whole.as_bytes()).to_hex()[..12].into()
     }
@@ -376,13 +389,7 @@ impl Editor {
         };
         let file = file.context("nothing has been exported since the editor was started")?;
         let folder = file.parent().context("the file has no folder")?;
-        Command::new("xdg-open")
-            .arg(folder)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("xdg-open")?;
+        system::show(folder.as_os_str()).with_context(|| folder.display().to_string())?;
         Ok(json!({ "folder": folder }))
     }
 
@@ -409,9 +416,8 @@ impl Editor {
         let editor = self.clone();
         std::thread::spawn(move || {
             if !is_export {
-                // Nobody waits for a preview, and the editor has to answer meanwhile. On Linux this is for this thread and what
-                // it starts, the programs too. If it is refused, the render only takes more of the computer.
-                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+                // Nobody waits for a preview, and the editor has to answer meanwhile.
+                system::step_back();
             }
             let tell = |progress: app::Progress| {
                 let mut job = editor.job.lock().unwrap();
@@ -438,8 +444,8 @@ impl Editor {
             "sound" => ".agentframes/cache/sound",
             _ => return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))),
         };
-        let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']);
-        let opened = std::fs::File::open(self.dir.join(folder).join(file)).ok().filter(|_| is_plain);
+        let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']) && system::is_file_name(file);
+        let opened = is_plain.then(|| std::fs::File::open(self.dir.join(folder).join(file)).ok()).flatten();
         let Some(mut file) = opened else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
         let length = file.metadata()?.len();
         let asked = range.and_then(|range| range.strip_prefix("bytes=")?.split_once('-'));
@@ -459,12 +465,12 @@ impl Editor {
         let kind = if name.ends_with(".wav") { "audio/wav" } else { "video/mp4" };
         let status = if asked.is_some() { "206 Partial Content" } else { "200 OK" };
         let size = last - first + 1;
-        write!(
-            stream,
+        let head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{length}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        )?;
+        );
+        stream.write_all(head.as_bytes())?;
         file.seek(SeekFrom::Start(first))?;
-        std::io::copy(&mut file.take(size), stream)?;
+        std::io::copy(&mut BufReader::with_capacity(256 << 10, file.take(size)), stream)?;
         Ok(())
     }
 }
@@ -541,8 +547,8 @@ fn send(stream: &mut &TcpStream, answer: Answer) -> Result<()> {
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes())?;
-    Ok(stream.write_all(&body)?)
+    // At once: a second small piece could wait until the first one is confirmed.
+    Ok(stream.write_all(&[head.as_bytes(), &body].concat())?)
 }
 
 #[cfg(test)]

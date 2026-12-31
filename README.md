@@ -8,9 +8,9 @@ It exists because exporting with HyperFrames, which captures HTML frame by frame
 
 ## Requirements
 
-- Linux on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
-- A stable Rust toolchain, for building it.
-- `ffmpeg` with libx264, and `ffprobe`, on the `PATH`.
+- Linux, or Windows 10 and 11, on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
+- A stable Rust toolchain, for building it; on Windows the one for MSVC, with the Visual Studio Build Tools, and on Linux the headers of two libraries (`sudo apt install libfontconfig-dev libfreetype-dev`).
+- `ffmpeg` with libx264, and `ffprobe`, on the `PATH`. On Windows `winget install Gyan.FFmpeg` puts them there, for terminals opened afterwards.
 
 ## Make a film
 
@@ -21,6 +21,8 @@ npm install -g --install-links github:sanglant/agentframes    # or: cargo instal
 ```
 
 npm needs `--install-links` here: without it npm 10 links to a folder that it then deletes.
+
+On Windows use the program for Windows and not the one for Linux inside WSL. In WSL every look at a film under `/mnt/c` is slow, and Claude Code has a login of its own there, apart from the one in Windows. Before an update close the editor and the agents that use it, because Windows does not replace a program that runs. If PowerShell refuses to run scripts, call `agentframes.cmd`.
 
 Then, in any folder:
 
@@ -39,23 +41,30 @@ In an empty folder `agentframes` makes a small film to start from and opens the 
 For Claude Code, in the folder where you keep the film:
 
 ```bash
-claude mcp add agentframes -- agentframes mcp
+claude mcp add agentframes -- agentframes mcp                 # Linux, and Windows after `cargo install`
+claude mcp add agentframes -- cmd /c agentframes mcp          # Windows after `npm install`
 ```
 
-It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `velocity`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 
 ## Motion, effects and transitions
 
-A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 53 effects on any layer (colour, blur, transform, distort, noise), masks, blend modes, motion blur and 25 transitions. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 70 effects on any layer (colour, blur, transform, distort, noise, motion such as shakes and beats, styles such as VHS, cartoon and neon), masks in shapes or by another layer, blend modes, motion blur and 32 transitions, among them cut-out stickers and torn paper. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+
+## Stabilized videos and a focus that follows
+
+A clip can be stabilized, up to a camera as on a tripod, and its crop can follow a face or any other thing: calmly, as a person with a camera would, or locked, so that the thing stays in one place, in one size and upright while the world moves around it. It also goes to places of a screen recording and back. Faces are found on your computer by a small network inside the program; nothing is sent or downloaded. "A focus that follows" in `agentframes schema` has all of it.
+
+**For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
 
 ## Tell the agent what to change
 
 In the editor press `C` and click an element, a clip or a moment on the timeline, and write what you want: "too linear", "let these fade in and up". In the Script view every scene has a field for it, and the film has a brief on top. Then send the notes; the agent changes the film, answers each one, and you see its changes as they come.
 
 - **An agent opened the editor** (it ran `agentframes open` or used the tool `open`): the notes go to it, into the conversation you are in.
-- **You opened the editor:** choose Claude Code, Codex or Antigravity (`agy`) among those on your `PATH`. The program runs in the background with your account and its own limits, and the next notes continue the same conversation.
+- **You opened the editor:** choose Claude Code, Codex or Antigravity (`agy`) among those on your `PATH`. The program runs in the background with your account and its own limits, and the next notes continue the same conversation. It needs a login of its own: if it says "Not logged in", run `claude` in a terminal and type `/login`. The login of the Claude app does not count, and that of Windows does not in WSL.
 
 A program that was started from the editor may use other files and commands in the film's folder without asking. Codex and Antigravity keep it there with their sandboxes, Antigravity without network. Claude Code runs in its `auto` mode, in which it judges every command itself; it is told to stay in the folder, but nothing forces it to. The history of the film can undo changes of the film, not of other files.
 
@@ -116,7 +125,7 @@ Choose one with `--encoder`:
 | `x264` | The default for a `film.json`, with the same settings as HyperFrames |
 | `x264-quick` | The default for a project. Faster; files are about 36% larger than with `x264` |
 | `x264-<preset>` | The `x264` settings with another libx264 preset, such as `x264-veryfast` |
-| `vaapi` | H.264 on the GPU |
+| `vaapi` | H.264 on the GPU, only on Linux |
 | `lossless` | A reference for judging quality |
 | `null` | Times the drawing alone; the video is not usable |
 
@@ -134,8 +143,15 @@ Export times for one 59-second film on a Ryzen 7 8845HS (16 threads). The film i
 
 The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 4K was measured once.
 
+## Work of others in here
+
+- YuNet, the network that finds faces, by Shiqi Yu and others: its numbers (`src/vision/yunet.bin`) are part of the program, under the MIT license (`src/vision/LICENSE-YuNet`). They were taken from `face_detection_yunet_2023mar.onnx` of the OpenCV Zoo, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, by `src/vision/pack-yunet.py`. `tests/fixtures/face.bgr` is cut out of a portrait of Eileen Collins by NASA, which is in the public domain.
+- Two networks of Google MediaPipe that cut people and things out of a picture: `selfie_segmenter` (`src/vision/selfie.bin`, from the file with SHA-256 `191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b`) and `magic_touch` (`src/vision/touch.bin`, SHA-256 `e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25`), under the Apache License 2.0 (`src/vision/LICENSE-MediaPipe`). Their numbers are unchanged but stand in another order, made by `src/vision/pack-mediapipe.py`. Google does not say with which pictures of things other than people `magic_touch` was trained.
+- Jost, the font of the first film, under the Open Font License (`tests/fixtures/fonts/OFL.txt`).
+
 ## Limits
 
 - HyperFrames HTML is not converted. The test film was transcribed by hand, and that is the main cost of using the engine.
 - MPEG transport streams (`.ts`) and `.mpg` files have to be converted to MP4 first.
 - ARM and other physical CPUs are untested.
+- On Windows letters are drawn by DirectWrite and on Linux by FreeType, so their edges differ a little between the two.

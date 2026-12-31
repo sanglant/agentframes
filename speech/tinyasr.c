@@ -5,6 +5,10 @@
  * In: mono 32-bit floats at 16 kHz. Out: one JSON list of {"text", "start", "end"} per line, in seconds. */
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "tinyasr.h"
 
@@ -32,6 +36,10 @@ int main(int argc, char **argv) {
         tinyasr_free(models);
         return 1;
     }
+#ifdef _WIN32
+    /* Or it would end at the first byte 26 and leave out some of value 13. */
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
     size_t n;
     while ((n = fread(sound, sizeof *sound, sizeof sound / sizeof *sound, stdin)) > 0) {
         tinyasr_file_push(file, sound, n);

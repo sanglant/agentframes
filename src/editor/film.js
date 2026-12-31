@@ -178,7 +178,7 @@ function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   if (S.only && S.film.outputs.length > 1) {
     const key = ownKey(out);
     if (isChoice(whole)) return [{ op: "set", path: `${way.path}/${key}`, value }];
-    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null }[way.path.split("/").pop()]);
+    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null, focus: [0.5, 0.5], stabilize: false, speed: 1, cutout: null, camera: [] }[way.path.split("/").pop()]);
     if (rest === undefined) throw new Error("Give it a value in all outputs first. Then this output can have its own.");
     return [{ op: "set", path: way.path, value: { "*": rest, [key]: value } }];
   }
@@ -222,6 +222,7 @@ const isPicture = kind => ["image", "svg", "video", "clip"].includes(kind);
 /** Whether what is selected is still in the film. */
 function isThere(item) {
   if (item.kind === "cut") return !!joinOf(item);
+  if (item.kind === "view") return !!viewsIn(item.scene)[Number(item.id)];
   if (item.kind === "marker") return !!markerAt(item.id);
   if (item.kind === "audio") return !!at(`script/audio/${item.id}`);
   if (item.kind === "element" && item.source === "film") return !!elementOf(item);
@@ -233,5 +234,5 @@ function isThere(item) {
 }
 
 const assetOf = src => S.assets?.find(asset => asset.src === src);
-/** Seconds a video or sound still has from this moment of its file on. */
-const leftIn = (src, from = 0) => assetOf(src)?.seconds != null ? assetOf(src).seconds - from : Infinity;
+/** Seconds a video or sound can still play from this moment of its file on. */
+const leftIn = (src, from = 0, speed) => assetOf(src)?.seconds != null ? lastsFor(speed, from, assetOf(src).seconds) : Infinity;

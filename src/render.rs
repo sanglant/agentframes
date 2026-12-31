@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +13,8 @@ use skia_safe::{Image, Rect};
 use crate::draw::{Assets, Shared, LARGEST};
 use crate::frame::{self, SceneRenderer};
 use crate::model::{self, Film, Font, Scene};
+use crate::project::media::part_of;
+use crate::system;
 use crate::video::{self, Encoder};
 
 pub use crate::validate::validate;
@@ -55,7 +56,7 @@ pub fn load(path: &Path) -> Result<(Film, PathBuf)> {
 }
 
 fn folder(file: &Path) -> Result<PathBuf> {
-    let full = file.canonicalize().with_context(|| file.display().to_string())?;
+    let full = system::full(file).with_context(|| file.display().to_string())?;
     Ok(full.parent().context("a file has a folder")?.to_path_buf())
 }
 
@@ -67,7 +68,7 @@ pub fn checked(film: &Film, base: &Path) -> Result<()> {
 
 /// An output must not be one of the files the film reads, under this or another name.
 fn keeps_sources(film: &Film, base: &Path, out: &Path) -> Result<()> {
-    let file = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let file = system::identity;
     let Some(target) = file(out) else { return Ok(()) };
     if let Some(source) = model::sources(film).into_iter().find(|s| file(&base.join(s)) == Some(target)) {
         bail!("{} would overwrite `{source}`, which the film uses", out.display());
@@ -192,10 +193,11 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
         let hit = chunk.file.exists();
         let mut painted = 0;
         if !hit {
-            let part = chunk.file.with_extension("part.mp4");
+            let part = part_of(&chunk.file, ".mp4");
             painted = draw(chunk, &part).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-            std::fs::rename(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
+            system::settle(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
         } else {
+            system::touch(&chunk.file);
             done(chunk.frames.len());
         }
         log.lock().unwrap().push((chunk.scene, hit, painted, started.elapsed().as_secs_f64()));
@@ -205,6 +207,8 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
         scope.spawn(|| {
             if !audio.exists() {
                 failure.watch(|| video::mix_audio(film, base, &audio));
+            } else {
+                system::touch(&audio);
             }
         });
         for _ in 0..jobs.min(order.len()) {
@@ -270,7 +274,7 @@ pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize, area: Option<
     let scene = found.with_context(|| format!("time {seconds} s is outside the film"))?;
     let i = n as usize - scene.first;
     let shared = Shared::live();
-    let assets = Assets::new(base, &film.fonts, &shared)?;
+    let assets = Assets::new(base, &film.fonts, film.fps, &shared)?;
     let whole = Rect::from_wh(film.width as f32, film.height as f32);
     let area = area.map_or(Some(whole), |area| {
         let mut seen = area;
@@ -298,7 +302,7 @@ pub fn measure(fonts: &Path, items: &str) -> Result<Vec<f32>> {
     let items: Vec<Item> = serde_json::from_str(items).context("the list of texts")?;
     let base = folder(fonts)?;
     let shared = Shared::default();
-    let assets = Assets::new(&base, &map, &shared)?;
+    let assets = Assets::new(&base, &map, 1.0, &shared)?;
     let width = |i: &Item| {
         ensure!(map.contains_key(&i.font), "font `{}` is not listed in `fonts`", i.font);
         Ok(assets.text_width(&i.font, i.size, i.ls, &i.text))

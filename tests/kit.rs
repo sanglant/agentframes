@@ -7,7 +7,7 @@ use std::process::Command;
 use agentframes::app;
 use agentframes::project::history::Author;
 use agentframes::project::listen;
-use common::{ffmpeg, pixel, TempDir};
+use common::{ffmpeg, pixel, stand_in, TempDir};
 use serde_json::{json, Value};
 
 const RATE: usize = 48000;
@@ -255,14 +255,6 @@ fn pace_and_chapters() {
     assert!(told["films"][0]["subtitles"].is_null() && !dir.join("out/en-wide.srt").exists());
 }
 
-/// A stand-in for a program, which answers as its documentation says.
-fn program(folder: &Path, name: &str, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(folder).unwrap();
-    std::fs::write(folder.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
-    std::fs::set_permissions(folder.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
 #[test]
 fn speech_becomes_words() {
     let dir = TempDir::new();
@@ -288,11 +280,7 @@ fn speech_becomes_words() {
     assert_eq!((&told["chosen"], &told["programs"][0]["installed"]), (&json!("tinyasr"), &json!(false)));
 
     // TinyASR hears a name wrongly; the text that is known keeps it right.
-    let answer = r#"test "$3" = en || exit 3
-test "$(wc -c)" = 320000 || exit 4
-echo '[{"text":"Meet","start":1.0,"end":1.4},{"text":"accurate","start":1.4,"end":2.0}]'
-echo '[{"text":"right","start":3.0,"end":3.5},{"text":"now.","start":3.5,"end":4.0}]'"#;
-    program(&programs.join("tinyasr"), "agentframes-tinyasr", answer);
+    stand_in(&programs.join("tinyasr"), "agentframes-tinyasr", "tinyasr", false);
     std::fs::write(programs.join("tinyasr/silero_vad.onnx"), "").unwrap();
     std::fs::write(programs.join("tinyasr/en-ru-uk.tzf"), "").unwrap();
     let (code, told) = run(&["transcribe", project, "--scene", "a"]);
@@ -306,16 +294,13 @@ echo '[{"text":"right","start":3.0,"end":3.5},{"text":"now.","start":3.5,"end":4
     let (code, told) = run(&["transcribe", project, "talk.wav", "--language", "pl"]);
     assert!(code == Some(1) && told["message"].as_str().unwrap().contains("\"pl\""), "{told}");
 
-    let answer = r#"while [ $# -gt 0 ]; do case "$1" in -of) of="$2";; -f) test -s "$2" || exit 3;; esac; shift; done
-echo '{"transcription":[{"offsets":{"from":1000,"to":1500},"text":" Meet"},{"offsets":{"from":1490,"to":2000},"text":" Bob."}]}' > "$of.json""#;
-    program(&programs.join("whisper"), "whisper-cli", answer);
+    stand_in(&programs.join("whisper"), "whisper-cli", "whisper", false);
     std::fs::write(programs.join("whisper/ggml-small.bin"), "").unwrap();
     let (code, told) = run(&["transcribe", project, "talk.wav", "--with", "whisper"]);
     assert_eq!((code, &told["words"]), (Some(0), &json!([[1.0, 1.5, "Meet"], [1.49, 2.0, "Bob."]])), "{told:#}");
 
     // Kirinki tells no times: one answer for each stretch of speech.
-    let answer = r#"n=0; for a in "$@"; do test "$a" = --wav && n=$((n+1)) && echo "{\"text\":\"part $n\"}"; done; true"#;
-    program(&programs.join("kirinki"), "kirinki_cli", answer);
+    stand_in(&programs.join("kirinki"), "kirinki_cli", "kirinki", false);
     std::fs::write(programs.join("kirinki/kirinki-global-v1.kbin"), "").unwrap();
     let (code, told) = run(&["transcribe", project, "talk.wav", "--with", "kirinki"]);
     assert_eq!((code, &told["text"]), (Some(0), &json!("part 1 part 2")), "{told:#}");
