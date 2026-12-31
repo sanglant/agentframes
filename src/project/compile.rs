@@ -596,7 +596,9 @@ impl<'a> Compiler<'a> {
         painter.motion_blur = cx.script.motion_blur;
         let mut sides = Sides::default();
         let mut each = Vec::new();
-        let filmed = |nodes: Vec<Node>| camera::under(&moves, nodes, cx.format, cx.script.motion_blur);
+        // The nodes take seconds, and not the angle for which a shutter is open.
+        let shutter = cx.script.motion_blur.map(|degrees| degrees / 360.0 / fps);
+        let filmed = |nodes: Vec<Node>| camera::under(&moves, nodes, cx.format, shutter);
         // What lies next to each other moves as one. What is said is read best where it always is.
         let mut together = Sides::default();
         for element in placed {
