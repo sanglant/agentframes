@@ -13,7 +13,7 @@ use crate::video::{self, Matrix};
 
 /// Frames that are held in memory together, and the longest side at which a thing is looked for.
 const TOGETHER: usize = 12;
-const SIDE: usize = 960;
+const SIDE: usize = 1300;
 
 thread_local! {
     static CUTTER: std::cell::RefCell<Cutter> = std::cell::RefCell::new(Cutter::new());

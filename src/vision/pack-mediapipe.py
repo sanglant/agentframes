@@ -1,7 +1,13 @@
 """Writes the numbers of two networks of Google's MediaPipe as plain 16-bit floats in the order in which matte.rs reads them.
 
-Usage: python -I pack.py selfie_segmenter.tflite src/selfie.bin
-       python -I pack.py magic_touch.tflite src/touch.bin, with numpy installed
+The originals and their checksums, both as Google states them (Apache 2.0, see LICENSE-MediaPipe):
+selfie_segmenter.tflite from https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/
+    stated in examples/image_segmentation/ios/RunScripts/download_models.sh of github.com/google-ai-edge/mediapipe-samples
+magic_touch.tflite from https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/
+    stated in third_party/external_files.bzl of github.com/google-ai-edge/mediapipe, tag v1.0.0
+
+Usage: python -I pack-mediapipe.py selfie_segmenter.tflite src/selfie.bin
+       python -I pack-mediapipe.py magic_touch.tflite src/touch.bin, with numpy installed
 
 A convolution is written in groups of 16 results (the last group may be smaller): their biases, then their numbers for each input. A
 convolution inside the channels has the points of its square as inputs, the first one of the picture the colours of 3 x 3 points.

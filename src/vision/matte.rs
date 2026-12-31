@@ -1,8 +1,10 @@
 //! Takes the background out of a picture. Two small networks of Google's MediaPipe (Apache 2.0) say how much each pixel belongs to a
 //! person or to the thing in a box, and give the same as Google's own files; what follows makes a clean edge of it.
 //!
-//! - `selfie.bin` (people, 256 x 256 points) and `touch.bin` (any thing, 512 x 512 points) hold nothing but the numbers, as `pack-mediapipe.py`
-//!   wrote them. What is done with them stands in `PEOPLE` and `THINGS`.
+//! - `selfie.bin` (people, 256 x 256 points) and `touch.bin` (any thing, 512 x 512 points) hold nothing but the numbers, as
+//!   `pack-mediapipe.py` wrote them: Google's own, in a new order. What is done with them stands in `PEOPLE` and `THINGS`.
+//! - The network for people also takes some other things for people, and misses parts of small ones. So `Cutter::people` looks at each
+//!   group of people alone, grows the crop where it cuts them, and drops what is uncertain or was not seen before.
 //! - The channels of a point lie beside each other in blocks of 16, so that a loop over one block becomes one or two instructions.
 //!   Only functions with `#[multiversion(…)]`, and what is inlined into them, are compiled for wide registers.
 //! - Every processor adds up in the same order, nothing is multiplied and added in one go (`mul_add`), and nothing comes from the
@@ -25,14 +27,56 @@ const AROUND_THING: f32 = 0.25;
 /// The same for a person.
 const AROUND_PERSON: f32 = 0.12;
 
-/// The person is looked at a second time, alone, if that is less than this part of the picture.
+/// People this close to the border of their crop, as a part of its sides, go on outside. The crop then grows there by `GROWS` of its
+/// longer side, at most `MOST_GROWTHS` times, and only while no more than `LESS_CERTAIN` of the certainty is lost: a larger crop can also
+/// bring in a thing that confuses the network.
+const AT_BORDER: f32 = 0.02;
+const GROWS: f32 = 0.3;
+const MOST_GROWTHS: usize = 2;
+const LESS_CERTAIN: f32 = 0.05;
+
+/// People who stand apart are looked at a second time, each alone, if that is less than this part of the picture.
 const WORTH_A_LOOK: f32 = 0.85;
+
+/// At most so many times, and not for parts with fewer points than this.
+const MOST_LOOKS: usize = 6;
+const WORTH_POINTS: usize = 40;
 
 /// No crop has shorter sides, in pixels.
 const LEAST_CROP: f32 = 16.0;
 
-/// The places inside a box that are marked as the thing. One in the middle would miss a thing with a hole or of many colours.
-const MARKS: [(f32, f32); 5] = [(0.5, 0.5), (0.35, 0.35), (0.65, 0.35), (0.35, 0.65), (0.65, 0.65)];
+/// The places inside a box that are marked as the thing. One in the middle would miss a thing with a hole or of many colours. Above the
+/// middle there is only one, because beside a head there is background, and whatever is marked there becomes a part of the person.
+const MARKS: [(f32, f32); 5] = [(0.5, 0.5), (0.5, 0.3), (0.5, 0.7), (0.3, 0.7), (0.7, 0.7)];
+
+/// Marks for a thing that fills its box but was found only in part, such as a motorcycle or a cup on a saucer.
+const WIDE_MARKS: [(f32, f32); 5] = [(0.5, 0.5), (0.5, 0.25), (0.75, 0.5), (0.25, 0.5), (0.5, 0.75)];
+
+/// A box that comes this close to the left or the right edge of the picture, as a part of its own width, holds a thing that goes on
+/// outside. Its middle is nearer to that edge, so the second marks are too.
+const AT_EDGE: f32 = 0.03;
+
+/// What was found fits its box if both share so much of the area that they cover together, and it is whole if so much of it is certain.
+/// If not, other marks are tried, and count if the product of both numbers is larger by `BETTER`.
+const FITS: f32 = 0.7;
+const WHOLE: f32 = 0.9;
+const BETTER: f32 = 0.1;
+
+/// Of what the second look at a person sees, the first one must have seen a part. The network knows people better than things, and a
+/// thing that it takes for a person seldom looks like one twice. Below the first number nothing stays, from the second on everything.
+const SEEN_BEFORE: (f32, f32) = (0.35, 0.5);
+
+/// If so much of what the second look sees is certain, that is enough. Things stay below the first number.
+const SURELY_SOMEBODY: (f32, f32) = (0.88, 0.95);
+
+/// Likely points (above 0.5) that touch each other are one part. A part is real if at least `SURE_PART` of its points are certain, and
+/// if these are at least `SURE_POINTS`. Below the first number of each pair it is taken away, and between them it fades, so that
+/// nothing appears or disappears from one frame to the next. For the same reason the unlikely points around a real part stay up to the
+/// first distance of `HAZE` and fade until the second. It is a part of the side of the mask.
+const CERTAIN: f32 = 0.9;
+const SURE_PART: (f32, f32) = (0.4, 0.55);
+const SURE_POINTS: (f32, f32) = (8.0, 40.0);
+const HAZE: (f32, f32) = (0.04, 0.1);
 
 #[derive(Clone, Copy, Default)]
 #[repr(align(64))]
@@ -317,6 +361,27 @@ struct Crop {
     h: usize,
 }
 
+impl Crop {
+    /// Where left, top, right and bottom in a mask of this crop are in the picture.
+    fn place(self, [left, top, right, bottom]: [usize; 4], side: usize) -> Sides {
+        let [left, right] = [left, right].map(|x| self.x as f32 + x as f32 / side as f32 * self.w as f32);
+        let [top, bottom] = [top, bottom].map(|y| self.y as f32 + y as f32 / side as f32 * self.h as f32);
+        [left, top, right, bottom]
+    }
+
+    fn touches(self, other: Crop) -> bool {
+        let is_near = |a: usize, long: usize, b: usize, long_b: usize| a < b + long_b && b < a + long;
+        is_near(self.x, self.w, other.x, other.w) && is_near(self.y, self.h, other.y, other.h)
+    }
+
+    /// The smallest one with both in it.
+    fn with(self, other: Crop) -> Crop {
+        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
+        let (right, bottom) = ((self.x + self.w).max(other.x + other.w), (self.y + self.h).max(other.y + other.h));
+        Crop { x, y, w: right - x, h: bottom - y }
+    }
+}
+
 #[derive(Default)]
 pub struct Cutter {
     people: Vec<Lanes>,
@@ -345,13 +410,37 @@ impl Cutter {
 
     fn people(&mut self, picture: &Picture) -> Vec<u8> {
         let whole = Crop { x: 0, y: 0, w: picture.w, h: picture.h };
-        let mask = self.look_for_people(picture, whole);
-        let Some(crop) = around_people(&mask, picture) else { return laid(&mask, whole, picture) };
-        if (crop.w * crop.h) as f32 > WORTH_A_LOOK * (picture.w * picture.h) as f32 {
-            return laid(&mask, whole, picture);
+        let mut mask = self.look_for_people(picture, whole);
+        let mut matte = vec![0; picture.w * picture.h];
+        for crop in around_people(&mask, picture) {
+            let more = if (crop.w * crop.h) as f32 > WORTH_A_LOOK * (picture.w * picture.h) as f32 {
+                without_doubtful(&mut mask, 256);
+                laid(&mask, whole, picture)
+            } else {
+                let mut closer = self.look_for_people(picture, crop);
+                let mut sure = certain(&closer);
+                without_doubtful(&mut closer, 256);
+                let real = ramp(seen_before(&closer, crop, &mask, picture), SEEN_BEFORE).max(ramp(sure, SURELY_SOMEBODY));
+                if real == 0.0 {
+                    continue;
+                }
+                let mut crop = crop;
+                for _ in 0..MOST_GROWTHS {
+                    let Some(larger) = larger(&closer, crop, picture) else { break };
+                    let mut more = self.look_for_people(picture, larger);
+                    let now = certain(&more);
+                    if now < sure - LESS_CERTAIN {
+                        break;
+                    }
+                    without_doubtful(&mut more, 256);
+                    (crop, closer, sure) = (larger, more, now);
+                }
+                closer.iter_mut().for_each(|share| *share *= real);
+                laid(&closer, crop, picture)
+            };
+            matte.iter_mut().zip(more).for_each(|(share, more)| *share = more.max(*share));
         }
-        let mask = self.look_for_people(picture, crop);
-        laid(&mask, crop, picture)
+        matte
     }
 
     /// 256 x 256 points.
@@ -371,12 +460,29 @@ impl Cutter {
     }
 
     fn thing(&mut self, picture: &Picture, area: [f32; 4]) -> Vec<u8> {
-        let Some((crop, marks)) = around_thing(area, picture) else { return vec![0; picture.w * picture.h] };
+        let Some(area) = inside_picture(area, picture) else { return vec![0; picture.w * picture.h] };
         if self.things.is_empty() {
             self.things = unpacked(&THINGS, THINGS_BYTES);
         }
+        let crop = around_thing(area, picture);
+        let fit = |mask: &[f32]| bounds(mask, 512, crop).map_or((0.0, 0.0), |found| (shared(found, area), certain(mask)));
+        let mut mask = self.look_for_thing(picture, crop, area, MARKS);
+        let (fits, whole) = fit(&mask);
+        if fits < FITS || whole < WHOLE {
+            let other = self.look_for_thing(picture, crop, area, other_marks(area, picture));
+            let (other_fits, other_whole) = fit(&other);
+            if other_fits * other_whole > fits * whole + BETTER {
+                mask = other;
+            }
+        }
+        without_doubtful(&mut mask, 512);
+        laid(&mask, crop, picture)
+    }
+
+    /// 512 x 512 points.
+    fn look_for_thing(&mut self, picture: &Picture, crop: Crop, area: Sides, marks: [(f32, f32); 5]) -> Vec<f32> {
         read(picture, crop, 512, 4, &mut self.room.colors);
-        for (x, y) in marks {
+        for (x, y) in marked(marks, area, crop) {
             self.room.colors[(y * 513 + x) * 4 + 3] = 1.0;
         }
         let room = &mut self.room;
@@ -384,46 +490,233 @@ impl Cutter {
         grow(&room.now, &mut room.next, &mut room.line);
         let mut mask: Vec<f32> = room.next.all().iter().map(|point| point.0[0]).collect();
         shares(&mut mask);
-        laid(&mask, crop, picture)
+        mask
     }
 }
 
-/// Where the people are, with some space around them. Nothing if there are none.
-fn around_people(mask: &[f32], picture: &Picture) -> Option<Crop> {
-    let (mut columns, mut rows) = ([0; 256], [0; 256]);
-    for (row, count) in mask.as_chunks::<256>().0.iter().zip(&mut rows) {
+/// Left, top, right and bottom in pixels.
+type Sides = [f32; 4];
+
+/// Where the thing or the people of a square mask are in the picture. Nothing if there are none.
+fn bounds(mask: &[f32], side: usize, crop: Crop) -> Option<Sides> {
+    let (mut columns, mut rows) = (vec![0; side], vec![0; side]);
+    for (row, count) in mask.chunks_exact(side).zip(&mut rows) {
         for (share, column) in row.iter().zip(&mut columns) {
-            let is_person = usize::from(*share > 0.5);
-            *count += is_person;
-            *column += is_person;
+            let is_in = usize::from(*share > 0.5);
+            *count += is_in;
+            *column += is_in;
         }
     }
-    // A few points alone are no person.
-    let range = |counts: &[usize; 256]| Some((counts.iter().position(|n| *n > 1)?, counts.iter().rposition(|n| *n > 1)? + 1));
+    // A few points alone are nobody.
+    let range = |counts: &[usize]| Some((counts.iter().position(|n| *n > 1)?, counts.iter().rposition(|n| *n > 1)? + 1));
     let ((left, right), (top, bottom)) = (range(&columns)?, range(&rows)?);
-    let [left, right] = [left, right].map(|x| x as f32 / 256.0 * picture.w as f32);
-    let [top, bottom] = [top, bottom].map(|y| y as f32 / 256.0 * picture.h as f32);
-    let around = AROUND_PERSON * (right - left).max(bottom - top);
-    Some(crop([left - around, top - around, right + around, bottom + around], picture))
+    Some(crop.place([left, top, right, bottom], side))
 }
 
-/// The square around a box, and its marks as points of the input. Nothing if the box has no part of the picture.
-fn around_thing([x, y, w, h]: [f32; 4], picture: &Picture) -> Option<(Crop, [(usize, usize); 5])> {
+/// How much two boxes share of the area that they cover together, from 0 to 1.
+fn shared(a: Sides, b: Sides) -> f32 {
+    let area = |[left, top, right, bottom]: Sides| (right - left).max(0.0) * (bottom - top).max(0.0);
+    let both = area([a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]);
+    both / (area(a) + area(b) - both).max(1e-6)
+}
+
+/// From 0 at the first number to 1 at the second.
+fn ramp(x: f32, (none, full): (f32, f32)) -> f32 {
+    ((x - none) / (full - none)).clamp(0.0, 1.0)
+}
+
+/// How much of what is likely in the mask of a crop is so in the mask of the whole picture too, from 0 to 1.
+fn seen_before(mask: &[f32], crop: Crop, whole: &[f32], picture: &Picture) -> f32 {
+    let (mut all, mut seen) = (0, 0);
+    for (at, _) in mask.iter().enumerate().filter(|(_, share)| **share > 0.5) {
+        // The middle of a point, as a point of the other mask.
+        let place = |at: usize, start: usize, side: usize, all: usize| (start * 512 + (2 * at + 1) * side) * 256 / (all * 512);
+        let (x, y) = (place(at % 256, crop.x, crop.w, picture.w), place(at / 256, crop.y, crop.h, picture.h));
+        all += 1;
+        seen += usize::from(whole[y * 256 + x] > 0.5);
+    }
+    seen as f32 / all.max(1) as f32
+}
+
+/// How much of what is likely is certain, from 0 to 1.
+fn certain(mask: &[f32]) -> f32 {
+    let count = |least: f32| mask.iter().filter(|share| **share > least).count() as f32;
+    count(CERTAIN) / count(0.5).max(1.0)
+}
+
+/// Likely points that touch each other.
+struct Part {
+    points: Vec<usize>,
+    /// From 0 to 1.
+    real: f32,
+}
+
+fn parts(mask: &[f32], side: usize) -> Vec<Part> {
+    let mut is_done: Vec<bool> = mask.iter().map(|share| *share <= 0.5).collect();
+    let mut parts = vec![];
+    for first in 0..mask.len() {
+        if is_done[first] {
+            continue;
+        }
+        is_done[first] = true;
+        let mut points = vec![first];
+        let mut next = 0;
+        while let Some(&at) = points.get(next) {
+            next += 1;
+            let x = at % side;
+            let around = [(x > 0, at.wrapping_sub(1)), (x + 1 < side, at + 1), (at >= side, at.wrapping_sub(side)), (true, at + side)];
+            for (_, at) in around.into_iter().filter(|(is_inside, at)| *is_inside && *at < mask.len()) {
+                if !is_done[at] {
+                    is_done[at] = true;
+                    points.push(at);
+                }
+            }
+        }
+        let certain = points.iter().filter(|at| mask[**at] > CERTAIN).count() as f32;
+        let real = ramp(certain, SURE_POINTS) * ramp(certain / points.len() as f32, SURE_PART);
+        parts.push(Part { points, real });
+    }
+    parts
+}
+
+impl Part {
+    fn bounds(&self, side: usize, crop: Crop) -> Sides {
+        let (mut from, mut to) = ((side, side), (0, 0));
+        for at in &self.points {
+            let (x, y) = (at % side, at / side);
+            from = (from.0.min(x), from.1.min(y));
+            to = (to.0.max(x + 1), to.1.max(y + 1));
+        }
+        crop.place([from.0, from.1, to.0, to.1], side)
+    }
+}
+
+/// Takes away the parts of a mask of which the network is not sure, and the haze that is not near a real part.
+fn without_doubtful(mask: &mut [f32], side: usize) {
+    let parts = parts(mask, side);
+    // How real every point is. Around a part that falls with every step.
+    let step = 1.0 / ((HAZE.1 - HAZE.0) * side as f32);
+    let mut near = vec![0.0f32; mask.len()];
+    let set = |near: &mut [f32], times: f32| {
+        parts.iter().for_each(|part| part.points.iter().for_each(|at| near[*at] = part.real * times));
+    };
+    set(&mut near, HAZE.1 * side as f32 * step);
+    fall(&mut near, side, step);
+    near.reverse();
+    fall(&mut near, side, step);
+    near.reverse();
+    set(&mut near, 1.0);
+    mask.iter_mut().zip(near).for_each(|(share, near)| *share *= near.min(1.0));
+}
+
+/// Every number is at least what the ones above it and before it leave after a step.
+fn fall(numbers: &mut [f32], side: usize, step: f32) {
+    let slanted = step * std::f32::consts::SQRT_2;
+    for at in 0..numbers.len() {
+        let (x, is_below) = (at % side, at >= side);
+        let mut most = numbers[at];
+        if x > 0 {
+            most = higher(most, numbers[at - 1] - step);
+        }
+        if is_below {
+            most = higher(most, numbers[at - side] - step);
+        }
+        if is_below && x > 0 {
+            most = higher(most, numbers[at - side - 1] - slanted);
+        }
+        if is_below && x + 1 < side {
+            most = higher(most, numbers[at - side + 1] - slanted);
+        }
+        numbers[at] = most;
+    }
+}
+
+/// A person with some space around.
+fn around_person([left, top, right, bottom]: Sides, picture: &Picture) -> Crop {
+    let around = AROUND_PERSON * (right - left).max(bottom - top);
+    crop([left - around, top - around, right + around, bottom + around], picture)
+}
+
+/// If the people in the mask of a crop reach its border, there is more of them outside, such as a head that the first look missed. Then
+/// this is a crop with room for it. The border of the picture does not count.
+fn larger(mask: &[f32], now: Crop, picture: &Picture) -> Option<Crop> {
+    let [left, top, right, bottom] = bounds(mask, 256, now)?;
+    let [from_x, from_y, to_x, to_y] = now.place([0, 0, 256, 256], 256);
+    let (across, down) = (now.w as f32 * AT_BORDER, now.h as f32 * AT_BORDER);
+    let more = |is_cut: bool| if is_cut { GROWS * now.w.max(now.h) as f32 } else { 0.0 };
+    let larger = crop(
+        [
+            from_x - more(left < from_x + across),
+            from_y - more(top < from_y + down),
+            to_x + more(right > to_x - across),
+            to_y + more(bottom > to_y - down),
+        ],
+        picture,
+    );
+    (larger != now).then_some(larger)
+}
+
+/// Everybody in a mask of the whole picture with some space around them. Those who are close together get one crop. Nothing if there
+/// is nobody.
+fn around_people(mask: &[f32], picture: &Picture) -> Vec<Crop> {
+    let whole = Crop { x: 0, y: 0, w: picture.w, h: picture.h };
+    let Some(all) = bounds(mask, 256, whole) else { return vec![] };
+    let mut parts = parts(mask, 256);
+    parts.retain(|part| part.points.len() >= WORTH_POINTS);
+    // The crops, how many points are in them, and whether one of their parts is real.
+    let mut crops: Vec<(Crop, usize, bool)> = vec![];
+    for part in &parts {
+        let mut new = (around_person(part.bounds(256, whole), picture), part.points.len(), part.real > 0.0);
+        // A crop that grew can touch one that it did not touch before.
+        while let Some(i) = crops.iter().position(|(crop, ..)| crop.touches(new.0)) {
+            let (crop, points, is_real) = crops.swap_remove(i);
+            new = (crop.with(new.0), points + new.1, is_real || new.2);
+        }
+        crops.push(new);
+    }
+    crops.retain(|(.., is_real)| *is_real);
+    crops.sort_by_key(|(_, points, _)| std::cmp::Reverse(*points));
+    crops.truncate(MOST_LOOKS);
+    if crops.is_empty() {
+        // Someone small is often seen without certainty at first.
+        return vec![around_person(all, picture)];
+    }
+    crops.into_iter().map(|(crop, ..)| crop).collect()
+}
+
+/// The marks for the second look at a thing.
+fn other_marks([left, _, right, _]: Sides, picture: &Picture) -> [(f32, f32); 5] {
+    let near = AT_EDGE * (right - left);
+    match (left < near, right > picture.w as f32 - near) {
+        (true, false) => MARKS.map(|(across, down)| (across / 2.0, down)),
+        (false, true) => MARKS.map(|(across, down)| (0.5 + across / 2.0, down)),
+        _ => WIDE_MARKS,
+    }
+}
+
+/// The part of a box (x, y, w, h) that is in the picture. Nothing if there is none.
+fn inside_picture([x, y, w, h]: [f32; 4], picture: &Picture) -> Option<Sides> {
     let [wide, high] = [picture.w, picture.h].map(|side| side as f32);
     let (left, right) = (x.max(0.0), (x + w).min(wide));
     let (top, bottom) = (y.max(0.0), (y + h).min(high));
-    if [x, y, w, h].iter().any(|x| x.is_nan()) || left >= right || top >= bottom {
-        return None;
-    }
+    let is_there = left < right && top < bottom && ![x, y, w, h].iter().any(|x| x.is_nan());
+    is_there.then_some([left, top, right, bottom])
+}
+
+/// The square around a thing, as far as the picture goes.
+fn around_thing([left, top, right, bottom]: Sides, picture: &Picture) -> Crop {
     let half = (right - left).max(bottom - top) * (0.5 + AROUND_THING);
     let (middle, center) = ((left + right) / 2.0, (top + bottom) / 2.0);
-    let crop = crop([middle - half, center - half, middle + half, center + half], picture);
+    crop([middle - half, center - half, middle + half, center + half], picture)
+}
+
+/// Places in a box as points of the input.
+fn marked(marks: [(f32, f32); 5], [left, top, right, bottom]: Sides, crop: Crop) -> [(usize, usize); 5] {
     let point = |at: f32, start: usize, side: usize| ((at - start as f32) / side as f32 * 512.0).clamp(0.0, 511.0) as usize;
-    let mark = |(across, down): (f32, f32)| {
+    marks.map(|(across, down)| {
         let (x, y) = (left + across * (right - left), top + down * (bottom - top));
         (point(x, crop.x, crop.w), point(y, crop.y, crop.h))
-    };
-    Some((crop, MARKS.map(mark)))
+    })
 }
 
 /// Whole pixels inside the picture, from left, top, right and bottom.
@@ -1082,12 +1375,15 @@ fn rows_at<const F: usize>(y: usize, h: usize) -> (usize, usize, f32) {
 const REACH: usize = 5;
 
 /// What the brightness of a point may change without a meaning, from 0 to 1 and squared.
-const GRAIN: f32 = 3e-4;
+const GRAIN: f32 = 1e-4;
 
-/// If the colours explain less than this part of the edge, the matte stays as it was, and from `TOLD` on they alone decide.
+/// If the colours explain less than this part of the edge, the matte stays as it was, and from `TOLD` on they decide as far as `COLORS_SAY`.
 const UNTOLD: f32 = 0.3;
 const TOLD: f32 = 0.6;
-const STEEPER: f32 = 1.12;
+const STEEPER: f32 = 1.2;
+
+/// The colours never decide alone: hair and background often share some, and the network knows better there.
+const COLORS_SAY: f32 = 0.75;
 
 /// The longer side of the small picture has at most so many points.
 const SMALL: usize = 512;
@@ -1229,7 +1525,7 @@ fn rules(colors: &[[f32; 3]], shares: &[f32], w: usize) -> [Vec<f32>; 4] {
         let mean = all / count;
         let near = lower(mean * (1.0 - mean) * 12.0, 1.0);
         let told = (across * bm + down * gm + deep * rm) / higher(m - m * m, 1e-3);
-        let near = near * lower(higher((told - UNTOLD) / (TOLD - UNTOLD), 0.0), 1.0);
+        let near = near * lower(higher((told - UNTOLD) / (TOLD - UNTOLD), 0.0), 1.0) * COLORS_SAY;
         // A little steeper than the plane, so that noise in the colours leaves no veil on either side.
         let [across, down, deep] = [across, down, deep].map(|x| x * STEEPER);
         let start = (0.5 + (m - 0.5) * STEEPER - across * b - down * g - deep * r) * near + shares[at] * (1.0 - near);
@@ -1261,6 +1557,9 @@ fn judged<const F: usize>(picture: &Picture, rules: &[Vec<f32>; 4], w: usize) ->
 /// How far around a pixel the colours of the thing and of the background are looked for, in points of the small picture.
 const FAR: usize = 6;
 
+/// Colours of the thing and of the background that are not farther apart than this, of 255, tell little.
+const ALIKE: f32 = 10.0;
+
 /// The colours of the thing alone: from pixels that are partly see-through, the background that shines through is taken away, so that no
 /// old background rims the thing. The other pixels stay as they are, and so does the whole picture if the sizes do not fit.
 pub fn cleaned(picture: &Picture, matte: &[u8]) -> Vec<u8> {
@@ -1278,10 +1577,10 @@ pub fn cleaned(picture: &Picture, matte: &[u8]) -> Vec<u8> {
 }
 
 /// The colours of the thing and those of the background around every point: blue, green, red, and an empty number, for both.
-type Sides = [f32; 8];
+type Colors = [f32; 8];
 
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn sides<const F: usize>(picture: &Picture, matte: &[u8]) -> Vec<Sides> {
+fn sides<const F: usize>(picture: &Picture, matte: &[u8]) -> Vec<Colors> {
     let (w, h) = (picture.w.div_ceil(F), picture.h.div_ceil(F));
     let mut points = vec![Lanes::default(); w * h];
     // Two pixels in both directions stand for all of a point.
@@ -1340,13 +1639,20 @@ fn clean<const F: usize>(picture: &Picture, matte: &[u8], bgr: &mut [u8]) {
             if is_partial(m) {
                 let (left, right, part) = rows_at::<F>(x, w);
                 let (left, right) = (&line[left], &line[right]);
-                let sides: Sides = std::array::from_fn(|i| left[i] + (right[i] - left[i]) * part);
+                let sides: Colors = std::array::from_fn(|i| left[i] + (right[i] - left[i]) * part);
                 let m = f32::from(*m) / 255.0;
+                // The matte is soft where the network was not sure, too. If the colour says that there is less background in the pixel than
+                // the matte thinks, it is right.
+                let apart: [f32; 3] = std::array::from_fn(|i| sides[i] - sides[i + 4]);
+                let mut along = 0.0;
+                let mut length = ALIKE * ALIKE;
                 for i in 0..3 {
-                    // What the pixel would be if both colours were right, and the difference to what it is.
-                    let (thing, ground) = (sides[i], sides[i + 4]);
-                    let apart = f32::from(pixel[i]) - (thing * m + ground * (1.0 - m));
-                    pixel[i] = byte(thing + apart * m);
+                    along += (f32::from(pixel[i]) - sides[i + 4]) * apart[i];
+                    length += apart[i] * apart[i];
+                }
+                let ground = 1.0 - lower(higher(along / length, m), 1.0);
+                for i in 0..3 {
+                    pixel[i] = byte(f32::from(pixel[i]) + apart[i] * ground);
                 }
             }
         }
@@ -1375,7 +1681,7 @@ mod tests {
         (1u32..).map(|i| (i.wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(i | 1) >> 24) as u8)
     }
 
-    /// `known` is what onnxruntime says with Google's own files, at the middles of 8 x 8 parts.
+    /// `known` is what a second program says with Google's own files (read by OpenCV), at the middles of 8 x 8 parts.
     fn compare(matte: &[u8], known: [[u8; 8]; 8]) {
         for (i, known) in known.iter().flatten().enumerate() {
             let (x, y) = (300 / 16 + i % 8 * (300 / 8), 200 / 16 + i / 8 * (200 / 8));
@@ -1388,14 +1694,14 @@ mod tests {
         let bgr = portrait();
         let matte = Cutter::new().cut(&Picture { w: 300, h: 200, bgr: &bgr }, None);
         let known = [
-            [0, 0, 0, 0, 0, 20, 9, 0],
-            [0, 0, 0, 0, 207, 255, 255, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 108, 255, 118, 0],
             [0, 0, 0, 0, 255, 255, 255, 0],
             [0, 0, 0, 0, 255, 255, 255, 0],
             [0, 0, 0, 0, 255, 255, 255, 0],
             [0, 0, 0, 0, 244, 255, 255, 0],
-            [0, 0, 32, 68, 62, 255, 1, 0],
-            [0, 0, 255, 239, 255, 255, 255, 255],
+            [0, 0, 0, 0, 59, 255, 75, 0],
+            [0, 0, 50, 245, 255, 255, 255, 255],
         ];
         compare(&matte, known);
     }
@@ -1421,6 +1727,133 @@ mod tests {
         assert!(cutter.cut(&picture, Some([170.0, 60.0, 80.0, 112.0])) == matte);
     }
 
+    /// Two rows of a mask of 64 x 64 points for each part: how many points are certain and how many only likely.
+    fn parts(parts: &[(usize, usize)]) -> Vec<f32> {
+        let mut mask = vec![0.0; 64 * 64];
+        for (i, (certain, likely)) in parts.iter().enumerate() {
+            let row = &mut mask[i * 4 * 64..][..128];
+            row[..*certain].fill(0.99);
+            row[*certain..certain + likely].fill(0.6);
+        }
+        mask
+    }
+
+    #[test]
+    fn only_parts_that_are_certain_stay() {
+        // A person, something doubtful, a speck, and a haze far from the person.
+        let mut mask = parts(&[(100, 28), (10, 100), (5, 0)]);
+        mask[30 * 64..].fill(0.3);
+        without_doubtful(&mut mask, 64);
+        assert!(mask == parts(&[(100, 28)]));
+        // Between the two, a part fades.
+        let mut mask = parts(&[(50, 50)]);
+        without_doubtful(&mut mask, 64);
+        assert!(mask[0] > 0.3 && mask[0] < 0.9, "{}", mask[0]);
+        // Haze stays beside a person and fades farther away.
+        let mut mask = parts(&[(128, 0)]);
+        mask[128..].fill(0.3);
+        without_doubtful(&mut mask, 64);
+        let column: Vec<f32> = mask.iter().skip(20).step_by(64).copied().collect();
+        assert!(column[3] == 0.3 && column[5] > 0.1 && column[5] < 0.3 && column[9..].iter().all(|x| *x == 0.0), "{column:?}");
+        assert!(column[2..].is_sorted_by(|a, b| a >= b));
+        // Points that touch only over the end of a row do not belong together.
+        let mut mask = vec![0.0; 64 * 64];
+        mask[..63].fill(0.99);
+        mask[127] = 0.99;
+        without_doubtful(&mut mask, 64);
+        assert!(mask[0] == 0.99 && mask[127] == 0.0);
+    }
+
+    #[test]
+    fn people_who_stand_apart_get_a_look_each() {
+        let picture = Picture { w: 1024, h: 512, bgr: &[] };
+        // Squares of 20 x 20 points, one for each place and share.
+        let mask = |squares: &[(usize, usize, f32)]| {
+            let mut mask = vec![0.0; 256 * 256];
+            for (x, y, share) in squares {
+                mask.as_chunks_mut::<256>().0.iter_mut().skip(*y).take(20).for_each(|row| row[*x..x + 20].fill(*share));
+            }
+            around_people(&mask, &picture)
+        };
+        assert_eq!(mask(&[]), []);
+        assert_eq!(mask(&[(10, 100, 1.0), (200, 100, 1.0)]).len(), 2);
+        // The space around them overlaps.
+        assert_eq!(mask(&[(10, 100, 1.0), (32, 100, 1.0)]), [Crop { x: 30, y: 190, w: 188, h: 60 }]);
+        // Something doubtful is left out, unless it is close to a person or there is nobody else.
+        assert_eq!(mask(&[(10, 100, 1.0), (200, 100, 0.6)]).len(), 1);
+        assert_eq!(mask(&[(10, 100, 1.0), (32, 100, 0.6)]), mask(&[(10, 100, 1.0), (32, 100, 1.0)]));
+        assert_eq!(mask(&[(200, 100, 0.6)]).len(), 1);
+        // The third one joins the first two.
+        assert_eq!(mask(&[(10, 100, 1.0), (54, 101, 1.0), (32, 102, 1.0)]).len(), 1);
+        let many: Vec<_> = (0..16).map(|i| (i % 4 * 64, i / 4 * 64, 1.0)).collect();
+        assert_eq!(mask(&many).len(), MOST_LOOKS);
+    }
+
+    #[test]
+    fn a_crop_grows_if_it_cuts_somebody() {
+        let picture = Picture { w: 1000, h: 500, bgr: &[] };
+        let crop = Crop { x: 200, y: 100, w: 256, h: 256 };
+        let mask = |x: std::ops::Range<usize>, y: std::ops::Range<usize>| {
+            let mut mask = vec![0.0; 256 * 256];
+            mask.as_chunks_mut::<256>().0[y].iter_mut().for_each(|row| row[x.clone()].fill(1.0));
+            mask
+        };
+        assert_eq!(larger(&mask(0..0, 0..0), crop, &picture), None);
+        assert_eq!(larger(&mask(30..220, 30..220), crop, &picture), None);
+        // They reach the top, and 76.8 more pixels are added there.
+        assert_eq!(larger(&mask(30..230, 0..200), crop, &picture), Some(Crop { x: 200, y: 23, w: 256, h: 333 }));
+        // The lower border is also that of the picture.
+        assert_eq!(larger(&mask(30..230, 56..256), Crop { y: 244, ..crop }, &picture), None);
+    }
+
+    #[test]
+    fn a_second_look_is_compared_with_the_first() {
+        let picture = Picture { w: 1000, h: 500, bgr: &[] };
+        let crop = Crop { x: 500, y: 0, w: 500, h: 500 };
+        let mut whole = vec![0.0; 256 * 256];
+        assert_eq!(seen_before(&vec![0.0; 256 * 256], crop, &whole, &picture), 0.0);
+        // The right quarter of the picture is the right half of the crop.
+        whole.as_chunks_mut::<256>().0.iter_mut().for_each(|row| row[192..].fill(1.0));
+        assert_eq!(seen_before(&vec![1.0; 256 * 256], crop, &whole, &picture), 0.5);
+        assert_eq!(seen_before(&vec![1.0; 256 * 256], Crop { x: 999, y: 499, w: 1, h: 1 }, &whole, &picture), 1.0);
+    }
+
+    #[test]
+    fn the_second_marks_follow_a_thing_out_of_the_picture() {
+        let picture = Picture { w: 1000, h: 600, bgr: &[] };
+        assert_eq!(other_marks([300.0, 0.0, 600.0, 600.0], &picture), WIDE_MARKS);
+        assert_eq!(other_marks([0.0, 0.0, 1000.0, 600.0], &picture), WIDE_MARKS);
+        assert_eq!(other_marks([2.0, 0.0, 300.0, 600.0], &picture)[0], (0.25, 0.5));
+        assert_eq!(other_marks([700.0, 0.0, 999.0, 600.0], &picture)[0], (0.75, 0.5));
+    }
+
+    #[test]
+    fn nobody_is_seen_where_nobody_is() {
+        let (w, h) = (320, 180);
+        let waves = (0..w * h * 3).map(|i| (128.0 + 90.0 * ((i / 3 % w) as f32 / 9.0).sin() * ((i / 3 / w) as f32 / 14.0).cos()) as u8);
+        let slope = (0..w * h * 3).map(|i| (i / 3 % w * 255 / w) as u8);
+        for bgr in [vec![0; w * h * 3], vec![255; w * h * 3], chance().take(w * h * 3).collect(), waves.collect(), slope.collect()] {
+            assert!(Cutter::new().cut(&Picture { w, h, bgr: &bgr }, None).iter().all(|m| *m == 0));
+        }
+    }
+
+    #[test]
+    fn a_box_tells_how_much_of_it_was_found() {
+        let crop = Crop { x: 100, y: 50, w: 640, h: 320 };
+        let mut mask = vec![0.0; 64 * 64];
+        assert_eq!(bounds(&mask, 64, crop), None);
+        for row in mask.as_chunks_mut::<64>().0.iter_mut().skip(16).take(32) {
+            row[8..24].fill(0.9);
+        }
+        let found = bounds(&mask, 64, crop).unwrap();
+        assert_eq!(found, [180.0, 130.0, 340.0, 290.0]);
+        assert_eq!((shared(found, found), certain(&mask)), (1.0, 0.0));
+        mask[16 * 64..32 * 64].iter_mut().filter(|share| **share > 0.0).for_each(|share| *share = 1.0);
+        assert_eq!((certain(&mask), certain(&[0.0; 9])), (0.5, 0.0));
+        assert_eq!(shared(found, [180.0, 130.0, 500.0, 290.0]), 0.5);
+        assert_eq!(shared(found, [400.0, 130.0, 500.0, 290.0]), 0.0);
+    }
+
     #[test]
     fn no_size_stops_a_cut() {
         let mut cutter = Cutter::new();
@@ -1442,18 +1875,21 @@ mod tests {
             let picture = Picture { w, h, bgr: &[] };
             for i in 0..numbers.len().pow(4) {
                 let area = [0, 1, 2, 3].map(|place| numbers[i / numbers.len().pow(place) % numbers.len()]);
-                if let Some((crop, marks)) = around_thing(area, &picture) {
+                if let Some(area) = inside_picture(area, &picture) {
+                    let crop = around_thing(area, &picture);
+                    let marks = [MARKS, WIDE_MARKS].map(|marks| marked(marks, area, crop)).concat();
                     assert!(crop.w > 0 && crop.h > 0 && crop.x + crop.w <= w && crop.y + crop.h <= h, "{area:?} {crop:?}");
                     assert!(marks.iter().all(|(x, y)| *x < 512 && *y < 512), "{area:?} {marks:?}");
                 }
             }
         }
         let picture = Picture { w: 1000, h: 600, bgr: &[] };
-        let (crop, marks) = around_thing([400.0, 200.0, 200.0, 100.0], &picture).unwrap();
+        let area = inside_picture([400.0, 200.0, 200.0, 100.0], &picture).unwrap();
+        let crop = around_thing(area, &picture);
         assert_eq!(crop, Crop { x: 350, y: 100, w: 300, h: 300 });
-        assert_eq!(marks[0], (256, 256));
+        assert_eq!(marked(MARKS, area, crop)[0], (256, 256));
         for area in [[1000.0, 0.0, 5.0, 5.0], [0.0, -9.0, 5.0, 9.0], [5.0, 5.0, 0.0, 9.0], [5.0, 5.0, -3.0, 9.0], [f32::NAN; 4]] {
-            assert!(around_thing(area, &picture).is_none(), "{area:?}");
+            assert!(inside_picture(area, &picture).is_none(), "{area:?}");
         }
     }
 
