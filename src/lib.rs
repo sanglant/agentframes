@@ -16,3 +16,4 @@ pub mod system;
 pub mod tiles;
 mod validate;
 pub mod video;
+pub mod vision;

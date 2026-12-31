@@ -215,6 +215,7 @@ impl Editor {
             ("GET", "/api/folders") => app::folders(dir, word("path"))?,
             ("POST", "/api/reveal") => self.reveal()?,
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
+            ("GET", "/api/look") => app::look(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0))?,
             ("GET", "/api/effects") => app::effects(None),
             ("GET", "/api/ease") => app::curve(word("name").context("`name` is missing")?)?,
             ("GET", "/api/speech") => app::programs(Some(dir))?,

@@ -22,6 +22,7 @@ agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes listen <project> <file>
+agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
 agentframes speech [project]
@@ -56,6 +57,7 @@ const COMMANDS: &[&str] = &[
     "add-format",
     "assets",
     "listen",
+    "look",
     "tighten",
     "beats",
     "speech",
@@ -186,6 +188,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "note" => &["--scene", "--element", "--clip", "--at", "--to", "--remove"],
         "answer" => &["--open"],
         "open" => &["--port"],
+        "look" => &["--at", "-o"],
         "tighten" => &["--pause"],
         "beats" => &["--every", "--output"],
         "transcribe" => &["--scene", "--language", "--with"],
@@ -238,7 +241,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
     args.only(match command {
-        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "beats" | "transcribe" | "note" => 2,
+        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" => 2,
         "tighten" | "answer" => 3,
         _ => 1,
     })?;
@@ -253,6 +256,15 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?))?,
         "assets" => app::assets(dir)?,
         "listen" => app::listen(dir, args.nth(1, "the file")?)?,
+        "look" => {
+            let (file, at) = (args.nth(1, "the file")?, args.number("--at")?.unwrap_or(0.0));
+            let (mut told, picture) = app::looked(dir, file, at, 1920)?;
+            if let Some(out) = args.get("-o") {
+                std::fs::write(out, picture).with_context(|| out.to_string())?;
+                told["picture"] = json!(out);
+            }
+            told
+        }
         "tighten" => {
             let (scene, clip) = (args.nth(1, "the scene")?, args.nth(2, "the clip")?);
             app::tighten(dir, scene, clip, args.number("--pause")?.unwrap_or(app::PAUSE), Author::Agent)?
@@ -331,7 +343,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         _ => unreachable!("every command is handled"),
     };
     let is_fine = command != "check" || told["errors"] == 0;
-    if args.json || ["get", "assets", "timeline", "listen"].contains(&command) {
+    if args.json || ["get", "assets", "timeline", "listen", "look"].contains(&command) {
         println!("{told:#}");
     } else {
         show(command, &told);

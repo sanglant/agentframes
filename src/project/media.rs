@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use anyhow::{ensure, Context, Result};
@@ -13,10 +13,13 @@ use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, Im
 
 use super::check::{rounded, Finding, Severity};
 use super::compile::{ClipJob, Compiled};
+use super::focus::{On, Steer};
 use super::format::Look;
-use crate::model::{Node, Reel, Tween, VideoLayer};
+use super::steer::{self, Move, Pose, Seen};
+use crate::model::{Node, Reel, Tween, VideoLayer, View};
 use crate::system;
 use crate::video::{self, Matrix, Media};
+use crate::vision;
 
 pub(super) const CLIPS: &str = ".agentframes/cache/clips";
 /// Goes into every key: raise it when the same job would give other pixels.
@@ -105,8 +108,18 @@ pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLa
 
 /// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output.
 pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
-    let seen = each(&compiled.clips, |job| Ok(examine(dir, job, fps)?.media.channels));
-    compiled.clips.iter().zip(seen).flat_map(|(job, seen)| findings(job, seen.map(|channels| (channels, None)))).collect()
+    let seen = each(&compiled.clips, |job| {
+        let Examined { path, media, .. } = examine(dir, job, fps)?;
+        let steered = job.steer.as_ref().map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
+        Ok((media.channels, steered.transpose()?.unwrap_or_default()))
+    });
+    let mut found = Vec::new();
+    for (job, seen) in compiled.clips.iter().zip(seen) {
+        let missed = seen.as_ref().map_or_else(|_| Vec::new(), |(_, missed)| missed.clone());
+        found.extend(findings(job, seen.map(|(channels, _)| (channels, None))));
+        found.extend(missed.into_iter().map(|message| lost(job, message)));
+    }
+    once(found)
 }
 
 /// Puts every clip into its engine scene. A clip that cannot be shown gives a finding, which names no output.
@@ -125,6 +138,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         });
         found.extend(findings(job, told));
     }
+    let mut unseen = Vec::new();
     let mut show = |reel: &mut Reel, area: (f32, f32)| {
         let Some((Made { layer, frames, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
             return false;
@@ -132,14 +146,123 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         let size = (layer.w, layer.h);
         let (seconds, crop) = (if job.is_held { reel.seconds } else { *frames as f64 / fps }, Some(window(size, area, job.focus)));
         let plays = job.is_held.then_some(*frames);
-        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays, views: Vec::new() };
+        let steered = job.steer.as_ref().map(|steer| {
+            let path = dir.join(&job.src);
+            let media = video::probe(&path)?;
+            let (views, missed) = self::views(dir, &path, &media, steer, fps, size, f64::from(area.0) / f64::from(area.1))?;
+            // The frames of the clip from the one on that shows first here.
+            let skipped = frame_at(job.from, fps).saturating_sub(frame_at(steer.span.0, fps));
+            let shown = views.iter().skip(skipped.min(views.len().saturating_sub(1))).take((seconds * fps).ceil() as usize + 1);
+            anyhow::Ok((shown.copied().collect(), missed))
+        });
+        let (views, missed) = steered.transpose().map_or_else(|e| (Vec::new(), vec![format!("{e:#}")]), Option::unwrap_or_default);
+        unseen.extend(missed.into_iter().map(|message| lost(job, message)));
+        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays, views };
         true
     };
     for scene in &mut compiled.film.scenes {
         Node::retain_reels(&mut scene.under, &mut show);
         Node::retain_reels(&mut scene.over, &mut show);
     }
-    found
+    found.extend(unseen);
+    once(found)
+}
+
+/// Several parts of a clip can say the same.
+fn once(found: Vec<Finding>) -> Vec<Finding> {
+    let mut all: Vec<Finding> = Vec::new();
+    for finding in found {
+        if !all.iter().any(|known| (&known.path, known.code, &known.message) == (&finding.path, finding.code, &finding.message)) {
+            all.push(finding);
+        }
+    }
+    all
+}
+
+fn frame_at(seconds: f64, fps: f64) -> usize {
+    (seconds * fps).round().max(0.0) as usize
+}
+
+/// A clip that is shown, but not as its focus asks.
+fn lost(job: &ClipJob, message: String) -> Finding {
+    let place = &job.path;
+    let fix = "see with `look` what is there at that second; mark the thing with a `box` at a moment where it is clear, or give this focus `from` and `to`";
+    let scene = place.starts_with("script/scenes/").then(|| job.scene.clone());
+    let finding = Finding::error("focus-lost", place, format!("{place}: {message}"), Some(fix.into()));
+    Finding { severity: Severity::Warning, scene, element: Some(job.element.clone()), ..finding }
+}
+
+/// The part of a video that shows in each of its frames, from the start of the clip on, and what could not be followed.
+fn views(
+    dir: &Path,
+    path: &Path,
+    media: &Media,
+    steer: &Steer,
+    fps: f64,
+    size: (usize, usize),
+    aspect: f64,
+) -> Result<(Arc<Vec<View>>, Vec<String>)> {
+    type Known = HashMap<String, (Arc<Vec<View>>, Vec<String>)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    let hash = content_hash(&dir.join(CLIPS), path).with_context(|| path.display().to_string())?;
+    let key = format!("{hash} {fps} {size:?} {aspect} {}", serde_json::to_string(steer)?);
+    if let Some(known) = KNOWN.lock().unwrap().get(&key) {
+        return Ok(known.clone());
+    }
+    let first = frame_at(steer.span.0, fps);
+    let count = frame_at(steer.span.1.min(end_of(media)), fps).saturating_sub(first).max(1);
+    let stretch = vision::Stretch { dir, file: path, media, hash: &hash, fps, first, count };
+    let last = frame_at(end_of(media), fps).saturating_sub(1);
+    let mut whats = Vec::new();
+    for shot in &steer.shots {
+        whats.extend(match shot.on {
+            On::Face(moment) => Some(vision::What::Face(moment.map(|(x, y, at)| (x, y, frame_at(at, fps).min(last))))),
+            On::Thing(area, at) => Some(vision::What::Thing(area, frame_at(at, fps).min(last))),
+            On::Area(_) | On::Point(..) => None,
+        });
+    }
+    let needs_camera = steer.steady.is_some() || !whats.is_empty();
+    let (camera, places) =
+        if needs_camera { vision::look(&stretch, &whats)? } else { (vec![Some([1.0, 0.0, 0.0, 0.0]); count], Vec::new()) };
+
+    let high = size.1 as f64;
+    let step = |[a, b, x, y]: [f64; 4]| Move { a, b, x: x * high, y: y * high };
+    let camera: Vec<Option<Move>> = camera.into_iter().enumerate().map(|(n, move_)| move_.map(step).filter(|_| n > 0)).collect();
+    let mut places = places.into_iter();
+    let (mut things, mut missed) = (Vec::new(), Vec::new());
+    for shot in &steer.shots {
+        if matches!(shot.on, On::Area(_) | On::Point(..)) {
+            things.push(Vec::new());
+            continue;
+        }
+        let poses: Vec<Pose> = places
+            .next()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|place| Pose { x: place.x * high, y: place.y * high, h: place.h * high, turn: place.turn, is_seen: place.is_seen })
+            .collect();
+        // Only the time in which it is wanted counts.
+        let second = |n: usize| steer.span.0 + n as f64 / fps;
+        let is_wanted = |n: &usize| shot.from.is_none_or(|from| second(*n) >= from) && shot.to.is_none_or(|to| second(*n) < to);
+        let gone: Vec<usize> = (0..poses.len()).filter(is_wanted).filter(|n| !poses[*n].is_seen).collect();
+        let name = if matches!(shot.on, On::Face(_)) { "face" } else { "thing to focus on" };
+        let all = (0..poses.len()).filter(is_wanted).count();
+        if all > 0 && gone.len() == all {
+            missed.push(format!("no {name} was found, so the middle shows"));
+        } else if gone.len() as f64 / fps > 0.7 {
+            let (from, to) = (second(gone[0]), second(gone[gone.len() - 1]));
+            let sum = gone.len() as f64 / fps;
+            missed.push(format!("the {name} is not seen for {sum:.1} s between {from:.1} s and {to:.1} s of the file"));
+        }
+        things.push(poses);
+    }
+    let made = (Arc::new(steer::views(steer, &Seen { camera, things }, size, aspect, fps)), missed);
+    let mut known = KNOWN.lock().unwrap();
+    if known.len() >= 200 {
+        known.clear();
+    }
+    known.insert(key, made.clone());
+    Ok(made)
 }
 
 /// The largest part of a picture with the shape of the box, as near to the focus as its edges allow.
@@ -280,7 +403,8 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
         return Ok(Made { layer, frames, channels: media.channels, trouble: None });
     }
-    let begin = (job.from / PIECE).floor() * PIECE;
+    // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
+    let begin = ((job.from / PIECE).floor() * PIECE * fps).round() / fps;
     let end = ((job.from + frames as f64 / fps) / PIECE - 1e-9).ceil() * PIECE;
     let first = ((job.from - begin) * fps).round() as usize;
     let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
@@ -446,12 +570,12 @@ fn coloured(look: &Look) -> String {
 
 /// The film's rate, each frame holding what a player would show then; the last may be repeated once.
 /// The 1000 us are for files that round their times to milliseconds, such as MKV and WebM.
-fn rate(fps: f64) -> String {
+pub(crate) fn rate(fps: f64) -> String {
     format!("settb=AVTB,setpts=PTS-1000,fps=fps={fps}:start_time=0:round=up,tpad=stop=1:stop_mode=clone")
 }
 
 /// ffmpeg's own decoders for these leave the transparency out.
-pub(super) fn clear_decoder(media: &Media) -> impl Iterator<Item = &'static str> {
+pub(crate) fn clear_decoder(media: &Media) -> impl Iterator<Item = &'static str> {
     let known = [("vp9", "libvpx-vp9"), ("vp8", "libvpx")].into_iter();
     let decoder = known.filter(|(codec, _)| media.alpha && media.codec == *codec).map(|(_, decoder)| decoder).next();
     decoder.into_iter().flat_map(|decoder| ["-c:v", decoder])

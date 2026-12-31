@@ -26,6 +26,7 @@ use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
 use crate::system;
 use crate::video;
+use crate::vision;
 
 const GUIDE: &str = include_str!("project/guide.md");
 /// How many changes the history shows unless asked for more.
@@ -1211,6 +1212,26 @@ fn bare() -> Node {
 /// A small picture of a file of the project, or how loud it is over its length.
 pub fn thumb(dir: &Path, src: &str, seconds: f64, width: usize) -> Result<Vec<u8>> {
     files::thumb(&source(dir, src)?, seconds, width)
+}
+
+/// The faces in a video or picture at a second of the file, to write a `focus` for them. Boxes are shares of width and height.
+pub fn look(dir: &Path, src: &str, seconds: f64) -> Result<Value> {
+    ensure!(seconds.is_finite() && seconds >= 0.0, "a time must be 0 or more seconds of the file");
+    let path = source(dir, src)?;
+    let media = video::glance(&path)?;
+    ensure!(media.w > 0, "\"{src}\" has no picture");
+    let faces = vision::faces_at(&path, &media, seconds)?;
+    let told: Vec<Value> = faces.iter().map(|[x, y, w, h, sure]| json!({ "box": [x, y, w, h], "sure": rounded(*sure) })).collect();
+    Ok(json!({ "src": src, "at": seconds, "size": [(media.w as f64 * media.sar).round(), media.h], "faces": told }))
+}
+
+/// The same as a picture, with a scale at its edges.
+pub fn looked(dir: &Path, src: &str, seconds: f64, width: usize) -> Result<(Value, Vec<u8>)> {
+    let told = look(dir, src, seconds)?;
+    let boxes: Vec<[f64; 4]> =
+        told["faces"].as_array().into_iter().flatten().filter_map(|face| serde_json::from_value(face["box"].clone()).ok()).collect();
+    let picture = film::measured(&thumb(dir, src, seconds, width)?, &boxes)?;
+    Ok((told, picture))
 }
 
 pub fn peaks(dir: &Path, src: &str, count: usize) -> Result<Value> {

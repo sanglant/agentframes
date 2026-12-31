@@ -27,6 +27,7 @@ agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes listen <project> <file>           silence, main part, speech and beat of a sound
+agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]        a frame of a video with a scale, and its faces
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes speech [project]                 programs that write down speech
@@ -136,11 +137,32 @@ Any value may differ by variant. Write an object whose keys are variant names: `
 `{"id": "c1", "slot": "screen", "src": "assets/demo.mp4", "in": 2, "out": 8, "focus": [0.5, 0.5], "sound": -6}`
 
 - `slot` is the id of the layout's element of the kind `clip`. A clip is scaled to cover that box; `focus` is the point that stays visible when the edges are cut off, as shares of width and height.
+- `focus` can also follow something, and `stabilize` holds the camera still: see "A focus that follows".
 - Clips in one slot follow each other. All but the last need `out`. The last one runs to the end of the scene.
 - A clip is silent unless `sound` gives its volume in dB (0 is as recorded), or what it is to the film: `"speech"` is brought to the level of a voice and music goes down under it, `"ambience"` (water, a market) stays below speech, `"background"` is barely there. `{"role": "speech", "volume": 3}` has both.
 - `look` gives this clip other colours than the film's.
 - `tighten` cuts the pauses out of a clip in which someone speaks: it becomes several clips, and the scene gets shorter by as much.
 - A clip element can move, turn, fade, have a radius and lie over others. One that only stands still or zooms in renders fastest.
+
+### A focus that follows
+
+On a clip and on a `video` element, both also in `overrides` and with a value for each format:
+
+- `"stabilize": true` takes the shaking of the camera out, a number from 0 to 1 more or less of it, and `"lock"` all of it, as on a tripod; use that only where the camera was meant to stand still. The picture gets a little closer, up to 1.4 times.
+- `"focus": "face"` lets the crop go along with the face that is seen most. This is what turns a wide recording into a tall one.
+- In full: `"focus": {"on": "face", "hold": "lock", "size": 0.4, "place": [0.5, 0.45], "level": true, "edges": "zoom", "from": 2, "to": 8, "glide": 0.8}`. Only `on` is needed.
+
+| Property | Meaning |
+|---|---|
+| `on` | `"face"`; `{"face": [0.7, 0.4], "at": 3}`, the face nearest to that point at second 3; `{"box": [x, y, w, h], "at": 3}`, whatever is in that box at second 3, wherever it goes; `{"box": [x, y, w, h]}`, a place that stays, such as a button in a recording of a screen; `{"point": [x, y]}` |
+| `hold` | `"follow"`: a calm camera goes along. `"lock"`: the thing stays in one place, in one size and upright, and the world moves around it |
+| `size` | Height of the thing as a share of the box's height. Without it `follow` shows as much as fits, `lock` as much as every frame has, and a place that stays fills 0.8 |
+| `place` | Where in the box the middle of the thing is, `[0.5, 0.5]` without it |
+| `level` | `false`: a `lock` does not turn the picture along |
+| `edges` | `"zoom"`: it goes closer where the recording would end. `"mirror"`: the size stays, and what is missing is mirrored |
+| `from`, `to`, `glide` | When it holds, and how long the camera takes to get there and back |
+
+All seconds are those of the file, as `in` and `out`, and all places are shares of the recording's width and height. `look` shows a frame with a scale and the faces in it, to read them from; draw a `box` tightly around the thing, and take a moment in which it is sharp and whole. A list has several, one after the other: `"focus": [{"on": {"box": [0.1, 0.2, 0.2, 0.1]}, "from": 2, "to": 5}, {"on": {"box": [0.6, 0.7, 0.3, 0.2]}, "from": 5, "to": 9}]` goes to two places of a screen recording and back. A recording is looked at once, which takes a part of its length; after that every change shows at once. A clip that is steered is drawn and not copied, so it renders slower than a plain one.
 
 ### Looks
 
@@ -157,7 +179,7 @@ Any element can have a time, and the film can have elements of its own over all 
 - `from` and `to` are seconds from the start of what is around the element: the scene, a group with a time of its own, or the film for `script/elements`. Without them it shows all the time. Its motion counts from there too, and `{"end": ...}` from its end.
 - The order in the list is the order of the layers: later ones lie above. Use `move` to change it.
 - In one scene put such an element into the scene's `elements`; over several scenes into the film's: `{"op": "insert", "path": "script/elements", "value": {...}}`.
-- A `video` element covers its box as a clip does, with `in`, `focus`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
+- A `video` element covers its box as a clip does, with `in`, `focus`, `stabilize`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
 
 ### Planning
 
@@ -236,7 +258,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `text` | `style`, and `field`, `content` or `count`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
 | `image`, `svg` | `src`, or `field` with a path. An `image` can have an `outline` `{"width", "color"}` around what is not see-through, as cut-out people have on thumbnails |
 | `clip` | The place for the scene's clips; `radius` |
-| `video` | `src` or `field`, `in`, `focus`, `sound`, `look`, `radius` |
+| `video` | `src` or `field`, `in`, `focus`, `stabilize`, `sound`, `look`, `radius` |
 | `group` | `children` |
 | `ellipse` | `fill`, `stroke` |
 | `path` | `d` (SVG path data) with `fill`, `stroke` or both. `d` counts in pixels of its box, or in the size `view` `[w, h]`, and is then stretched to the box. The stroke lies on the path, half on each side; `line` `{"dash": [12, 8], "start": "dot", "end": "arrow"}` gives it gaps and ends (`none`, `arrow`, `dot`, `bar`) |
@@ -333,6 +355,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
+| `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |
 | `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
 | `length-below-voice` | Use `"voice"` as the length. Only a warning while the voice is planned |
 | `motion-overlap` | Two motions change one property at once: join them |

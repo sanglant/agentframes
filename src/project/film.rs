@@ -173,6 +173,43 @@ fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
     Ok(data.as_bytes().to_vec())
 }
 
+/// A frame of a file with the shares of its width and height at the edges and lines at every tenth, and with these areas marked, so
+/// that somebody who cannot point can write down where something is.
+pub fn measured(picture: &[u8], areas: &[[f64; 4]]) -> Result<Vec<u8>> {
+    let image = Image::from_encoded(Data::new_copy(picture)).context("the picture cannot be read")?;
+    let (w, h) = (image.width() as f32, image.height() as f32);
+    let mut surface = surfaces::raster_n32_premul((image.width(), image.height())).context("the picture is too large")?;
+    let canvas = surface.canvas();
+    canvas.draw_image(image, (0, 0), None);
+    let face = FontMgr::new().new_from_data(Data::new_copy(JOST), None).context("the font of the labels")?;
+    let font = Font::new(face, 15.0);
+    let paint = |color: Color, width: f32| {
+        let mut paint = Paint::default();
+        paint.set_color(color).set_anti_alias(true).set_stroke_width(width);
+        paint
+    };
+    let write = |canvas: &skia_safe::Canvas, text: &str, x: f32, y: f32| {
+        canvas.draw_rect(Rect::from_xywh(x, y, font.measure_str(text, None).0 + 6.0, 18.0), &paint(Color::from_argb(190, 0, 0, 0), 1.0));
+        canvas.draw_str(text, (x + 3.0, y + 14.0), &font, &paint(Color::WHITE, 1.0));
+    };
+    for n in 1..10 {
+        let (x, y) = (w * n as f32 / 10.0, h * n as f32 / 10.0);
+        let line = paint(Color::from_argb(if n == 5 { 150 } else { 80 }, 255, 255, 255), 1.0);
+        canvas.draw_line((x, 0.0), (x, h), &line).draw_line((0.0, y), (w, y), &line);
+        write(canvas, &format!(".{n}"), x + 2.0, 0.0);
+        write(canvas, &format!(".{n}"), 0.0, y + 2.0);
+    }
+    for (n, [x, y, wide, high]) in areas.iter().enumerate() {
+        let [x, y, wide, high] = [*x as f32 * w, *y as f32 * h, *wide as f32 * w, *high as f32 * h];
+        let mut edge = paint(Color::from_rgb(255, 196, 0), 3.0);
+        edge.set_style(skia_safe::PaintStyle::Stroke);
+        canvas.draw_rect(Rect::from_xywh(x, y, wide, high), &edge);
+        write(canvas, &format!("face {}", n + 1), x, y);
+    }
+    let data = surface.image_snapshot().encode(None, EncodedImageFormat::JPEG, 88).context("the picture cannot be written")?;
+    Ok(data.as_bytes().to_vec())
+}
+
 /// One picture per scene, at its middle, with its id and time.
 pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path) -> Result<()> {
     let mut shown: Vec<(&Output, f64, String)> = Vec::new();

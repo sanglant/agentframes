@@ -304,6 +304,14 @@ fn tools(has_project: bool) -> Vec<Value> {
             true,
         ),
         tool(
+            "look",
+            "A frame of a video or picture as it was recorded, with a scale of shares along its edges, and the boxes of the faces in it: what a `focus` that follows a face, or a `box` around any other thing, is written from.",
+            json!({ "file": { "type": "string", "description": "Path in the film's folder, such as assets/talk.mp4" },
+                "at": { "type": "number", "description": "Second of the file; 0 without it" } }),
+            &["file"],
+            true,
+        ),
+        tool(
             "tighten",
             "Cuts long pauses in speech out of a clip, which becomes several clips, and shortens the scene by as much.",
             json!({ "scene": { "type": "string" }, "clip": { "type": "string" },
@@ -447,6 +455,11 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             app::add_format(&dir, word("name").context("`name` is missing")?, (side("w")?, side("h")?), word("from"), Author::Agent)?
         }
         "listen" => app::listen(&dir, word("file").context("`file` is missing")?)?,
+        "look" => {
+            let (told, picture) =
+                app::looked(&dir, word("file").context("`file` is missing")?, arguments["at"].as_f64().unwrap_or(0.0), WIDTH)?;
+            return Ok(vec![text(&told), json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" })]);
+        }
         "tighten" => {
             let (scene, clip) = (word("scene").context("`scene` is missing")?, word("clip").context("`clip` is missing")?);
             app::tighten(&dir, scene, clip, arguments["pause"].as_f64().unwrap_or(app::PAUSE), Author::Agent)?
