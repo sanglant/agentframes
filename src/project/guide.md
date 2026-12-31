@@ -27,8 +27,10 @@ agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes listen <project> <file>           silence, main part, speech and beat of a sound
+agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]        a frame of a video with a scale, and its faces
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
+agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
 agentframes speech [project]                 programs that write down speech
 agentframes effects [word]                   effects, transitions, eases and blend modes with their values
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
@@ -46,7 +48,7 @@ agentframes mcp [project]                    the same actions as MCP tools
 agentframes schema                           this text
 ```
 
-With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K, `--fps 60` with more frames a second than the film's own: nothing moves in time, motion only gets smoother, and a recording gains only if it has the frames. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi`, `lossless`.
+With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K, `--fps 60` with more frames a second than the film's own: nothing moves in time, motion only gets smoother, and a recording gains only if it has the frames. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi` (only on Linux), `lossless`.
 
 ## A complete film
 
@@ -123,6 +125,7 @@ template.json:
 | `elements` | Extra elements of this scene only: `{"after": "title", "element": {...}}`; without `after` on top |
 | `overrides` | Changes of single elements in this scene: `{"title": {"y": 300, "hidden": false}}`. `null` takes a property away. Elements inside a repeat have a path: `"points/2/text"` |
 | `transition` | How the scene comes, see Transitions |
+| `camera` | Where the camera goes during the scene, see A camera over the scene |
 | `only` | The scene is only in outputs with these variants: `["social"]`, `["pl+tall"]` |
 
 ### Variants
@@ -136,11 +139,65 @@ Any value may differ by variant. Write an object whose keys are variant names: `
 `{"id": "c1", "slot": "screen", "src": "assets/demo.mp4", "in": 2, "out": 8, "focus": [0.5, 0.5], "sound": -6}`
 
 - `slot` is the id of the layout's element of the kind `clip`. A clip is scaled to cover that box; `focus` is the point that stays visible when the edges are cut off, as shares of width and height.
+- `focus` can also follow something, and `stabilize` holds the camera still: see "A focus that follows".
 - Clips in one slot follow each other. All but the last need `out`. The last one runs to the end of the scene.
 - A clip is silent unless `sound` gives its volume in dB (0 is as recorded), or what it is to the film: `"speech"` is brought to the level of a voice and music goes down under it, `"ambience"` (water, a market) stays below speech, `"background"` is barely there. `{"role": "speech", "volume": 3}` has both.
 - `look` gives this clip other colours than the film's.
 - `tighten` cuts the pauses out of a clip in which someone speaks: it becomes several clips, and the scene gets shorter by as much.
 - A clip element can move, turn, fade, have a radius and lie over others. One that only stands still or zooms in renders fastest.
+
+### A focus that follows
+
+On a clip and on a `video` element, both also in `overrides` and with a value for each format:
+
+- `"stabilize": true` takes the shaking of the camera out, a number from 0 to 1 more or less of it, and `"lock"` all of it, as on a tripod; use that only where the camera was meant to stand still. The picture gets a little closer, up to 1.4 times.
+- `"focus": "face"` lets the crop go along with the face that is seen most. This is what turns a wide recording into a tall one.
+- In full: `"focus": {"on": "face", "hold": "lock", "size": 0.4, "place": [0.5, 0.45], "level": true, "edges": "zoom", "from": 2, "to": 8, "glide": 0.8}`. Only `on` is needed.
+
+| Property | Meaning |
+|---|---|
+| `on` | `"face"`; `{"face": [0.7, 0.4], "at": 3}`, the face nearest to that point at second 3; `{"box": [x, y, w, h], "at": 3}`, whatever is in that box at second 3, wherever it goes; `{"box": [x, y, w, h]}`, a place that stays, such as a button in a recording of a screen; `{"point": [x, y]}` |
+| `hold` | `"follow"`: a calm camera goes along. `"lock"`: the thing stays in one place, in one size and upright, and the world moves around it |
+| `size` | Height of the thing as a share of the box's height. Without it `follow` shows as much as fits, `lock` as much as every frame has, and a place that stays fills 0.8 |
+| `place` | Where in the box the middle of the thing is, `[0.5, 0.5]` without it |
+| `level` | `false`: a `lock` does not turn the picture along |
+| `edges` | `"zoom"`: it goes closer where the recording would end. `"mirror"`: the size stays, and what is missing is mirrored |
+| `from`, `to`, `glide` | When it holds, and how long the camera takes to get there and back |
+
+All seconds are those of the file, as `in` and `out`, and all places are shares of the recording's width and height. `look` shows a frame with a scale and the faces in it, to read them from; draw a `box` tightly around the thing, and take a moment in which it is sharp and whole. A list has several, one after the other: `"focus": [{"on": {"box": [0.1, 0.2, 0.2, 0.1]}, "from": 2, "to": 5}, {"on": {"box": [0.6, 0.7, 0.3, 0.2]}, "from": 5, "to": 9}]` goes to two places of a screen recording and back. A recording is looked at once, which takes a part of its length; after that every change shows at once. A clip that is steered is drawn and not copied, so it renders slower than a plain one.
+
+### Speed
+
+`"speed"` on a clip, a `video` element or a track in `script/audio` lets it play faster or slower:
+
+- `"speed": 0.5` is half as fast, `2` twice as fast; from 0.1 to 10.
+- `"speed": [{"at": 2, "rate": 1}, {"at": 3, "rate": 0.3, "ease": "power2InOut"}, {"at": 3.6, "rate": 1.5}]` is a ramp. `at` is a second of the file, as `in` and `out`; between two points the speed goes from one `rate` to the next with the `ease` of the later one. Before the first and after the last it stays.
+- In full: `{"rate": 0.5, "pitch": "keep", "frames": "flow"}`, where `rate` is a number or such a list. `pitch` is `keep`, or `follow` for a sound that goes deeper and higher with the speed, as on tape. `frames` says what stands between the recorded pictures of a slow part: `sharp` repeats them, `blend` mixes two, `flow` makes new ones from the movement, which looks best and takes longest to prepare.
+
+A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so.
+
+For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts.
+
+### A cutout
+
+`"cutout": "person"` on a clip, a `video` or an `image` takes the background away: whoever shows their face most stays, and what lies below in the scene is seen around them. `"cutout": {"on": {"box": [0.2, 0.1, 0.4, 0.6], "at": 3}, "grow": -1}` keeps the thing that is in this box at second 3 of the file, wherever it goes; all numbers are shares of the picture, and `look` shows them. `grow` moves the edge outwards or inwards, in pixels.
+
+- Put text or another picture between the whole video and the same video with a `cutout` above it, and somebody stands before the text.
+- `outline`, `glow` and a shadow follow the edge.
+- It is good for people and for compact things that stand out. Single hairs, wheels with spokes and people who touch each other come out badly: look at the frames. Each second takes some seconds to prepare, once.
+
+### A camera over the scene
+
+`"camera": [{"at": 1, "look_at": "price", "size": 0.6, "length": 0.8}, {"at": 4}]` goes to an element and back to the whole picture. Everything in the scene moves with it, except captions and the film's own elements.
+
+| Property | Meaning |
+|---|---|
+| `at` | Second of the scene at which it leaves |
+| `look_at` | Id of an element. Or `box`: `[x, y, w, h]` in pixels of the film. Without both it goes to the whole picture |
+| `size` | How much of the picture's height or width that fills at the end, whichever comes first; 0.7 without it |
+| `length`, `ease` | How long it takes to get there, 0.8 s without it, and how |
+
+It never shows what lies beside the picture. With `motion_blur` in the script a fast one is blurred.
 
 ### Looks
 
@@ -157,7 +214,7 @@ Any element can have a time, and the film can have elements of its own over all 
 - `from` and `to` are seconds from the start of what is around the element: the scene, a group with a time of its own, or the film for `script/elements`. Without them it shows all the time. Its motion counts from there too, and `{"end": ...}` from its end.
 - The order in the list is the order of the layers: later ones lie above. Use `move` to change it.
 - In one scene put such an element into the scene's `elements`; over several scenes into the film's: `{"op": "insert", "path": "script/elements", "value": {...}}`.
-- A `video` element covers its box as a clip does, with `in`, `focus`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
+- A `video` element covers its box as a clip does, with `in`, `focus`, `stabilize`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
 
 ### Planning
 
@@ -173,8 +230,17 @@ A scene can be planned before anything is recorded: `"note"` says what happens, 
 | `crossfade` | The new one fades in over the old one |
 | `slide` | Both move; `direction` says where to: `left` (usual), `right`, `up`, `down` |
 | `wipe` | An edge moves in the `direction` (usually `right`) and uncovers the new one |
+| `punch-in` | A hard cut to a closer view that stays until the next cut: `{"kind": "punch-in", "scale": 1.3, "x": 0.5, "y": 0.4}`, where `scale` is from 1 to 4, and `x` and `y` are the point that it goes to, as shares. One right after another goes on from there, so give it a larger `scale` |
+| `match` | A cut on which a face stays in its place and size while everything around it changes; then the picture goes to its own framing. For anything else give its boxes in both recordings, in shares: `"old": [x, y, w, h], "new": [x, y, w, h]` |
+| `j-cut` | The picture cuts, but the sound of the new video was heard before, by `length` |
+| `l-cut` | The picture cuts, and the sound of the old video goes on for `length` |
+| `cutout` | The person in the new picture jumps in over the old one, cut out and with a line around, then the rest of it comes. `on` takes another thing, as for a cutout: `{"box": [x, y, w, h], "at": 3}`; `outline` is the width of the line (10), `outline_color` its colour |
 | `morph` | Between scenes only. An element that has the same id and kind in both goes from its old place, size, angle and colour to the new ones, all others fade |
 | {transitions} | A shader mixes both pictures. Its values stand beside `kind`: `{"kind": "iris", "x": 0.3}`; `effects` tells what each takes and how long it usually is |
+
+`hard-cut`, `whip-pan` and `match-cut` are other names for `cut`, `whip` and `match`.
+
+In fast films for social networks cuts lie on the beat, and one kind of transition comes back: `shape-cutout` with a `shape` and `count` for something light, `shake`, `whip` or `spin` for a hard beat, `paper-tear` or `film-roll` for a new chapter.
 
 For a morph give an element the same id in both scenes, also in different layouts or groups. Its entrance in the new scene and its exit in the old one do not play, because it is there all the time.
 
@@ -236,7 +302,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `text` | `style`, and `field`, `content` or `count`; `color`, `align` (`left` `center` `right`), `valign` (`top` `middle` `bottom`), `max_lines` |
 | `image`, `svg` | `src`, or `field` with a path. An `image` can have an `outline` `{"width", "color"}` around what is not see-through, as cut-out people have on thumbnails |
 | `clip` | The place for the scene's clips; `radius` |
-| `video` | `src` or `field`, `in`, `focus`, `sound`, `look`, `radius` |
+| `video` | `src` or `field`, `in`, `focus`, `stabilize`, `sound`, `look`, `radius` |
 | `group` | `children` |
 | `ellipse` | `fill`, `stroke` |
 | `path` | `d` (SVG path data) with `fill`, `stroke` or both. `d` counts in pixels of its box, or in the size `view` `[w, h]`, and is then stretched to the box. The stroke lies on the path, half on each side; `line` `{"dash": [12, 8], "start": "dot", "end": "arrow"}` gives it gaps and ends (`none`, `arrow`, `dot`, `bar`) |
@@ -245,7 +311,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
 
-All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`, `effects`, `blend`, `motion_blur`; `mask` on `group` and `rect`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
+All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`, `effects`, `blend`, `mask`, `motion_blur`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
 
 - `w` and `h` are pixels, `"hug"` (as large as the content) or `"fill"` (what is left of the box around). A text without `h` is as high as its lines.
 - `row` or `column` on a group or rect places its children one after the other: `{"gap": 24, "align": "center", "justify": "start", "pad": [16, 32]}`. `align` is across, `justify` along (`start` `center` `end`), `pad` is one number or `[top and bottom, left and right]`.
@@ -276,10 +342,10 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 - `tracks`: per property a list of `[time, value, ease]`. The ease belongs to the way into that keyframe; without one it is `power1Out`. Before the first keyframe its value holds, after the last one too.
 - Properties: `opacity`, `x` and `y` (pixels from its place), `scale`, `scaleX`, `scaleY`, `rotation` (degrees), `blur` (pixels), `drawn` (from 0 to 1: the line of a path, a rectangle or an ellipse draws itself), `clipRight` and `clipBottom` (pixels cut off).
 - A fourth entry bends the way into a keyframe: `[time, value, ease, [out, in]]`. `out` is a handle at the value before, `in` one at this value, both as offsets, like the handles of a pen tool. Give `x` and `y` the same times and eases and bend both: `"x": [[0, 0], [1, 600, "power2InOut", [300, 0]]], "y": [[0, 0], [1, 400, "power2InOut", [0, -300]]]` starts to the right and arrives from above. The ease then counts along the curve, so an even one keeps an even speed also in the bends.
-- Also: `w`, `h` and `radius` (pixels of the shape itself; what lies inside keeps its place), `fill`, `color` (of a text) and `stroke` (colours by name or as hex: `[[0, "ink"], [0.5, "accent"]]`), `d` (path data with the same commands in every keyframe), and every number or colour of an effect as `<id of the effect>.<value>`, such as `"glow.radius"`.
+- Also: `w`, `h` and `radius` (pixels of the shape itself; what lies inside keeps its place), `fill`, `color` (of a text) and `stroke` (colours by name or as hex: `[[0, "ink"], [0.5, "accent"]]`), `d` (path data with the same commands in every keyframe), and every number or colour of an effect as `<id of the effect>.<value>`, such as `"glow.radius"`, and every number of a mask with a `shape`, such as `"mask.x"`.
 - Eases: {eases}. The numbers in brackets are the usual ones; `bezier` is a curve of your own, as in CSS. `spring(damping)` with 1 does not swing, 0.7 to 0.85 looks calm, below 0.3 it needs a second or more.
 - Loops: `"repeat": 3` plays the entry three times more, `"repeat": "end"` until the element is gone. One play goes from the first keyframe of the entry to its last. `"yoyo": true` goes back every second time, `"pause": 0.2` waits in between. Not together with `fit`.
-- One after the other: `"stagger": 0.05`, or `{"each": 0.05, "by": "letters", "from": "start"}`. On a text `by` is `letters`, `words` (unless given) or `lines`; on something with children, or a repeat, the children follow each other. `from` is `start`, `end`, `middle` or `random`. Every part gets the whole entry and turns around its own middle. `color` works by letter too, and `fill`, `h` and the like go to the children that have them. With `at` `{"end": …}` or `{"item": "end"}` the last part keeps the written time, and the others go before it. Captions with an `item` take a `stagger` in the motion of the item. Values of effects cannot be divided.
+- One after the other: `"stagger": 0.05`, or `{"each": 0.05, "by": "letters", "from": "start"}`. On a text `by` is `letters`, `words` (unless given) or `lines`; on something with children, or a repeat, the children follow each other. `from` is `start`, `end`, `middle` or `random`. Every part gets the whole entry and turns around its own middle. `color` works by letter too, and `fill`, `h` and the like go to the children that have them. With `at` `{"end": …}` or `{"item": "end"}` the last part keeps the written time, and the others go before it. Captions with an `item` take a `stagger` in the motion of the item. Values of effects and masks cannot be divided.
 - `at` is seconds of the scene, `{"start": 0.2}`, `{"end": -0.5}` (from the end), `{"cue": "name", "offset": 0.1}`, `{"clip": "c1"}`, or inside captions `{"item": "start"}` and `{"item": "end"}`.
 - `"fit": "end"` makes the times shares of what is left of the scene: `[[0, 0], [1, 1, "none"]]` runs until its end.
 - An entrance slows down as it arrives (`power3Out`, `expoOut`, `spring(0.8)`), an exit speeds up (`power2In`), a camera does both (`power2InOut`). `none` is for what turns or runs on. The same ease and length on everything looks made by a machine.
@@ -291,7 +357,9 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 
 {effects}
 
-Most blurs, glows and `chromatic-aberration` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
+Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
+
+Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake` or `rgb-shake` with a track that takes `strength` or `amount` down to 0.
 
 `effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
 
@@ -299,6 +367,12 @@ Most blurs, glows and `chromatic-aberration` take `"edge": "kept"`: use it on a 
 
 - `"blend": "multiply"`: how the colours of an element mix with what lies below it, inside of the group around it. {blends}
 - `"mask": {"child": "window", "by": "alpha", "invert": false}` on a group or rect: the child with this id is not shown; everything else in there is seen only where it is. `by` is `alpha` or `light` (white shows, black hides). The child may be a text, a path, a picture or a video, and it can move.
+- `"mask": {"shape": "circle", "x": 0.5, "y": 0.5, "w": 0.6, "angle": 0, "feather": 20, "invert": false}` on any element but a `cover`: only what lies in the shape is seen, or with `invert` all but that. Shapes: {masks}
+  - `x` and `y` are the middle, `w` and `h` the size, all as shares of the element's box. Without `h` a shape keeps its proportions, so a circle is round. `angle` turns it around its middle, in degrees. `feather` is the width of the soft edge, `radius` that of the corners of a `rectangle`, both in pixels.
+  - `line` (split) shows what lies above the line through `x` and `y`, and with an `angle` of 90 what is to the right of it. `band` (mirror) shows a strip that is `h` wide. Both go on beyond the box.
+  - `path` takes `d` (SVG path data), which fills `w` and `h`; with `view` `[w, h]` that is the size in which `d` is written, as in an element of the kind `path`.
+  - Its numbers move in `motion`: `"tracks": {"mask.w": [[0, 0], [0.6, 1.4, "power3Out"]]}` opens the picture in a circle, `mask.x` lets it wander, `mask.angle` turns it.
+  - It comes before the effects and the shadow, so a glow, an outline or a shadow follows the shape. For a mask over several elements, put them into a group.
 - `"motion_blur": 180` on an element, or in the script for the whole film: what moves is blurred along its way, as by a film camera whose shutter is open for this angle, 0 to 720.
 
 ## Operations
@@ -333,6 +407,10 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
+| `cutout-lost` | Warning: nobody or nothing stands out where a `cutout` looks, so it is empty; or a `cutout` transition has no video or picture to cut something out of, and is a plain fade. Draw a `box` tightly around the thing at a moment where it is clear |
+| `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
+| `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let the new one begin later in its file with `in`, or the old one end earlier with `out` |
+| `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |
 | `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
 | `length-below-voice` | Use `"voice"` as the length. Only a warning while the voice is planned |
 | `motion-overlap` | Two motions change one property at once: join them |

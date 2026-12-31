@@ -3,13 +3,13 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use agentframes::app;
-use common::TempDir;
+use agentframes::system;
+use common::{TempDir, AWKWARD};
 use serde_json::{json, Value};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_agentframes");
@@ -29,25 +29,57 @@ fn program(dir: &TempDir, args: &[&str]) -> Command {
     MARKS.iter().for_each(|mark| {
         command.env_remove(mark);
     });
-    command.args(args).env("AGENTFRAMES_NO_BROWSER", "1").env("PATH", format!("{}:/usr/bin:/bin", dir.join("bin").display()));
+    let folders = if cfg!(windows) {
+        // Without the folder of the person, where Claude Code can be installed.
+        ["USERPROFILE", "LOCALAPPDATA", "APPDATA"].iter().for_each(|name| {
+            command.env(name, dir.path());
+        });
+        system::program_in(system::paths(), "ffmpeg").and_then(|file| Some(vec![file.parent()?.to_path_buf()])).unwrap()
+    } else {
+        vec!["/usr/bin".into(), "/bin".into()]
+    };
+    let path = std::env::join_paths(std::iter::once(dir.join("bin")).chain(folders)).unwrap();
+    command.args(args).env("AGENTFRAMES_NO_BROWSER", "1").env("PATH", path);
     command
 }
 
 fn film(dir: &TempDir) -> PathBuf {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
-    let film = dir.join("Film \"Zażółć\" d'Arc");
+    let film = dir.join(AWKWARD);
     app::create(&film).unwrap();
     film
 }
 
-/// Puts a stand-in for an agent there. It writes down how it was called into `<name>.args` and `<name>.input`.
-fn stand_in(dir: &TempDir, name: &str, body: &str) {
-    let file = dir.join("bin").join(name);
-    let seen = dir.join(name).display().to_string();
-    let text =
-        format!("#!/bin/bash\nprintf '%s\\n' \"$@\" >> '{seen}.args'\nenv >> '{seen}.env'\npwd > '{seen}.pwd'\nAF='{PROGRAM}'\n{body}\n");
-    std::fs::write(&file, text).unwrap();
-    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o755)).unwrap();
+/// Puts a stand-in for an agent there. It writes down how it was called into `<name>.args`, and what it got into `bin/<name>.input`.
+fn stand_in(dir: &TempDir, name: &str, what: &str) {
+    common::stand_in(&dir.join("bin"), name, what, name != "agy");
+}
+
+/// The number of a process that a stand-in writes down.
+fn number(dir: &TempDir, file: &str) -> u32 {
+    let began = Instant::now();
+    loop {
+        if let Ok(number) = seen(dir, file).trim().parse() {
+            return number;
+        }
+        assert!(began.elapsed() < Duration::from_secs(10), "{file} does not come");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits until a process is gone.
+#[track_caller]
+fn ends(process: u32) {
+    let began = Instant::now();
+    let is_there = || {
+        // One that nobody has asked for its end yet is still listed on Linux.
+        let is_over = || std::fs::read_to_string(format!("/proc/{process}/stat")).is_ok_and(|stat| stat.contains(") Z "));
+        system::born(&process.to_string()).is_some() && !is_over()
+    };
+    while is_there() {
+        assert!(began.elapsed() < Duration::from_secs(10), "it goes on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn seen(dir: &TempDir, name: &str) -> String {
@@ -138,16 +170,7 @@ fn a_person_sends_notes_to_an_installed_program() {
     assert_eq!(editor.ask("POST", "/api/send", json!({ "to": "claude", "notes": [], "message": "Hello" })).0, 400, "it is not installed");
 
     // It answers the first note, changes the film, and leaves the second one.
-    stand_in(
-        &dir,
-        "claude",
-        r#"cat > "$0.input"
-        [[ "$*" == *--resume\ gone* ]] && { echo 'No conversation found' >&2; exit 1; }
-        echo '{"type":"system","subtype":"init","session_id":"s-1"}'
-        echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__agentframes__edit","input":{}}]}}'
-        "$AF" answer "$PWD" n1 'Teraz przyspiesza.' > /dev/null || exit 3
-        echo '{"type":"result","subtype":"success","is_error":false,"result":"One of two is done."}'"#,
-    );
+    stand_in(&dir, "claude", "agent-answers");
     let before = editor.get("/api/revision")["notes"].clone();
     let note = json!({ "text": "Zbyt liniowe", "scene": "opening", "item": { "kind": "element", "id": "title" }, "from": 1 });
     assert_eq!(editor.post("/api/notes", note)["notes"][0]["id"], "n1");
@@ -179,12 +202,14 @@ fn a_person_sends_notes_to_an_installed_program() {
     ] {
         assert!(input.contains(part), "{part}: {input}");
     }
-    assert_eq!(seen(&dir, "claude.pwd").trim(), film.canonicalize().unwrap().to_str().unwrap());
+    assert_eq!(seen(&dir, "claude.pwd").trim(), system::full(&film).unwrap().to_str().unwrap());
     let args = seen(&dir, "claude.args");
-    let servers: Value =
-        args.lines().find(|line| line.starts_with("{\"mcpServers")).map(|line| serde_json::from_str(line).unwrap()).unwrap();
-    assert_eq!(servers["mcpServers"]["agentframes"]["args"], json!(["mcp", film.canonicalize().unwrap()]));
+    let config = args.lines().skip_while(|line| *line != "--mcp-config").nth(1).unwrap();
+    let config = if config.starts_with('{') { config.into() } else { std::fs::read_to_string(config).unwrap() };
+    let servers: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(servers["mcpServers"]["agentframes"]["args"], json!(["mcp", system::full(&film).unwrap()]));
     assert!(!args.contains("--resume"));
+    assert!(Path::new(servers["mcpServers"]["agentframes"]["command"].as_str().unwrap()).is_file());
 
     // What the person changed by hand goes along, and the conversation goes on.
     let base = editor.get("/api/film")["revision"].clone();
@@ -218,18 +243,8 @@ fn a_program_that_fails_or_is_stopped_gives_the_notes_back() {
     let dir = TempDir::new();
     let film = film(&dir);
     let editor = Editor::open(program(&dir, &["open", film.to_str().unwrap(), "--port", "0"]), 1);
-    let args = "for a in \"$@\"; do [[ \"$a\" == Do* || \"$a\" == The* ]] && echo \"$a\" > \"$0.input\"; done";
-    stand_in(
-        &dir,
-        "agy",
-        &format!("{args}\necho '{{\"event\":\"init\",\"conversation_id\":\"c-1\"}}'\necho 'You are not signed in.' >&2\nexit 1"),
-    );
-    // It starts something of its own, which has to end with it.
-    stand_in(
-        &dir,
-        "codex",
-        "cat > /dev/null\necho '{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}'\nsleep 300 & echo $! > \"$0.child\"\nwait",
-    );
+    stand_in(&dir, "agy", "agent-is-signed-out");
+    stand_in(&dir, "codex", "agent-works");
     editor.post("/api/notes", json!({ "text": "a" }));
     assert_eq!(targets(&editor.get("/api/notes")), ["codex", "agy"]);
 
@@ -245,22 +260,12 @@ fn a_program_that_fails_or_is_stopped_gives_the_notes_back() {
     editor.post("/api/send", json!({ "to": "codex", "notes": ["n1"] }));
     let (status, told) = editor.ask("POST", "/api/send", json!({ "to": "agy", "notes": ["n1"] }));
     assert!(status == 400 && told["message"].as_str().unwrap().contains("Codex is still working"), "{told}");
-    let began = Instant::now();
-    let child = loop {
-        if let Ok(child) = seen(&dir, "bin/codex.child").trim().parse::<u32>() {
-            break child;
-        }
-        assert!(began.elapsed() < Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let child = number(&dir, "bin/codex.child");
+    assert!(system::born(&child.to_string()).is_some());
     editor.post("/api/agent/stop", json!({}));
     let told = editor.until(|told| told["notes"][0]["state"] == "open");
     assert_eq!(told["agent"]["run"]["state"], "stopped");
-    let is_there = || std::fs::read_to_string(format!("/proc/{child}/stat")).is_ok_and(|stat| !stat.contains(") Z "));
-    while is_there() {
-        assert!(began.elapsed() < Duration::from_secs(10), "what it started goes on");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    ends(child);
     let args = seen(&dir, "codex.args");
     assert!(
         args.starts_with("exec\n--json\n")
@@ -268,6 +273,38 @@ fn a_program_that_fails_or_is_stopped_gives_the_notes_back() {
             && args.contains("approval_policy=\"never\""),
         "{args}"
     );
+    let told = |line: &str| -> Value { serde_json::from_str(line.split_once('=').unwrap().1).unwrap() };
+    let server = |key: &str| args.lines().find(|line| line.starts_with(&format!("mcp_servers.agentframes.{key}="))).map(told).unwrap();
+    assert!(Path::new(server("command").as_str().unwrap()).is_file(), "{args}");
+    assert_eq!(server("args"), json!(["mcp", film]), "paths come through with every sign");
+
+    // What the program says about a login helps nobody who does not see its terminal.
+    stand_in(&dir, "claude", "agent-is-logged-out");
+    editor.post("/api/send", json!({ "to": "claude", "notes": ["n1"] }));
+    let run = editor.ended()["agent"]["run"].clone();
+    assert!(run["state"] == "failed" && run["text"].as_str().unwrap().contains("run `claude`, type `/login`"), "{run}");
+}
+
+#[test]
+fn a_program_that_ends_late_does_not_touch_the_next_one() {
+    let dir = TempDir::new();
+    let film = film(&dir);
+    let editor = Editor::open(program(&dir, &["open", film.to_str().unwrap(), "--port", "0"]), 1);
+    stand_in(&dir, "codex", "agent-works");
+    let send = || editor.post("/api/send", json!({ "to": "codex", "notes": [], "message": "Hello" }));
+    send();
+    let first = number(&dir, "bin/codex.child");
+    std::fs::remove_file(dir.join("bin/codex.child")).unwrap();
+    editor.post("/api/agent/stop", json!({}));
+    send();
+    let second = number(&dir, "bin/codex.child");
+    ends(first);
+    std::thread::sleep(Duration::from_millis(500));
+    let run = editor.get("/api/notes")["agent"]["run"].clone();
+    assert_eq!((&run["state"], &run["text"]), (&json!("running"), &Value::Null), "{run}");
+    assert!(system::born(&second.to_string()).is_some());
+    editor.post("/api/agent/stop", json!({}));
+    ends(second);
 }
 
 #[test]
@@ -275,21 +312,14 @@ fn a_program_does_not_outlive_the_editor() {
     let dir = TempDir::new();
     let film = film(&dir);
     let editor = Editor::open(program(&dir, &["open", film.to_str().unwrap(), "--port", "0"]), 1);
-    stand_in(&dir, "codex", "echo $$ > \"$0.own\"\nexec sleep 300");
+    // On Linux only the program itself is told, and what it started ends with it if it takes care of that.
+    let (what, file) = if cfg!(windows) { ("agent-works", "bin/codex.child") } else { ("agent-rests", "bin/codex.own") };
+    stand_in(&dir, "codex", what);
     editor.post("/api/send", json!({ "to": "codex", "notes": [], "message": "Hello" }));
-    let began = Instant::now();
-    let own = loop {
-        if let Ok(own) = seen(&dir, "bin/codex.own").trim().parse::<u32>() {
-            break own;
-        }
-        assert!(began.elapsed() < Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let process = number(&dir, file);
+    assert!(system::born(&process.to_string()).is_some());
     drop(editor);
-    while std::fs::read_to_string(format!("/proc/{own}/stat")).is_ok_and(|stat| !stat.contains(") Z ")) {
-        assert!(began.elapsed() < Duration::from_secs(10), "it goes on alone");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    ends(process);
 }
 
 #[test]
@@ -297,7 +327,7 @@ fn an_agent_that_opened_the_editor_gets_the_notes_itself() {
     let dir = TempDir::new();
     let film = film(&dir);
     let place = film.to_str().unwrap();
-    stand_in(&dir, "codex", "exit 1");
+    stand_in(&dir, "codex", "agent-refuses");
     let mut command = program(&dir, &["open", place, "--port", "0"]);
     command.env("CLAUDECODE", "1");
     let editor = Editor::open(command, 2);
@@ -384,11 +414,18 @@ fn notes_over_the_command_line_and_mcp() {
     let port: u16 = url.split(':').nth(2).unwrap().trim_end_matches('/').parse().unwrap();
     tell(call(10, "open", json!({})));
     assert_eq!(read(&hear())["url"], url.as_str(), "it is not opened twice");
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+    // Another film gets an editor of its own, and the first one stays.
+    let other = dir.join("other");
+    app::create(&other).unwrap();
+    tell(call(11, "open", json!({ "project": other })));
+    let url = read(&hear())["url"].as_str().unwrap().to_string();
+    let second: u16 = url.split(':').nth(2).unwrap().trim_end_matches('/').parse().unwrap();
+    assert_ne!(port, second);
+    assert!([port, second].iter().all(|port| TcpStream::connect(("127.0.0.1", *port)).is_ok()));
     drop(input);
     assert!(child.wait().unwrap().success());
     let began = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+    while [port, second].iter().any(|port| TcpStream::connect(("127.0.0.1", *port)).is_ok()) {
         assert!(began.elapsed() < Duration::from_secs(5), "the editor goes on without its agent");
         std::thread::sleep(Duration::from_millis(50));
     }

@@ -3,11 +3,12 @@
 use std::collections::BTreeMap;
 
 use super::check::{rounded, Finding, Site};
-use super::format::{Anchor, Cue, Edge, Effect, Fit, Keyframe, Kind, Motion, Preset, Repeat, Scalar, Scene, StaggerFrom, Target};
+use super::format::{Anchor, Cue, Edge, Effect, Fit, Keyframe, Kind, Mask, Motion, Preset, Repeat, Scalar, Scene, StaggerFrom, Target};
 use super::voice::Spoken;
 use crate::color;
 use crate::effects::{self, Takes};
 use crate::model::{Again, Amount, Change, Ease, Part, Prop, State, Turn, Tween};
+use crate::stencil;
 
 /// The engine's limit for a position.
 const LARGEST: f64 = 1e6;
@@ -54,6 +55,7 @@ pub struct Context<'a> {
     /// The kinds of the children that a `stagger` moves one after the other.
     pub parts: &'a [Kind],
     pub effects: &'a [Effect],
+    pub mask: Option<&'a Mask>,
     /// The colours of the template.
     pub colors: &'a BTreeMap<String, String>,
 }
@@ -338,6 +340,11 @@ impl Context<'_> {
         Ok((tracks, again))
     }
 
+    /// Whether a track with this id changes the element's mask. An effect may have been called so before there were shapes.
+    fn is_mask(&self, id: &str) -> bool {
+        id == Mask::ID && (self.mask.is_some_and(|mask| mask.stencil().is_some()) || !self.effects.iter().any(|effect| effect.id == id))
+    }
+
     /// Whether the target takes words, which here are colours or paths. The element has to have what a track names.
     fn takes_words(&self, entry: &Motion, target: &Target) -> Result<bool, Box<Finding>> {
         let name = target.name();
@@ -347,8 +354,9 @@ impl Context<'_> {
             Target::Prop(Prop::Radius) | Target::Part(_) if is_staggered && !self.parts.is_empty() => self.parts.iter().copied().any(has),
             Target::Prop(Prop::Radius) | Target::Part(_) => has(self.kind),
             Target::Prop(prop) => !(is_staggered && self.kind == Kind::Text && prop.is_of_shape()),
-            Target::Effect { .. } if is_staggered => {
-                let message = format!("`{name}` belongs to an effect of the whole element, so `stagger` cannot divide it");
+            Target::Effect { id, .. } if is_staggered => {
+                let what = if self.is_mask(id) { "the mask" } else { "an effect" };
+                let message = format!("`{name}` belongs to {what} of the whole element, so `stagger` cannot divide it");
                 return Err(self.error("invalid-value", entry, message, format!("move `{name}` to an entry without `stagger`")));
             }
             Target::Effect { .. } => true,
@@ -362,17 +370,27 @@ impl Context<'_> {
             return Err(self.error("kind-mismatch", entry, message, format!("remove the track `{name}`")));
         }
         let Target::Effect { id, value } = target else { return Ok(matches!(target, Target::Part(_))) };
-        let known = || self.effects.iter().map(|effect| effect.id.as_str()).collect();
-        let effect = self.effects.iter().find(|effect| effect.id == *id).ok_or_else(|| self.unknown(entry, "effect", id, known()))?;
-        // An effect that does not exist is a finding of its own.
-        let Some(spec) = effects::named(&effect.kind) else { return Ok(false) };
-        let known = || spec.params.iter().map(|param| param.name).collect();
-        let param = spec.params.iter().find(|param| param.name == value).ok_or_else(|| self.unknown(entry, "value", value, known()))?;
+        let (kind, params) = if self.is_mask(id) {
+            let Some(own) = self.mask.and_then(Mask::stencil) else {
+                let message = format!("the element has no mask with a `shape`, so `{name}` cannot change");
+                let fix = format!("give it a `mask` such as {{\"shape\": \"circle\"}}, or remove the track `{name}`");
+                return Err(self.error("unknown-reference", entry, message, fix));
+            };
+            (&own.how.kind, stencil::PARAMS)
+        } else {
+            let known = || self.effects.iter().map(|effect| effect.id.as_str()).collect();
+            let effect = self.effects.iter().find(|effect| effect.id == *id).ok_or_else(|| self.unknown(entry, "effect", id, known()))?;
+            // An effect that does not exist is a finding of its own.
+            let Some(spec) = effects::named(&effect.kind) else { return Ok(false) };
+            (&effect.kind, spec.params)
+        };
+        let known = || params.iter().map(|param| param.name).collect();
+        let param = params.iter().find(|param| param.name == value).ok_or_else(|| self.unknown(entry, "value", value, known()))?;
         match param.takes {
             Takes::Number { .. } => Ok(false),
             Takes::Color(_) => Ok(true),
             _ => {
-                let message = format!("`{value}` of \"{}\" has no steps in between, so it cannot be animated", effect.kind);
+                let message = format!("`{value}` of \"{}\" has no steps in between, so it cannot be animated", kind);
                 Err(self.error("invalid-value", entry, message, format!("remove the track `{name}`")))
             }
         }

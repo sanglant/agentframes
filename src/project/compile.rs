@@ -2,13 +2,19 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 
+use super::camera::{self, Punch};
 use super::check::{rounded, Finding, Site};
-use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, TransitionKind};
+use super::cutout::{Cutout, Subject};
+use super::focus::Steer;
+use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
-use super::nodes::{covers, Files, Painter, Pass, Shown, Sides, Wanted};
+use super::nodes::{covers, subject, Entry, Files, Matched, Painter, Pass, Shown, Sides, Wanted};
 pub use super::nodes::{Moves, Staggered};
+use super::pace::{self, Pace, Speed};
+use super::review::{shows_captions, warning};
 use super::transition::{carried, shift, units, Join};
 use super::variant::Output;
 use super::voice::{self, Spoken};
@@ -17,6 +23,7 @@ use crate::draw::{load_face, Assets, Shared, LARGEST};
 use crate::model::{self, Ease, Film, Font, Node, Prop, Tween};
 use crate::passage;
 use crate::validate::is_side;
+use crate::video;
 
 /// Seconds that stand in for a voice that cannot be read.
 const GUESS: f64 = 3.0;
@@ -37,18 +44,23 @@ pub struct Compiled {
     pub moves: Vec<[Vec<Moves>; 2]>,
     /// The own sound of clips and videos.
     pub sounds: Vec<ClipSound>,
+    /// The moves of the camera of each scene.
+    pub cameras: Vec<Vec<camera::Move>>,
 }
 
 /// The sound of a video, in seconds of the film.
 pub struct ClipSound {
     pub src: String,
     pub from: f64,
+    pub paced: Option<Paced>,
     pub at: f64,
     pub seconds: f64,
     pub sound: Sound,
     /// Whether the video starts and ends here, or only a scene does.
     pub starts: bool,
     pub ends: bool,
+    /// Seconds in which it comes and goes, where a cut asks for it.
+    pub fades: (Option<f64>, Option<f64>),
 }
 
 /// A voice and when it starts, in seconds of the film.
@@ -85,12 +97,48 @@ pub struct ClipJob {
     pub w: usize,
     pub h: usize,
     pub focus: (f32, f32),
+    /// How what shows of it changes with time.
+    pub steer: Option<Steer>,
+    pub paced: Option<Paced>,
+    /// Its box, and what the cut before it does.
+    pub rect: Rect,
+    pub entry: Entry,
+    /// What stays of it, and whether this is the picture of where that is.
+    pub cutout: Option<Cutout>,
+    pub is_matte: bool,
     /// Times count from the first of these frames. It is 1 before the first tween, and empty if it is always 1.
     pub scale: Vec<Tween>,
     /// The clip's own sound; without it the clip is silent.
     pub sound: Option<Sound>,
     /// How its colours are changed.
     pub look: Option<Look>,
+}
+
+/// A video that does not play as fast as it was recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paced {
+    pub speed: Speed,
+    /// Counts from the second of the file with which it begins.
+    pub pace: Pace,
+    /// Seconds that have played when this part of it begins, and for how long all of it is prepared.
+    pub played: f64,
+    pub whole: f64,
+}
+
+impl Paced {
+    /// `None` for one that plays as it was recorded.
+    pub fn of(speed: &Option<Speed>, from: f64, played: f64, whole: f64) -> Option<Paced> {
+        Speed::used(speed).map(|speed| Paced { speed: speed.clone(), pace: Pace::new(speed, from), played, whole })
+    }
+
+    /// The same some seconds later.
+    pub fn later(&self, seconds: f64) -> Paced {
+        Paced { played: self.played + seconds, ..self.clone() }
+    }
+
+    pub fn file_at(&self, seconds: f64) -> f64 {
+        self.pace.file_at(self.played + seconds)
+    }
 }
 
 /// A scene of the project in frames of the film.
@@ -112,9 +160,13 @@ pub(super) struct Part<'a> {
     pub end: usize,
 }
 
+/// How far over a frame a time may be and still mean that frame. Whoever writes 0.467 for 14 of 30 frames a second would otherwise
+/// get 15, and after some scenes the pictures would lag behind the music.
+pub(super) const ROUNDED: f64 = 0.031;
+
 /// The first frame at or after this time.
 fn frame_at(seconds: f64, fps: f64) -> usize {
-    (seconds * fps - 1e-6).ceil() as usize
+    (seconds * fps - ROUNDED).ceil() as usize
 }
 
 /// A film is there also with findings, unless the files cannot be read or nothing is left to show.
@@ -129,7 +181,7 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
         return (None, found);
     }
     let shared = Shared::default();
-    let assets = match Assets::new(&p.dir, &template.tokens.fonts, &shared) {
+    let assets = match Assets::new(&p.dir, &template.tokens.fonts, script.fps, &shared) {
         Ok(assets) => assets,
         // The file was there a moment ago.
         Err(e) => {
@@ -153,6 +205,7 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
         over: Vec::new(),
         moves: Vec::new(),
         sounds: Vec::new(),
+        cameras: Vec::new(),
     };
     let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found };
     let lengths: Vec<usize> = script.scenes.iter().map(|scene| compiler.frames(scene)).collect();
@@ -160,7 +213,9 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
     let mut stages: Vec<Stage> = Vec::new();
     for (scene, frames) in script.scenes.iter().zip(lengths) {
         let first = stages.last().map_or(0, |before| before.first.saturating_add(before.frames));
-        stages.push(compiler.stage(scene, first, frames, film));
+        let before = stages.last().map(|before| before.punch);
+        let punch = scene.transition.as_ref().and_then(Punch::of).zip(before).map(|(punch, before)| punch.after(before));
+        stages.push(Stage { punch, ..compiler.stage(scene, first, frames, film) });
     }
     // The first scene has nothing to come from.
     let joins: Vec<Option<Join>> = (0..stages.len()).map(|i| if i > 0 { compiler.join(&stages[i]) } else { None }).collect();
@@ -170,6 +225,7 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
     for (i, stage) in stages.iter().enumerate() {
         compiler.scene(stage, i.checked_sub(1).map(|before| &stages[before]), joins[i].clone(), [&shared[i], &shared[i + 1]]);
     }
+    compiler.lead_sounds(&stages);
     for stage in stages {
         compiler.compiled.placed.push(stage.placed);
         compiler.compiled.over.push(stage.over);
@@ -244,6 +300,8 @@ struct Stage<'a> {
     placed: Vec<Placed>,
     /// The elements of the film that show during the scene.
     over: Vec<Placed>,
+    /// What the cut before it does, if that goes closer.
+    punch: Option<Punch>,
 }
 
 struct Painted {
@@ -281,7 +339,83 @@ impl<'a> Compiler<'a> {
         let elements: Vec<Element> = cx.script.elements.iter().filter(shows).cloned().collect();
         let (over, found) = layout::place_over(cx, scene, &elements);
         self.found.extend(found.into_iter().map(|finding| of_film(finding, &scene.id)));
-        Stage { scene, first, frames, film, slots, placed, over }
+        Stage { scene, first, frames, film, slots, placed, over, punch: None }
+    }
+
+    /// Lets the sound of a clip or scene begin before its picture, or that of the one before go on after it.
+    fn lead_sounds(&mut self, stages: &[Stage]) {
+        let fps = self.cx.script.fps;
+        for (i, stage) in stages.iter().enumerate() {
+            let begin = stage.first as f64 / fps;
+            let site = Site { output: &self.cx.output.name, scene: &stage.scene.id };
+            let own = stage.scene.transition.as_ref().filter(|_| i > 0).map(|how| ("transition".to_string(), how, begin));
+            let clips = stage.slots.values().flatten().filter_map(|part| {
+                let how = part.clip.transition.as_ref().filter(|_| part.first > 0)?;
+                Some((format!("clips/{}/transition", part.clip.id), how, begin + part.first as f64 / fps))
+            });
+            for (place, how, cut) in own.into_iter().chain(clips) {
+                let is_early = match how.kind {
+                    TransitionKind::JCut => true,
+                    TransitionKind::LCut => false,
+                    _ => continue,
+                };
+                let seconds = how.length.unwrap_or(0.6).clamp(0.0, 30.0).min(if is_early { cut } else { f64::MAX });
+                let is_here = |at: f64| (at - cut).abs() < 0.6 / fps;
+                let (mut led, mut has_sound) = (0.0f64, false);
+                for sound in &mut self.compiled.sounds {
+                    let (comes, goes) = (sound.starts && is_here(sound.at), sound.ends && is_here(sound.at + sound.seconds));
+                    if comes && is_early {
+                        // What the file has before the picture begins.
+                        let there = sound.paced.as_ref().map_or(sound.from, |paced| paced.played - paced.pace.played_at(0.0));
+                        let lead = seconds.min(there.max(0.0));
+                        (sound.at, sound.seconds) = (sound.at - lead, sound.seconds + lead);
+                        match &mut sound.paced {
+                            Some(paced) => {
+                                paced.played -= lead;
+                                sound.from = paced.file_at(0.0);
+                            }
+                            None => sound.from -= lead,
+                        }
+                        sound.fades.0 = Some(lead.min(0.25).max(0.01));
+                        (led, has_sound) = (led.max(lead), true);
+                    } else if goes && is_early {
+                        sound.fades.1 = Some(seconds);
+                    } else if goes {
+                        // What the file has after the picture ends. One that cannot be read is told elsewhere.
+                        let whole = video::glance(&self.dir.join(&sound.src)).map_or(f64::MAX, |media| media.seconds);
+                        let there = sound.paced.as_ref().map_or(whole - sound.from, |paced| paced.pace.played_at(whole) - paced.played);
+                        led = led.max(seconds.min(there - sound.seconds));
+                        sound.seconds += seconds;
+                        sound.fades.1 = Some(seconds);
+                        has_sound = true;
+                    } else if comes {
+                        sound.fades.0 = Some(seconds.min(0.25).max(0.01));
+                    }
+                }
+                let which = if is_early { "new" } else { "old" };
+                let told = if !has_sound {
+                    let fix = "give the clip or video its own `sound`, or use a plain cut";
+                    Some((
+                        format!(
+                            "the {which} picture has no sound of its own that could be heard {}",
+                            if is_early { "before the cut" } else { "after it" }
+                        ),
+                        fix,
+                    ))
+                } else if !is_early && led < seconds.min(0.1) {
+                    let fix = "let the clip end earlier in its file with `out`, or use a longer file";
+                    Some(("the old recording ends with its last picture, so its sound cannot go on".to_string(), fix))
+                } else if led < seconds.min(0.1) {
+                    let fix = "let the clip begin later in its file with `in`, by at least the `length` of the cut";
+                    Some(("the new recording has nothing before its first picture, so its sound cannot come earlier".to_string(), fix))
+                } else {
+                    None
+                };
+                if let Some((message, fix)) = told {
+                    self.found.push(warning(site.error("cut-without-sound", &place, None, message, fix.into())));
+                }
+            }
+        }
     }
 
     /// How the scene comes, unless it is a plain cut.
@@ -326,16 +460,21 @@ impl<'a> Compiler<'a> {
         let pass = Pass { name: "", span: (joined, end), is_drawn: false, came, goes };
         let mut painted = self.paint(stage, pass);
         self.found.append(&mut painted.found);
+        if let (Some(before), Some(how)) = (before, scene.transition.as_ref().filter(|how| how.kind == TransitionKind::Match)) {
+            self.match_to(before, how, &mut painted.wanted, site);
+        }
         self.compiled.moves.push(std::mem::take(&mut painted.moves));
         for heard in std::mem::take(&mut painted.heard) {
             self.compiled.sounds.extend(heard.sound.map(|sound| ClipSound {
                 src: heard.src,
                 from: heard.from,
+                paced: heard.paced,
                 at: begin + heard.at,
                 seconds: heard.frames as f64 / fps,
                 sound,
                 starts: heard.starts,
                 ends: heard.ends,
+                fades: (None, None),
             }));
         }
         let mixed = join.zip(before).map(|(join, before)| self.mixed(stage, before, join, shared));
@@ -356,6 +495,32 @@ impl<'a> Compiler<'a> {
         self.engine_scenes(scene, site, time, mixed, sides, shown.as_ref(), parts);
     }
 
+    /// Hands the last picture of the scene before to the largest video with which this one begins.
+    fn match_to(&mut self, before: &Stage<'a>, how: &Transition, wanted: &mut [(bool, Wanted)], site: Site) {
+        let fps = self.cx.script.fps;
+        let end = before.frames as f64 / fps;
+        let pass = Pass { name: ", last", span: (end - 1.0 / fps, end), is_drawn: true, came: &[], goes: &[] };
+        let size = |wanted: &Wanted| wanted.rect.w * wanted.rect.h;
+        let largest = |a: &Wanted, b: &Wanted| size(a).total_cmp(&size(b));
+        let old = self.paint(before, pass).wanted.into_iter().filter(|(is_own, _)| *is_own).map(|(_, old)| old).max_by(largest);
+        let new = wanted.iter_mut().filter(|(is_own, new)| *is_own && new.at < 0.5 / fps).map(|(_, new)| new).max_by(|a, b| largest(a, b));
+        match (old, new) {
+            (Some(old), Some(new)) => {
+                let mut last = old.last(fps);
+                // The camera of the scene that comes is the last one by now.
+                if let Some(moves) = self.compiled.cameras.iter().rev().nth(1) {
+                    last.rect = camera::seen(moves, last.rect, end - 1.0 / fps, self.cx.format);
+                }
+                new.entry.matched = Matched::of(Some(how), last, new.from).map(Arc::new);
+            }
+            _ => {
+                let message = "a match cut needs a video at the end of one scene and at the start of the next".to_string();
+                let fix = "use `morph` for texts and graphics, or a plain cut";
+                self.found.push(warning(site.error("match-lost", "transition", None, message, fix.into())));
+            }
+        }
+    }
+
     /// The nodes of the first moments of a scene, during which the one before goes on.
     fn mixed(&mut self, stage: &Stage<'a>, before: &Stage<'a>, join: Join, [came, _]: [&[String]; 2]) -> Vec<Node> {
         let (w, h) = self.cx.format;
@@ -373,6 +538,24 @@ impl<'a> Compiler<'a> {
                 (Vec::new(), self.paint(stage, pass))
             }
         });
+        let mut alone = None;
+        if let Some(how) = stage.scene.transition.as_ref().filter(|_| join.kind == TransitionKind::Cutout) {
+            let new = &mut painted[1].1;
+            let wanted: Vec<&Wanted> = new.wanted.iter().map(|(_, wanted)| wanted).collect();
+            let site = Site { output: &self.cx.output.name, scene: &stage.scene.id };
+            let lost = |message: String| {
+                let fix = "give the scene a video or picture in which somebody or something stands out, or use another transition";
+                warning(site.error("cutout-lost", "transition", None, message, fix.into()))
+            };
+            match subject(self.dir, &new.each.concat(), &wanted, how.on.as_ref().unwrap_or(&Subject::Person)) {
+                Some(Ok((nodes, more))) => {
+                    new.wanted.extend(more.into_iter().map(|wanted| (true, wanted)));
+                    alone = Some(nodes);
+                }
+                Some(Err(e)) => self.found.push(lost(format!("nothing could be cut out of the new picture: {e:#}"))),
+                None => self.found.push(lost("a cutout needs a video or picture in the scene that comes".into())),
+            }
+        }
         for (_, painted) in &mut painted {
             self.want(stage.scene, std::mem::take(&mut painted.wanted));
         }
@@ -380,6 +563,8 @@ impl<'a> Compiler<'a> {
         old.each.iter_mut().for_each(|nodes| shift(nodes, -old_end));
         let mut nodes = if is_morph {
             join.morph(old_units.into_iter().zip(old.each).collect(), new_units.into_iter().zip(new.each).collect())
+        } else if let Some(alone) = alone {
+            join.cut_out(old.each.concat(), alone, new.each.concat(), film)
         } else {
             join.mix(old.each.concat(), new.each.concat(), film)
         };
@@ -389,27 +574,49 @@ impl<'a> Compiler<'a> {
 
     fn paint(&mut self, stage: &Stage<'a>, pass: Pass) -> Painted {
         let cx = self.cx;
-        let Stage { scene, first, frames, film, slots, placed, over } = stage;
+        let Stage { scene, first, frames, film, slots, placed, over, .. } = stage;
         let fps = cx.script.fps;
         let (begin, end) = (*first as f64 / fps, *frames as f64 / fps);
         let clips = slots.values().flatten().map(|part| (part.clip.id.as_str(), part.first as f64 / fps)).collect();
         let site = Site { output: &cx.output.name, scene: &scene.id };
         let (language, spoken, lead) = (cx.output.language.as_str(), cx.spoken.get(&scene.id), self.pads(scene).lead);
         let moments = Moments { site, language, scene, spoken, lead, end, fps, clips };
+        let transition = scene.transition.as_ref().filter(|_| *first > 0);
+        let (moves, unknown) = camera::moves(&scene.camera, stage.punch, placed, cx.format);
+        if !pass.is_drawn {
+            for name in unknown {
+                let known = placed.iter().map(|element| element.id.as_str()).collect();
+                self.found.push(site.unknown("camera", None, "element", &name, known));
+            }
+            self.compiled.cameras.push(moves.clone());
+        }
         let mut painter = Painter::new(self.dir, cx, &moments, slots, &mut self.files, pass);
+        painter.is_moved = !moves.is_empty() || transition.is_some_and(|how| how.kind == TransitionKind::Match);
         painter.has_cover = covers(placed) || covers(over);
         painter.motion_blur = cx.script.motion_blur;
         let mut sides = Sides::default();
         let mut each = Vec::new();
+        let filmed = |nodes: Vec<Node>| camera::under(&moves, nodes, cx.format, cx.script.motion_blur);
+        // What lies next to each other moves as one. What is said is read best where it always is.
+        let mut together = Sides::default();
         for element in placed {
-            let [under, above] = painter.paint(std::slice::from_ref(element));
+            let nodes = painter.paint(std::slice::from_ref(element));
+            let is_still = shows_captions(element);
             if pass.is_drawn {
-                each.push(under);
-            } else {
-                sides[0].extend(under);
-                sides[1].extend(above);
+                let [under, _] = nodes;
+                each.push(if is_still { under } else { filmed(under) });
+                continue;
+            }
+            for (side, nodes) in nodes.into_iter().enumerate() {
+                if is_still {
+                    sides[side].extend(filmed(std::mem::take(&mut together[side])));
+                    sides[side].extend(nodes);
+                } else {
+                    together[side].extend(nodes);
+                }
             }
         }
+        sides.iter_mut().zip(together).for_each(|(side, nodes)| side.extend(filmed(nodes)));
         let (own_found, own_moves, own_wanted) = (painter.found.len(), painter.moves.len(), painter.wanted.len());
         let over = painter.paint_over(over, (-begin, film - begin));
         let Painter { shown, mut found, mut moves, mut wanted, heard, .. } = painter;
@@ -446,6 +653,12 @@ impl<'a> Compiler<'a> {
                 w: wanted.size.0,
                 h: wanted.size.1,
                 focus: wanted.focus,
+                steer: wanted.steer,
+                paced: wanted.paced,
+                rect: wanted.rect,
+                entry: wanted.entry,
+                cutout: wanted.cutout,
+                is_matte: wanted.is_matte,
                 scale: Vec::new(),
                 sound: wanted.sound,
                 look: self.look(wanted.look),
@@ -493,7 +706,8 @@ impl<'a> Compiler<'a> {
         let mut slots: BTreeMap<&str, Vec<Part>> = BTreeMap::new();
         for (i, clip) in scene.clips.iter().enumerate() {
             let start = ends.get(clip.slot.as_str()).copied().unwrap_or_default();
-            let stop = clip.out.map_or(length.max(start), |out| start + (out - clip.r#in).max(0.0));
+            let speed = Speed::used(&clip.speed);
+            let stop = clip.out.map_or(length.max(start), |out| start + pace::takes(speed, clip.r#in, out).max(0.0));
             if clip.out.is_none() && scene.clips[i + 1..].iter().any(|later| later.slot == clip.slot) {
                 let message = format!("the clip \"{}\" has no `out`, so it leaves no time for the next one in its slot", clip.id);
                 let place = format!("clips/{}", clip.id);
@@ -539,11 +753,13 @@ impl<'a> Compiler<'a> {
             self.compiled.sounds.extend(sound.map(|sound| ClipSound {
                 src: src.clone(),
                 from: r#in + (at - part.start).max(0.0),
+                paced: None,
                 at: time.first.saturating_add(part.first) as f64 / fps,
                 seconds: (part.end - part.first) as f64 / fps,
                 sound,
                 starts: true,
                 ends: true,
+                fades: (None, None),
             }));
         }
         let mut pieces: Vec<(usize, usize, Option<&Part>)> = Vec::new();
@@ -596,7 +812,14 @@ impl<'a> Compiler<'a> {
                     y: shown.y,
                     w: shown.w,
                     h: shown.h,
-                    focus: *focus,
+                    // One that is steered is no plain one.
+                    focus: focus.point(),
+                    steer: None,
+                    paced: None,
+                    rect: Rect { x: shown.x as f32, y: shown.y as f32, w: shown.w as f32, h: shown.h as f32 },
+                    entry: Entry::default(),
+                    cutout: None,
+                    is_matte: false,
                     scale: scale_between(shown, phase, (to - 1) as f64 / fps, fps),
                     sound: *sound,
                     look: self.look(*look),
@@ -658,4 +881,22 @@ fn scale_between(shown: &Shown, start: f64, last: f64, fps: f64) -> Vec<Tween> {
         );
     }
     tweens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_written_with_three_digits_means_its_frame() {
+        for fps in [24.0, 25.0, 30.0, 30000.0 / 1001.0, 60.0] {
+            for n in 0..200 {
+                let seconds = n as f64 / fps;
+                for digits in [1e3, 1e4, 1e9] {
+                    assert_eq!(frame_at((seconds * digits).round() / digits, fps), n, "{n} at {fps}");
+                }
+            }
+        }
+        assert_eq!(frame_at(0.47, 30.0), 15);
+    }
 }

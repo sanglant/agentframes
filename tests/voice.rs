@@ -95,10 +95,18 @@ fn elevenlabs_audio_is_cached_once() {
     assert_eq!(spoken.text, "Kliknij żółty przycisk. Potem żółty przycisk znowu.");
     assert_eq!((spoken.starts.len(), spoken.ends.len()), (51, 51));
     let written = std::fs::metadata(&audio).unwrap().modified().unwrap();
-    let again = voice::load(dir.path(), &voice_of(json!({ "src": "polish.json" }))).unwrap();
-    assert_eq!(again.audio.as_ref(), Some(&audio));
-    assert_eq!(std::fs::metadata(&audio).unwrap().modified().unwrap(), written);
-    assert_eq!(std::fs::read_dir(audio.parent().unwrap()).unwrap().count(), 1, "no part file is left");
+    // The first answer is kept in memory, but that of a copy is not.
+    std::fs::copy(dir.join("polish.json"), dir.join("again.json")).unwrap();
+    for name in ["polish.json", "again.json"] {
+        let again = voice::load(dir.path(), &voice_of(json!({ "src": name }))).unwrap();
+        assert_eq!((again.audio.as_ref(), &again.text), (Some(&audio), &spoken.text));
+        assert_eq!(std::fs::metadata(&audio).unwrap().modified().unwrap(), written, "{name}");
+        assert_eq!(std::fs::read_dir(audio.parent().unwrap()).unwrap().count(), 1, "no part file is left");
+    }
+    let sound = std::fs::read(&audio).unwrap();
+    std::fs::remove_file(&audio).unwrap();
+    let back = voice::load(dir.path(), &voice_of(json!({ "src": "polish.json" }))).unwrap();
+    assert_eq!((back.audio.as_ref(), std::fs::read(&audio).unwrap() == sound), (Some(&audio), true), "a removed one comes back");
 }
 
 #[test]
@@ -238,22 +246,24 @@ fn bad_voice_files_are_errors() {
         std::fs::write(dir.join(name), text).unwrap();
     }
     let error = |voice: Value| format!("{:#}", voice::load(dir.path(), &voice_of(voice)).unwrap_err());
+    // In the words of the system, and in its language.
+    let gone = std::fs::metadata(dir.join("absent.json")).unwrap_err().to_string();
     let alone = [
-        ("absent.json", "No such file"),
+        ("absent.json", gone.as_str()),
         ("broken.json", "EOF"),
         ("lengths.json", "differ in length"),
         ("base64.json", "not base64"),
-        ("noise.json", "Failed to read"),
+        ("noise.json", "Failed to "),
         ("empty.json", "no audio"),
         ("backwards.json", "backwards"),
-        ("absent.wav", "No such file"),
+        ("absent.wav", &gone),
         ("picture.mp4", "no audio"),
     ];
     for (name, wrong) in alone {
         let message = error(json!({ "src": name }));
         assert!(message.contains(name) && message.contains(wrong), "{name}: {message}");
     }
-    let timed = [("absent.json", "No such file"), ("overlap.json", "backwards"), ("inverted.json", "backwards"), ("shape.json", "invalid")];
+    let timed = [("absent.json", gone.as_str()), ("overlap.json", "backwards"), ("inverted.json", "backwards"), ("shape.json", "invalid")];
     for (name, wrong) in timed {
         let message = error(json!({ "src": "vo.wav", "timings": name }));
         assert!(message.contains(name) && message.contains(wrong), "{name}: {message}");

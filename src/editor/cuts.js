@@ -6,6 +6,11 @@
 const OLD_JOINS = ["cut", "crossfade", "slide", "wipe", "morph"];
 const allJoins = () => S.kit ? kitOf("transitions") : OLD_JOINS.map(name => ({ name, about: "", length: 0.5, params: [] }));
 const joinSpec = kind => allJoins().find(spec => spec.name === kind);
+/** Cuts whose picture changes at once. In a J-cut the strip lies before the cut, because the new sound comes early. */
+const isPlainCut = kind => ["cut", "j-cut", "l-cut"].includes(kind);
+/** How it moves unless the film says otherwise. */
+const usualEase = kind => kind === "punch-in" ? "power3Out" : "power2InOut";
+const joinStart = join => join.kind === "j-cut" ? join.at - join.length : join.at;
 const WAYS = { left: "to the left", right: "to the right", up: "up", down: "down" };
 const usualWay = kind => joinSpec(kind)?.params.find(param => param.name === "direction")?.usual ?? (kind === "slide" ? "left" : "right");
 const joinName = join => `${nameOf(join.kind)}${["slide", "wipe"].includes(join.kind) ? ` ${WAYS[join.values.direction ?? usualWay(join.kind)] ?? ""}` : ""}`;
@@ -29,8 +34,8 @@ function joinOf(item) {
     if (i < 1) return null;
     [at, before, seconds] = [bar.from, queue[i - 1].id, bar.to - bar.from];
   }
-  const { kind = "cut", length, ease, ...values } = resolve(joinPath(item)).value ?? {}, isOn = kind !== "cut";
-  return { at, before, most: seconds, kind, length: isOn ? Math.min(length ?? joinSpec(kind)?.length ?? 0.5, seconds) : 0, values, ease: ease ?? "power2InOut" };
+  const { kind = "cut", length, ease, ...values } = resolve(joinPath(item)).value ?? {}, isOn = kind !== "cut", most = kind === "j-cut" ? Math.min(at, 30) : kind === "l-cut" ? Math.min(total() - at, 30) : seconds;
+  return { at, before, most, kind, length: isOn ? Math.min(length ?? joinSpec(kind)?.length ?? 0.5, most) : 0, values, ease: ease ?? usualEase(kind) };
 }
 
 function setJoin(item, change) {
@@ -42,15 +47,15 @@ function setJoin(item, change) {
   if (kind === "morph" && item.of !== "scene") return toast("Morph works between scenes only, because it follows their elements.");
   // A length that nobody has chosen changes with the kind.
   const isUsual = isNew || isOther && Math.abs(now.length - (joinSpec(now.kind)?.length ?? 0.5)) < 1e-3, length = change.length ?? (isUsual ? joinSpec(kind)?.length ?? 0.5 : now.length);
-  return act(() => write(joinPath(item), kind === "cut" ? undefined : joinValue(kind, { length: clamp(length, 1 / fps(), now.most), ease: change.ease ?? now.ease, values: { ...(isOther ? {} : now.values), ...change.values } })), kind === "cut" ? "Remove the transition" : isNew ? "Add a transition" : "Change the transition", () => { choose({ ...item }); if (change.kind) lookAt(item); });
+  return act(() => write(joinPath(item), kind === "cut" ? undefined : joinValue(kind, { length: clamp(length, 1 / fps(), now.most), ease: change.ease ?? (isOther && now.ease === usualEase(now.kind) ? undefined : now.ease), values: { ...(isOther ? {} : now.values), ...change.values } })), kind === "cut" ? "Remove the transition" : isNew ? "Add a transition" : "Change the transition", () => { choose({ ...item }); if (change.kind) lookAt(item); });
 }
 /** A transition as the film keeps it: without what is usual anyway. */
-const joinValue = (kind, { length, ease, values }) => ({ kind, length: ms(length), ...(ease && ease !== "power2InOut" && { ease }), ...Object.fromEntries(Object.entries(values ?? {}).filter(([, value]) => value !== undefined)) });
+const joinValue = (kind, { length, ease, values }) => ({ kind, length: ms(length), ...(ease && ease !== usualEase(kind) && { ease }), ...Object.fromEntries(Object.entries(values ?? {}).filter(([, value]) => value !== undefined)) });
 /** Puts the playhead into the middle of a transition, where it can be judged. */
 function lookAt(item) {
   const join = joinOf(item);
   if (!join) return;
-  S.t = snap(join.at + join.length / 2);
+  S.t = snap(joinStart(join) + join.length / 2);
   S.hold = false;
 }
 
@@ -88,7 +93,7 @@ function setLayerJoin(item, change) {
 function layerJoinOps(item, change) {
   const now = joinOf(item), isOn = (change.kind ?? now.kind) !== "cut", a = besideOf(item), b = asLayer(item), length = isOn ? onFrame(clamp(change.length ?? (now.length || 0.5), 1 / fps(), now.most)) : 0, ease = change.ease ?? now.ease;
   const stack = stackOf(b), isAbove = stack.indexOf(b.id) > stack.indexOf(a.id), over = isAbove ? b : a, home = timesOfItem(a), until = now.at + length, isVideo = read(a, "kind") === "video";
-  if (isVideo && until > home.begin + leftIn(read(a, "src"), read(a, "in") ?? 0) + 1e-3) throw new Error(`${a.id} has no more film for ${length.toFixed(2)} s after the cut. Trim its end first, or make the crossfade shorter.`);
+  if (isVideo && until > home.begin + leftIn(read(a, "src"), read(a, "in") ?? 0, speedAt(a)) + 1e-3) throw new Error(`${a.id} has no more film for ${length.toFixed(2)} s after the cut. Trim its end first, or make the crossfade shorter.`);
   if (until > home.end + 1e-3) throw new Error("The crossfade would last longer than the scene.");
   const model = motionModel(over), end = isAbove ? valueAt(model, "opacity", now.at + Math.max(now.length, length)) : 0, begin = isAbove ? 0 : now.kind === "cut" ? valueAt(model, "opacity", now.at - near()) : valueAt(model, "opacity", now.at);
   if (now.kind !== "cut") for (const own of model.entries) if (own.tracks.opacity && !own.preset) { const kept = own.tracks.opacity.filter(key => key.at < now.at - near() || key.at > now.at + now.length + near()); if (kept.length < own.tracks.opacity.length) { ownTracks(model, own); own.tracks.opacity = kept; } }
@@ -107,32 +112,32 @@ function viewJoin(item, wide) {
   if (!isOn && wide < 26 && !isPicked) return null;
   const label = isOn ? `${joinName(join)}, ${join.length.toFixed(2)} s, into ${item.id}` : `Cut to ${item.id}. Choose a transition.`;
   return h("div", { key, class: "join", role: "button", tabindex: "0", "aria-pressed": String(isPicked), "aria-label": label, title: S.isDragging ? null : isOn ? `${label}. Click to change it, drag its end for the length.` : label, "data-on": isOn, "data-target": !!isTarget, "data-drag": !!S.carry && S.carry.kind === "join",
-    style: isOn ? `left:${(join.at * pps).toFixed(1)}px;width:${Math.max(20, length * pps).toFixed(1)}px` : `left:${(join.at * pps - 10).toFixed(1)}px;width:20px`,
+    "data-early": join.kind === "j-cut", style: isOn ? `left:${(join.kind === "j-cut" ? join.at * pps - Math.max(20, length * pps) : join.at * pps).toFixed(1)}px;width:${Math.max(20, length * pps).toFixed(1)}px` : `left:${(join.at * pps - 10).toFixed(1)}px;width:20px`,
     onpointerdown: e => { e.stopPropagation(); if (e.button) return; isOn ? dragJoin(e, item, key, join) : openJoin(e.currentTarget, item); },
     onkeydown: e => {
       const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
       if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); openJoin(e.currentTarget, item); }
-      else if (by && isOn && !S.busy) { e.preventDefault(); e.stopPropagation(); setJoin(item, { length: join.length + by / fps() }); }
-    } }, icon("join"), isOn && length * pps > 84 && h("span", { class: "cut" }, nameOf(join.kind)), isOn && h("b", { class: "edge to", "data-edge": "to" }));
+      else if (by && isOn && !S.busy) { e.preventDefault(); e.stopPropagation(); setJoin(item, { length: join.length + by * (join.kind === "j-cut" ? -1 : 1) / fps() }); }
+    } }, icon("join"), isOn && length * pps > 84 && h("span", { class: "cut" }, nameOf(join.kind)), isOn && h("b", { class: `edge ${join.kind === "j-cut" ? "from" : "to"}`, "data-edge": "to" }));
 }
 function openJoin(node, item) {
   const rect = node.getBoundingClientRect();
-  const { at, length } = joinOf(item);
+  const join = joinOf(item), at = joinStart(join), { length } = join;
   if (S.t < at || S.t > at + length) seek(at + length / 2, true);
   choose(item);
   setTimeout(() => { S.pick && openPop({ kind: "join" }, rect); });
 }
 function dragJoin(e, item, key, join) {
-  const pps = zoom(), node = e.currentTarget, sticky = edges(), isEdge = !!e.target.dataset.edge || join.length * pps < 30;
+  const pps = zoom(), node = e.currentTarget, sticky = edges(), isEdge = !!e.target.dataset.edge || join.length * pps < 30, way = join.kind === "j-cut" ? -1 : 1;
   let length = join.length;
   follow(e, {
     scroller: $("lanes"),
     click: () => openJoin(node, item),
     cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
-      if (!isEdge) { S.live = { tip: "A transition starts at the cut. Drag its end to change the length." }; return paint(); }
-      const stuck = stick([join.at + join.length + dx / pps], sticky, e);
-      length = clamp(join.length + dx / pps + stuck.by, 1 / fps(), Math.min(join.most, 10));
+      if (!isEdge) { S.live = { tip: way < 0 ? "The sound begins here and the picture at the cut. Drag the start to change the length." : "A transition starts at the cut. Drag its end to change the length." }; return paint(); }
+      const stuck = stick([join.at + way * join.length + dx / pps], sticky, e);
+      length = clamp(join.length + way * (dx / pps + stuck.by), 1 / fps(), Math.min(join.most, 10));
       if (item.of !== "layer") tryLive(() => write(joinPath(item), { ...resolve(joinPath(item)).value, length: ms(length) }));
       S.live = { join: { key, length }, guide: stuck.guide, tip: `${joinName(join)}, ${length.toFixed(2)} s` };
       paint();
@@ -170,7 +175,8 @@ const joinKey = item => `join-${item.of}-${item.scene ?? ""}-${item.id}`;
 /** The cut with this transition at one of its moments, drawn by the engine. */
 function joinPicture(key, item, spec, n) {
   const join = joinOf(item), isNow = spec.name === join.kind, length = spec.name === "cut" ? 0.5 : Math.min(isNow ? join.length : spec.length, join.most), share = (n + 0.5) / JOIN_FRAMES;
-  const t = spec.name === "cut" ? join.at + (share < 0.5 ? -1 : 0.5) / fps() : join.at + length * share;
+  // Where the picture jumps, the last one before the cut comes first, and a closer one is soon there.
+  const isJump = ["punch-in", "match"].includes(spec.name), t = isPlainCut(spec.name) || isJump && share < 0.3 ? join.at + (share < 0.5 ? -1 : 0.5) / fps() : isJump ? join.at + length * (share - 0.3) / (spec.name === "match" ? 0.7 : 0.2) : join.at + length * share;
   return wish(`tile|${key}|${spec.name}|${n}${isNow ? code(JSON.stringify([join.values, join.length, join.ease])) : ""}`, async () => {
     const isFresh = () => { const now = joinOf(item); return !!now && joinContext(item, now) === key; };
     const blob = await draftPicture(() => isFresh() && { output: S.out, t: ms(t), w: Math.round(TILE[0] * Math.min(2, devicePixelRatio)), ops: isNow ? [] : item.of === "layer" ? layerJoinOps(item, { kind: spec.name, length }) : write(joinPath(item), spec.name === "cut" ? undefined : joinValue(spec.name, { length })) });
@@ -206,6 +212,7 @@ function viewJoinPop() {
   return [h("header", { key: "head", class: "pophead" }, h("b", { class: "cut" }, joinTitle(item, join)), h("button", { class: "bare", title: "Play the cut over and over (Shift Space)", onclick: loopMove }, icon(S.loop ? "pause" : "loop"), S.loop ? "Stop" : "Loop"), iconButton("x", "Close", { onclick: closePop })),
     viewGalleryBody(pop, [["all", "Transitions", tiles(kinds)]], { placeholder: kinds.length > 6 ? "Search transitions…" : null, about: isOn ? [h("b", { key: "now", style: "color:var(--ink)" }, joinName(join)), " ", joinSpec(join.kind)?.about ?? ""] : "Point at one to see it on this cut." }),
     isOn && h("div", { key: "values", class: "joinvalues" }, viewJoinLength(item, join), viewJoinValues(item, join),
+      ["match", "cutout"].includes(join.kind) && h("p", { key: "marks", class: "soft" }, `It goes by ${join.kind === "match" ? "a face" : "a person"}, unless you mark a thing in the properties on the right.`),
       join.kind === "morph" && h("p", { key: "morph", class: "soft" }, (n => n ? `${plural(n, "element")} will travel. The properties on the right show which.` : "Nothing is in both scenes yet. The properties on the right show how to match things.")(matchesOf(item).travels.length)))];
 }
 
@@ -217,13 +224,13 @@ function viewCut(item) {
   const change = e => openPop({ kind: "join" }, (document.querySelector('.join[aria-pressed="true"]') ?? e.currentTarget).getBoundingClientRect());
   return h("div", { key: `cut-${item.id}`, class: "body tight" }, viewTitle("join", `${join.before} to ${item.id}`, what),
     h("section", { key: "kind" }, h("div", { class: "joinnow" }, viewTileOf({ ...now, url: now.picture(), picture: null, isOn: null, name: isOn ? nameOf(join.kind) : "Cut", id: "now", "aria-haspopup": "dialog", choose: change }), h("div", { class: "f" }, h("p", { class: "soft" }, spec?.about ?? (S.kit ? `There is no transition called “${join.kind}”.` : "")), h("button", { "aria-haspopup": "dialog", class: isOn ? null : "main", onclick: change }, isOn ? "Change…" : "Choose…"))),
-      isOn && h("div", { key: "values", class: "fxvalues" }, viewJoinValues(item, join)),
+      isOn && h("div", { key: "values", class: "fxvalues" }, viewJoinValues(item, join)), viewJoinFaults(item, join), viewJoinSound(item, join), viewJoinMarks(item, join),
       isOn && h("div", { class: "pair" }, numberField("Length", { path: `join/${item.of}/${item.scene ?? ""}/${item.id}`, value: ms(join.length), look: () => ms(joinOf(item)?.length ?? 0), ops: value => joinOps(item, { length: value }), unit: "s", least: ms(1 / fps()), step: 0.1 })),
-      isOn && h("p", { class: "soft" }, item.of === "layer" ? `${join.before} goes on below for that time.` : "It starts at the cut and moves nothing in time: the scene, voice and music after it stay where they are."),
+      isOn && h("p", { class: "soft" }, item.of === "layer" ? `${join.before} goes on below for that time.` : join.kind === "j-cut" ? "The picture cuts here, and the new sound begins that much earlier. The new video needs a sound, and something before its start in the file." : join.kind === "l-cut" ? "The picture cuts here, and the old sound goes on for that long. The old video needs a sound." : join.kind === "punch-in" ? "It stays closer until the next cut." : "It starts at the cut and moves nothing in time: the scene, voice and music after it stay where they are."),
       spot && spot.shared.length > 0 && isOn && h("p", { class: "soft" }, `Also in ${spot.shared.map(out => out.name).join(", ")}.`),
       h("div", { class: "acts" }, h("button", { onclick: loopMove }, icon("loop"), S.loop ? "Stop" : "Play in a loop"), isOn && h("button", { onclick: () => setJoin(item, { kind: "cut" }) }, icon("bin"), "Remove"))),
     join.kind === "morph" && viewMatches(item, join),
-    isOn && h("section", { key: "ease" }, h("h3", { class: "lab" }, "How it moves"), viewEases(join.ease, ease => setJoin(item, { ease }))),
+    isOn && !isPlainCut(join.kind) && h("section", { key: "ease" }, h("h3", { class: "lab" }, "How it moves"), viewEases(join.ease, ease => setJoin(item, { ease }))),
     back(item.of === "scene" ? item.id : item.scene ?? S.sel));
 }
 /** Only the length, for a field that saves while someone types. */

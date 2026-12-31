@@ -1,6 +1,7 @@
 .agentframes/
 target/
 /npm/agentframes
+/npm/agentframes.exe
 *.tgz
 /out/
 /film.json

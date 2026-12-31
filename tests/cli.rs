@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 use agentframes::project::Project;
 use agentframes::video;
-use common::{ffmpeg, small, write, TempDir};
+use common::{ffmpeg, small, write, TempDir, AWKWARD};
 use serde_json::{json, Value};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_agentframes");
@@ -28,7 +28,7 @@ fn told(args: &[&str], input: &str, code: i32) -> Value {
 
 /// A new film in a folder whose name needs care.
 fn film(dir: &TempDir) -> String {
-    let folder = dir.join("Film \"Zażółć\" d'Arc");
+    let folder = dir.join(AWKWARD);
     told(&["new", folder.to_str().unwrap(), "--json"], "", 0);
     folder.to_str().unwrap().into()
 }
@@ -215,8 +215,10 @@ fn mcp() {
             "add_format",
             "assets",
             "listen",
+            "look",
             "tighten",
             "beats",
+            "velocity",
             "transcribe",
             "speech_programs",
             "timeline",
@@ -306,6 +308,8 @@ fn the_editor_server() {
     assert_eq!(http(port, "POST", "/api/edit", "Content-Type: text/plain\r\n", &edit).0, 403);
     assert_eq!(http(port, "POST", "/api/edit", &format!("{json_head}Origin: http://evil.example\r\n"), &edit).0, 403);
     assert_eq!(http(port, "GET", "/api/film", "Host: evil.example\r\n", "").0, 403);
+    let from = |path: &str, site: &str| http(port, "GET", path, &format!("Sec-Fetch-Site: {site}\r\n"), "").0;
+    assert_eq!((from("/api/film", "cross-site"), from("/api/film", "same-origin"), from("/", "cross-site")), (403, 200, 200));
     assert_eq!(http(port, "POST", "/api/edit", json_head, &edit).0, 200);
     let late = edit.replace("By hand", "Too late");
     assert_eq!(http(port, "POST", "/api/edit", json_head, &late).0, 409);

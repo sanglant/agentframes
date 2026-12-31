@@ -1,13 +1,16 @@
 //! A film as people and agents write it: `script.json` and `template.json`.
 
 mod accept;
+pub mod camera;
 pub mod check;
 pub mod compile;
 mod content;
+pub mod cutout;
 pub mod cutting;
 mod diff;
 pub mod files;
 pub mod film;
+pub mod focus;
 pub mod format;
 pub mod grow;
 pub mod history;
@@ -20,12 +23,15 @@ mod motion;
 mod nodes;
 pub mod notes;
 pub mod ops;
+pub mod pace;
 mod path;
 mod read;
 mod refs;
 pub mod review;
 pub mod sound;
 pub mod speech;
+mod steer;
+mod stretch;
 pub mod subtitles;
 mod text;
 mod transition;
@@ -36,6 +42,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
+
+use crate::system;
 
 use check::Finding;
 use format::{Script, Template};
@@ -61,7 +69,7 @@ impl Project {
 
     fn parse(dir: &Path, script: &str, template: &str) -> Result<Project> {
         let read = |name: &str, text: &str| -> Result<Value> {
-            let path = dir.join(name);
+            let (path, text) = (dir.join(name), system::unmarked(text));
             let _: read::NoKeyTwice = serde_json::from_str(text).with_context(|| path.display().to_string())?;
             let value: Value = serde_json::from_str(text).with_context(|| path.display().to_string())?;
             ensure!(value.is_object(), "{}: the file must hold one JSON object", path.display());

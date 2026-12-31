@@ -7,6 +7,8 @@ use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 
 use super::format::Voice;
+use crate::live::Kept;
+use crate::system;
 use crate::video;
 
 /// Seconds for a character of a planned voice, and for the pause after a sentence.
@@ -36,6 +38,7 @@ pub struct Caption {
     pub text: String,
 }
 
+#[derive(Clone)]
 struct Letter {
     c: char,
     start: f64,
@@ -88,9 +91,22 @@ fn read(dir: &Path, v: &Voice) -> Result<Spoken> {
     let elevenlabs = src.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let (audio, letters) = if elevenlabs {
         ensure!(v.timings.is_none(), "{}: an ElevenLabs file has its own times, so remove `timings`", name());
-        let response: Response = read_json(&src)?;
-        let letters = aligned(response.alignment).with_context(name)?;
-        (cached(dir, &response.audio_base64).with_context(name)?, letters)
+        // Every picture in the editor asks for all voices, and such a file is megabytes of text.
+        static KNOWN: Kept<(PathBuf, Vec<Letter>)> = Kept::new(64 << 20);
+        let take = || {
+            let response: Response = read_json(&src)?;
+            let letters = aligned(response.alignment).with_context(name)?;
+            Ok((cached(dir, &response.audio_base64).with_context(name)?, letters))
+        };
+        let known =
+            KNOWN.get(&src, "", || take().map(|(audio, letters)| ((audio, letters.clone()), letters.len() * size_of::<Letter>())))?;
+        // The cache may have been cleared since.
+        if known.0.exists() {
+            system::touch(&known.0);
+            known
+        } else {
+            take()?
+        }
     } else {
         std::fs::metadata(&src).with_context(name)?;
         let letters = match &v.timings {
@@ -145,7 +161,8 @@ fn planned(text: &str) -> Spoken {
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let name = || path.display().to_string();
-    serde_json::from_slice(&std::fs::read(path).with_context(name)?).with_context(name)
+    let text = std::fs::read(path).with_context(name)?;
+    serde_json::from_slice(text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text)).with_context(name)
 }
 
 fn aligned(a: Alignment) -> Result<Vec<Letter>> {
@@ -204,7 +221,7 @@ fn cached(dir: &Path, encoded: &str) -> Result<PathBuf> {
     if !mp3.exists() {
         std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
         let part = folder.join(format!("{hash}.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let written = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, &mp3));
+        let written = std::fs::write(&part, bytes).and_then(|()| system::settle(&part, &mp3));
         written.inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| mp3.display().to_string())?;
     }
     Ok(mp3)

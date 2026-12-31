@@ -123,7 +123,7 @@ function deleteOps(item) {
 }
 function deleteMany() {
   const all = allPicked().filter(item => !barsTo(item).slice(0, -1).some(bar => allPicked().some(other => other.id === bar.id && other.scene === item.scene)));
-  act(() => all.flatMap(deleteOps), `Delete ${all.length} elements`, () => { S.pick = null; S.more = []; }).then(seq => seq && toast(`Deleted ${plural(all.length, "element")}`, undoStep(seq), "info"));
+  act(() => [...forgetViews(all), ...all.flatMap(deleteOps)], `Delete ${all.length} elements`, () => { S.pick = null; S.more = []; }).then(seq => seq && toast(`Deleted ${plural(all.length, "element")}`, undoStep(seq), "info"));
 }
 
 // ---------- The clipboard: elements between scenes
@@ -266,7 +266,7 @@ function closeGap(item = S.pick) {
   const { begin, stop } = timesOfItem(item), by = stop - begin, all = item.source === "film" ? list(S.line.elements).map(bar => [ofFilm(bar.id), bar]) : lineScene(item.scene).elements.filter(bar => bar.source === "scene").map(bar => [ofScene(item.scene, bar.id), bar]);
   const later = all.filter(([other, bar]) => bar.timed && bar.from >= stop - 1e-3 && !isSame(other, item)).map(([other]) => other);
   if (homeOf(item).over) return deleteItem(item);
-  tryTo(() => [...deleteOps(item), ...later.flatMap(other => { const now = timesOfItem(other); return moveOps(other, { from: now.begin - by, to: now.stop - by }, now); })], "Delete and close the gap", () => { S.pick = null; })
+  tryTo(() => [...forgetViews([item]), ...deleteOps(item), ...later.flatMap(other => { const now = timesOfItem(other); return moveOps(other, { from: now.begin - by, to: now.stop - by }, now); })], "Delete and close the gap", () => { S.pick = null; })
     .then(seq => seq && toast(`Deleted ${item.id}. ${later.length ? `${plural(later.length, "later layer")} of ${item.source === "film" ? "the film" : item.scene} start${later.length === 1 ? "s" : ""} ${by.toFixed(2)} s earlier.` : "Nothing came after it."}`, undoStep(seq), "info"));
 }
 const wholeFrames = seconds => ms(Math.floor(seconds * fps() + 1e-3) / fps());

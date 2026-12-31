@@ -1,13 +1,16 @@
 //! The files a film is made from: bringing them into the project, listing them, and small views of them.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
-use super::media::{clear_decoder, part_of};
+use super::media::{clear_decoder, each, part_of};
+use crate::live::Kept;
+use crate::system;
 use crate::video::{self, literal};
 
 const FOLDER: &str = "assets";
@@ -59,11 +62,15 @@ pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
     let name = name.trim_start_matches('.');
     let known = || KINDS.iter().flat_map(|(_, extensions)| extensions.iter().copied()).collect::<Vec<_>>().join(", ");
     ensure!(kind_of(Path::new(name)).is_some(), "\"{name}\" cannot be used in a film; these can: {}", known());
+    ensure!(system::is_file_name(name), "\"{name}\" cannot be the name of a file");
     let folder = dir.join(FOLDER);
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     let part = part_of(&folder.join("import"), "");
     let kept = (|| {
-        std::io::copy(&mut content, &mut std::fs::File::create(&part)?)?;
+        let mut file = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&part)?);
+        std::io::copy(&mut content, &mut file)?;
+        file.flush()?;
+        drop(file);
         let hash = |path: &Path| -> Result<blake3::Hash> {
             let mut hasher = blake3::Hasher::new();
             hasher.update_reader(std::fs::File::open(path)?)?;
@@ -78,9 +85,9 @@ pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
                 if hash(&path)? != own {
                     continue;
                 }
-                std::fs::remove_file(&part)?;
+                system::remove(&part)?;
             } else {
-                std::fs::rename(&part, &path)?;
+                system::rename(&part, &path)?;
             }
             return Ok(format!("{FOLDER}/{name}"));
         }
@@ -101,7 +108,8 @@ pub fn keep_timings(dir: &Path, src: &str, language: &str, words: &[(f64, f64, S
     for name in names {
         let path = folder.join(&name);
         match std::fs::read_to_string(&path) {
-            Ok(known) if known == text => {}
+            // Git may have written the ends of its lines in the way of Windows.
+            Ok(known) if known == text || cfg!(windows) && known.replace("\r\n", "\n") == text => {}
             Ok(_) => continue,
             Err(_) => std::fs::write(&path, &text).with_context(|| path.display().to_string())?,
         }
@@ -130,13 +138,20 @@ pub fn list(dir: &Path) -> Vec<Asset> {
         }
     }
     paths.sort();
-    let names = paths.iter().filter_map(|path| path.strip_prefix(dir).ok()?.to_str().map(String::from));
-    names.filter_map(|src| describe(dir, src).ok()).collect()
+    let names = paths.iter().filter_map(|path| system::as_written(path.strip_prefix(dir).ok()?));
+    let names: Vec<String> = names.collect();
+    // In several threads, because a program looks at each file.
+    each(&names, |src| describe(dir, src.clone())).into_iter().flatten().collect()
 }
 
 /// How loud a file is over its length: the largest value, from 0 to 1, of each of `count` equal parts.
 pub fn peaks(path: &Path, count: usize) -> Result<Vec<f32>> {
+    static KNOWN: Kept<Arc<Vec<f32>>> = Kept::new(16 << 20);
     ensure!((1..=20000).contains(&count), "the number of parts must be from 1 to 20000");
+    KNOWN.get(path, &count.to_string(), || Ok((Arc::new(listen(path, count)?), count * 4))).map(|peaks| peaks.to_vec())
+}
+
+fn listen(path: &Path, count: usize) -> Result<Vec<f32>> {
     let mut c = video::ffmpeg();
     c.arg("-i").arg(literal(path)).args(["-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]);
     let out = output(c)?;
@@ -148,6 +163,12 @@ pub fn peaks(path: &Path, count: usize) -> Result<Vec<f32>> {
 
 /// A small JPEG of a picture, or of a video at this time. What one can see through lies on grey.
 pub fn thumb(path: &Path, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    static KNOWN: Kept<Arc<Vec<u8>>> = Kept::new(64 << 20);
+    let make = || shrink(path, seconds, width).map(|picture| (picture.len(), Arc::new(picture))).map(|(size, picture)| (picture, size));
+    KNOWN.get(path, &format!("{seconds:.3} {width}"), make).map(|picture| picture.to_vec())
+}
+
+fn shrink(path: &Path, seconds: f64, width: usize) -> Result<Vec<u8>> {
     let mut c = video::ffmpeg();
     let media = video::glance(path)?;
     c.args(clear_decoder(&media));

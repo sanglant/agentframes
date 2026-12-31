@@ -61,8 +61,8 @@ const S = {
   /** What is selected besides the scene `sel`: `{kind, id, scene, source}`; `kind` is element, clip, voice or audio. */
   pick: null, inside: null, scope: "scene",
   boxes: { key: null, scene: null, all: [] },
-  /** What a pointer is changing right now, or has just changed until the film with it has been read. */
-  live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
+  /** What a pointer is changing right now, or has just changed until the film with it has been read; what arrow keys are changing. */
+  live: null, rest: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
   /** The tool in the hand, what is being drawn with it, and the points of the pen. */
@@ -105,12 +105,14 @@ const clamp = (value, least, most) => Math.min(Math.max(value, least), Math.max(
 const ms = seconds => Math.round(seconds * 1000) / 1000;
 const px = value => Math.round(value * 10) / 10;
 const fileName = src => String(src ?? "").split("/").pop();
+/** A path of this computer, which has `\\` on Windows and is otherwise compared and cut as text. */
+const slashed = path => /^([A-Za-z]:|\\\\)/.test(path ?? "") ? path.replaceAll("\\", "/") : path;
 const nameOf = name => name[0].toUpperCase() + name.slice(1).replace(/[_-]/g, " ");
 const cutText = (text, longest) => text.length > longest ? text.slice(0, longest - 1) + "…" : text;
 
 /** Follows a pointer from its press on: `move` once it has gone 3 pixels, then `end`, or `click` if it never did. A
  *  `scroller` moves on by itself while the pointer waits near one of its sides, which counts as distance. */
-function follow(e, { move, end, click, cancel, scroller }) {
+function follow(e, { move, end, click, cancel, scroller, isFree }) {
   if (e.button) return;
   const x = e.clientX, y = e.clientY;
   const left = scroller?.scrollLeft ?? 0, top = scroller?.scrollTop ?? 0;
@@ -130,8 +132,8 @@ function follow(e, { move, end, click, cancel, scroller }) {
   const moved = next => {
     last = next;
     if (!isMoving && Math.hypot(next.clientX - x, next.clientY - y) < 3) return;
-    // A change that is still being saved would make this one start from old numbers.
-    if (!isMoving && S.busy) return;
+    // A change that is still being saved would make this one start from old numbers, unless it `isFree` of them.
+    if (!isMoving && S.busy && !isFree) return;
     isMoving = true;
     move?.(held());
   };
@@ -151,6 +153,8 @@ function follow(e, { move, end, click, cancel, scroller }) {
   const key = e => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
     else if (["Shift", "Alt", "Control"].includes(e.key) && isMoving) { e.preventDefault(); last = { clientX: last.clientX, clientY: last.clientY, shiftKey: e.shiftKey, altKey: e.altKey, target: last.target }; move?.(held()); }
+    // An undo or a delete under a pointer that is dragging would change what it holds, and its end would write the old state again.
+    else if (e.type === "keydown" && isMoving) { e.preventDefault(); e.stopPropagation(); }
   };
   S.isDragging = true;
   gesture++;

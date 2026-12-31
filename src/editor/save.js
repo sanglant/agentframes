@@ -23,13 +23,17 @@ const readLine = out => api(`/api/timeline${out ? `?output=${encodeURIComponent(
 async function load() {
   const asked = S.out;
   let film, check, history, line;
+  // The check looks at a video that is followed or stabilized, which can take seconds the first time. Nobody waits for that.
+  const checking = api("/api/check").catch(error => ({ error }));
   try {
-    [film, check, history, line] = await Promise.all([api("/api/film"), api("/api/check"), api(`/api/history?count=${S.reach}`), readLine(S.out)]);
+    [film, history, line] = await Promise.all([api("/api/film"), api(`/api/history?count=${S.reach}`), readLine(S.out)]);
+    check = await Promise.race([checking, pause(S.film ? 250 : 1500)]);
+    if (check?.error) throw check.error;
   } catch (e) {
     if (e.isOffline) S.offline = true; else S.broken = e.message;
     return render();
   }
-  const first = !S.film, wasAt = S.changes.at(-1)?.seq ?? 0, before = timesOf(S.sel), changed = S.film?.revision !== film.revision;
+  const first = !S.film, wasAt = S.changes.at(-1)?.seq ?? 0, before = timesOf(S.sel), changed = S.film?.revision !== film.revision, view = S.pick?.kind === "view" ? viewsIn(S.pick.scene)[Number(S.pick.id)] : null;
   S.changes = history.changes;
   // Every undo adds an entry, so a long chain of them reaches back behind the ones that were read. More are slow to read.
   const seqs = new Set(S.changes.map(change => change.seq));
@@ -38,9 +42,11 @@ async function load() {
     S.changes = (await api(`/api/history?count=${S.reach}`).catch(() => history)).changes;
   }
   // From here to the choice of the output nothing may wait, or a picture would be asked of an output that is not there.
-  Object.assign(S, { film, line, findings: check.findings, broken: null, offline: false });
+  Object.assign(S, { film, line, findings: check?.findings ?? S.findings, checking: check ? null : film.revision, broken: null, offline: false });
+  if (!check) checking.then(late => { if (S.checking !== film.revision) return; S.checking = null; if (late.revision === S.film.revision) S.findings = late.findings; render(); });
   if (changed) { S.blocked.clear(); S.playError = null; }
   // Selecting something new waits for the film that has it.
+  if (view) keepView(view);
   const landing = S.landing;
   S.landing = null;
   landing?.();
@@ -179,7 +185,21 @@ function useMine(path) {
   save(path);
 }
 const useTheirs = path => { S.drafts.delete(path); render(); };
-const flush = () => Promise.all([...S.drafts.values()].filter(draft => draft.state === "typing" && !draft.problem).map(draft => save(draft.path)));
+/** Arrow keys change a value many times: `live` or something else shows it at once, and `write` sends it when they rest. */
+function restKeys(key, write, live) {
+  if (S.rest && S.rest.key !== key) endRest();
+  clearTimeout(S.rest?.timer);
+  S.rest = { key, write, live, timer: setTimeout(endRest, REST) };
+}
+function endRest() {
+  const { rest } = S;
+  if (!rest) return;
+  clearTimeout(rest.timer);
+  S.rest = null;
+  return rest.write();
+}
+/** Also what the arrow keys have changed and is waiting for them to rest. */
+const flush = () => Promise.all([S.marking?.timer && endMarking(), endRest(), ...[...S.drafts.values()].filter(draft => draft.state === "typing" && !draft.problem).map(draft => save(draft.path))]);
 const reason = e => e.told?.details?.[0]?.message ? bare(e.told.details[0].message) : e.message;
 const bare = message => message.replace(/^(script|template)\/\S+: (?=\S)/, "");
 
@@ -190,19 +210,14 @@ async function act(make, label, after, base) {
   S.busy++;
   await flush();
   return serial(async () => {
+    let ops = null;
     try {
-      const ops = make();
+      ops = make();
       if (!ops?.length) return;
       render();
-      const send = base => api("/api/edit", { base, ops });
-      let told;
-      try {
-        told = await send(base ?? S.film.revision);
-      } catch (e) {
-        const from = S.changes.findIndex(change => change.revision === base);
-        if (e.status !== 409 || !base || base === S.film.revision || from < 0 || !S.changes.slice(from + 1).every(change => S.own.has(change.seq))) throw e;
-        told = await send(S.film.revision);
-      }
+      // What this page itself has saved since then is no conflict. An undo gives a film its old revision back, so the last counts.
+      const from = S.changes.findLastIndex(change => change.revision === base), isOwn = from >= 0 && S.changes.slice(from + 1).every(change => S.own.has(change.seq));
+      const told = await api("/api/edit", { base: base && !isOwn ? base : S.film.revision, ops });
       S.own.add(told.seq);
       fields.set(told.seq, field);
       S.clash = null;
@@ -217,7 +232,7 @@ async function act(make, label, after, base) {
       else toast(`${label}: ${reason(e)}`);
     } finally {
       S.busy--;
-      if (!S.busy) S.live = null;
+      if (!S.busy) S.live = S.rest?.live ?? null;
       settleLive();
       render();
       wantPicture();
@@ -343,6 +358,7 @@ const redo = () => takeBack(nextRedo);
 function place(path) {
   const [root, kind, id, ...rest] = path.replace(/\/\/\w+$/, "").split("/");
   const tail = rest.filter(step => !["fields", "elements", "overrides", "clips"].includes(step)).join(" · ");
+  if (root === "script" && kind === "scenes" && rest[0] === "camera") return `the camera of ${id}`;
   if (root === "script" && kind === "scenes") return id ? `${id}${tail ? " · " + tail : ""}` : "the order of scenes";
   if (root === "template" && kind === "tokens") {
     const [name, ...inner] = rest;

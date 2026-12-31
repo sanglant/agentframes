@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use agentframes::project::film::Export;
 use agentframes::project::history::Author;
 use agentframes::project::notes::By;
 use agentframes::render::{self, RenderOptions};
-use agentframes::{agents, app, mcp, server};
+use agentframes::{agents, app, mcp, server, system};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -22,10 +22,12 @@ agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes listen <project> <file>
+agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
+agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow] [--output NAME]
 agentframes speech [project]
-agentframes effects [word]                   effects, transitions, eases and blend modes, all or those that fit a word
+agentframes effects [word]                   effects, transitions, masks, eases and blend modes, all or those that fit a word
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -56,8 +58,10 @@ const COMMANDS: &[&str] = &[
     "add-format",
     "assets",
     "listen",
+    "look",
     "tighten",
     "beats",
+    "velocity",
     "speech",
     "effects",
     "transcribe",
@@ -74,6 +78,9 @@ const COMMANDS: &[&str] = &[
     "measure",
     "help",
 ];
+
+/// How to get FFmpeg here.
+const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` and then a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
 const FLAGS: &[&str] = &["--wait", "--open"];
@@ -164,8 +171,7 @@ fn main() {
 fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     // These only print, so whoever has read enough, such as `head`, may end them. Others write to programs of their own.
     if ["effects", "schema", "get", "history", "help"].contains(&command) {
-        // SAFETY: nothing else runs yet that could rely on the signal being ignored.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        system::end_quietly();
     }
     let is_folder = command.is_empty() || command == "--port" || !COMMANDS.contains(&command) && Path::new(command).is_dir();
     if is_folder {
@@ -184,8 +190,10 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "note" => &["--scene", "--element", "--clip", "--at", "--to", "--remove"],
         "answer" => &["--open"],
         "open" => &["--port"],
+        "look" => &["--at", "-o"],
         "tighten" => &["--pause"],
         "beats" => &["--every", "--output"],
+        "velocity" => &["--track", "--slow", "--every", "--frames", "--output"],
         "transcribe" => &["--scene", "--language", "--with"],
         "new" | "get" | "import" | "assets" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
@@ -236,8 +244,8 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
     args.only(match command {
-        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "beats" | "transcribe" | "note" => 2,
-        "tighten" | "answer" => 3,
+        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" => 2,
+        "tighten" | "answer" | "velocity" => 3,
         _ => 1,
     })?;
     let told = match command {
@@ -251,11 +259,28 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?))?,
         "assets" => app::assets(dir)?,
         "listen" => app::listen(dir, args.nth(1, "the file")?)?,
+        "look" => {
+            let (file, at) = (args.nth(1, "the file")?, args.number("--at")?.unwrap_or(0.0));
+            let (mut told, picture) = app::looked(dir, file, at, 1920)?;
+            if let Some(out) = args.get("-o") {
+                std::fs::write(out, picture).with_context(|| out.to_string())?;
+                told["picture"] = json!(out);
+            }
+            told
+        }
         "tighten" => {
             let (scene, clip) = (args.nth(1, "the scene")?, args.nth(2, "the clip")?);
             app::tighten(dir, scene, clip, args.number("--pause")?.unwrap_or(app::PAUSE), Author::Agent)?
         }
         "beats" => app::beats(dir, args.nth(1, "the track")?, args.number("--every")?.unwrap_or(1), output, Author::Agent)?,
+        "velocity" => {
+            let (scene, video) = (args.nth(1, "the scene")?, args.nth(2, "the clip or video")?);
+            let Some(track) = args.get("--track") else { return usage("--track is missing: the music") };
+            let frames = serde_json::from_value(json!(args.get("--frames").unwrap_or("flow")))
+                .or_else(|_| usage("--frames is sharp, blend or flow"))?;
+            let how = app::Velocity { slow: args.number("--slow")?.unwrap_or(0.4), every: args.number("--every")?.unwrap_or(1), frames };
+            app::velocity(dir, scene, video, track, how, output, Author::Agent)?
+        }
         "transcribe" => {
             let Ok(what) = app::spoken(args.plain.get(1).map(String::as_str), args.get("--scene")) else {
                 return usage("transcribe needs either a file or --scene");
@@ -329,7 +354,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         _ => unreachable!("every command is handled"),
     };
     let is_fine = command != "check" || told["errors"] == 0;
-    if args.json || ["get", "assets", "timeline", "listen"].contains(&command) {
+    if args.json || ["get", "assets", "timeline", "listen", "look"].contains(&command) {
         println!("{told:#}");
     } else {
         show(command, &told);
@@ -342,11 +367,11 @@ fn begin(args: &Args) -> Result<()> {
     args.only(1)?;
     let dir = Path::new(args.plain.first().map_or(".", String::as_str));
     for program in ["ffmpeg", "ffprobe"] {
-        let answer = Command::new(program).arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        ensure!(answer.is_ok(), "{program} is missing; AgentFrames needs FFmpeg, for example `sudo apt install ffmpeg`");
+        let answer = system::command(program).arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        ensure!(answer.is_ok(), "{program} is missing; AgentFrames needs FFmpeg, for example `{INSTALL}");
     }
     if !app::has_film(dir) {
-        let whole = dir.canonicalize().with_context(|| dir.display().to_string())?;
+        let whole = system::full(dir).with_context(|| dir.display().to_string())?;
         if !app::is_empty(dir) {
             ensure!(
                 std::io::stdin().is_terminal(),
@@ -373,7 +398,7 @@ fn operations(file: &str) -> Result<Value> {
     } else {
         text = std::fs::read_to_string(file).with_context(|| file.to_string())?;
     }
-    serde_json::from_str(&text).context("the operations are not JSON")
+    serde_json::from_str(system::unmarked(&text)).context("the operations are not JSON")
 }
 
 /// The answer in words.
@@ -438,10 +463,12 @@ fn effects(told: &Value) {
                 Some("choice") => param["words"].as_array().into_iter().flatten().map(word).collect::<Vec<_>>().join(" | "),
                 _ => word(&param["usual"]),
             };
+            // One without a usual value follows from the others.
+            let limits = limits.trim_start_matches("null, ");
             println!("      {:<12} {limits:<28} {}", word(&param["name"]), word(&param["about"]));
         }
     };
-    for (title, all) in [("EFFECTS", &told["effects"]), ("TRANSITIONS", &told["transitions"])] {
+    for (title, all) in [("EFFECTS", &told["effects"]), ("TRANSITIONS", &told["transitions"]), ("MASKS", &told["masks"])] {
         for (i, one) in all.as_array().into_iter().flatten().enumerate() {
             if i == 0 {
                 println!("{title}");

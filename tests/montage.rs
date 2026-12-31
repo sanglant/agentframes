@@ -178,3 +178,17 @@ fn the_timeline_and_where_things_are() {
     assert!(app::thumb(dir.path(), "in.mkv", 1.0, 100).unwrap().starts_with(&[0xff, 0xd8]));
     assert!(app::thumb(dir.path(), "script.json", 0.0, 100).is_err());
 }
+
+/// The editor moves an element in the pixels of its scene, also while the camera is close.
+#[test]
+fn boxes_tell_where_the_camera_is() {
+    let dir = TempDir::new();
+    let over = json!({"id": "over", "kind": "rect", "x": 0, "y": 0, "w": 20, "h": 20, "fill": "#ffffff"});
+    let mut p = project(&dir, json!([over]));
+    p.script["scenes"][0]["camera"] = json!([{"at": 0, "box": [0, 0, 160, 90], "size": 1, "length": 0}]);
+    common::write(&p, dir.path());
+    let told = app::boxes(dir.path(), None, 0.5).unwrap();
+    assert_eq!(told["camera"], json!([2.0, 0.0, 0.0, 2.0, 0.0, 0.0]));
+    let matrix = |id: &str| told["elements"].as_array().unwrap().iter().find(|e| e["id"] == id).unwrap()["matrix"].clone();
+    assert_eq!((matrix("back"), matrix("over")), (told["camera"].clone(), json!([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])));
+}

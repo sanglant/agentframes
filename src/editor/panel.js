@@ -27,6 +27,7 @@ function viewProperties() {
   if (item?.kind === "marker") return viewMarker(item);
   if (item?.kind === "element") return viewElement(item);
   if (item?.kind === "cut") return viewCut(item);
+  if (item?.kind === "view") return viewCameraMove(item);
   if (item?.kind === "clip") return viewClip(item);
   if (item?.kind === "audio") return viewTrack(item);
   if (item?.kind === "voice") return viewVoice(item);
@@ -49,6 +50,7 @@ function viewSceneProps() {
       h("div", { class: "f" }, h("label", { for: "layout" }, "Layout"),
         h("select", { id: "layout", value: scene.layout, onchange: e => changeLayout(scene.id, e.target.value) },
           [...new Set([scene.layout, ...layouts])].map(name => h("option", { key: name, value: name }, layouts.includes(name) ? name : `${name} (missing)`)))))),
+    viewSceneCamera(scene.id),
     h("section", { key: "chapter" }, h("div", { class: "f" }, h("label", { for: "p-chapter" }, "Chapter"), h("input", { ...plainField(`${base}/chapter`, "p-chapter", "Chapter", { placeholder: "Title, if a chapter begins here" }).own }), underField(`${base}/chapter`, null, S.drafts.get(resolve(`${base}/chapter`).path), "p-chapter"))),
     h("section", { key: "plan" }, h("div", { class: "f" }, h("label", { for: "p-note" }, "What happens"), h("textarea", note.own), underField(`${base}/note`, null, note.draft, "p-note")),
       h("div", { class: "f" }, h("label", { for: "p-say" }, "Narration"), h("textarea", say.own), underField(`${base}/voice/text`, null, say.draft, "p-say"),
@@ -197,14 +199,6 @@ function check(label, isOn, set, about) {
 
 const colorField = (item, prop, label, usual) => colorButton(label, colorHow(item, prop, { get: () => read(item, prop), make: value => writes(item, { [prop]: value }), style: usual, usual: usual ? "As the style" : undefined }));
 
-/** The point that stays visible when a video is cut to its box. */
-function focusField(src, value, inAt, set) {
-  const [x, y] = value ?? [0.5, 0.5], url = src && thumbOf(src, inAt + 0.5, 320), asset = assetOf(src);
-  const put = e => { const box = e.currentTarget.getBoundingClientRect(); set([ms(clamp((e.clientX - box.left) / box.width, 0, 1)), ms(clamp((e.clientY - box.top) / box.height, 0, 1))].map(n => Math.round(n * 100) / 100)); };
-  return h("div", { key: "focus", class: "f" }, h("span", { class: "lab" }, "Focus"), h("button", { class: "focus", "aria-label": `Focus at ${Math.round(x * 100)} % across, ${Math.round(y * 100)} % down. Click the part that must stay visible.`, style: `aspect-ratio:${(asset?.size ?? [16, 9]).join("/")};${url ? `background-image:url(${url})` : ""}`, onclick: put }, h("i", { style: `left:${x * 100}%;top:${y * 100}%` })),
-    h("p", { class: "soft" }, "Click the part that must stay visible when the edges are cut off."));
-}
-
 function viewElement(item) {
   const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), isFree = box?.free !== false;
   const about = `${KIND_NAME[kind] ?? kind}, ${item.source === "film" ? "over the whole film" : over ? `from the layout “${layout}”` : `only in scene ${item.scene}`}`, src = read(item, "src"), set = (values, label = "Change") => act(() => writes(item, values), label);
@@ -232,13 +226,15 @@ function viewElement(item) {
       ["rect", "ellipse", "path"].includes(kind) && viewStroke(item, base, kind),
       kind === "cover" && h("div", { key: "cover", class: "pair" }, elementNumber(item, "amount", "Blur", { hint: "24", least: 0, isOptional: true })),
       kind === "image" && viewOutline(`${base}/outline`, () => read(item, "outline"), value => writes(item, { outline: value })),
-      kind === "video" && viewLook(() => read(item, "look"), value => writes(item, { look: value })),
-      kind === "video" && focusField(src, read(item, "focus"), read(item, "in") ?? 0, value => set({ focus: value }, "Change the focus"))]),
+      kind === "video" && viewLook(() => read(item, "look"), value => writes(item, { look: value }))]),
+    kind === "video" && viewSpeed(item),
+    kind === "video" && viewSteer(steerOfElement(item)),
+    ["video", "image"].includes(kind) && viewCutoutPart(steerOfElement(item), kind === "image"),
     viewEffects(item),
     kind === "video" && part("sound", "Sound", viewSound(`${base}/sound`, () => read(item, "sound"), value => writes(item, { sound: value }), src)),
     part("time", "Time", h("div", { class: "pair" }, elementNumber(item, "from", "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: from the beginning.` }), elementNumber(item, "to", "Ends at", { unit: "s", hint: String(+(now.stop - now.start).toFixed(2)), least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: until the end.` }),
         kind === "video" && elementNumber(item, "in", "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }))),
-    part("motion", "Motion", [h("div", { key: "ways", class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), hasParts(item) && h("button", { key: "parts", onclick: e => openEntrances(item, e.currentTarget.getBoundingClientRect()) }, icon("stagger"), hasParts(item) === "text" ? "Letters, words or lines…" : "One after the other…"), !S.anim && !pickedKeys().size && [viewMoveHint(item), viewPathShapes(item)], viewMoveList(item)]),
+    part("motion", "Motion", [h("div", { key: "ways", class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), hasParts(item) && h("button", { key: "parts", onclick: e => openEntrances(item, e.currentTarget.getBoundingClientRect()) }, icon("stagger"), hasParts(item) === "text" ? "Letters, words or lines…" : "One after the other…"), !S.anim && !pickedKeys().size && [viewMoveHint(item), viewPathShapes(item)], viewMoveList(item), viewCameraHint(item)]),
     part("layer", "Layer", [i >= 0 && h("div", { key: "order", class: "acts" },
       h("button", { disabled: i >= stack.length - 1, title: "Page up", onclick: () => shiftLayer(item, 1) }, icon("up"), "Forward"), h("button", { disabled: i <= 0, title: "Page down", onclick: () => shiftLayer(item, -1) }, icon("down"), "Backward")),
       h("div", { key: "home", class: "acts" }, item.source === "film" ? h("button", { title: "Moves along with the scene, and is cut to its length", onclick: () => makeScene(item) }, "Put into a scene") : !over && h("button", { title: "Can then last over several scenes", onclick: () => makeFilm(item) }, "Show it over the film"),
@@ -284,10 +280,13 @@ function viewClip(item) {
   const path = `script/scenes/${item.scene}/clips/${item.id}`, clip = pick(at(path)), bar = clipBar(item), queue = list(sceneOf(item.scene).clips).filter(other => other.slot === clip.slot), n = queue.findIndex(other => other.id === item.id);
   const asset = assetOf(resolve(`${path}/src`).value);
   return h("div", { key: barKey(item), class: "body tight" }, viewTitle("video", item.id, `Clip in “${clip.slot}” of scene ${item.scene}`, path),
-    part("time", "Time", [h("div", { key: "numbers", class: "pair" }, plainNumber(`${path}/in`, "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { unit: "s", hint: bar ? String(+(bar.in + bar.to - bar.from).toFixed(2)) : "", least: 0, isOptional: true, step: 0.1, title: "Empty: until the scene ends. Only the last clip can be left empty." })),
+    part("time", "Time", [h("div", { key: "numbers", class: "pair" }, plainNumber(`${path}/in`, "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { unit: "s", hint: bar ? String(+fileAfter(speedAt(item), bar.in, bar.to - bar.from).toFixed(2)) : "", least: 0, isOptional: true, step: 0.1, title: "Empty: until the scene ends. Only the last clip can be left empty." })),
       asset?.has_sound && h("div", { key: "pauses", class: "acts" }, h("button", { title: "Finds where nobody speaks and takes it out", onclick: e => askPauses(item, e.currentTarget.getBoundingClientRect()) }, icon("split"), "Cut pauses…"))]),
+    viewSpeed(item),
     part("sound", "Sound", viewSound(`${path}/sound`, () => resolve(`${path}/sound`).value, value => write(`${path}/sound`, value), clip.src)),
-    part("look", "Look", [viewLook(() => resolve(`${path}/look`).value, value => write(`${path}/look`, value)), focusField(clip.src, resolve(`${path}/focus`).value, clip.in ?? 0, value => setAt(`${path}/focus`, value, "Change the focus"))]),
+    part("look", "Look", viewLook(() => resolve(`${path}/look`).value, value => write(`${path}/look`, value))),
+    viewSteer(steerOfClip(item, path, clip)),
+    viewCutoutPart(steerOfClip(item, path, clip)),
     part("layer", "Order", h("div", { class: "acts" }, h("button", { disabled: n <= 0, onclick: () => shiftClip(item, -1) }, icon("back"), "Earlier"), h("button", { disabled: n >= queue.length - 1, onclick: () => shiftClip(item, 1) }, "Later", icon("next")), h("button", { onclick: () => choose(ofScene(item.scene, clip.slot, "layout")) }, `Select its box, ${clip.slot}`), h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete"), h("button", { title: "The scene gets shorter by as much (Shift Del)", onclick: () => closeGap(item) }, icon("close"), "Delete and close the gap"))),
     part("file", "File", fileField(item.id, resolve(`${path}/src`).value, ["video"], value => setAt(`${path}/src`, value, "Change the file"))),
     back(item.scene));
@@ -305,6 +304,7 @@ function viewTrack(item) {
         plainNumber(`${path}/in`, "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { unit: "s", hint: bar?.seconds ? bar.seconds.toFixed(1) : "", least: 0, isOptional: true, step: 0.1 })),
       check("Repeat", !!track.loop, isOn => setAt(`${path}/loop`, isOn || undefined, "Change repeating"), "until the film ends"),
       role === "effect" && check("Goes on after its scene", track.carry === true, isOn => setAt(`${path}/carry`, isOn, "Change whether it goes on"))]),
+    viewSpeed(item),
     part("fade", "Fades", h("div", { class: "pair" }, plainNumber(`${path}/fade_in`, "Fade in", { unit: "s", hint: "0.08", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/fade_out`, "Fade out", { unit: "s", hint: "0.8", least: 0, isOptional: true, step: 0.1 }))),
     part("file", "File", fileField(item.id, resolve(`${path}/src`).value, ["sound"], value => setAt(`${path}/src`, value, "Change the file"))), h("div", { class: "acts" }, h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete")));
 }

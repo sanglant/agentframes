@@ -3,11 +3,12 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use agentframes::project::history::{Author, EditError, Entry, Store};
 use agentframes::project::ops::{apply, diff, Applied, Op, OpError};
 use agentframes::project::Project;
-use common::{small, write, TempDir};
+use common::{link, small, write, TempDir};
 use serde_json::{json, Value};
 
 const LOGO: &str = "template/layouts/card/elements/label";
@@ -997,12 +998,80 @@ fn standard_files_stay_standard() {
     }
 }
 
+/// The film is kept in memory for the next picture, but never longer than its files stay as they were.
+#[test]
+fn a_film_in_memory_follows_its_files() {
+    let dir = film(|_| {});
+    let read = || agentframes::project::history::read(dir.path()).unwrap();
+    let file = dir.join("script.json");
+    let date = |file: &Path, time: SystemTime| std::fs::File::options().write(true).open(file).unwrap().set_modified(time).unwrap();
+    let all = |time: SystemTime| ["script.json", "template.json"].iter().for_each(|name| date(&dir.join(name), time));
+    let since = |seconds: u64| all(SystemTime::now() - Duration::from_secs(seconds));
+    since(100);
+    let (first, own) = read();
+    assert_eq!((&read().1, &own), (&own, &revision(&dir)));
+    let entry = Store::open(dir.path()).unwrap().edit(&own, Author::Agent, vec![set("script/fps", json!(25))]).unwrap();
+    assert_eq!((read().1, &read().0.script["fps"]), (entry.revision, &json!(25)));
+    // As long as before, and written by hand at once after it.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("25", "24")).unwrap();
+    assert_eq!(read().0.script["fps"], 24);
+    std::fs::write(&file, text.replace("25", "50")).unwrap();
+    assert_eq!(read().0.script["fps"], 50);
+    since(50);
+    assert_eq!(read().0.script["fps"], 50);
+    let template = std::fs::read_to_string(dir.join("template.json")).unwrap();
+    std::fs::write(dir.join("template.json"), template.replace("#1b1f2a", "#2b1f2a")).unwrap();
+    assert_eq!(read().0.template["tokens"]["colors"]["ink"], "#2b1f2a", "the template alone has changed");
+    // A clock that stands still for both writes, as a coarse one does, and is ahead of ours, as that of a network drive can be.
+    let ahead = SystemTime::now() + Duration::from_secs(1000);
+    for (written, fps) in [("24", 24), ("50", 50)] {
+        std::fs::write(&file, text.replace("25", written)).unwrap();
+        all(ahead);
+        assert_eq!(read().0.script["fps"], fps);
+    }
+    std::fs::write(&file, "{").unwrap();
+    assert!(agentframes::project::history::read(dir.path()).is_err(), "a broken file is told and not hidden");
+    write(&first, dir.path());
+    assert_eq!(read().1, own);
+
+    let store = Store::open(dir.path()).unwrap();
+    let seen = |count| store.briefs(count).unwrap().iter().map(|brief| (brief.seq, brief.revision.clone())).collect::<Vec<_>>();
+    let whole: Vec<_> = store.recent(100).unwrap().into_iter().map(|entry| (entry.seq, entry.revision)).collect();
+    // Only entries that have rested are kept in memory.
+    let long_ago = SystemTime::now() - Duration::from_secs(100);
+    let entries: Vec<_> = whole.iter().map(|(seq, _)| dir.join(&format!(".agentframes/history/{seq}.json"))).collect();
+    entries.iter().for_each(|file| date(file, long_ago));
+    assert_eq!((seen(100), seen(100), seen(2)), (whole.clone(), whole.clone(), whole[whole.len() - 2..].to_vec()));
+    // Nobody reads them again while they look the same, and everybody does when they do not.
+    let last = entries.last().unwrap();
+    let long = std::fs::metadata(last).unwrap().len() as usize;
+    std::fs::write(last, " ".repeat(long)).unwrap();
+    date(last, long_ago);
+    assert_eq!(seen(100), whole, "from memory");
+    date(last, long_ago + Duration::from_secs(10));
+    assert_eq!(seen(100), whole[..whole.len() - 1], "from the file");
+}
+
+/// Programs on Windows begin a text with a mark that is no part of it.
+#[test]
+fn a_mark_before_the_text_is_no_part_of_it() {
+    let dir = film(|_| {});
+    let file = dir.join("script.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("\u{feff}{text}")).unwrap();
+    let entry = Store::open(dir.path()).unwrap().edit(&revision(&dir), Author::Agent, vec![set("script/fps", json!(25))]).unwrap();
+    assert_eq!(revision(&dir), entry.revision);
+}
+
 #[test]
 fn links_stay_links() {
     let dir = film(|_| {});
     let elsewhere = TempDir::new();
     std::fs::rename(dir.join("template.json"), elsewhere.join("shared.json")).unwrap();
-    std::os::unix::fs::symlink(elsewhere.join("shared.json"), dir.join("template.json")).unwrap();
+    if !link(&elsewhere.join("shared.json"), &dir.join("template.json")) {
+        return;
+    }
     let store = Store::open(dir.path()).unwrap();
     store
         .edit(&revision(&dir), Author::Agent, vec![set("template/tokens/colors/ink", json!("#000")), set("script/fps", json!(25))])

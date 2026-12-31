@@ -153,6 +153,21 @@ fn cases() -> Vec<(&'static str, Value)> {
             "a fast ball in a transition",
             json!({ "kind": "passage", "x": 0, "y": 0, "w": W, "h": H, "how": { "kind": "iris" }, "before": [ground(), ball(json!({ "tweens": moved, "shutter": HALF }))], "after": [rect([0, 0, 320, 180], "#c0a060", json!({}))], "base": { "drawn": 0 }, "tweens": [tween("drawn", 0.0, 1.0, 0.2, 0.4)] }),
         ),
+        ("a soft mask that rests", card(10, json!({ "stencil": { "kind": "star", "values": { "feather": 12, "w": 0.8 } } }))),
+        (
+            "a mask that moves",
+            card(
+                0,
+                json!({ "stencil": { "kind": "rectangle", "values": { "h": 0.6 }, "changes": [{ "name": "x", "from": 0.1, "to": 0.9, "at": 0.1, "dur": 0.5, "ease": "none" }] } }),
+            ),
+        ),
+        (
+            "a soft hole that moves over a fast video",
+            video(
+                [80, 40, 120, 68],
+                json!({ "tweens": moved, "shutter": HALF, "stencil": { "kind": "heart", "values": { "feather": 9, "invert": true }, "changes": [{ "name": "w", "from": 0, "to": 0.9, "at": 0.1, "dur": 0.5, "ease": "none" }] } }),
+            ),
+        ),
     ]
 }
 
