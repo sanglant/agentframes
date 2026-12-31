@@ -8,6 +8,8 @@ mod noise;
 pub(crate) mod rows;
 mod transform;
 
+pub use transform::window;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 

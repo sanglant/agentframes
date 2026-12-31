@@ -30,10 +30,11 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 1. `project/history.rs` is the only writer of `script.json` and `template.json`: operations against a revision, conflicts, undo.
 2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
 3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
-4. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
-5. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
-6. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
-7. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
+4. What a video shows of itself can change with every frame (`focus`, `stabilize`; types in `focus.rs`): `vision/` finds how the camera moves and where faces and things are, `steer.rs` makes a window for each frame of it, and the engine shows that (`Reel::views`). The video is not converted again.
+5. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
+6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
+7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
+8. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 What differs between Linux and Windows is in `system.rs` and its two files in `system/`: starting programs, paths, replacing files, processes, folders. Elsewhere stands at most a `cfg!(windows)` around a value or a line.
 
@@ -118,7 +119,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 ## Open questions for the user
 
-- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or zooms that follow a face, which need a model to be downloaded.
+- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or a camera over the whole scene that goes to an element of the film.
 - Whether to link libx264 into the process. It would skip copying about 22 GB of frames through pipes per 4K export. It needs the `libx264-dev` headers, and distributing the program would then fall under the GPL.
 
 ## Knowledge

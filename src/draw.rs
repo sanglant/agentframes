@@ -1146,12 +1146,42 @@ fn picture(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect) {
     });
 }
 
-/// Fills `r` with a part of a picture that can be turned. `k` is how many pixels a unit takes.
-fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View, k: f32) {
-    let (sx, sy) = (r.width() / view.w, r.height() / view.h);
+/// Fills `r` with a part of a picture that can be turned.
+fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View) {
+    let (sx, sy) = (view.w / r.width(), view.h / r.height());
+    let (sin, cos) = view.turn.to_radians().sin_cos();
+    // From a point of the canvas to one of the picture.
+    let taken = |x: f32, y: f32| {
+        let (x, y) = ((x - r.center_x()) * sx, (y - r.center_y()) * sy);
+        [view.x + x * cos - y * sin, view.y + x * sin + y * cos]
+    };
+    let m = canvas.local_to_device_as_3x3();
+    if m.is_scale_translate() && m.scale_x() > 0.0 && m.scale_y() > 0.0 {
+        // Read by loops of our own, which take an eighth of the time that Skia does, and only what is painted.
+        let Some(clip) = canvas.device_clip_bounds() else { return };
+        let whole: IRect = m.map_rect(r).0.round_out();
+        let Some(seen) = IRect::intersect(&whole, &clip) else { return };
+        let (kx, ky) = (1.0 / m.scale_x(), 1.0 / m.scale_y());
+        let local = |x: f32, y: f32| taken((x - m.translate_x()) * kx, (y - m.translate_y()) * ky);
+        let (left, top) = (seen.left as f32 + 0.5, seen.top as f32 + 0.5);
+        let first = local(left, top);
+        let way = |to: [f32; 2]| [to[0] - first[0], to[1] - first[1]];
+        // Over a long way, so that nothing is lost by rounding.
+        let (right, down) = (way(local(left + 1024.0, top)), way(local(left, top + 1024.0)));
+        let size = (seen.width() as usize, seen.height() as usize);
+        let drawn = effects::window(image, size, first, right.map(|v| v / 1024.0), down.map(|v| v / 1024.0));
+        if let Some(drawn) = drawn {
+            canvas.save();
+            canvas.clip_rect(r, None, true);
+            canvas.reset_matrix();
+            canvas.draw_image(drawn, (seen.left, seen.top), None);
+            canvas.restore();
+            return;
+        }
+    }
     let mut to_box = Matrix::translate((r.center_x(), r.center_y()));
-    to_box.pre_scale((sx, sy), None).pre_rotate(-view.turn, None).pre_translate((-view.x, -view.y));
-    let sampling = if k * sx < 0.99 {
+    to_box.pre_scale((1.0 / sx, 1.0 / sy), None).pre_rotate(-view.turn, None).pre_translate((-view.x, -view.y));
+    let sampling = if m.scale_x().hypot(m.skew_y()) < 0.99 * sx {
         SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
     } else {
         SamplingOptions::from(CubicResampler::catmull_rom())
@@ -1318,7 +1348,7 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             let m = canvas.local_to_device_as_3x3();
             // The picture is that of a whole frame, also while it is painted at several times.
             if let Some(view) = reel.view(assets.frame.get().unwrap_or(t), assets.fps) {
-                return steered(canvas, image, r, view, m.scale_x().hypot(m.skew_y()));
+                return steered(canvas, image, r, view);
             }
             let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
             let part = Rect::from_xywh(x, y, w, h);
