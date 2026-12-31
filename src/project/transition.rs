@@ -29,7 +29,7 @@ pub struct Join {
 impl Join {
     /// `None` for a plain cut. The length is a whole number of frames.
     pub fn of(transition: Option<&Transition>, fps: f64, colors: &BTreeMap<String, String>) -> Option<Join> {
-        let transition = transition.filter(|transition| transition.kind != TransitionKind::Cut)?;
+        let transition = transition.filter(|transition| !transition.kind.is_cut())?;
         let usual = passage::named(transition.kind.name()).map_or(LENGTH, |spec| spec.length);
         let frames = (transition.length.unwrap_or(usual) * fps).round().max(1.0);
         let ease = transition.ease.unwrap_or(Ease::Power2InOut);

@@ -165,7 +165,8 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec
             let piece = plain(src, sound.from, seconds, sound.at, sound.sound.volume, role);
             // Where only the scene changes, the sound goes on.
             let edge = |is_there: bool| if is_there { EDGE } else { 0.0 };
-            pieces.push(Piece { fade_in: edge(sound.starts), fade_out: edge(sound.ends), paced: sound.paced.clone(), ..piece });
+            let (fade_in, fade_out) = (sound.fades.0.unwrap_or(edge(sound.starts)), sound.fades.1.unwrap_or(edge(sound.ends)));
+            pieces.push(Piece { fade_in, fade_out, paced: sound.paced.clone(), ..piece });
         }
     }
     let scenes = p.script["scenes"].as_array();

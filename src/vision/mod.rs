@@ -20,7 +20,7 @@ use face::{Face, Finder, Picture};
 use motion::{Grey, Pyramid, Shift, Tracker};
 
 /// Goes into every key: raise it when the same video would give another answer.
-const RECIPE: u32 = 1;
+const RECIPE: u32 = 2;
 const FOLDER: &str = ".agentframes/cache/vision";
 /// The longest side at which movement is measured. Faces are looked for at half of it, and at all of it where there is none.
 const SIDE: usize = 960;
@@ -32,6 +32,9 @@ const TOGETHER: usize = 48;
 const LOOKS: f64 = 10.0;
 /// How sure a finder has to be of a face.
 const SURE: f32 = 0.6;
+
+/// A round thing such as a cup can look a little like a face. One that is so much less sure than the surest one is none.
+const DOUBT: f32 = 0.15;
 
 /// What to look for.
 #[derive(Clone, Debug, PartialEq)]
@@ -330,6 +333,10 @@ impl Walk {
         self.seen.iter().map(|(_, face)| face.score * face.h).sum()
     }
 
+    fn sure(&self) -> f32 {
+        self.seen.iter().map(|(_, face)| face.score).sum::<f32>() / self.seen.len() as f32
+    }
+
     fn overlaps(&self, other: &Walk) -> bool {
         self.first() <= other.last() && other.first() <= self.last()
     }
@@ -421,6 +428,10 @@ fn join(walks: &mut Vec<Walk>, n: usize, mut faces: Vec<Face>, camera: &[Step], 
 
 /// The face that is meant, and where it is not there the next best one that does not show together with it.
 fn choose(mut walks: Vec<Walk>, moment: Option<(f32, f32, usize)>, fps: f64) -> Vec<Walk> {
+    let surest = walks.iter().filter(|walk| walk.seen.len() > 2).map(Walk::sure).fold(0.0, f32::max);
+    if moment.is_none() {
+        walks.retain(|walk| walk.sure() >= surest - DOUBT);
+    }
     walks.sort_by(|a, b| b.weight().total_cmp(&a.weight()));
     let mut chosen: Vec<Walk> = Vec::new();
     if let Some((x, y, at)) = moment {
@@ -594,7 +605,8 @@ pub fn faces_at(file: &Path, media: &Media, seconds: f64) -> Result<Vec<[f64; 5]
             let (right, low) = (f64::from(face.x + face.w).clamp(0.0, w), f64::from(face.y + face.h).clamp(0.0, h));
             [left / w, top / h, (right - left) / w, (low - top) / h, face.score.into()].map(|n| (n * 10000.0).round() / 10000.0)
         };
-        let faces: Vec<_> = faces.into_iter().map(shares).collect();
+        let surest = faces.iter().map(|face| face.score).fold(0.0, f32::max);
+        let faces: Vec<_> = faces.into_iter().filter(|face| face.score >= surest - DOUBT).map(shares).collect();
         let size = 64 + faces.len() * 40;
         Ok((Arc::new(faces), size))
     };

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::camera;
 use super::check::Finding;
 use super::focus::{Focus, OnParts, ShotParts, Steady};
 use super::pace::{Point, Speed, SpeedParts};
@@ -421,6 +422,9 @@ pub struct Scene {
     pub overrides: Overrides,
     #[serde(default)]
     pub transition: Option<Transition>,
+    /// Where the camera goes, in the order of its times.
+    #[serde(default)]
+    pub camera: Vec<camera::View>,
     /// Variant names, or names joined by `+`; the scene is in the outputs that match any of them.
     #[serde(default)]
     pub only: Vec<String>,
@@ -579,9 +583,14 @@ pub struct Transition {
     /// What a shader takes, as the table of transitions describes.
     #[serde(flatten)]
     pub values: BTreeMap<String, Amount>,
+    /// The thing on which a match cut is made, in shares of the old and of the new recording. Without them it is a face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new: Option<[f64; 4]>,
 }
 
-const TRANSITION: [&str; 4] = ["kind", "direction", "length", "ease"];
+const TRANSITION: [&str; 6] = ["kind", "direction", "length", "ease", "old", "new"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransitionKind {
@@ -591,17 +600,32 @@ pub enum TransitionKind {
     Wipe,
     /// Elements of the same id move, turn, grow and change their colour from one scene to the next.
     Morph,
+    /// A cut to a closer view.
+    PunchIn,
+    /// A cut on which a thing stays in its place although the picture changes.
+    Match,
+    /// A cut before which the new sound can be heard already.
+    JCut,
+    /// A cut after which the old sound goes on.
+    LCut,
     /// A shader mixes both pictures.
     Passage(&'static str),
 }
 
-const PLAIN: [(&str, TransitionKind); 5] = [
+const PLAIN: [(&str, TransitionKind); 9] = [
     ("cut", TransitionKind::Cut),
     ("crossfade", TransitionKind::Crossfade),
     ("slide", TransitionKind::Slide),
     ("wipe", TransitionKind::Wipe),
     ("morph", TransitionKind::Morph),
+    ("punch-in", TransitionKind::PunchIn),
+    ("match", TransitionKind::Match),
+    ("j-cut", TransitionKind::JCut),
+    ("l-cut", TransitionKind::LCut),
 ];
+
+/// Other names for them, as film people say.
+const ALSO: [(&str, &str); 3] = [("hard-cut", "cut"), ("whip-pan", "whip"), ("match-cut", "match")];
 
 impl TransitionKind {
     pub fn name(self) -> &'static str {
@@ -611,7 +635,14 @@ impl TransitionKind {
         }
     }
 
+    /// Whether the new picture is there at once, so that nothing of both has to be mixed.
+    pub fn is_cut(self) -> bool {
+        use TransitionKind::{Cut, JCut, LCut, Match, PunchIn};
+        matches!(self, Cut | PunchIn | Match | JCut | LCut)
+    }
+
     pub fn named(name: &str) -> Option<TransitionKind> {
+        let name = ALSO.iter().find(|(other, _)| *other == name).map_or(name, |(_, usual)| usual);
         let plain = PLAIN.iter().find(|(known, _)| *known == name).map(|(_, kind)| *kind);
         plain.or_else(|| passage::named(name).map(|spec| TransitionKind::Passage(spec.name)))
     }
@@ -662,17 +693,25 @@ impl<'de> Deserialize<'de> for Transition {
         };
         let ease = taken_word(&mut map, "ease")?.map(Ease::try_from).transpose().map_err(D::Error::custom)?;
         let mut direction = None;
+        let mut area = |name: &str| match map.remove(name).filter(|_| kind == TransitionKind::Match) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => serde_json::from_value::<[f64; 4]>(value)
+                .map(Some)
+                .map_err(|_| D::Error::custom(format!("`{name}` is a box [x, y, w, h] in shares of the recording"))),
+        };
+        let (old, new) = if kind == TransitionKind::Match { (area("old")?, area("new")?) } else { (None, None) };
         // The direction of a shader is one of its own values.
         if !matches!(kind, TransitionKind::Passage(_)) {
             let word = taken_word(&mut map, "direction")?;
             let read = |word: String| Direction::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(word));
             direction = word.map(read).transpose()?;
-            if let Some(name) = map.keys().next() {
+            let own: &[&str] = if kind == TransitionKind::PunchIn { &["scale", "x", "y"] } else { &[] };
+            if let Some(name) = map.keys().find(|name| !own.contains(&name.as_str())) {
                 let hint = read::suggestion(name, TRANSITION.into_iter()).0;
                 return Err(D::Error::custom(format!("`{name}` means nothing for \"{}\"{hint}", kind.name())));
             }
         }
-        Ok(Transition { kind, direction, length, ease, values: amounts(map)? })
+        Ok(Transition { kind, direction, length, ease, values: amounts(map)?, old, new })
     }
 }
 
@@ -1574,6 +1613,7 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         ShotParts,
         OnParts,
         SpeedParts,
+        camera::View,
         Point,
         Rules,
         Format,

@@ -11,10 +11,12 @@ use std::thread::JoinHandle;
 use anyhow::{ensure, Context, Result};
 use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, ImageInfo, SamplingOptions};
 
+use super::camera::Punch;
 use super::check::{rounded, Finding, Severity};
 use super::compile::{ClipJob, Compiled, Paced};
 use super::focus::{On, Steer};
 use super::format::Look;
+use super::nodes::Matched;
 use super::pace::Frames;
 use super::steer::{self, Move, Pose, Seen};
 use crate::model::{Node, Reel, Tween, VideoLayer, View};
@@ -171,6 +173,43 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         });
         let (views, missed) = steered.transpose().map_or_else(|e| (Vec::new(), vec![format!("{e:#}")]), Option::unwrap_or_default);
         unseen.extend(missed.into_iter().map(|message| lost(job, message)));
+        let views = if job.entry.punch.is_none() && job.entry.matched.is_none() {
+            views
+        } else {
+            let count = (seconds * fps).ceil() as usize + 1;
+            let still = crop.map_or(View { x: 0.0, y: 0.0, w: 1.0, h: 1.0, turn: 0.0 }, |(x, y, w, h)| View {
+                x: x + w / 2.0,
+                y: y + h / 2.0,
+                w,
+                h,
+                turn: 0.0,
+            });
+            let own = |n: usize| views.get(n).or(views.last()).copied().unwrap_or(still);
+            let matched = job.entry.matched.as_ref().and_then(|matched| match met(dir, job, matched, size, fps) {
+                Ok(view) => Some((view, matched)),
+                Err(e) => {
+                    let finding = lost(job, format!("{e:#}, so this is a plain cut"));
+                    unseen.push(Finding {
+                        code: "match-lost",
+                        fix: Some(
+                            "mark the thing in both recordings with the boxes `old` and `new`; `look` shows a frame with a scale".into(),
+                        ),
+                        ..finding
+                    });
+                    None
+                }
+            });
+            let view = |n: usize| {
+                let since = job.entry.since + n as f64 / fps;
+                let mut view = own(n);
+                if let Some((met, how)) = &matched {
+                    let share = if how.length > 0.0 { (since / how.length).min(1.0) } else { 1.0 };
+                    view = between(met, &view, how.ease.apply(share as f32));
+                }
+                job.entry.punch.map_or(view, |punch| closer(view, &punch, since))
+            };
+            (0..count).map(view).collect()
+        };
         *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays, views };
         true
     };
@@ -196,9 +235,77 @@ fn once(found: Vec<Finding>) -> Vec<Finding> {
 /// The view between those of two frames.
 fn view_between(views: &[View], at: f64) -> View {
     let at = at.clamp(0.0, views.len().saturating_sub(1) as f64);
-    let (a, b, share) = (views[at as usize], views[(at as usize + 1).min(views.len() - 1)], at.fract() as f32);
+    between(&views[at as usize], &views[(at as usize + 1).min(views.len() - 1)], at.fract() as f32)
+}
+
+fn between(a: &View, b: &View, share: f32) -> View {
     let mix = |a: f32, b: f32| a + (b - a) * share;
     View { x: mix(a.x, b.x), y: mix(a.y, b.y), w: mix(a.w, b.w), h: mix(a.h, b.h), turn: mix(a.turn, b.turn) }
+}
+
+/// A smaller part of a view, around a point that stays where it is.
+fn closer(view: View, punch: &Punch, since: f64) -> View {
+    let share = 1.0 / punch.at(since);
+    let (dx, dy) = ((punch.x - 0.5) * view.w * (1.0 - share), (punch.y - 0.5) * view.h * (1.0 - share));
+    let (sin, cos) = view.turn.to_radians().sin_cos();
+    View { x: view.x + dx * cos - dy * sin, y: view.y + dx * sin + dy * cos, w: view.w * share, h: view.h * share, ..view }
+}
+
+/// The view of the new video in which its thing is where that of the old one was in the film, in the same size.
+fn met(dir: &Path, job: &ClipJob, matched: &Matched, size: (usize, usize), fps: f64) -> Result<View> {
+    let Matched { old, boxes, second, .. } = matched;
+    let path = dir.join(&old.src);
+    let media = video::probe(&path)?;
+    // The old video in its own pixels.
+    let own = ((media.w as f64 * media.sar).round() as usize, media.h);
+    let area = (old.rect.w, old.rect.h);
+    let seen = match &old.steer {
+        Some(steer) => {
+            let (views, _) = views(dir, &path, &media, steer, fps, own, f64::from(area.0) / f64::from(area.1))?;
+            view_between(&views, old.second * fps - frame_at(steer.span.0, fps) as f64)
+        }
+        None => {
+            let (x, y, w, h) = window(own, area, old.focus);
+            View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 }
+        }
+    };
+    let thing =
+        subject(&path, &media, old.second, boxes.0, own, Some(&seen)).context("no face was found in the last picture before the cut")?;
+    let new_path = dir.join(&job.src);
+    let new_media = video::probe(&new_path)?;
+    let new =
+        subject(&new_path, &new_media, *second, boxes.1, size, None).context("no face was found in the first picture after the cut")?;
+    // Where the old one was in the film.
+    let (sin, cos) = (-seen.turn).to_radians().sin_cos();
+    let (dx, dy) = (thing.0 - seen.x, thing.1 - seen.y);
+    let k = old.rect.w / seen.w;
+    let (x, y) = (old.rect.x + old.rect.w / 2.0 + (dx * cos - dy * sin) * k, old.rect.y + old.rect.h / 2.0 + (dx * sin + dy * cos) * k);
+    // Pixels of the film for one of the new video.
+    let k = thing.2 * k / new.2.max(1.0);
+    let rect = job.rect;
+    let (w, h) = (rect.w / k, rect.h / k);
+    let view = View { x: new.0 - (x - rect.x - rect.w / 2.0) / k, y: new.1 - (y - rect.y - rect.h / 2.0) / k, w, h, turn: 0.0 };
+    Ok(steer::inside(view, (new.0, new.1), size))
+}
+
+/// The middle and the height of the thing in a box, or of the largest face that shows, in pixels.
+fn subject(
+    path: &Path,
+    media: &Media,
+    second: f64,
+    area: Option<[f64; 4]>,
+    size: (usize, usize),
+    seen: Option<&View>,
+) -> Option<(f32, f32, f32)> {
+    let (w, h) = (size.0 as f64, size.1 as f64);
+    let of = |[x, y, wide, high]: [f64; 4]| (((x + wide / 2.0) * w) as f32, ((y + high / 2.0) * h) as f32, (high * h) as f32);
+    if let Some(area) = area {
+        return Some(of(area));
+    }
+    let faces = vision::faces_at(path, media, second.max(0.0)).ok()?;
+    let is_seen =
+        |(x, y, _): &(f32, f32, f32)| seen.is_none_or(|view| (x - view.x).abs() < view.w / 2.0 && (y - view.y).abs() < view.h / 2.0);
+    faces.into_iter().map(|[x, y, w, h, _]| of([x, y, w, h])).filter(is_seen).max_by(|a, b| a.2.total_cmp(&b.2))
 }
 
 fn frame_at(seconds: f64, fps: f64) -> usize {

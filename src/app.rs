@@ -582,12 +582,31 @@ fn transitions() -> Value {
         way["usual"] = json!(usual);
         json!([way])
     };
+    let number = |name: &str, usual: f64, least: f64, most: f64, about: &str| json!({ "name": name, "takes": "number", "usual": usual, "least": least, "most": most, "unit": "", "about": about });
     let plain = [
         ("cut", "Nothing: the next one is there at once.", 0.0, json!([])),
         ("crossfade", "The next one fades in over this one.", 0.5, json!([])),
         ("slide", "Both move, one pushes the other away.", 0.5, way("left")),
         ("wipe", "An edge uncovers the next one.", 0.5, way("right")),
         ("morph", "What is in both scenes travels to its new place, the rest fades. Between scenes only.", 0.5, json!([])),
+        (
+            "punch-in",
+            "A hard cut to a closer view, which stays until the next cut.",
+            0.12,
+            json!([
+                number("scale", 1.3, 1.0, 4.0, "how much closer"),
+                number("x", 0.5, 0.0, 1.0, "the point that it goes to, as a share of the width"),
+                number("y", 0.5, 0.0, 1.0, "and of the height")
+            ]),
+        ),
+        (
+            "match",
+            "A cut on which a face, or the thing in two boxes, stays in its place and size; then the new picture goes to its own framing.",
+            0.8,
+            json!([]),
+        ),
+        ("j-cut", "The picture cuts, and the new sound was heard before.", 0.6, json!([])),
+        ("l-cut", "The picture cuts, and the old sound goes on.", 0.6, json!([])),
     ];
     let mut all: Vec<Value> = plain
         .into_iter()
@@ -1172,6 +1191,11 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
     let (time, scene) = (&compiled.scenes[i], &script.scenes[i]);
     let t = n.saturating_sub(time.first).min(time.frames - 1) as f64 / fps;
     let own = ids(scene.elements.iter().map(|extra| &extra.element));
+    let middle = (compiled.film.width as f32 / 2.0, compiled.film.height as f32 / 2.0);
+    let camera = compiled.cameras.get(i).into_iter().flatten().fold(Matrix::default(), |outer, own| {
+        let node = Node { base: own.base, tweens: own.tweens.clone(), ..bare() };
+        Matrix::concat(&outer, &turned(middle, &node.at(t)))
+    });
     let mut all = Vec::new();
     for (placed, moves, is_film) in [(&compiled.placed[i], &compiled.moves[i][0], false), (&compiled.over[i], &compiled.moves[i][1], true)]
     {
@@ -1185,7 +1209,10 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
                 node.at(t)
             };
             let origin = element.origin.unwrap_or((r.w / 2.0, r.h / 2.0));
-            let (outer, is_seen) = parent.map_or((Matrix::default(), true), |parent| around[parent]);
+            let (outer, is_seen) = parent.map_or_else(
+                || (if is_film || element.kind == Kind::Captions { Matrix::default() } else { camera }, true),
+                |parent| around[parent],
+            );
             let m = Matrix::concat(&outer, &turned((r.x + origin.0, r.y + origin.1), &state));
             let shows = t >= moves.window.0 - 1e-6 && t < moves.window.1 - 1e-6 && placed.item.is_none_or(|(from, to)| t >= from && t < to);
             let is_seen = is_seen && shows && state.opacity > 0.0;

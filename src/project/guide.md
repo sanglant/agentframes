@@ -355,6 +355,8 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
+| `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
+| `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let it begin later in its file with `in` |
 | `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |
 | `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
 | `length-below-voice` | Use `"voice"` as the length. Only a warning while the voice is planned |

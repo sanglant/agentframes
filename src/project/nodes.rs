@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use std::sync::Arc;
+
+use super::camera::Punch;
 use super::check::Finding;
 use super::compile::{Paced, Part};
 use super::focus::Steer;
-use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
+use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
 use super::motion::{self, Moments, Moved};
@@ -63,6 +66,9 @@ pub struct Wanted {
     pub steer: Option<Steer>,
     /// How fast it plays, counted from `at` on.
     pub paced: Option<Paced>,
+    /// The box in the film, and what the cut before it does.
+    pub rect: Rect,
+    pub entry: Entry,
     pub sound: Option<Sound>,
     /// Its own colours, instead of the film's.
     pub look: Option<Colours>,
@@ -73,6 +79,54 @@ pub struct Wanted {
     /// Whether it starts and ends in this scene, or goes on in the ones before and after.
     pub starts: bool,
     pub ends: bool,
+}
+
+/// What a cut does to the video that comes with it.
+#[derive(Clone, Debug, Default)]
+pub struct Entry {
+    pub punch: Option<Punch>,
+    pub matched: Option<Arc<Matched>>,
+    /// Seconds that have passed since the cut where this part begins.
+    pub since: f64,
+}
+
+/// A cut on which a thing stays in its place.
+#[derive(Clone, Debug)]
+pub struct Matched {
+    pub old: Last,
+    /// Where the thing is in both recordings, in shares of them; a face without that.
+    pub boxes: (Option<[f64; 4]>, Option<[f64; 4]>),
+    /// The second of the new file that shows first.
+    pub second: f64,
+    pub length: f64,
+    pub ease: Ease,
+}
+
+/// The last picture of a video.
+#[derive(Clone, Debug)]
+pub struct Last {
+    pub src: String,
+    pub second: f64,
+    pub rect: Rect,
+    pub focus: (f32, f32),
+    pub steer: Option<Steer>,
+}
+
+impl Matched {
+    pub fn of(transition: Option<&Transition>, old: Last, second: f64) -> Option<Matched> {
+        let how = transition.filter(|how| how.kind == TransitionKind::Match)?;
+        let (length, ease) = (how.length.unwrap_or(0.8).max(0.0), how.ease.unwrap_or(Ease::Power2InOut));
+        Some(Matched { old, boxes: (how.old, how.new), second, length, ease })
+    }
+}
+
+impl Wanted {
+    /// What it shows last.
+    pub fn last(&self, fps: f64) -> Last {
+        let after = self.frames.saturating_sub(1) as f64 / fps;
+        let second = self.paced.as_ref().map_or(self.from + after, |paced| paced.file_at(after));
+        Last { src: self.src.clone(), second, rect: self.rect, focus: self.focus, steer: self.steer.clone() }
+    }
 }
 
 /// What of a scene is painted.
@@ -160,6 +214,8 @@ pub struct Painter<'a> {
     pub pass: Pass<'a>,
     /// Degrees for which the shutter is open, unless an element says otherwise.
     pub motion_blur: Option<f64>,
+    /// Whether a camera moves the whole scene, so that no pixel can be copied.
+    pub is_moved: bool,
     /// Something blurs what lies below, so that must not be copied in afterwards.
     pub has_cover: bool,
     pub shown: Option<Shown>,
@@ -208,6 +264,7 @@ impl<'a> Painter<'a> {
             slots,
             pass,
             motion_blur: None,
+            is_moved: false,
             has_cover: false,
             shown: None,
             wanted,
@@ -763,10 +820,16 @@ impl<'a> Painter<'a> {
         let has_joins = self.slots[own.id.as_str()]
             .iter()
             .any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps, &self.template.tokens.colors).is_some());
-        let is_changed = |part: &Part| steer(part, self.moments.fps).is_some() || Speed::used(&part.clip.speed).is_some();
+        let is_cut_in = |how: &Transition| matches!(how.kind, TransitionKind::PunchIn | TransitionKind::Match);
+        let is_changed = |part: &Part| {
+            steer(part, self.moments.fps).is_some()
+                || Speed::used(&part.clip.speed).is_some()
+                || part.clip.transition.as_ref().is_some_and(is_cut_in)
+        };
         let is_steered = self.slots[own.id.as_str()].iter().any(is_changed);
         let is_alone = !self.pass.is_drawn
             && !is_steered
+            && !self.is_moved
             && !self.has_cover
             && !has_joins
             && self.shown.is_none()
@@ -789,7 +852,8 @@ impl<'a> Painter<'a> {
             let (at, end) = (part.first as f64 / fps, part.end as f64 / fps);
             let join = Join::of(part.clip.transition.as_ref(), fps, &self.template.tokens.colors);
             let join = join.map(|join| Join { at, seconds: join.seconds.min(end - at), ..join });
-            let below = before.replace(part).zip(join.as_ref()).and_then(|(old, join)| {
+            let cut_from = before.replace(part);
+            let below = cut_from.zip(join.as_ref()).and_then(|(old, join)| {
                 let wanted = Wanted {
                     key: String::new(),
                     element: placed.id.clone(),
@@ -802,6 +866,8 @@ impl<'a> Painter<'a> {
                     focus: old.clip.focus.point(),
                     steer: steer(old, fps),
                     paced: paced(old, fps, at),
+                    rect: placed.rect,
+                    entry: Entry::default(),
                     sound: None,
                     look: old.clip.look,
                     is_loose: false,
@@ -811,6 +877,14 @@ impl<'a> Painter<'a> {
                 };
                 self.reel(placed, wanted, (window.0.max(at), window.1.min(at + join.seconds)))
             });
+            let transition = part.clip.transition.as_ref().filter(|_| cut_from.is_some());
+            let second = pace::reaches(Speed::used(&part.clip.speed), part.clip.r#in, (at - part.start).max(0.0));
+            let matched = cut_from.and_then(|old| {
+                let second_of = pace::reaches(Speed::used(&old.clip.speed), old.clip.r#in, (at - 1.0 / fps - old.start).max(0.0));
+                let (focus, steer) = (old.clip.focus.point(), steer(old, fps));
+                Matched::of(transition, Last { src: old.clip.src.clone(), second: second_of, rect: placed.rect, focus, steer }, second)
+            });
+            let entry = Entry { punch: transition.and_then(Punch::of), matched: matched.map(Arc::new), since: 0.0 };
             let wanted = Wanted {
                 key: String::new(),
                 element: placed.id.clone(),
@@ -823,6 +897,8 @@ impl<'a> Painter<'a> {
                 focus: part.clip.focus.point(),
                 steer: steer(part, fps),
                 paced: paced(part, fps, at),
+                rect: placed.rect,
+                entry,
                 sound: part.clip.sound,
                 look: part.clip.look,
                 is_loose: false,
@@ -861,6 +937,8 @@ impl<'a> Painter<'a> {
             focus: focus.point(),
             steer: Steer::of(&focus, own.stabilize, (from, pace::reaches(Speed::used(&own.speed), from, seconds))),
             paced: Paced::of(&own.speed, from, 0.0, seconds),
+            rect: placed.rect,
+            entry: Entry::default(),
             sound: own.sound,
             look: own.look,
             is_loose: own.to.is_none(),
@@ -916,7 +994,8 @@ impl<'a> Painter<'a> {
         };
         let from = from_at(at);
         let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));
-        self.wanted.push(Wanted { key, paced, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
+        let entry = Entry { since: wanted.entry.since + at - wanted.at, ..wanted.entry.clone() };
+        self.wanted.push(Wanted { key, entry, paced, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
         self.drawable(placed, node(Shape::Video(reel), placed.rect))
     }
 

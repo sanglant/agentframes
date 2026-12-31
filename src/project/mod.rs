@@ -1,6 +1,7 @@
 //! A film as people and agents write it: `script.json` and `template.json`.
 
 mod accept;
+pub mod camera;
 pub mod check;
 pub mod compile;
 mod content;

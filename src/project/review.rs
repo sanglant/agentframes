@@ -303,11 +303,11 @@ fn hides(exit: &Staggered, entrance: &Staggered) -> Option<f64> {
     }
 }
 
-fn shows_captions(placed: &Placed) -> bool {
+pub(super) fn shows_captions(placed: &Placed) -> bool {
     placed.element.kind == Kind::Captions || placed.children.iter().any(shows_captions)
 }
 
-fn warning(finding: Finding) -> Finding {
+pub(super) fn warning(finding: Finding) -> Finding {
     Finding { severity: Severity::Warning, ..finding }
 }
 
@@ -323,6 +323,12 @@ fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
         }
         clip.focus.faults().into_iter().for_each(|(message, fix)| note(place.clone(), message, fix));
         clip.speed.iter().flat_map(Speed::faults).for_each(|(message, fix)| note(place.clone(), message, fix));
+    }
+    for (i, view) in scene.camera.iter().enumerate() {
+        view.faults().into_iter().for_each(|(message, fix)| note(format!("camera/{i}"), message, fix));
+        if i > 0 && view.at < scene.camera[i - 1].at {
+            note(format!("camera/{i}"), "the camera's entries are not in the order of their times".into(), "sort them by `at`");
+        }
     }
     let pads = scene.voice.iter().flat_map(|voice| [("lead", voice.lead), ("tail", voice.tail)]);
     for (name, seconds) in pads.filter_map(|(name, seconds)| Some((name, seconds?))).filter(|(_, seconds)| *seconds < 0.0) {
