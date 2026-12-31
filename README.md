@@ -57,6 +57,8 @@ A film is data, but it can do much of what is otherwise written in code: 35 ease
 
 A clip can be stabilized, up to a camera as on a tripod, and its crop can follow a face or any other thing: calmly, as a person with a camera would, or locked, so that the thing stays in one place, in one size and upright while the world moves around it. It also goes to places of a screen recording and back. Faces are found on your computer by a small network inside the program; nothing is sent or downloaded. "A focus that follows" in `agentframes schema` has all of it.
 
+**For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
+
 ## Tell the agent what to change
 
 In the editor press `C` and click an element, a clip or a moment on the timeline, and write what you want: "too linear", "let these fade in and up". In the Script view every scene has a field for it, and the film has a brief on top. Then send the notes; the agent changes the film, answers each one, and you see its changes as they come.

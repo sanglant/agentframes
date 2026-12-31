@@ -31,6 +31,9 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
 3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
 4. What a video shows of itself can change with every frame (`focus`, `stabilize`; types in `focus.rs`): `vision/` finds how the camera moves and where faces and things are, `steer.rs` makes a window for each frame of it, and the engine shows that (`Reel::views`). The video is not converted again.
+   - Speed: everything about a file stays in seconds of that file; `pace.rs` alone maps them to seconds that have played. A clip at another speed is prepared as a whole (`media::retimed`), its sound by `stretch.rs`.
+   - `cutout.rs`, `vision/cut.rs`, `vision/matte.rs`: a person or thing without its background is two prepared videos, the picture and a light mask (`Wanted::is_matte`).
+   - `camera.rs` moves a whole scene as one group (`camera::under`), but never captions and elements of the film. Punch in, match, J and L cut are no `Join`s: nothing of both pictures is mixed (`TransitionKind::is_cut`).
 5. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
 6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
 7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
