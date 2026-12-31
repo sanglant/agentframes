@@ -589,6 +589,16 @@ fn a_part_of_a_clip_is_slow_and_the_rest_as_before() {
     write(&p, dir.path());
     app::speed(dir.path(), "c", None, &part("stays"), None, None, Author::Agent).unwrap();
     assert_eq!((value(&dir, "script/scenes/a/length"), value(&dir, "script/scenes/a/clips/c/out")), (json!(3), json!(1.9)));
+
+    // Where the film shows more pictures than the recording has even at its own speed, a slow part gets new ones as well.
+    let mut p = p;
+    p.script["fps"] = json!(60);
+    write(&p, dir.path());
+    let frames = |rate: f64| {
+        let wish = Wish::of(&json!({ "from": 1.2, "to": 1.5, "rate": rate })).unwrap();
+        app::speed(dir.path(), "c", None, &wish, None, None, Author::Agent).unwrap()["frames"].clone()
+    };
+    assert_eq!((frames(2.0), frames(0.5)), (json!("sharp"), json!("flow")));
 }
 
 #[test]
@@ -606,7 +616,7 @@ fn what_follows_a_slow_part_moves() {
     assert_eq!((value(&dir, "script/scenes/a/elements/v/to"), value(&dir, "script/scenes/a/length")), (json!(2.7), json!(2.8)));
     // A track, which needs no scene and has no pictures.
     let told = speed("flat", None, &Wish::of(&json!({ "from": 2, "to": 3, "rate": 2, "soft": 0, "after": "stays" })).unwrap()).unwrap();
-    assert_eq!((&told["frames"], value(&dir, "script/audio/flat/speed/0")["at"].clone()), (&json!("sharp"), json!(2.0)));
+    assert_eq!((&told["frames"], value(&dir, "script/audio/flat/speed")[0]["at"].clone()), (&json!("sharp"), json!(2.0)));
 
     for (refused, words) in [
         (speed("c", None, &part(1.0, 1.2, 0.5)), "more than one \"c\""),
@@ -651,7 +661,7 @@ fn speed_over_the_command_line_and_mcp() {
     let made = value(&dir, "script/scenes/a/clips/c/speed");
     assert_eq!((&made["frames"], made["rate"].as_array().unwrap().len()), (&json!("blend"), 6));
     assert_eq!(code(&["v", "--curve", "[[0, 1], [1, 3, \"none\"]]", "--after", "stays"]), Some(0));
-    assert_eq!(value(&dir, "script/scenes/a/elements/v/speed/1")["ease"], "none");
+    assert_eq!(value(&dir, "script/scenes/a/elements/v/speed")["rate"][1]["ease"], "none");
 
     let mut child =
         Command::new(env!("CARGO_BIN_EXE_agentframes")).args(["mcp", place]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
@@ -668,7 +678,7 @@ fn speed_over_the_command_line_and_mcp() {
     assert!(is_wrong && message.contains("`to` is missing"), "{message}");
     let (is_wrong, message) = ask(json!({ "id": "flat", "from": 1, "to": 2, "rate": 0.5 }));
     assert!(!is_wrong, "{message}");
-    assert_eq!(value(&dir, "script/audio/flat/speed/1"), json!({ "at": 1.0, "rate": 0.5 }));
+    assert_eq!(value(&dir, "script/audio/flat/speed")[1], json!({ "at": 1.0, "rate": 0.5 }));
     drop(input);
     assert!(child.wait().unwrap().success());
 }

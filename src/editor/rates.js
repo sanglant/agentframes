@@ -150,12 +150,12 @@ function drawCard() {
 
 // ---------- Drags and keys
 
-const NEAT_RATES = ALL_RATES, chooseRate = (key, i) => { S.ratePoint = { key, i }; S.rateStretch = null; };
+const chooseRate = (key, i) => { S.ratePoint = { key, i }; S.rateStretch = null; };
 /** Keys then go to what was dragged: Del takes a point away, and not the clip. */
 const focusRate = selector => setTimeout(() => document.querySelector(selector)?.focus({ preventScroll: true }));
 const CHOSEN_POINT = '.ratepoint[data-on="true"]';
 /** Follows a pointer on the curve. `change` returns the points for it, and the second of the file that it is about. */
-function dragRate(e, how, now, scale, { change, click, label, focus }) {
+function dragRate(e, how, now, scale, { change, label, focus }) {
   e.preventDefault(); e.stopPropagation();
   const svg = e.currentTarget.closest("svg"), k = svg.getBoundingClientRect().width / scale.whole, { revision } = S.film;
   let next = null;
@@ -173,20 +173,20 @@ function dragRate(e, how, now, scale, { change, click, label, focus }) {
       trySpeed(how, { ...now, points: next, isRamp: true });
     },
     end: () => { clean(); if (next) setSpeed(how, { ...now, points: next, isRamp: true }, label, revision).then(() => focusRate(S.rateStretch || focus.startsWith(".ratehandle") ? focus : CHOSEN_POINT)); },
-    click: () => { clean(); click?.(); },
+    click: clean,
     cancel: () => { clean(); S.live = null; endLive(false); },
   });
 }
-function dragPoint(e, how, now, scale, all, i, isNew) {
-  const base = all[i], beats = scale.isWide ? beatsFor(how) : [], t = playedNow(how), span = [scale.isWide ? Math.min(scale.from, base.at) : scale.from, scale.isWide ? Math.max(scale.end, base.at) : scale.end];
+function dragPoint(e, how, now, scale, i) {
+  const all = now.points, base = all[i], beats = scale.isWide ? beatsFor(how) : [], t = playedNow(how), span = [scale.isWide ? Math.min(scale.from, base.at) : scale.from, scale.isWide ? Math.max(scale.end, base.at) : scale.end];
   chooseRate(how.key, i);
   dragRate(e, how, now, scale, {
-    label: isNew ? "Add a point" : undefined, focus: CHOSEN_POINT,
+    focus: CHOSEN_POINT,
     change: ({ dx, dy, e }) => {
       let at = base.at + scale.second(dx) - scale.from, rate = scale.rate(scale.y(base.rate) + dy), beat = null;
       if (e.shiftKey) Math.abs(dx) > Math.abs(dy) ? rate = base.rate : at = base.at;
       if (S.isSnapping && !e.altKey) {
-        if (!e.shiftKey || rate !== base.rate) rate = NEAT_RATES.find(neat => Math.abs(scale.y(neat) - scale.y(rate)) < 4) ?? rate;
+        if (!e.shiftKey || rate !== base.rate) rate = ALL_RATES.find(neat => Math.abs(scale.y(neat) - scale.y(rate)) < 4) ?? rate;
         if (t != null && Math.abs(scale.x(t) - scale.x(at)) < 5) at = t;
         else if (!e.shiftKey || at !== base.at) {
           const value = { rate: placedRate(all, i, at, rate, span) }, near = beats.map(beat => ({ beat, off: Math.abs(scale.x(fileAfter(value, how.from, beat - how.begin)) - scale.x(at)) })).sort((a, b) => a.off - b.off)[0];
@@ -197,7 +197,6 @@ function dragPoint(e, how, now, scale, all, i, isNew) {
       const points = placedRate(all, i, at, rate, span);
       return { points, second: points[i].at, text: `${rateText(points[i].rate)}${beat == null ? "" : ", on the beat"}` };
     },
-    click: () => { if (isNew) setSpeed(how, { ...now, points: all, isRamp: true }, "Add a point").then(() => focusRate(CHOSEN_POINT)); },
   });
 }
 /** A new point under the pointer. Only a drag makes one: a click chooses the stretch, and a double click bends it. */
@@ -213,7 +212,7 @@ function dragLine(e, how, now, scale, i) {
     change: ({ dx, dy, e }) => {
       chooseRate(how.key, n);
       let rate = scale.rate(scale.y(base.rate) + dy);
-      if (S.isSnapping && !e.altKey) rate = NEAT_RATES.find(neat => Math.abs(scale.y(neat) - scale.y(rate)) < 4) ?? rate;
+      if (S.isSnapping && !e.altKey) rate = ALL_RATES.find(neat => Math.abs(scale.y(neat) - scale.y(rate)) < 4) ?? rate;
       const placed = placedRate(all, n, base.at + scale.second(dx) - scale.from, rate, [scale.from, scale.end]);
       return { points: placed, second: placed[n].at, text: rateText(placed[n].rate) };
     },
@@ -314,7 +313,7 @@ function viewCurve(how, now, scale) {
           onpointerdown: e => dragRateHandle(e, how, now, scale, i, side), onkeydown: e => handleKeys(e, how, now, scale, i, side) })];
     })),
     points.map((point, i) => isIn(point.at) && h("circle", { key: `p${i}`, class: "ratepoint", "data-on": i === chosen, cx: x(point.at).toFixed(1), cy: y(point.rate).toFixed(1), r: 6, tabindex: "0", role: "slider", "aria-label": `Point ${i + 1} of ${points.length}`, "aria-valuetext": `${rateText(point.rate)} at ${secondsText(point.at)} of the file`, "aria-valuenow": String(point.rate), "aria-valuemin": String(LEAST_RATE), "aria-valuemax": String(MOST_RATE),
-      onpointerdown: e => { if (!e.button) dragPoint(e, how, now, scale, points, i); }, onfocus: () => { if (chosen !== i && !S.isDragging) { chooseRate(key, i); render(); } }, ondblclick: () => S.busy || removeRate(how, now, i), onkeydown: e => pointKeys(e, how, now, scale, i) })));
+      onpointerdown: e => { if (!e.button) dragPoint(e, how, now, scale, i); }, onfocus: () => { if (chosen !== i && !S.isDragging) { chooseRate(key, i); render(); } }, ondblclick: () => S.busy || removeRate(how, now, i), onkeydown: e => pointKeys(e, how, now, scale, i) })));
 }
 const viewRateLabels = scale => (scale.isWide ? ALL_RATES : RATE_LINES).map(rate => h("span", { key: rate, class: "num", "aria-hidden": "true", style: `top:${((scale.y(rate) + 8) / (scale.high + 16) * 100).toFixed(1)}%` }, rateText(rate)));
 
