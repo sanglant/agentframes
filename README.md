@@ -45,13 +45,17 @@ claude mcp add agentframes -- agentframes mcp                 # Linux, and Windo
 claude mcp add agentframes -- cmd /c agentframes mcp          # Windows after `npm install`
 ```
 
-It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 
 ## Motion, effects and transitions
 
 A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 53 effects on any layer (colour, blur, transform, distort, noise), masks, blend modes, motion blur and 25 transitions. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+
+## Stabilized videos and a focus that follows
+
+A clip can be stabilized, up to a camera as on a tripod, and its crop can follow a face or any other thing: calmly, as a person with a camera would, or locked, so that the thing stays in one place, in one size and upright while the world moves around it. It also goes to places of a screen recording and back. Faces are found on your computer by a small network inside the program; nothing is sent or downloaded. "A focus that follows" in `agentframes schema` has all of it.
 
 ## Tell the agent what to change
 

@@ -215,6 +215,7 @@ fn mcp() {
             "add_format",
             "assets",
             "listen",
+            "look",
             "tighten",
             "beats",
             "transcribe",
