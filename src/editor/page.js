@@ -244,7 +244,7 @@ function viewOver() {
   if (S.wantPlay && S.isSlow) {
     return [h("span", { class: "badge", role: "status" }, "Rendering the next seconds…")];
   }
-  return [viewNoting() ?? viewAnimating(), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, "Drawing…"))].filter(Boolean);
+  return [viewNoting() ?? viewAnimating(), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, isLooking() ? "Looking at the video…" : "Drawing…"))].filter(Boolean);
 }
 
 /** Says all the time that changes become keyframes, and where. */
