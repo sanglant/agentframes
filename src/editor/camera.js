@@ -26,19 +26,22 @@ const viewStop = (views, i) => { const { at, length } = viewOf(views[i]), next =
 /** Changes the moves. `change` gets a copy and says which of them is worked on; they stay in the order of their times. */
 function viewOps(scene, change) {
   const views = structuredClone(viewsIn(scene)), own = change(views), sorted = views.toSorted((a, b) => viewOf(a).at - viewOf(b).at);
-  return { ops: write(cameraPath(scene), sorted.length ? sorted : undefined), i: sorted.indexOf(own) };
+  return { ops: own || views.length < viewsIn(scene).length ? write(cameraPath(scene), sorted.length ? sorted : undefined) : null, i: sorted.indexOf(own) };
 }
 /** Values of one move. What is as usual is left out, and what an output has for itself stays its own. */
 function putView(view, values) {
+  // Somebody else may have taken it away.
+  if (!view) return;
   for (const [key, value] of Object.entries(values)) {
     if (value === undefined || same(value, USUAL_VIEW[key])) delete view[key];
     else view[key] = isChoice(view[key]) && !isChoice(value) ? { ...view[key], [chosenKey(view[key], output())]: value } : value;
   }
   return view;
 }
-function setView(scene, i, values, label = "Change the camera") {
+/** It is selected afterwards; one that keys have moved only if nothing else was selected meanwhile. */
+function setView(scene, i, values, label = "Change the camera", isKept) {
   let told = null;
-  return act(() => { told = viewOps(scene, views => views[i] && putView(views[i], values)); return told.ops; }, label, () => choose(viewItem(scene, told.i)));
+  return act(() => { told = viewOps(scene, views => putView(views[i], values)); return told.ops; }, label, () => { if (!isKept || isSame(S.pick, viewItem(scene, i))) choose(viewItem(scene, told.i)); });
 }
 const tryView = (scene, i, values) => tryLive(() => viewOps(scene, views => putView(views[i], values)).ops);
 /** Another move from the playhead on; one that leaves at the same moment gets the new target. */
@@ -51,11 +54,40 @@ function addView(scene, target, at = sceneSecond(scene), label = "Move the camer
       return putView(view, { look_at: undefined, box: undefined, ...target });
     });
     return told.ops;
-  }, label, () => choose(viewItem(scene, told.i)));
+  }, label, () => choose(viewItem(scene, told.i))).then(seq => {
+    // At the moment when it leaves, nothing of the move can be seen yet.
+    if (seq && isSame(S.pick, viewItem(scene, told.i))) seekView(scene, told.i);
+    return seq;
+  });
 }
 const sceneSecond = scene => { const home = lineScene(scene); return home ? ms(clamp(S.t - home.from, 0, home.to - home.from - 1 / fps())) : 0; };
 function removeView({ scene, id }) {
   return act(() => viewOps(scene, views => { views.splice(Number(id), 1); }).ops, "Remove the camera move", () => { S.pick = null; S.sel = scene; });
+}
+const namesIn = element => [idOf(element), ...insides(element).flatMap(namesIn)];
+/** Moves without those that go to one of these elements, or to a row in it. */
+const viewsWithout = (views, names) => views.filter(view => !names.some(name => Object.values(isObject(view.look_at) ? view.look_at : { any: view.look_at }).some(to => to === name || String(to).startsWith(`${name}/`))));
+/** The moves of a scene after a change, also where outputs have their own. */
+const everyCamera = (camera, change) => isChoice(camera) ? Object.fromEntries(Object.entries(camera).map(([key, views]) => [key, change(list(views))])) : change(list(camera));
+/** What leaves a scene takes the moves to it along, or it could not go. */
+function forgetViews(items) {
+  const lost = new Map(), add = (scene, names) => lost.set(scene, [...(lost.get(scene) ?? []), ...names]);
+  for (const item of items) if (item.kind === "element" && item.source !== "film") {
+    const isShared = homeOf(item).over && S.scope === "template", names = namesIn(elementOf(item)), layout = sceneOf(item.scene)?.layout;
+    for (const scene of isShared ? scenes().filter(scene => same(scene.layout, layout)) : [sceneOf(item.scene)]) add(scene.id, names);
+  }
+  // In every output, also in those that are not shown.
+  return [...lost].flatMap(([scene, names]) => {
+    const path = cameraPath(scene), all = at(path), kept = everyCamera(all, views => viewsWithout(views, names));
+    return all === undefined || same(kept, all) ? [] : [kept.length === 0 ? { op: "remove", path } : { op: "set", path, value: kept }];
+  });
+}
+/** Moves are counted, so the selection follows its own one when others come before it, as after an undo. `was` is what it was. */
+function keepView(was) {
+  const views = viewsIn(S.pick.scene), isIt = view => same(view.look_at, was.look_at) && same(view.box, was.box), here = views[Number(S.pick.id)];
+  if (here && isIt(here)) return;
+  const i = views.findIndex(isIt);
+  if (i >= 0) S.pick = viewItem(S.pick.scene, i);
 }
 /** Shows the place where the camera has arrived. */
 const seekView = (scene, i) => { const home = lineScene(scene); if (home) seek(Math.min(home.from + viewStop(viewsIn(scene), i), home.to - 1 / fps()), true); };
@@ -73,7 +105,9 @@ function beginAim(scene, i = null) {
 function settleAim() {
   const { aim } = S;
   if (!aim) return;
-  if (S.tool !== "aim" || S.mode !== "montage" || S.playing) {
+  // An undo or a delete can take away what it was for.
+  const isGone = !lineScene(aim.scene) || aim.i != null && !viewsIn(aim.scene)[aim.i];
+  if (S.tool !== "aim" || S.mode !== "montage" || S.playing || isGone) {
     S.aim = null;
     if (S.tool === "aim") setTool("select");
     S.boxes.key = null;
@@ -158,7 +192,7 @@ function viewCameraMove(item) {
     h("section", { key: "where" }, h("h3", { class: "lab" }, "Where it goes"),
       choiceField("Goes to", view.look_at ?? (view.box ? "*box" : ""), [["", "The whole picture"], ["*box", view.box ? "A box" : "A box, to be drawn…"], ...targets.map(bar => [bar.id, bar.text ? `${bar.id}, ${quoted(bar.text, 24)}` : bar.id])], setTarget),
       h("button", { key: "aim", onclick: () => beginAim(scene, i) }, icon("aim"), "Point it out on the picture…"),
-      !whole && h("div", { key: "size", class: "sizeline" }, shareSlider(`${path}/size`, "Fills", { value: view.size, look: () => viewsIn(scene)[i] && viewOf(viewsIn(scene)[i]).size, ops: size => viewOps(scene, views => putView(views[i], { size })).ops, usual: undefined, text: size => `${percent(size)}%`, least: 5, about: "How much of the picture's height or width it fills, whichever comes first. Double click for the usual 70%." })),
+      !whole && h("div", { key: "size", class: "sizeline" }, shareSlider(`${path}/size`, "Fills", { value: view.size, look: () => viewsIn(scene)[i] && viewOf(viewsIn(scene)[i]).size, ops: size => viewOps(scene, views => putView(views[i], { size })).ops, usual: USUAL_VIEW.size, text: size => `${percent(size)}%`, least: 5, about: "How much of the picture's height or width it fills, whichever comes first. Double click for the usual 70%." })),
       h("div", { key: "times", class: "pair" }, number("Leaves at", "at", { most: home ? ms(home.to - home.from) : undefined, title: "Second of the scene at which it leaves" }), number("Takes", "length", { most: 600, title: "Seconds until it is there" }))),
     h("section", { key: "acts" }, h("div", { class: "acts" }, h("button", { onclick: loopMove }, icon("loop"), S.loop ? "Stop" : "Play in a loop"), h("button", { onclick: () => removeView(item) }, icon("bin"), "Remove"))),
     h("section", { key: "ease" }, h("h3", { class: "lab" }, "How it moves"), viewEases(view.ease, ease => setView(scene, i, { ease }), (ease, isGivenUp) => ease ? tryView(scene, i, { ease }) : isGivenUp && !S.busy && endLive(false), view.length)),
@@ -185,7 +219,14 @@ function viewCameraStrip(home, views, i, pps) {
   const { scene, view } = { scene: home.id, view: viewOf(views[i]) }, item = viewItem(scene, i), from = Math.min(home.from + view.at, home.to), next = views[i + 1] ? Math.max(home.from + viewOf(views[i + 1]).at, from) : home.to, stop = Math.min(home.from + viewStop(views, i), home.to), name = viewName(views[i]), wide = Math.max(14, (stop - from) * pps), isOn = isSame(S.pick, item), isInside_ = (next - from) * pps - wide <= 34 && wide > 44;
   return h("div", { key: `view-${scene}-${i}`, class: "viewmove", role: "button", tabindex: "0", "aria-pressed": String(isOn), "data-whole": isWhole(views[i]), "aria-label": `The camera goes to ${name}`, title: S.isDragging ? null : `To ${name}, from ${secondsText(view.at)} of ${scene} on, ${secondsText(view.length)}. Drag it, or its end for how long it takes.`,
     style: `left:${(from * pps).toFixed(1)}px;width:${Math.max(wide, (next - from) * pps - 2).toFixed(1)}px`, onpointerdown: e => { e.stopPropagation(); if (!e.button) dragView_(e, item, view, home); },
-    onkeydown: e => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); choose(item); seekView(scene, i); } else if (by && !S.busy) { e.preventDefault(); e.stopPropagation(); setView(scene, i, { at: ms(clamp(view.at + by / fps(), 0, home.to - home.from)) }); } } },
+    onkeydown: e => { const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); choose(item); seekView(scene, i); } else if (by) {
+      e.preventDefault(); e.stopPropagation();
+      const values = { at: clamp(onFrame(view.at + by * (e.shiftKey ? 10 : 1) / fps()), 0, onFrame(home.to - home.from - 1 / fps())) };
+      tryView(scene, i, values);
+      S.live = { view: { scene, i, values } };
+      restKeys(`${cameraPath(scene)}#${i}`, () => setView(scene, i, values, "Move the camera", true), S.live);
+      render();
+    } } },
     h("i", { style: `width:${wide.toFixed(1)}px` }, isInside_ && h("span", { class: "cut", translate: "no" }, name)), !isInside_ && (next - from) * pps - wide > 34 && h("span", { class: "cut", translate: "no" }, name), h("b", { class: "edge to", "data-edge": "to", style: `left:${(wide - 6).toFixed(1)}px;right:auto` }));
 }
 function dragView_(e, item, view, home) {

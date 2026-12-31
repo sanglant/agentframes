@@ -33,7 +33,7 @@ async function load() {
     if (e.isOffline) S.offline = true; else S.broken = e.message;
     return render();
   }
-  const first = !S.film, wasAt = S.changes.at(-1)?.seq ?? 0, before = timesOf(S.sel), changed = S.film?.revision !== film.revision;
+  const first = !S.film, wasAt = S.changes.at(-1)?.seq ?? 0, before = timesOf(S.sel), changed = S.film?.revision !== film.revision, view = S.pick?.kind === "view" ? viewsIn(S.pick.scene)[Number(S.pick.id)] : null;
   S.changes = history.changes;
   // Every undo adds an entry, so a long chain of them reaches back behind the ones that were read. More are slow to read.
   const seqs = new Set(S.changes.map(change => change.seq));
@@ -46,6 +46,7 @@ async function load() {
   if (!check) checking.then(late => { if (S.checking !== film.revision) return; S.checking = null; if (late.revision === S.film.revision) S.findings = late.findings; render(); });
   if (changed) { S.blocked.clear(); S.playError = null; }
   // Selecting something new waits for the film that has it.
+  if (view) keepView(view);
   const landing = S.landing;
   S.landing = null;
   landing?.();
@@ -184,8 +185,21 @@ function useMine(path) {
   save(path);
 }
 const useTheirs = path => { S.drafts.delete(path); render(); };
-/** Also what the arrow keys have marked on a frame and is waiting for them to rest. */
-const flush = () => Promise.all([S.marking?.timer && endMarking(), ...[...S.drafts.values()].filter(draft => draft.state === "typing" && !draft.problem).map(draft => save(draft.path))]);
+/** Arrow keys change a value many times: `live` or something else shows it at once, and `write` sends it when they rest. */
+function restKeys(key, write, live) {
+  if (S.rest && S.rest.key !== key) endRest();
+  clearTimeout(S.rest?.timer);
+  S.rest = { key, write, live, timer: setTimeout(endRest, REST) };
+}
+function endRest() {
+  const { rest } = S;
+  if (!rest) return;
+  clearTimeout(rest.timer);
+  S.rest = null;
+  return rest.write();
+}
+/** Also what the arrow keys have changed and is waiting for them to rest. */
+const flush = () => Promise.all([S.marking?.timer && endMarking(), endRest(), ...[...S.drafts.values()].filter(draft => draft.state === "typing" && !draft.problem).map(draft => save(draft.path))]);
 const reason = e => e.told?.details?.[0]?.message ? bare(e.told.details[0].message) : e.message;
 const bare = message => message.replace(/^(script|template)\/\S+: (?=\S)/, "");
 
@@ -196,8 +210,9 @@ async function act(make, label, after, base) {
   S.busy++;
   await flush();
   return serial(async () => {
+    let ops = null;
     try {
-      const ops = make();
+      ops = make();
       if (!ops?.length) return;
       render();
       // What this page itself has saved since then is no conflict. An undo gives a film its old revision back, so the last counts.
@@ -217,7 +232,7 @@ async function act(make, label, after, base) {
       else toast(`${label}: ${reason(e)}`);
     } finally {
       S.busy--;
-      if (!S.busy) S.live = null;
+      if (!S.busy) S.live = S.rest?.live ?? null;
       settleLive();
       render();
       wantPicture();
@@ -343,6 +358,7 @@ const redo = () => takeBack(nextRedo);
 function place(path) {
   const [root, kind, id, ...rest] = path.replace(/\/\/\w+$/, "").split("/");
   const tail = rest.filter(step => !["fields", "elements", "overrides", "clips"].includes(step)).join(" · ");
+  if (root === "script" && kind === "scenes" && rest[0] === "camera") return `the camera of ${id}`;
   if (root === "script" && kind === "scenes") return id ? `${id}${tail ? " · " + tail : ""}` : "the order of scenes";
   if (root === "template" && kind === "tokens") {
     const [name, ...inner] = rest;

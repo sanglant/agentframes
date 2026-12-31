@@ -16,7 +16,7 @@ Scope: How faces and things are followed and a camera is stabilized, and what ke
 - The window of a clip is planned for the whole clip (`Steer::span`), not for the part that an engine scene shows, or the camera would jump where a transition begins.
 
 - Cutouts come from two networks of MediaPipe (`matte.rs`), again as plain numbers. The small one finds people in the whole picture but takes cups and animals for them in a busy one; so `media::cut_out` gives the large one a box around the person whose face is seen, from the hair to the hips. Larger networks (SAM, matting for hair) were too large or had licenses that do not fit.
-- A cutout is made once, as two files: the picture with clean edges and a second video that is light where something stays. The engine needs nothing new for that but a mask by light.
+- A cutout is made once for a clip at its speed, and again when that changes, as two files: the picture with clean edges and a second video that is light where something stays. The engine needs nothing new for that but a mask by light.
 - An empty cutout leaves a file with the ending `none` beside it (`media::nothing_left`), so that `cutout-lost` is told again without looking again. For a video that is only known after a render, because `check` cuts nothing out.
 - The tests of cuts and speeds read numbers and marks from recordings that code draws (`tests/common/filmed.rs`). The numbers are in Gray code: between two frames only one block changes, so how light it is tells how two frames were mixed.
 - A sound at another speed is made by `project/stretch.rs`, which pins strikes to their place, because the filters of ffmpeg move them by 8 to 60 ms and take no ramps.
