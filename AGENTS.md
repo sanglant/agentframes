@@ -110,6 +110,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **An agent that is open gets notes only when it asks**: nothing can write into another program's terminal. `agentframes notes --wait` ends when the person sends, which wakes an agent that ran it in the background. `agents::around` knows by the environment who opened the editor.
 - **The server reads a refused request to its end** (`server::finish`); closed with unread data, the browser loses the answer.
 - **`write_png` needs `accurate_rnd+full_chroma_int`**; without them ffmpeg makes stills 2 levels darker than the video.
+- **Every `scale` between 4:2:0 and full colours takes `video::middle`**, also instead of a bare `format=yuv420p` or `-pix_fmt`; ffmpeg 9 would move the colours by half a pixel. More about versions in `docs/knowledge/ffmpeg.md`.
 - **Fades are at most half of a sound**, or the usual 0.8 s fade out would swallow short effects.
 - **The server checks `Host`, `Origin` and the content type**, so that other pages in the same browser cannot read or change a film.
 - **Mono narration is copied to both channels with `pan`.** FFmpeg's own mono-to-stereo step lowers it by 3 dB.

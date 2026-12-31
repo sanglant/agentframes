@@ -592,7 +592,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
     };
     let source = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
     let prepared = if layer.src == job.src { source.clone() } else { layer.src.clone() };
-    let what = format!("cut 5 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
+    let what = format!("cut 6 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
     let hash = blake3::hash(what.as_bytes()).to_hex()[..32].to_string();
     let files = ["cut", "matte"].map(|kind| clips.join(format!("{hash}-{kind}.mp4")));
     let names = ["cut", "matte"].map(|kind| format!("{CLIPS}/{hash}-{kind}.mp4"));
@@ -760,7 +760,7 @@ fn retimed(
     input.args(["-map", "0:V:0", "-vf", &filters, "-pix_fmt", raw, "-f", "rawvideo", "-"]);
     let mut encode = video::ffmpeg();
     encode.args(["-f", "rawvideo", "-pix_fmt", raw, "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
-    encode.args(["-color_range", "tv", "-colorspace", "bt709", "-i", "-"]).args(encoding);
+    encode.args(video::TAGS).args(["-i", "-"]).args(encoding);
     let part = part_of(&file, kind);
     encode.arg(video::literal(&part));
     let size = w * h * if media.alpha { 5 } else { 3 } / 2;
@@ -962,8 +962,7 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
                 run(input)
             }
             Some(scales) => {
-                let to_rgb = "scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgra";
-                input.arg(format!("{filters},{to_rgb}")).args(["-f", "rawvideo", "-"]);
+                input.arg(format!("{filters},{}", video::to_rgb(Matrix::Bt709, "yuv420p", "bgra"))).args(["-f", "rawvideo", "-"]);
                 zoom(input, &part, times, (job.w, job.h), fps, scales)
             }
         };
@@ -1030,7 +1029,8 @@ fn clear(media: &Media, (w, h): (usize, usize), fps: f64) -> String {
     let from = if media.color_space == "bt709" { "bt709" } else { "bt601" };
     let is_rgb = media.pix_fmt.contains("rgb") || media.pix_fmt.contains("bgr") || media.pix_fmt.starts_with("gbr");
     let matrix = if is_rgb { String::new() } else { format!(":in_color_matrix={from}") };
-    format!("{},scale={w}:{h}:{SCALER}{matrix}:out_color_matrix=bt709:out_range=tv,format=yuva420p", rate(fps))
+    let places = video::middle("in", &media.pix_fmt) + &video::middle("out", "yuva420p");
+    format!("{},scale={w}:{h}:{SCALER}{matrix}:out_color_matrix=bt709:out_range=tv{places},format=yuva420p", rate(fps))
 }
 
 /// The ffmpeg filters from the source to a `w` x `h` box, both sides `times` as large, of limited-range BT.709 in the film's rate.
@@ -1059,7 +1059,9 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
     };
     let depth = if wide && !hdr { "yuv444p10le" } else { "yuv444p" };
     let [wide_to, high_to, w, h, x, y] = [scaled.0, scaled.1, w, h, x, y].map(|n| n * times);
-    chain.push(format!("scale={wide_to}:{high_to}:{SCALER}{convert},format={depth},crop={w}:{h}:{x}:{y}:exact=1"));
+    // `tone_map` leaves a colour for every pixel.
+    let place = video::middle("in", if hdr { "yuv444p" } else { &media.pix_fmt });
+    chain.push(format!("scale={wide_to}:{high_to}:{SCALER}{convert}{place},format={depth},crop={w}:{h}:{x}:{y}:exact=1"));
 
     // A matrix of `None` is BT.709 already.
     let matrix = match media.color_space.as_str() {
@@ -1077,12 +1079,13 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
     };
     let (primaries, transfer) = if wide && !hdr { ("bt2020", "bt2020-10") } else { ("bt709", "bt709") };
     chain.push(match matrix.or((wide && !hdr).then_some("bt709")) {
-        None => "format=yuv420p".into(),
+        None => format!("scale=flags=bicubic{},format=yuv420p", video::middle("out", "yuv420p")),
+        // It takes the mean of the pixels, which is their middle.
         Some(matrix) => format!(
             "colorspace=ispace={matrix}:iprimaries={primaries}:itrc={transfer}:irange=tv:space=bt709:primaries=bt709:trc=bt709:range=tv:format=yuv420p"
         ),
     });
-    chain.push("setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709".into());
+    chain.push(video::TAGGED.into());
     Ok(chain.join(","))
 }
 
@@ -1161,8 +1164,7 @@ fn zoom(mut input: Command, out: &Path, times: usize, to: (usize, usize), fps: f
     let from = (to.0 * times, to.1 * times);
     let mut encode = video::ffmpeg();
     encode.args(["-f", "rawvideo", "-pix_fmt", "bgra", "-s", &format!("{}x{}", to.0, to.1), "-r", &fps.to_string(), "-i", "-", "-vf"]);
-    encode.arg("scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p");
-    encode.args(ENCODING).arg(video::literal(out));
+    encode.arg(video::from_rgb()).args(ENCODING).arg(video::literal(out));
 
     input.stdin(Stdio::null()).stdout(Stdio::piped());
     let mut decoder = Piped::start(input)?;
