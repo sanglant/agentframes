@@ -148,6 +148,17 @@ fn prepared(dir: &TempDir) -> Vec<usize> {
     counts
 }
 
+/// Takes all prepared files away. Windows keeps one as long as a program reads it, and those that read frames end by themselves.
+fn forget_prepared(dir: &TempDir) {
+    let clips = dir.join(".agentframes/cache/clips");
+    let begun = std::time::Instant::now();
+    while clips.exists() {
+        let gone = std::fs::remove_dir_all(&clips);
+        assert!(gone.is_ok() || begun.elapsed().as_secs() < 20, "{gone:?}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// While somebody drags the end or the speed of a clip, the picture must not wait until all of the clip is prepared once more.
 #[test]
 fn a_picture_comes_before_its_clips_are_prepared() {
@@ -185,7 +196,7 @@ fn a_picture_comes_before_its_clips_are_prepared() {
     for (i, ops) in cases.iter().enumerate() {
         let times = [0.0, 0.4, 1.3, 2.9];
         let soon = |time: f64| app::soon(dir.path(), None, time, 640, None, false, json!(ops)).unwrap();
-        let _ = std::fs::remove_dir_all(dir.join(".agentframes/cache/clips"));
+        forget_prepared(&dir);
         let early: Vec<_> = times.iter().map(|time| soon(*time)).collect();
         assert!(early.iter().all(|(_, is_rough)| *is_rough), "case {i}: nothing is prepared yet");
         assert!(prepared(&dir).iter().all(|frames| *frames == 1), "case {i}: {:?}", prepared(&dir));
