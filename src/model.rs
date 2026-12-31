@@ -10,6 +10,7 @@ use skia_safe::Path as SkPath;
 use crate::color;
 pub use crate::ease::Ease;
 use crate::effects::{self, Given, Param, Takes};
+use crate::stencil;
 use crate::video::Matrix;
 
 #[derive(Deserialize, Serialize)]
@@ -411,6 +412,11 @@ impl Effect {
         self.values_at(self.params(), t)
     }
 
+    /// Whether the film gives this value, or changes it.
+    pub fn has(&self, name: &str) -> bool {
+        self.values.contains_key(name) || self.changes.iter().any(|change| change.name == name)
+    }
+
     /// The values at a moment, with the usual ones for the rest.
     pub fn values_at(&self, params: &'static [Param], t: f64) -> Given {
         let mut now = self.values.clone();
@@ -564,6 +570,26 @@ impl Blend {
         Blend::Luminosity,
         Blend::Add,
     ];
+}
+
+/// Of the content of a node only what lies in this shape is seen. `stencil` has the table of the shapes.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Stencil {
+    /// The name of the shape with its values.
+    #[serde(flatten)]
+    pub how: Effect,
+    /// The shape itself, for a `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+    /// The size in which `d` is written: it is stretched to the shape's box. Without it the path fills that itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<(f32, f32)>,
+}
+
+impl Stencil {
+    pub fn differs(&self, before: f64, now: f64) -> bool {
+        !self.how.changes.is_empty() && self.how.values_at(stencil::PARAMS, before) != self.how.values_at(stencil::PARAMS, now)
+    }
 }
 
 /// The content of a node is seen only where this node is.
@@ -727,6 +753,9 @@ pub struct Node {
     pub blend: Option<Blend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Box<Mask>>,
+    /// Comes before the effects, as `mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stencil: Option<Box<Stencil>>,
     /// Seconds for which a frame is exposed: what moves in that time is blurred along its way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<f64>,
@@ -749,6 +778,7 @@ impl Node {
             effects: Vec::new(),
             blend: None,
             mask: None,
+            stencil: None,
             shutter: None,
         }
     }
@@ -819,6 +849,7 @@ impl Node {
             && self.turns.is_empty()
             && !matches!(self.shape, Shape::Video(_))
             && self.effects.iter().all(Effect::is_static)
+            && self.stencil.as_ref().is_none_or(|stencil| stencil.how.changes.is_empty())
             && self.inside().all(Node::is_static)
     }
 

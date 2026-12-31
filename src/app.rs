@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use skia_safe::Matrix;
+use skia_safe::{Matrix, Rect};
 
 use crate::draw::turned;
 use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
@@ -21,9 +21,11 @@ use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
 use crate::project::ops::{apply, Op};
+use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
+use crate::stencil;
 use crate::system;
 use crate::video;
 use crate::vision;
@@ -279,7 +281,9 @@ fn after(store: &Store, entry: &Entry) -> Result<Value> {
         told["notice"] = json!(format!("the notes do not follow the new names: {e:#}"));
     }
     // The change is written; a film that cannot be checked is told, not taken for a failed edit.
-    let found = store.project().and_then(|p| Ok(review::check(&p, &variant::outputs(&p.script)?)));
+    // The editor asks for the whole check by itself and goes on meanwhile; an agent reads this answer.
+    let check = if entry.author == Author::Editor { review::check_quickly } else { review::check };
+    let found = store.project().and_then(|p| Ok(check(&p, &variant::outputs(&p.script)?)));
     match found {
         Ok(found) => told["findings"] = json!(found),
         Err(e) => told["notice"] = json!(format!("the film cannot be checked: {e:#}")),
@@ -548,10 +552,11 @@ pub fn guide() -> String {
         .replace("{effects}", &effects.join("\n"))
         .replace("{transitions}", &listed(&crate::passage::told()))
         .replace("{eases}", &eases.join(", "))
+        .replace("{masks}", &listed(&crate::stencil::told()))
         .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
 }
 
-/// Every effect, transition, ease and way to blend, or those whose names contain a word: what each does and takes.
+/// Every effect, transition, mask, ease and way to blend, or those whose names contain a word: what each does and takes.
 pub fn effects(word: Option<&str>) -> Value {
     let (word, mut told) = (word.unwrap_or_default().to_lowercase(), Map::new());
     let has = |value: &Value| {
@@ -560,6 +565,7 @@ pub fn effects(word: Option<&str>) -> Value {
     let kept = |all: Value| Value::Array(all.as_array().into_iter().flatten().filter(|value| has(value)).cloned().collect());
     told.insert("effects".into(), kept(crate::effects::told()));
     told.insert("transitions".into(), kept(transitions()));
+    told.insert("masks".into(), kept(crate::stencil::told()));
     let mut eases = crate::ease::told();
     for family in eases.as_array_mut().into_iter().flatten() {
         if !family["family"].as_str().is_some_and(|name| name.to_lowercase().contains(&word)) {
@@ -581,12 +587,40 @@ fn transitions() -> Value {
         way["usual"] = json!(usual);
         json!([way])
     };
+    let number = |name: &str, usual: f64, least: f64, most: f64, about: &str| json!({ "name": name, "takes": "number", "usual": usual, "least": least, "most": most, "unit": "", "about": about });
     let plain = [
         ("cut", "Nothing: the next one is there at once.", 0.0, json!([])),
         ("crossfade", "The next one fades in over this one.", 0.5, json!([])),
         ("slide", "Both move, one pushes the other away.", 0.5, way("left")),
         ("wipe", "An edge uncovers the next one.", 0.5, way("right")),
         ("morph", "What is in both scenes travels to its new place, the rest fades. Between scenes only.", 0.5, json!([])),
+        (
+            "punch-in",
+            "A hard cut to a closer view, which stays until the next cut.",
+            0.12,
+            json!([
+                number("scale", 1.3, 1.0, 4.0, "how much closer"),
+                number("x", 0.5, 0.0, 1.0, "the point that it goes to, as a share of the width"),
+                number("y", 0.5, 0.0, 1.0, "and of the height")
+            ]),
+        ),
+        (
+            "match",
+            "A cut on which a face, or the thing in two boxes, stays in its place and size; then the new picture goes to its own framing.",
+            0.8,
+            json!([]),
+        ),
+        ("j-cut", "The picture cuts, and the new sound was heard before.", 0.6, json!([])),
+        ("l-cut", "The picture cuts, and the old sound goes on.", 0.6, json!([])),
+        (
+            "cutout",
+            "The person in the next picture jumps in first, cut out and with a line around, then the rest of it comes.",
+            0.9,
+            json!([
+                number("outline", 10.0, 0.0, 100.0, "width of the line in pixels"),
+                { "name": "outline_color", "takes": "color", "usual": "#ffffff", "unit": "", "about": "of the line" }
+            ]),
+        ),
     ];
     let mut all: Vec<Value> = plain
         .into_iter()
@@ -1051,7 +1085,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         let source = source(laid.placed.id.as_str());
         json!({
             "id": laid.placed.id, "kind": own.kind.name(), "source": source, "from": rounded(begin + from), "to": rounded(begin + to),
-            "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "sound": own.sound,
+            "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "speed": own.speed, "sound": own.sound,
             "children": laid.placed.children.len(), "moves": own.motion.len(), "base": laid.moves.state, "tweens": tweens, "inside": inside,
         })
     }
@@ -1069,10 +1103,11 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
             .iter()
             .map(|clip| {
                 let start = *starts.get(clip.slot.as_str()).unwrap_or(&0.0);
-                let end = clip.out.map_or(time.frames as f64 / fps, |out| start + (out - clip.r#in).max(0.0));
+                let speed = Speed::used(&clip.speed);
+                let end = clip.out.map_or(time.frames as f64 / fps, |out| start + pace::takes(speed, clip.r#in, out).max(0.0));
                 starts.insert(&clip.slot, end);
                 json!({ "id": clip.id, "slot": clip.slot, "src": clip.src, "in": clip.r#in, "out": clip.out, "sound": clip.sound, "transition": clip.transition,
-                    "from": rounded(begin + start), "to": rounded(begin + end) })
+                    "from": rounded(begin + start), "to": rounded(begin + end), "pace": pace::told(speed, clip.r#in, end - start) })
             })
             .collect();
         let voice = compiled.voices.iter().find(|voice| voice.scene == scene.id).map(|voice| {
@@ -1112,11 +1147,12 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                     compiled.scenes.iter().find(|time| time.id == *scene).map(|time| time.first as f64 / fps + offset)
                 }
             };
-            let used = track.out.or(seconds).map(|out| (out - track.r#in).max(0.0));
+            let used = track.out.or(seconds).map(|out| pace::takes(Speed::used(&track.speed), track.r#in, out).max(0.0));
+            let paced = used.and_then(|used| pace::told(Speed::used(&track.speed), track.r#in, used));
             let to = from.zip(used).map(|(from, used)| if track.r#loop { length } else { (from + used).min(length) });
             let role = if track.role == Role::Music { "music" } else { "effect" };
             json!({ "id": track.id, "role": role, "src": track.src, "from": from.map(rounded), "to": to.map(rounded), "in": track.r#in, "out": track.out,
-                "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }) })
+                "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }), "pace": paced })
         })
         .collect();
     Ok(json!({
@@ -1169,6 +1205,11 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
     let (time, scene) = (&compiled.scenes[i], &script.scenes[i]);
     let t = n.saturating_sub(time.first).min(time.frames - 1) as f64 / fps;
     let own = ids(scene.elements.iter().map(|extra| &extra.element));
+    let middle = (compiled.film.width as f32 / 2.0, compiled.film.height as f32 / 2.0);
+    let camera = compiled.cameras.get(i).into_iter().flatten().fold(Matrix::default(), |outer, own| {
+        let node = Node { base: own.base, tweens: own.tweens.clone(), ..bare() };
+        Matrix::concat(&outer, &turned(middle, &node.at(t)))
+    });
     let mut all = Vec::new();
     for (placed, moves, is_film) in [(&compiled.placed[i], &compiled.moves[i][0], false), (&compiled.over[i], &compiled.moves[i][1], true)]
     {
@@ -1182,18 +1223,25 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
                 node.at(t)
             };
             let origin = element.origin.unwrap_or((r.w / 2.0, r.h / 2.0));
-            let (outer, is_seen) = parent.map_or((Matrix::default(), true), |parent| around[parent]);
+            let (outer, is_seen) = parent.map_or_else(
+                || (if is_film || element.kind == Kind::Captions { Matrix::default() } else { camera }, true),
+                |parent| around[parent],
+            );
             let m = Matrix::concat(&outer, &turned((r.x + origin.0, r.y + origin.1), &state));
             let shows = t >= moves.window.0 - 1e-6 && t < moves.window.1 - 1e-6 && placed.item.is_none_or(|(from, to)| t >= from && t < to);
             let is_seen = is_seen && shows && state.opacity > 0.0;
             around.push((m, is_seen));
             let id = placed.id.as_str();
+            // A shape that changes its size takes its mask along.
+            let [w, h, _] = if element.children.is_empty() { state.sizes() } else { [None; 3] };
+            let own_box = Rect::from_xywh(r.x, r.y, w.unwrap_or(r.w), h.unwrap_or(r.h));
+            let mask = moves.stencil.as_ref().map(|stencil| stencil::Placed::of(stencil, own_box, t).told(own_box));
             all.push(json!({
                 "id": id, "kind": element.kind.name(), "source": if is_film { "film" } else if own.contains(id) { "scene" } else { "layout" },
                 "parent": parent.map(|parent| parent + before), "x": r.x, "y": r.y, "w": r.w, "h": r.h, "seen": is_seen, "opacity": state.opacity, "state": state,
                 "matrix": [m.scale_x(), m.skew_y(), m.skew_x(), m.scale_y(), m.translate_x(), m.translate_y()],
                 "free": parent.is_none_or(|parent| !arranges(&laid[parent].placed.element)), "rotation": element.rotation.unwrap_or(0.0),
-                "field": element.field, "style": element.style, "src": element.src, "text": words(placed),
+                "field": element.field, "style": element.style, "src": element.src, "text": words(placed), "mask": mask,
             }));
         }
     }
@@ -1281,6 +1329,48 @@ pub fn beats(dir: &Path, track: &str, every: usize, output: Option<&str>, author
     let heard = listen::heard(dir, &source(dir, own["src"].as_str().unwrap_or_default())?)?;
     let length = seen["seconds"].as_f64().unwrap_or(0.0);
     grown(dir, author, |p| cutting::beats(p, track, &heard, every, starts, length))
+}
+
+/// Lets a clip or a video element of a scene play slow on the beats of a track and fast between them.
+pub fn velocity(dir: &Path, scene: &str, video: &str, track: &str, how: Velocity, output: Option<&str>, author: Author) -> Result<Value> {
+    ensure!((1..=64).contains(&how.every), "`every` must be from 1 to 64");
+    let seen = timeline(dir, output)?;
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let music =
+        list(&seen["audio"]).into_iter().find(|item| item["id"] == track).with_context(|| format!("there is no track \"{track}\""))?;
+    let starts = music["from"].as_f64().context("the track does not play in this output")?;
+    let heard = listen::heard(dir, &source(dir, music["src"].as_str().unwrap_or_default())?)?;
+    ensure!(!heard.beats.is_empty(), "no beat can be heard in \"{track}\"");
+    let own =
+        list(&seen["scenes"]).into_iter().find(|item| item["id"] == scene).with_context(|| format!("there is no scene \"{scene}\""))?;
+    let clip = list(&own["clips"]).into_iter().find(|item| item["id"] == video).map(|bar| ("clips", bar));
+    let element =
+        || list(&own["elements"]).into_iter().find(|bar| bar["id"] == video && bar["kind"] == "video").map(|bar| ("elements", bar));
+    let (kind, bar) = clip.or_else(element).with_context(|| format!("the scene \"{scene}\" has no clip or video \"{video}\""))?;
+    ensure!(kind == "clips" || bar["source"] == "scene", "\"{video}\" belongs to the layout, so every scene would change");
+    let second = |value: &Value| value.as_f64().unwrap_or_default();
+    let (begin, end, from) = (second(&bar["from"]), second(&bar["to"]).min(second(&own["to"])), second(&bar["in"]));
+    let p = open(dir)?;
+    let track = p.script["audio"].as_array().into_iter().flatten().find(|item| item["id"] == track).cloned().unwrap_or_default();
+    let (speed, first) = (Speed::of(&track), second(&music["in"]));
+    let beats: Vec<f64> =
+        heard.beats.iter().filter(|beat| **beat >= first).map(|beat| starts + pace::takes(speed.as_ref(), first, *beat)).collect();
+    let beats: Vec<f64> = beats.into_iter().step_by(how.every).collect();
+    let file = video::glance(&source(dir, bar["src"].as_str().context("the video has no file")?)?)?.seconds;
+    // As much of the file as it shows now without its points, but no more than there is.
+    let whole = bar["out"].as_f64().map_or(end - begin, |out| out - from).min(file - from);
+    let points = cutting::velocity(from, (begin, end), whole, &beats, how.slow)?;
+    let speed = json!({ "rate": points, "frames": how.frames });
+    let op = json!([{ "op": "set", "path": format!("script/scenes/{scene}/{kind}/{video}/speed"), "value": speed }]);
+    let ops: Vec<Op> = serde_json::from_value(op)?;
+    grown(dir, author, |_| Ok(ops.clone()))
+}
+
+pub struct Velocity {
+    /// How fast it is on the beat, and on which of them.
+    pub slow: f64,
+    pub every: usize,
+    pub frames: pace::Frames,
 }
 
 /// The programs that write down speech, whether each is installed, and which one this film uses.

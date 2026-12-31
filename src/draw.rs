@@ -21,6 +21,7 @@ use crate::effects::{self, Field};
 use crate::live::Kept;
 use crate::model::{Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Reel, Shadow, Shape, Span, State, Stroke, Tip, View};
 use crate::passage;
+use crate::stencil;
 
 /// The longest side of a picture, a film or a surface drawn ahead.
 pub const LARGEST: f32 = 16384.0;
@@ -452,6 +453,14 @@ fn content(node: &Node, s: &State, t: f64, is_exposed: bool) -> Rect {
     if clips(node, s) && !r.intersect(clip_rect(node, s)) {
         return Rect::new_empty();
     }
+    if let Some(stencil) = &node.stencil {
+        let own = Rect::from_xywh(node.x, node.y, node.w, node.h);
+        let shape = stencil::Placed::of(stencil, own, t);
+        let edge = shape.path(own, r).compute_tight_bounds().with_outset((shape.reach(), shape.reach()));
+        if !shape.is_inverted() && !r.intersect(edge) {
+            return Rect::new_empty();
+        }
+    }
     let mask = node.mask.as_ref().filter(|mask| !mask.invert);
     if mask.is_some_and(|mask| !r.intersect(reached(&mask.node, t, &Matrix::default(), is_exposed))) {
         return Rect::new_empty();
@@ -476,12 +485,13 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
         let differs = a != b
             || node.turns.iter().any(|turn| turn.differs(before, now))
             || node.effects.iter().any(|effect| effect.differs(before, now))
+            || node.stencil.as_ref().is_some_and(|stencil| stencil.differs(before, now))
             || matches!(&node.shape, Shape::Video(reel) if reel.shows(before) || reel.shows(now))
             // One that has just come to rest is still blurred in the picture before.
             || Exposure::of(node, before).is_some()
             || Exposure::of(node, now).is_some();
         // What is made from all of its content changes as a whole.
-        let is_whole = b.blur > 0.0 || node.drop.is_some() || !node.effects.is_empty() || node.mask.is_some();
+        let is_whole = b.blur > 0.0 || node.drop.is_some() || !node.effects.is_empty() || node.mask.is_some() || node.stencil.is_some();
         match &node.shape {
             Shape::Group { children } if !differs && !is_whole => {
                 damage(children, before, now, &Matrix::concat(ctm, &transform(node, &b)), into);
@@ -680,11 +690,13 @@ fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     }
     // What runs by itself, such as grain, shows one picture for a frame, or it would add up to an even grey.
     let clock = assets.frame.get().unwrap_or(t);
-    let is_still =
-        !matches!(node.shape, Shape::Video(_)) && node.inside().all(Node::is_static) && node.effects.iter().all(Effect::is_static);
+    let is_still = !matches!(node.shape, Shape::Video(_))
+        && node.inside().all(Node::is_static)
+        && node.effects.iter().all(Effect::is_static)
+        && node.stencil.as_ref().is_none_or(|stencil| stencil.how.changes.is_empty());
     let Some(easel) = Easel::new(canvas, affected(node, r, t), is_still) else { return };
-    let look =
-        (&node.shape, &node.effects, [node.x, node.y, node.w, node.h], node.clip, &node.mask, [s.clip_right, s.clip_bottom, s.drawn]);
+    let cuts = (node.clip, &node.mask, &node.stencil, [s.clip_right, s.clip_bottom, s.drawn]);
+    let look = (&node.shape, &node.effects, [node.x, node.y, node.w, node.h], cuts);
     let key = format!("{} {}", easel.key(), serde_json::to_string(&look).expect("nodes are plain data"));
     let made = assets.finished(key, Some(t).filter(|_| !is_still), || {
         let field = easel.field(Rect::from_xywh(node.x, node.y, node.w, node.h), clock);
@@ -815,7 +827,7 @@ fn layer(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     // A layer of its own would have nothing below that could be blurred.
     let is_cover = matches!(node.shape, Shape::Cover { .. });
     let is_faded = s.opacity < 1.0 || s.blur > 0.0;
-    let blend = if is_faded { blend_of(node) } else { node.blend };
+    let blend = if is_faded || node.stencil.is_some() { blend_of(node) } else { node.blend };
     let is_apart = blend.is_some() || is_mixed(node);
     if (is_faded || is_apart) && !is_cover {
         let mut paint = Paint::default();
@@ -852,8 +864,33 @@ fn layer(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     canvas.restore_to_count(depth);
 }
 
-/// The shape of the node, cut to its box and to its mask if it has to be.
+/// The shape of the node with everything that is cut off from it.
 fn cut(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
+    let Some(stencil) = &node.stencil else { return uncovered(canvas, assets, node, s, t) };
+    let room = content(node, s, t, assets.frame.get().is_some());
+    if room.is_empty() {
+        return;
+    }
+    let own = Rect::from_xywh(node.x, node.y, node.w, node.h);
+    let shape = stencil::Placed::of(stencil, own, t);
+    let path = shape.path(own, room);
+    if shape.feather() <= 0.0 {
+        canvas.save();
+        canvas.clip_path(&path, if shape.is_inverted() { ClipOp::Difference } else { ClipOp::Intersect }, true);
+        uncovered(canvas, assets, node, s, t);
+        canvas.restore();
+        return;
+    }
+    let Some(easel) = Easel::new(canvas, room, false) else { return };
+    let whole = easel.paint(|canvas| uncovered(canvas, assets, node, s, t));
+    let path = path.with_transform(&easel.to);
+    if let Some(image) = whole.and_then(|image| stencil::softened_in(&image, &path, shape.feather() * easel.k, shape.is_inverted())) {
+        easel.put(canvas, &image);
+    }
+}
+
+/// The shape of the node, cut to its box and to its mask if it has to be.
+fn uncovered(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     let depth = canvas.save();
     let room = node.mask.as_ref().map(|_| content(node, s, t, assets.frame.get().is_some()));
     if let Some(room) = &room {
@@ -985,6 +1022,8 @@ fn jumps(node: &Node, (from, to): (f64, f64), found: &mut dyn FnMut(f64)) {
     };
     node.tweens.iter().for_each(|tween| entry(tween.at, tween.dur, tween.ease, tween.again));
     node.turns.iter().for_each(|turn| entry(turn.at, turn.dur, turn.ease, turn.again));
+    let of_mask = node.stencil.iter().flat_map(|stencil| &stencil.how.changes);
+    of_mask.for_each(|change| entry(change.at, change.dur, change.ease, change.again));
     if let Shape::Video(reel) = &node.shape {
         entry(reel.at, 0.0, Ease::None, None);
         entry(reel.at + reel.seconds, 0.0, Ease::None, None);
@@ -1146,12 +1185,42 @@ fn picture(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect) {
     });
 }
 
-/// Fills `r` with a part of a picture that can be turned. `k` is how many pixels a unit takes.
-fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View, k: f32) {
-    let (sx, sy) = (r.width() / view.w, r.height() / view.h);
+/// Fills `r` with a part of a picture that can be turned.
+fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View) {
+    let (sx, sy) = (view.w / r.width(), view.h / r.height());
+    let (sin, cos) = view.turn.to_radians().sin_cos();
+    // From a point of the canvas to one of the picture.
+    let taken = |x: f32, y: f32| {
+        let (x, y) = ((x - r.center_x()) * sx, (y - r.center_y()) * sy);
+        [view.x + x * cos - y * sin, view.y + x * sin + y * cos]
+    };
+    let m = canvas.local_to_device_as_3x3();
+    if m.is_scale_translate() && m.scale_x() > 0.0 && m.scale_y() > 0.0 {
+        // Read by loops of our own, which take an eighth of the time that Skia does, and only what is painted.
+        let Some(clip) = canvas.device_clip_bounds() else { return };
+        let whole: IRect = m.map_rect(r).0.round_out();
+        let Some(seen) = IRect::intersect(&whole, &clip) else { return };
+        let (kx, ky) = (1.0 / m.scale_x(), 1.0 / m.scale_y());
+        let local = |x: f32, y: f32| taken((x - m.translate_x()) * kx, (y - m.translate_y()) * ky);
+        let (left, top) = (seen.left as f32 + 0.5, seen.top as f32 + 0.5);
+        let first = local(left, top);
+        let way = |to: [f32; 2]| [to[0] - first[0], to[1] - first[1]];
+        // Over a long way, so that nothing is lost by rounding.
+        let (right, down) = (way(local(left + 1024.0, top)), way(local(left, top + 1024.0)));
+        let size = (seen.width() as usize, seen.height() as usize);
+        let drawn = effects::window(image, size, first, right.map(|v| v / 1024.0), down.map(|v| v / 1024.0));
+        if let Some(drawn) = drawn {
+            canvas.save();
+            canvas.clip_rect(r, None, true);
+            canvas.reset_matrix();
+            canvas.draw_image(drawn, (seen.left, seen.top), None);
+            canvas.restore();
+            return;
+        }
+    }
     let mut to_box = Matrix::translate((r.center_x(), r.center_y()));
-    to_box.pre_scale((sx, sy), None).pre_rotate(-view.turn, None).pre_translate((-view.x, -view.y));
-    let sampling = if k * sx < 0.99 {
+    to_box.pre_scale((1.0 / sx, 1.0 / sy), None).pre_rotate(-view.turn, None).pre_translate((-view.x, -view.y));
+    let sampling = if m.scale_x().hypot(m.skew_y()) < 0.99 * sx {
         SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
     } else {
         SamplingOptions::from(CubicResampler::catmull_rom())
@@ -1318,7 +1387,7 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             let m = canvas.local_to_device_as_3x3();
             // The picture is that of a whole frame, also while it is painted at several times.
             if let Some(view) = reel.view(assets.frame.get().unwrap_or(t), assets.fps) {
-                return steered(canvas, image, r, view, m.scale_x().hypot(m.skew_y()));
+                return steered(canvas, image, r, view);
             }
             let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
             let part = Rect::from_xywh(x, y, w, h);

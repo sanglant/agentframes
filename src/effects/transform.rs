@@ -290,6 +290,52 @@ pub(super) fn warp<T: Copy>(
     }
 }
 
+/// A new picture of a part of another one that is moved, turned and of another size: the middle of its first point lies at `first` of the
+/// old picture, and `right` and `down` lead to the next ones. What lies outside of the old picture is mirrored at its edge.
+pub fn window(image: &Image, (w, h): (usize, usize), first: [f32; 2], right: [f32; 2], down: [f32; 2]) -> Option<Image> {
+    // Only what is seen of it is read, with room for what one point covers.
+    let corner = |x: f32, y: f32| [0, 1].map(|i| first[i] + right[i] * x + down[i] * y);
+    let corners = [(0.0, 0.0), (w as f32, 0.0), (0.0, h as f32), (w as f32, h as f32)].map(|(x, y)| corner(x, y));
+    let room = 4.0 + 2.0 * length(right).max(length(down));
+    let ends = |i: usize, most: i32| {
+        let (least, far) = corners.iter().fold((f32::MAX, f32::MIN), |(a, b), corner| (a.min(corner[i]), b.max(corner[i])));
+        // Its mirrored parts can come from anywhere.
+        let is_inside = least >= 0.0 && far <= most as f32;
+        if is_inside {
+            ((least - room).floor().max(0.0) as i32, ((far + room).ceil() as i32).min(most))
+        } else {
+            (0, most)
+        }
+    };
+    let ((left, end), (top, low)) = (ends(0, image.width()), ends(1, image.height()));
+    let points = Points::part(image, IRect::new(left, top, end, low))?;
+    let first = [first[0] - left as f32, first[1] - top as f32];
+    let reader = Reader::new(&points, [Around::Mirrored; 2]);
+    let mut new = Points::empty(w, h);
+    let put = |to: &mut [u8; 4], color: [f32; 4]| {
+        let opacity = color[3].clamp(0.0, 255.0);
+        *to = [0, 1, 2, 3].map(|c| (color[c].clamp(0.0, opacity) + 0.5) as u8);
+    };
+    let covered = [0, 1].map(|i| right[i] * right[i] + down[i] * down[i]);
+    if covered[0].max(covered[1]) > 4.0 {
+        let at = |x: f32, y: f32| Some(([0, 1].map(|i| first[i] + right[i] * (x - 0.5) + down[i] * (y - 0.5)), ()));
+        warp(&mut new, &reader, at, |to, color, ()| put(to, color));
+        return new.image();
+    }
+    let soft = covered.map(softness);
+    let (mut places, mut colors) = (vec![[0.0; 4]; w], vec![[0.0; 4]; w]);
+    for (y, line) in new.all.chunks_exact_mut(w).enumerate() {
+        let start = [0, 1].map(|i| first[i] + down[i] * y as f32);
+        for (x, place) in places.iter_mut().enumerate() {
+            let [x, y] = reader.inside([start[0] + right[0] * x as f32, start[1] + right[1] * x as f32]);
+            *place = [x, y, soft[0], soft[1]];
+        }
+        read(reader.level(0), &places, &mut colors);
+        line.iter_mut().zip(&colors).for_each(|(to, color)| put(to, *color));
+    }
+    new.image()
+}
+
 fn mean(colors: &[[f32; 4]]) -> [f32; 4] {
     let sum = colors.iter().fold([0.0; 4], |sum: [f32; 4], color| std::array::from_fn(|c| sum[c] + color[c]));
     sum.map(|v| v / colors.len() as f32)

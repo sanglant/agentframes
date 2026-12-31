@@ -1,9 +1,11 @@
 //! A film as people and agents write it: `script.json` and `template.json`.
 
 mod accept;
+pub mod camera;
 pub mod check;
 pub mod compile;
 mod content;
+pub mod cutout;
 pub mod cutting;
 mod diff;
 pub mod files;
@@ -21,6 +23,7 @@ mod motion;
 mod nodes;
 pub mod notes;
 pub mod ops;
+pub mod pace;
 mod path;
 mod read;
 mod refs;
@@ -28,6 +31,7 @@ pub mod review;
 pub mod sound;
 pub mod speech;
 mod steer;
+mod stretch;
 pub mod subtitles;
 mod text;
 mod transition;

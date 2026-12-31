@@ -1,8 +1,9 @@
-//! Draws every effect and every transition, or those whose names are given, into one picture to look at:
+//! Draws every effect, every transition and every mask, or those whose names are given, into one picture to look at:
 //! `cargo run --release --example sheet -- out.png [photo.jpg] [name ...]`
 
 use agentframes::effects::{self, Field, Given};
-use agentframes::passage;
+use agentframes::model::{Amount, Effect, Stencil};
+use agentframes::{passage, stencil};
 use skia_safe::{surfaces, textlayout, Canvas, Color, Color4f, Data, EncodedImageFormat, FontMgr, Image, Paint, Rect, SamplingOptions};
 
 const W: f32 = 480.0;
@@ -73,7 +74,20 @@ fn main() {
             tiles.push((format!("transition: {} {share}", spec.name), done));
         }
     }
-    let columns = 5.min(tiles.len());
+    for spec in stencil::SHAPES.iter().filter(|spec| is_wanted(spec.name)) {
+        for (feather, angle) in [(1.0, 0.0), (60.0, 0.0), (1.0, 20.0)] {
+            let values = [("feather", feather), ("angle", angle), ("w", 0.4)].map(|(name, n)| (name.to_string(), Amount::Number(n)));
+            let d = (spec.name == "path").then(|| "M0 0H100V60H40L10 90V60H0Z".to_string());
+            let own = Stencil { how: Effect { kind: spec.name.into(), values: values.into(), changes: Vec::new() }, d, view: None };
+            let whole = Rect::from_wh(W, H);
+            let path = stencil::Placed::of(&own, whole, 0.0).path(whole, whole);
+            tiles.push((
+                format!("mask: {} {feather} px, {angle}°", spec.name),
+                stencil::softened_in(&before, &path, feather, false).unwrap(),
+            ));
+        }
+    }
+    let columns = 6.min(tiles.len());
     let size = ((W + 12.0) * columns as f32, (H + GAP) * tiles.len().div_ceil(columns) as f32);
     let mut surface = surfaces::raster_n32_premul((size.0 as i32, size.1 as i32)).unwrap();
     let canvas = surface.canvas();

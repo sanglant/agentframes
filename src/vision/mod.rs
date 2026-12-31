@@ -1,7 +1,9 @@
 //! What is seen in a video: how its camera moves, and where a face or another thing is. Each stretch of a file is looked at once,
 //! small and in the film's rate, and what was found is kept.
 
+pub mod cut;
 pub mod face;
+pub mod matte;
 pub mod motion;
 
 use std::collections::HashMap;
@@ -15,12 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::live::Kept;
 use crate::system;
-use crate::video::{self, Media};
+use crate::video::{self, Matrix, Media};
 use face::{Face, Finder, Picture};
 use motion::{Grey, Pyramid, Shift, Tracker};
 
 /// Goes into every key: raise it when the same video would give another answer.
-const RECIPE: u32 = 1;
+const RECIPE: u32 = 3;
 const FOLDER: &str = ".agentframes/cache/vision";
 /// The longest side at which movement is measured. Faces are looked for at half of it, and at all of it where there is none.
 const SIDE: usize = 960;
@@ -32,6 +34,15 @@ const TOGETHER: usize = 48;
 const LOOKS: f64 = 10.0;
 /// How sure a finder has to be of a face.
 const SURE: f32 = 0.6;
+
+/// A round thing such as a cup can look a little like a face. One that is so much less sure than the surest one is none.
+const DOUBT: f32 = 0.15;
+
+/// From here on a move of the camera is believed.
+const TRUST: f32 = 0.4;
+
+/// Mean levels by which the pictures on both sides of a cut differ at least.
+const CUT: u32 = 6;
 
 /// What to look for.
 #[derive(Clone, Debug, PartialEq)]
@@ -170,6 +181,22 @@ impl Frames {
         Ok(Frames { child, pipe, size })
     }
 
+    /// The frames of a video that was prepared for the film, as they are shown.
+    fn prepared(file: &Path, size: (usize, usize), matrix: Matrix, fps: f64, first: usize, count: usize) -> Result<Frames> {
+        let mut c = video::ffmpeg();
+        if first > 0 {
+            // A quarter frame early, so rounding never skips the wanted frame.
+            c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
+        }
+        let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
+        let filter = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgr24");
+        c.arg("-i").arg(file).args(["-frames:v", &count.to_string(), "-vf", &filter, "-f", "rawvideo", "-"]);
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
+        let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
+        system::widen(&pipe);
+        Ok(Frames { child, pipe, size })
+    }
+
     /// Up to so many frames; fewer at the end of the file.
     fn some(&mut self, most: usize) -> Vec<Colour> {
         let (w, h) = self.size;
@@ -237,18 +264,28 @@ fn camera(at: &Stretch, (first, end): (usize, usize)) -> Result<Vec<Step>> {
     let mut frames = Frames::open(at, first, end - first)?;
     let high = frames.size.1 as f64;
     let mut steps: Vec<Step> = Vec::new();
-    let mut last: Option<Pyramid> = None;
+    let mut last: Option<(Pyramid, Vec<u8>)> = None;
     loop {
         let some = frames.some(TOGETHER);
-        let mut pyramids = at_once(&some, |frame| Pyramid::new(&frame.grey()));
+        let mut pyramids = at_once(&some, |frame| {
+            let grey = frame.grey();
+            let few = grey.px.iter().step_by(37).copied().collect();
+            (Pyramid::new(&grey), few)
+        });
         if pyramids.is_empty() {
             break;
         }
-        let pairs: Vec<(Option<&Pyramid>, &Pyramid)> =
+        let pairs: Vec<(Option<&(Pyramid, Vec<u8>)>, &(Pyramid, Vec<u8>))> =
             (0..pyramids.len()).map(|n| (if n == 0 { last.as_ref() } else { pyramids.get(n - 1) }, &pyramids[n])).collect();
         steps.extend(at_once(&pairs, |(before, after)| {
-            let (shift, sure) = motion::camera((*before)?, after);
-            (sure > 0.0).then(|| step(shift, high))
+            let before = (*before)?;
+            let (shift, sure) = motion::camera(&before.0, &after.0);
+            if sure >= TRUST {
+                return Some(step(shift, high));
+            }
+            // A black or empty picture that goes on is no cut, and a thing before an empty wall says nothing about the camera.
+            let apart: u32 = before.1.iter().zip(&after.1).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+            (sure > 0.0 || apart < CUT * after.1.len() as u32).then(|| step(Shift::IDENTITY, high))
         }));
         last = pyramids.pop();
     }
@@ -266,10 +303,17 @@ fn thing(at: &Stretch, (first, end): (usize, usize), area: [f64; 4], n: usize) -
     let (w, h) = small(at.media);
     let (w, h) = (w as f64, h as f64);
     let area = [area[0] * w, area[1] * h, area[2] * w, area[3] * h].map(|side| side as f32);
-    let middle = (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0);
+    // The first pixel lies at 0, so the middle of a box is half a pixel before that of its edges.
+    let middle = (area[0] + area[2] / 2.0 - 0.5, area[1] + area[3] / 2.0 - 0.5);
     let place = |shift: Shift, is_seen: bool| {
         let [x, y] = shift.apply([middle.0, middle.1]);
-        Place { x: f64::from(x) / h, y: f64::from(y) / h, h: f64::from(area[3] * shift.scale()) / h, turn: shift.angle().into(), is_seen }
+        Place {
+            x: (f64::from(x) + 0.5) / h,
+            y: (f64::from(y) + 0.5) / h,
+            h: f64::from(area[3] * shift.scale()) / h,
+            turn: shift.angle().into(),
+            is_seen,
+        }
     };
     let mut frames = Frames::open(at, n, end - n)?;
     let mut some = frames.some(TOGETHER);
@@ -321,6 +365,10 @@ impl Walk {
     /// How much of it is seen: large and long counts.
     fn weight(&self) -> f32 {
         self.seen.iter().map(|(_, face)| face.score * face.h).sum()
+    }
+
+    fn sure(&self) -> f32 {
+        self.seen.iter().map(|(_, face)| face.score).sum::<f32>() / self.seen.len() as f32
     }
 
     fn overlaps(&self, other: &Walk) -> bool {
@@ -414,6 +462,10 @@ fn join(walks: &mut Vec<Walk>, n: usize, mut faces: Vec<Face>, camera: &[Step], 
 
 /// The face that is meant, and where it is not there the next best one that does not show together with it.
 fn choose(mut walks: Vec<Walk>, moment: Option<(f32, f32, usize)>, fps: f64) -> Vec<Walk> {
+    let surest = walks.iter().filter(|walk| walk.seen.len() > 2).map(Walk::sure).fold(0.0, f32::max);
+    if moment.is_none() {
+        walks.retain(|walk| walk.sure() >= surest - DOUBT);
+    }
     walks.sort_by(|a, b| b.weight().total_cmp(&a.weight()));
     let mut chosen: Vec<Walk> = Vec::new();
     if let Some((x, y, at)) = moment {
@@ -587,7 +639,8 @@ pub fn faces_at(file: &Path, media: &Media, seconds: f64) -> Result<Vec<[f64; 5]
             let (right, low) = (f64::from(face.x + face.w).clamp(0.0, w), f64::from(face.y + face.h).clamp(0.0, h));
             [left / w, top / h, (right - left) / w, (low - top) / h, face.score.into()].map(|n| (n * 10000.0).round() / 10000.0)
         };
-        let faces: Vec<_> = faces.into_iter().map(shares).collect();
+        let surest = faces.iter().map(|face| face.score).fold(0.0, f32::max);
+        let faces: Vec<_> = faces.into_iter().filter(|face| face.score >= surest - DOUBT).map(shares).collect();
         let size = 64 + faces.len() * 40;
         Ok((Arc::new(faces), size))
     };

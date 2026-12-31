@@ -138,6 +138,21 @@ impl Frame {
     }
 }
 
+/// The nearest view that lies inside of a picture of this size. It goes up to one and a half times closer to a point rather than move
+/// it to another place, because an eye that looks there sees that first.
+pub fn inside(view: View, at: (f32, f32), (w, h): (usize, usize)) -> View {
+    let aspect = f64::from(view.w) / f64::from(view.h);
+    let frame = Frame { w: w as f64, h: h as f64, aspect, fps: 1.0 };
+    let window =
+        Window { x: view.x.into(), y: view.y.into(), size: f64::from(view.w).max(1e-6).ln(), turn: f64::from(view.turn).to_radians() };
+    let share = frame.room(window, (at.0.into(), at.1.into())).clamp(1.0 / 1.5, 1.0);
+    let (x, y) = (f64::from(at.0), f64::from(at.1));
+    let window = Window { x: x + (window.x - x) * share, y: y + (window.y - y) * share, size: window.size + share.ln(), ..window };
+    let window = frame.inside(window);
+    let wide = window.size.exp();
+    View { x: window.x as f32, y: window.y as f32, w: wide as f32, h: (wide / aspect) as f32, ..view }
+}
+
 /// The view of every frame from the first one of the clip on, or `None` if there is none.
 pub fn views(steer: &Steer, seen: &Seen, (w, h): (usize, usize), aspect: f64, fps: f64) -> Vec<View> {
     let frame = Frame { w: w as f64, h: h as f64, aspect, fps };

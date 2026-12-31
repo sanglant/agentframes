@@ -298,6 +298,8 @@ pub fn export(
         return Err(refused(later));
     }
     found.extend(later);
+    // The checks before have looked at the same files.
+    let found = media::once(found);
     compiled.film.audio = mix.into_iter().map(|src| AudioClip { src, at: 0.0 }).collect();
     if let Some(folder) = out.parent() {
         std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;

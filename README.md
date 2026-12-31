@@ -45,13 +45,19 @@ claude mcp add agentframes -- agentframes mcp                 # Linux, and Windo
 claude mcp add agentframes -- cmd /c agentframes mcp          # Windows after `npm install`
 ```
 
-It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `velocity`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 
 ## Motion, effects and transitions
 
-A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 53 effects on any layer (colour, blur, transform, distort, noise), masks, blend modes, motion blur and 25 transitions. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 53 effects on any layer (colour, blur, transform, distort, noise), masks in shapes or by another layer, blend modes, motion blur and 25 transitions. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+
+## Stabilized videos and a focus that follows
+
+A clip can be stabilized, up to a camera as on a tripod, and its crop can follow a face or any other thing: calmly, as a person with a camera would, or locked, so that the thing stays in one place, in one size and upright while the world moves around it. It also goes to places of a screen recording and back. Faces are found on your computer by a small network inside the program; nothing is sent or downloaded. "A focus that follows" in `agentframes schema` has all of it.
+
+**For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
 
 ## Tell the agent what to change
 
@@ -140,6 +146,7 @@ The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 
 ## Work of others in here
 
 - YuNet, the network that finds faces, by Shiqi Yu and others: its numbers (`src/vision/yunet.bin`) are part of the program, under the MIT license (`src/vision/LICENSE-YuNet`). They were taken from `face_detection_yunet_2023mar.onnx` of the OpenCV Zoo, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, by `src/vision/pack-yunet.py`. `tests/fixtures/face.bgr` is cut out of a portrait of Eileen Collins by NASA, which is in the public domain.
+- Two networks of Google MediaPipe that cut people and things out of a picture: `selfie_segmenter` (`src/vision/selfie.bin`, from the file with SHA-256 `191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b`) and `magic_touch` (`src/vision/touch.bin`, SHA-256 `e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25`), under the Apache License 2.0 (`src/vision/LICENSE-MediaPipe`). Their numbers are unchanged but stand in another order, made by `src/vision/pack-mediapipe.py`. Google does not say with which pictures of things other than people `magic_touch` was trained.
 - Jost, the font of the first film, under the Open Font License (`tests/fixtures/fonts/OFL.txt`).
 
 ## Limits

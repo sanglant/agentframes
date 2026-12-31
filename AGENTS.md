@@ -30,10 +30,14 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 1. `project/history.rs` is the only writer of `script.json` and `template.json`: operations against a revision, conflicts, undo.
 2. `Project::typed` picks one output's variants, `compile.rs` turns it into the engine's `Film`, with the clips, voices and boxes beside it.
 3. A clip that stands still is copied by the engine (`Scene::video`, fast). Every other clip and every `video` element becomes a `Shape::Video` node that Skia draws. `nodes.rs::is_plain` decides.
-4. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
-5. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
-6. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
-7. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
+4. What a video shows of itself can change with every frame (`focus`, `stabilize`; types in `focus.rs`): `vision/` finds how the camera moves and where faces and things are, `steer.rs` makes a window for each frame of it, and the engine shows that (`Reel::views`). The video is not converted again.
+   - Speed: everything about a file stays in seconds of that file; `pace.rs` alone maps them to seconds that have played. A clip at another speed is prepared as a whole (`media::retimed`), its sound by `stretch.rs`.
+   - `cutout.rs`, `vision/cut.rs`, `vision/matte.rs`: a person or thing without its background is two prepared videos, the picture and a light mask (`Wanted::is_matte`).
+   - `camera.rs` moves a whole scene as one group (`camera::under`), but never captions and elements of the film. Punch in, match, J and L cut are no `Join`s: nothing of both pictures is mixed (`TransitionKind::is_cut`).
+5. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
+6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
+7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
+8. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 What differs between Linux and Windows is in `system.rs` and its two files in `system/`: starting programs, paths, replacing files, processes, folders. Elsewhere stands at most a `cfg!(windows)` around a value or a line.
 
@@ -46,7 +50,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 3. `frame.rs` keeps two plates, `under` and `over` the recording, and repaints only the boxes whose nodes changed. Blending happens in YUV; the recording never passes through RGB.
 4. `video.rs` runs `ffmpeg` processes for decoding, encoding, audio and joining. `tiles.rs` tracks the changed squares.
 
-5. `effects/` and `passage.rs` are tables: one entry holds the name, values, limits and code of an effect or a shader transition, and the format, checks, guide, `agentframes effects`, MCP and the editor read them. A new one is one entry; `tests/everything.rs` then compares its picture in the editor, the export and 4K. `ease.rs` is the same for eases. `cargo run --release --example sheet -- out.png [name …]` draws them, `--example times` measures them.
+5. `effects/` and `passage.rs` are tables: one entry holds the name, values, limits and code of an effect or a shader transition (`stencil.rs` is the table of the masks, `outline.rs` has the outlines that masks and transitions share), and the format, checks, guide, `agentframes effects`, MCP and the editor read them. A new one is one entry; `tests/everything.rs` then compares its picture in the editor, the export and 4K. `ease.rs` is the same for eases. `cargo run --release --example sheet -- out.png [name …]` draws them, `--example times` measures them.
 
 `model.rs` is the film format. `export-linkedin.mjs` writes one directly, without a project.
 
@@ -95,6 +99,8 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **Effects and transitions are loops in Rust, not SkSL** (`effects/rows.rs`): Skia interprets a shader on the CPU, and one read of the picture costs about 25 ms at 1080p, more than most whole effects take now.
 - **Motion blur is the mean of up to 64 pictures** of one frame (`draw::expose`), one for each pixel of the way. A node that only moves is painted once and moved as a picture. No exposure goes over a jump (`draw::jumps`), or an element that appears would fade in. For the whole demo film it costs about a quarter more CPU time.
 - **Skia rounds a curved or slanted edge a little differently when only a part of it is painted**, by up to 11 of 255 levels in a few pixels. `tests/compose.rs` compares exactly, so what rests there has straight sides.
+- **A mask in a shape (`stencil.rs`) comes before the effects**, as the mask by a child does, so glows, outlines and shadows follow the shape. Without a feather it is a clip of the canvas and makes the layer cheaper; with one the shape is painted small, softened and read in between. In the project both are `mask`; a shape's numbers are the values of an `Effect` with its own table, which is why tracks, limits and findings work the same.
+- **A mask without `h` keeps its proportions**: the shares of `w` and `h` count from different sides of the box, so equal ones would make an ellipse of a circle. `usual` of `h` is `null` for those shapes, and `boxes` tells the height that comes out.
 - **An effect and a transition may share a name** (`blur`), so each is looked up only in its own table.
 - **Every part of a split text keeps the shaping of its line** (`Shape::Text { part }`): kerning, gradients and outlines stay as they are in the whole text, and only the letters of the part are painted.
 - **The page repeats the engine's order of parts** (`partSteps` and `delaysOf` in `loops.js`, `delays` in `project/motion.rs`), also the one of `random`. Change both together, or the lanes show other times than the film plays.
@@ -118,7 +124,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 ## Open questions for the user
 
-- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or zooms that follow a face, which need a model to be downloaded.
+- What comes next: rebuilding the two test films as projects (tasks 12 and 13 of the plan), or a camera over the whole scene that goes to an element of the film.
 - Whether to link libx264 into the process. It would skip copying about 22 GB of frames through pipes per 4K export. It needs the `libx264-dev` headers, and distributing the program would then fall under the GPL.
 
 ## Knowledge

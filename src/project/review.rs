@@ -7,8 +7,10 @@ use skia_safe::Color;
 use super::accept::loose_ends;
 use super::check::{merged, rounded, Finding, Severity, Site};
 use super::compile::{Compiled, Moves, Staggered};
+use super::cutout::Cutout;
 use super::format::{Cue, Kind, Role, Rules, Scene, Script, Template};
 use super::layout::{Placed, Rect};
+use super::pace::{self, Speed};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
 use super::{film, media, sound, subtitles, voice, Project};
@@ -20,11 +22,20 @@ const LARGE: f32 = 40.0;
 
 /// Errors first, then in the order of the scenes. A finding that several outputs share names them all.
 pub fn check(p: &Project, outputs: &[Output]) -> Vec<Finding> {
+    checked(p, outputs, true)
+}
+
+/// Without looking for faces and things in videos, which takes seconds the first time.
+pub fn check_quickly(p: &Project, outputs: &[Output]) -> Vec<Finding> {
+    checked(p, outputs, false)
+}
+
+fn checked(p: &Project, outputs: &[Output], is_whole: bool) -> Vec<Finding> {
     let mut found: Vec<Finding> = Vec::new();
     for output in outputs {
         let (compiled, mut own) = film::compiled(p, output);
         if let (Some(compiled), Ok((script, template))) = (compiled, p.typed(output)) {
-            own.extend(media::inspect(&p.dir, &compiled, script.fps));
+            own.extend(media::inspect(&p.dir, &compiled, script.fps, is_whole));
             own.extend(sound::inspect(p, &script, &compiled));
             own.extend(scenes(&script, &template, &compiled, output));
             own.extend(pace(&script, &template.rules, &compiled));
@@ -134,7 +145,10 @@ fn pace(script: &Script, rules: &Rules, compiled: &Compiled) -> Vec<Finding> {
             if let Some(at) = at.filter(|at| *at < end) {
                 cuts.push((at, format!("script/scenes/{}/clips/{}", scene.id, clip.id)));
             }
-            starts.insert(&clip.slot, at.unwrap_or(begin) + clip.out.map_or(f64::MAX, |out| out - clip.r#in));
+            starts.insert(
+                &clip.slot,
+                at.unwrap_or(begin) + clip.out.map_or(f64::MAX, |out| pace::takes(Speed::used(&clip.speed), clip.r#in, out)),
+            );
         }
     }
     cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -299,11 +313,11 @@ fn hides(exit: &Staggered, entrance: &Staggered) -> Option<f64> {
     }
 }
 
-fn shows_captions(placed: &Placed) -> bool {
+pub(super) fn shows_captions(placed: &Placed) -> bool {
     placed.element.kind == Kind::Captions || placed.children.iter().any(shows_captions)
 }
 
-fn warning(finding: Finding) -> Finding {
+pub(super) fn warning(finding: Finding) -> Finding {
     Finding { severity: Severity::Warning, ..finding }
 }
 
@@ -318,6 +332,14 @@ fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
             note(place.clone(), "`out` is not after `in`".into(), "set `out` to a later time, or remove it");
         }
         clip.focus.faults().into_iter().for_each(|(message, fix)| note(place.clone(), message, fix));
+        clip.speed.iter().flat_map(Speed::faults).for_each(|(message, fix)| note(place.clone(), message, fix));
+        clip.cutout.iter().flat_map(Cutout::faults).for_each(|(message, fix)| note(place.clone(), message, fix));
+    }
+    for (i, view) in scene.camera.iter().enumerate() {
+        view.faults().into_iter().for_each(|(message, fix)| note(format!("camera/{i}"), message, fix));
+        if i > 0 && view.at < scene.camera[i - 1].at {
+            note(format!("camera/{i}"), "the camera's entries are not in the order of their times".into(), "sort them by `at`");
+        }
     }
     let pads = scene.voice.iter().flat_map(|voice| [("lead", voice.lead), ("tail", voice.tail)]);
     for (name, seconds) in pads.filter_map(|(name, seconds)| Some((name, seconds?))).filter(|(_, seconds)| *seconds < 0.0) {

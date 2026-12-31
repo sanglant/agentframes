@@ -327,6 +327,18 @@ fn tools(has_project: bool) -> Vec<Value> {
             false,
         ),
         tool(
+            "velocity",
+            "Writes speed ramps for a clip or video of a scene from the beats of a track: slow on the beat, fast between, over at the same second of its file as before. For edits to music.",
+            json!({ "scene": { "type": "string" }, "video": { "type": "string", "description": "Id of a clip or of a video element of the scene" },
+                "track": { "type": "string", "description": "Id of the music in script/audio" },
+                "slow": { "type": "number", "description": "Speed on the beat, 0.1 to 0.95; 0.4 without it" },
+                "every": { "type": "integer", "description": "2 for every second beat" },
+                "frames": { "type": "string", "enum": ["sharp", "blend", "flow"], "description": "flow, the usual one, makes new frames for the slow parts and takes longest" },
+                "output": output }),
+            &["scene", "video", "track"],
+            false,
+        ),
+        tool(
             "transcribe",
             "Writes down what is said in a file, with the time of each word; with `scene`, in the voice of that scene, which then has exact captions and cues. Needs a program that a person installed: `speech_programs` tells which.",
             json!({ "file": { "type": "string" }, "scene": { "type": "string" }, "language": { "type": "string", "description": "Such as pl; the first one of the film without it" },
@@ -385,7 +397,7 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "effects",
-            "Every effect, transition, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
+            "Every effect, transition, mask, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
             json!({ "word": { "type": "string" } }),
             &[],
             true,
@@ -467,6 +479,13 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "beats" => {
             let every = arguments["every"].as_u64().unwrap_or(1) as usize;
             app::beats(&dir, word("track").context("`track` is missing")?, every, output, Author::Agent)?
+        }
+        "velocity" => {
+            let given = |key: &str| word(key).with_context(|| format!("`{key}` is missing"));
+            let frames = serde_json::from_value(json!(word("frames").unwrap_or("flow"))).context("`frames` is sharp, blend or flow")?;
+            let every = arguments["every"].as_u64().unwrap_or(1) as usize;
+            let how = app::Velocity { slow: arguments["slow"].as_f64().unwrap_or(0.4), every, frames };
+            app::velocity(&dir, given("scene")?, given("video")?, given("track")?, how, output, Author::Agent)?
         }
         "transcribe" => app::transcribe(&dir, app::spoken(word("file"), word("scene"))?, word("language"), word("with"), Author::Agent)?,
         "speech_programs" => app::programs(Some(&dir))?,

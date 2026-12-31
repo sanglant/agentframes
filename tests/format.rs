@@ -404,7 +404,7 @@ fn full_script() {
     assert!(matches!(&scene.cues["a"], Cue::Phrase { nth: 1, .. }));
     assert!(matches!(&scene.cues["b"], Cue::Seconds(s) if *s == 1.5));
     assert!(matches!(&scene.cues["c"], Cue::Phrase { nth: 2, .. }));
-    assert_eq!((scene.clips[0].r#in, scene.clips[0].focus, scene.clips[0].sound), (0.0, (0.5, 0.5), None));
+    assert_eq!((scene.clips[0].r#in, scene.clips[0].focus.point(), scene.clips[0].sound), (0.0, (0.5, 0.5), None));
     assert!(matches!(&scene.fields["rows"], Field::Rows(rows) if rows[0]["name"] == "a"));
 
     let master = script.master.expect("on unless switched off");
