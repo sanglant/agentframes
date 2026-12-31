@@ -23,8 +23,12 @@ const readLine = out => api(`/api/timeline${out ? `?output=${encodeURIComponent(
 async function load() {
   const asked = S.out;
   let film, check, history, line;
+  // The check looks at a video that is followed or stabilized, which can take seconds the first time. Nobody waits for that.
+  const checking = api("/api/check").catch(error => ({ error }));
   try {
-    [film, check, history, line] = await Promise.all([api("/api/film"), api("/api/check"), api(`/api/history?count=${S.reach}`), readLine(S.out)]);
+    [film, history, line] = await Promise.all([api("/api/film"), api(`/api/history?count=${S.reach}`), readLine(S.out)]);
+    check = await Promise.race([checking, pause(S.film ? 250 : 1500)]);
+    if (check?.error) throw check.error;
   } catch (e) {
     if (e.isOffline) S.offline = true; else S.broken = e.message;
     return render();
@@ -38,7 +42,8 @@ async function load() {
     S.changes = (await api(`/api/history?count=${S.reach}`).catch(() => history)).changes;
   }
   // From here to the choice of the output nothing may wait, or a picture would be asked of an output that is not there.
-  Object.assign(S, { film, line, findings: check.findings, broken: null, offline: false });
+  Object.assign(S, { film, line, findings: check?.findings ?? S.findings, checking: check ? null : film.revision, broken: null, offline: false });
+  if (!check) checking.then(late => { if (S.checking !== film.revision) return; S.checking = null; if (late.revision === S.film.revision) S.findings = late.findings; render(); });
   if (changed) { S.blocked.clear(); S.playError = null; }
   // Selecting something new waits for the film that has it.
   const landing = S.landing;

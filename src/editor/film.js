@@ -178,7 +178,7 @@ function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   if (S.only && S.film.outputs.length > 1) {
     const key = ownKey(out);
     if (isChoice(whole)) return [{ op: "set", path: `${way.path}/${key}`, value }];
-    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null }[way.path.split("/").pop()]);
+    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null, focus: [0.5, 0.5], stabilize: false }[way.path.split("/").pop()]);
     if (rest === undefined) throw new Error("Give it a value in all outputs first. Then this output can have its own.");
     return [{ op: "set", path: way.path, value: { "*": rest, [key]: value } }];
   }
