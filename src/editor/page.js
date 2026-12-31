@@ -241,6 +241,7 @@ function viewOver() {
   const problem = !total() ? errorsIn(S.out)[0]?.message ?? "This output has no scenes." : S.picture.error;
   if (problem && !S.playing) return [h("div", { class: "blank" }, h("p", null, h("b", null, "There is no picture. "), bare(problem)), S.findings.length > 0 && h("button", { onclick: () => show("problems") }, "Show problems"))];
   if (S.playing && !S.run && !(S.reel.to === Infinity ? isCurrent() : isFresh(S.reel))) return [h("span", { class: "badge", "data-kind": "warn" }, icon("warn"), "Outdated: the film has changed since")];
+  if (S.isAwaiting) return [h("span", { class: "badge", role: "status" }, "The preview is almost ready…")];
   if (S.wantPlay && S.isSlow) {
     return [h("span", { class: "badge", role: "status" }, "Rendering the next seconds…")];
   }

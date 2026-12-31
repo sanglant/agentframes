@@ -359,6 +359,8 @@ pub enum Encoder {
     /// `ultrafast` plus the cheap tools that matter for mostly still pictures: the quality of `veryfast` for a
     /// third less CPU, in a larger file.
     Quick,
+    /// For the preview in the editor: a small file that any browser plays with little work.
+    Preview,
     Vaapi,
     /// The drawn frames without loss, to judge the other encoders.
     Lossless,
@@ -378,6 +380,7 @@ impl Encoder {
         Ok(match name {
             "x264" => Encoder::X264("medium".into()),
             "x264-quick" => Encoder::Quick,
+            "x264-preview" => Encoder::Preview,
             "vaapi" => Encoder::Vaapi,
             "lossless" => Encoder::Lossless,
             "null" => Encoder::Null,
@@ -414,6 +417,25 @@ impl Encoder {
             Encoder::Quick => {
                 let more = "aq-mode=3:aq-strength=0.8:mbtree=1:rc-lookahead=10:cabac=1:no-deblock=0:deblock=0,0";
                 vec!["-c:v", "libx264", "-preset", "ultrafast", "-crf", "15", "-bf", "0", "-x264-params", more, "-pix_fmt", "yuv420p"]
+            }
+            Encoder::Preview => {
+                let more = "aq-mode=3:aq-strength=0.8:no-deblock=0:deblock=0,0";
+                vec![
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    "28",
+                    "-g",
+                    "30",
+                    "-bf",
+                    "0",
+                    "-x264-params",
+                    more,
+                    "-pix_fmt",
+                    "yuv420p",
+                ]
             }
             Encoder::Vaapi => vec!["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "16", "-bf", "0"],
             Encoder::Lossless => vec!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"],

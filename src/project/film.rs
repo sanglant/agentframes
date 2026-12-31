@@ -12,7 +12,7 @@ use super::check::Finding;
 use super::compile::{self, Compiled};
 use super::review::has_errors;
 use super::variant::{self, Output};
-use super::{media, sound, Project};
+use super::{media, ready, sound, Project};
 use crate::draw::load_image;
 use crate::model::{AudioClip, Film};
 use crate::render::{self, RenderOptions, RenderReport};
@@ -40,7 +40,7 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-fn refused(found: Vec<Finding>) -> anyhow::Error {
+pub(super) fn refused(found: Vec<Finding>) -> anyhow::Error {
     Refused(found.into_iter().filter(|finding| has_errors(std::slice::from_ref(finding))).collect()).into()
 }
 
@@ -120,10 +120,11 @@ pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Resu
 /// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it. Of an `area` (x, y, w, h in
 /// pixels of the film) it can be sharper than the film.
 pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>, is_clear: bool) -> Result<Vec<u8>> {
-    let (film, at) = scene_at(p, output, seconds)?;
-    let most = if area.is_some() { SCREEN } else { film.width };
     let area = area.map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h));
-    let image = render::quick(&film, &p.dir, at, width.clamp(16, most), area, is_clear)?;
+    let image = ready::draw(p, output, seconds, |film, at| {
+        let most = if area.is_some() { SCREEN } else { film.width };
+        render::quick(film, &p.dir, at, width.clamp(16, most), area, is_clear)
+    })?;
     let data = if is_clear { png(&image) } else { image.encode(None, EncodedImageFormat::JPEG, 90) };
     let data = data.context("the picture cannot be written")?;
     Ok(data.as_bytes().to_vec())
@@ -219,6 +220,9 @@ pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path)
     let data = surface.image_snapshot().encode(None, EncodedImageFormat::PNG, None).context("the picture cannot be written")?;
     std::fs::write(png, data.as_bytes()).with_context(|| png.display().to_string())
 }
+
+/// The encoder of what is only looked at in the editor.
+pub const PREVIEW: &str = "x264-preview";
 
 pub struct Export {
     pub encoder: String,
@@ -322,7 +326,7 @@ pub fn part(p: &Project, output: &Output, (from, to): (f64, f64), out: &Path) ->
     }
     let part = media::part_of(out, ".mp4");
     let cache = Some(p.dir.join(CACHE).join("render"));
-    let options = RenderOptions { encoder: Export::default().encoder, scale: 1, jobs: None, threads: None, chunk: Some(15), cache };
+    let options = RenderOptions { encoder: PREVIEW.into(), scale: 1, jobs: None, threads: None, chunk: Some(15), cache };
     let done = render::render(&film, &p.dir, &part, &options)
         .and_then(|_| std::fs::rename(&part, out).with_context(|| out.display().to_string()))
         .inspect_err(|_| drop(std::fs::remove_file(&part)));

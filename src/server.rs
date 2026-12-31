@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Program, Runs};
 use crate::app;
-use crate::project::film::Export;
+use crate::project::film::{Export, PREVIEW};
 use crate::project::history::{Author, EditError, Store};
 use crate::project::notes::{self, By, Desk};
 
@@ -395,7 +395,7 @@ impl Editor {
             scale: asked["scale"].as_u64().unwrap_or(1) as usize,
             fps: asked["fps"].as_f64(),
             name: text("name").filter(|_| is_export),
-            encoder: text("encoder").unwrap_or_else(|| Export::default().encoder),
+            encoder: text("encoder").unwrap_or_else(|| if is_export { Export::default().encoder } else { PREVIEW.into() }),
         };
         let into = if is_export { app::place(&self.dir, &text("folder").unwrap_or_else(|| "out".into())) } else { self.dir.join(PREVIEWS) };
         {
@@ -408,6 +408,11 @@ impl Editor {
         }
         let editor = self.clone();
         std::thread::spawn(move || {
+            if !is_export {
+                // Nobody waits for a preview, and the editor has to answer meanwhile. On Linux this is for this thread and what
+                // it starts, the programs too. If it is refused, the render only takes more of the computer.
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+            }
             let tell = |progress: app::Progress| {
                 let mut job = editor.job.lock().unwrap();
                 // Threads tell in any order.

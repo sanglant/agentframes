@@ -44,7 +44,7 @@ pub struct AudioClip {
     pub at: f64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Scene {
     pub id: String,
     pub first: usize,
@@ -60,7 +60,7 @@ pub struct Scene {
 }
 
 /// Opaque, unscaled and at an even position, so its YUV pixels are copied without a colour conversion.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct VideoLayer {
     pub src: String,
     pub first: usize,

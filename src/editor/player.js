@@ -2,7 +2,10 @@
 
 // ---------- Playing without rendering: the server draws the frames in order while the finished sound tells the time
 
-const AHEAD = 20, AT_ONCE = 4;
+/** Frames that are asked for ahead, so that a cut that takes long does not stop the picture; large ones fill the memory sooner. */
+const AHEAD = 75, ROOM_AHEAD = 250e6, AT_ONCE = 4;
+/** A picture of this width is drawn fast enough on most computers. Playing starts with it. */
+const QUICK = 640, SMALLEST = 320;
 const sound = new Audio();
 sound.preload = "auto";
 const cine = $("cine").getContext("2d", { alpha: false });
@@ -19,8 +22,9 @@ async function mixOf(out = S.out) {
 
 /** What is playing: `from` and `to` in seconds, the frames that wait for their moment, and the ones on their way. */
 function newRun(t, { from = 0, to = total(), isLoop = false } = {}) {
-  return { t, from, to, isLoop, revision: S.film.revision, out: S.out, frames: new Map(), files: new Map(), asked: new Set(), shown: -1, wide: liveWidth(), since: null, base: t, lateSince: null, isStill: true, step: 1, judged: 0, lag: 0 };
+  return { t, from, to, isLoop, revision: S.film.revision, out: S.out, frames: new Map(), files: new Map(), asked: new Set(), shown: -1, wide: Math.min(QUICK, liveWidth()), most: Infinity, since: null, base: t, lateSince: null, isStill: true, step: 1, judged: 0, lag: 0 };
 }
+const aheadOf = run => clamp(Math.floor(ROOM_AHEAD / (run.wide ** 2 * 4 * (output()?.h ?? 9) / (output()?.w ?? 16))), 20, AHEAD);
 const frameOf = t => Math.floor(t * fps() + 0.01);
 const clockOf = run => run.isStill ? run.t : run.isMute ? run.base + (performance.now() - run.since) / 1000 : sound.currentTime;
 
@@ -35,9 +39,9 @@ async function playDrawn(t, how) {
     if (S.run !== run) return;
     run.isMute = !run.src;
     if (run.src) await cueSound(run, t);
-    // A little in hand before it starts, but nobody waits long for it.
+    // Some frames in hand before it starts, but nobody waits long for them.
     const first = frameOf(t), began = performance.now(), has = n => run.frames.has(first + n) || (first + n) / fps() >= run.to;
-    while (S.run === run && !run.error && !(has(0) && has(3)) && performance.now() - began < 12000) await pause(8);
+    while (S.run === run && !run.error && !(has(0) && has(3) && (has(24) || performance.now() - began > 1200)) && performance.now() - began < 12000) await pause(8);
     if (S.run !== run) return;
     if (run.error) throw new Error(run.error);
     if (run.src) await sound.play();
@@ -66,7 +70,7 @@ function pump(run) {
   const now = Math.max(frameOf(clockOf(run)), frameOf(run.from)), first = frameOf(run.from), end = Math.max(first + 1, Math.ceil(run.to * fps() - 0.01));
   // On a busy computer only every second or third frame is asked for, from a moment on that can still be reached.
   const begin = run.isStill ? now : Math.ceil((now + (run.step > 1 ? Math.min(run.lag * fps(), 90) : 0)) / run.step) * run.step;
-  for (let i = 0; i < AHEAD && run.asked.size < AT_ONCE; i += run.step) {
+  for (let i = 0; i < aheadOf(run) && run.asked.size < AT_ONCE; i += run.step) {
     let n = begin + i;
     if (n >= end) { if (!run.isLoop) break; n = first + (n - end) % (end - first); }
     if (run.frames.get(n)?.revision === run.revision || run.asked.has(n) || n === run.shown) continue;
@@ -120,10 +124,14 @@ function tickRun(run) {
   const now = performance.now(), late = n - run.shown, hand = Math.max(-1, ...run.frames.keys()) - n;
   if (now - run.judged > 400) {
     run.judged = now;
-    // A smaller picture is quicker to draw; only if that is not enough frames are left out.
-    if (late > run.step + 1 && hand < 2) { if (run.wide > 640) run.wide = 640; else run.step = Math.min(8, run.step + (late > 12 ? 2 : 1)); }
-    else if (hand > 9) { if (run.step > 1) run.step--; else if (run.wide < liveWidth() && now - (run.calmSince ??= now) > 2000) { run.wide = Math.min(liveWidth(), Math.round(run.wide * 1.5 / 160) * 160); run.calmSince = now; } }
-    if (hand <= 9) run.calmSince = null;
+    // A smaller picture is quicker to draw, and comes before the frames in hand run out; only if that is not enough frames are left out.
+    // At the end of the film, or of a loop, few frames are left to have in hand.
+    const isShort = late > run.step + 1 && hand < 2 || hand < 12 && !run.isLoop && run.to * fps() - n > 20;
+    // Each new size starts the programs that read the videos again, so one has to show first what it is worth.
+    if (isShort && run.wide > SMALLEST) { if (now - (run.resized ?? -1e9) > 3000) { run.resized = now; run.wide = run.most = Math.max(SMALLEST, Math.min(QUICK, run.wide - 160)); } }
+    else if (late > run.step + 1 && hand < 2) run.step = Math.min(8, run.step + (late > 12 ? 2 : 1));
+    else if (hand > 18) { if (run.step > 1) run.step--; else if (hand > aheadOf(run) * 0.8 && run.wide < Math.min(liveWidth(), run.most) && now - (run.calmSince ??= now) > 2000) { run.wide = Math.min(liveWidth(), Math.round(run.wide * 1.5 / 160) * 160); run.calmSince = now; } }
+    if (hand <= 18) run.calmSince = null;
   }
   if (late < 90) run.lateSince = null; else run.lateSince ??= now;
   if (run.lateSince && now - run.lateSince > 5000 && !S.busy) return tooSlow(run, t);
@@ -152,6 +160,14 @@ function tooSlow(run, t) {
   S.wantPlay = true;
   render();
   playOn(snap(t));
+}
+/** The film has changed while its preview plays: it goes on drawn, with the change. */
+function drawOn() {
+  const t = snap(heldAt());
+  video.pause();
+  S.playing = false;
+  S.t = t;
+  playDrawn(t);
 }
 /** An edit while the film plays: the frames and the sound of the new film take over where it is. */
 async function refreshRun() {
@@ -190,15 +206,51 @@ async function play() {
   if (S.isSlow) return playOn(S.t);
   const area = areaOf();
   if (area) return playDrawn(S.t >= area.from - 1e-3 && S.t < area.to - 1.5 / fps() ? S.t : area.from, { ...area, isLoop: true });
+  await almostReady();
+  if (!S.wantPlay) return;
+  // The preview plays without any drawing.
+  if (isCurrent()) return playOn(S.t);
   playDrawn(S.t);
+}
+/** Waits for a preview that is there within seconds: drawing beside the render would stutter. */
+async function almostReady() {
+  const revision = S.film.revision, isNear = () => {
+    const { job } = S, since = (Date.now() - job?.since) / 1000;
+    return job && !job.export && job.output === S.out && job.revision === revision && S.film.revision === revision && job.done > 0 && since * (job.total / job.done - 1) < PATIENCE;
+  };
+  if (isCurrent() || !isNear()) return;
+  S.isAwaiting = true;
+  render();
+  while (S.wantPlay && !isCurrent() && isNear()) await pause(100);
+  S.isAwaiting = false;
+  render();
 }
 /** Gets the sound ready while nobody does anything, so that Play starts at once. */
 let restTimer = 0, restKey = null;
 function prepare() {
+  renderAtRest();
   if (!S.film || !total() || S.isSlow) return;
   const key = `${S.film.revision}|${S.out}`;
   if (key === restKey) return;
   restKey = key;
   clearTimeout(restTimer);
   restTimer = setTimeout(() => { if (!S.playing && !S.busy && !errorsIn(S.out).length) mixOf().then(src => { if (src && !S.playing && !S.wantPlay && sound.getAttribute("src") !== src) sound.src = src; }, () => {}); }, 500);
+}
+
+/** Seconds: how long an edit has to be past before a preview is rendered, and how long Play waits for one. */
+const REST = 3, PATIENCE = 8;
+let atRest = 0, atRestKey = null;
+const filmKey = () => `${S.film?.revision}|${S.out}`;
+/** Renders the preview while nobody does anything. Only scenes that have changed are rendered again. */
+function renderAtRest() {
+  if (!S.film || !total() || isCurrent() || filmKey() === atRestKey) return;
+  const key = atRestKey = filmKey();
+  clearTimeout(atRest);
+  const soon = () => {
+    if (filmKey() !== key || isCurrent() || errorsIn(S.out).length) return;
+    const isBusy = S.playing || S.wantPlay || S.busy || S.job || waiting.length || S.isLive || S.isDragging || document.hidden;
+    if (isBusy) { atRest = setTimeout(soon, 1000); return; }
+    startRender({ export: false, output: S.out });
+  };
+  atRest = setTimeout(soon, REST * 1000);
 }

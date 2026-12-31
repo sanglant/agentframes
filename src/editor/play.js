@@ -273,7 +273,7 @@ function startRender(job) {
   render();
 }
 async function followJob(job) {
-  S.job = { ...job, since: Date.now() };
+  S.job = { ...job, since: Date.now(), revision: S.film?.revision };
   for (;;) {
     let told;
     try { told = await api("/api/render"); } catch (e) { if (!e.isOffline) throw e; await pause(1000); continue; }

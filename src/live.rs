@@ -67,6 +67,11 @@ const AHEAD: usize = 120 << 20;
 const REST: Duration = Duration::from_secs(5);
 /// Frames read before the wanted one when somebody goes backwards.
 const BACK: usize = 20;
+/// Frames read before the wanted one otherwise. A player asks for several at once and they come in any order; without these,
+/// the second one would stop the program that has just been started for the third.
+const BESIDE: usize = 4;
+/// A program goes on to a frame that is at most this far ahead, which is quicker than starting another one there.
+const NEAR: usize = 60;
 
 /// A video as a program turns it into raw frames.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -111,7 +116,7 @@ where
     all.failed.remove(&reel);
     let before = all.asked.insert(reel.clone(), n);
     // Somebody who plays the film asks for one frame after the other, and the same program goes on.
-    if let Some(reader) = all.readers.get_mut(&reel).filter(|reader| (reader.next..=reader.end).contains(&n) || n < reader.next) {
+    if let Some(reader) = all.readers.get_mut(&reel).filter(|reader| n <= reader.end + NEAR) {
         if n + ahead > reader.end && n + ahead >= reader.next {
             reader.end = n + ahead;
             told.notify_all();
@@ -127,7 +132,7 @@ where
         }
         if !all.readers.get(&reel).is_some_and(|reader| (reader.next..reader.end).contains(&n)) {
             let is_back = before.is_some_and(|before| before > n && before - n < 2 * BACK);
-            let from = if is_back { n.saturating_sub(BACK) } else { n };
+            let from = n.saturating_sub(if is_back { BACK } else { BESIDE });
             // Another reader may have taken the place of one that had begun here.
             let from = (from..n).find(|at| !all.kept.contains_key(&(reel.clone(), *at))).unwrap_or(n);
             let reader = Reader { number: clock, next: from, end: n + ahead };

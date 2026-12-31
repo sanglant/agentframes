@@ -59,7 +59,7 @@ fn folder(file: &Path) -> Result<PathBuf> {
     Ok(full.parent().context("a file has a folder")?.to_path_buf())
 }
 
-fn checked(film: &Film, base: &Path) -> Result<()> {
+pub fn checked(film: &Film, base: &Path) -> Result<()> {
     let problems = validate(film, base);
     ensure!(problems.is_empty(), "{}", problems.join("\n"));
     Ok(())
@@ -265,7 +265,6 @@ pub fn shot(film: &Film, base: &Path, seconds: f64) -> Result<Vec<u8>> {
 /// The picture at this time in a size of its own, for looking at while somebody works. It is drawn in RGB at once, so it differs from
 /// the film by the rounding of its colours.
 pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize, area: Option<Rect>, is_clear: bool) -> Result<Image> {
-    checked(film, base)?;
     let n = (seconds * film.fps).round();
     let found = film.scenes.iter().find(|s| n >= s.first as f64 && n < (s.first + s.frames) as f64);
     let scene = found.with_context(|| format!("time {seconds} s is outside the film"))?;

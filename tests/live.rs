@@ -136,3 +136,29 @@ fn a_part_of_the_picture_is_sharp() {
     assert_eq!(agentframes::video::probe(&part).unwrap().w, 1920);
     assert!(app::draft(dir.path(), None, 1.0, 320, Some([900.0, 0.0, 10.0, 10.0]), false, json!([])).is_err());
 }
+
+#[test]
+fn frames_out_of_order_start_one_program() {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    let dir = TempDir::new();
+    let file = dir.join("frames");
+    // Each frame is four times its own number.
+    std::fs::write(&file, (0..250u8).flat_map(|n| [n; 4]).collect::<Vec<u8>>()).unwrap();
+    let ask = |n: usize| {
+        let path = file.clone();
+        let open = move |from: usize| {
+            STARTED.fetch_add(1, Ordering::SeqCst);
+            let mut child = Command::new("tail").arg("-c").arg(format!("+{}", from * 4 + 1)).arg(&path).stdout(Stdio::piped()).spawn()?;
+            let pipe = child.stdout.take().unwrap();
+            Ok((child, pipe))
+        };
+        assert_eq!(*agentframes::live::frame(&file, "raw", n, 4, open).unwrap(), vec![n as u8; 4]);
+    };
+    // As four requests at once may come, and then as a player that leaves some frames out.
+    for n in [103, 101, 100, 102, 104, 160, 158, 200] {
+        ask(n);
+    }
+    assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+}
