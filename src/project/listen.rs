@@ -178,10 +178,11 @@ pub fn beats(sound: &[f32]) -> Vec<f64> {
     let (short, long) = ((period * 0.6) as usize, (period * 1.6) as usize);
     let mut best = smooth.clone();
     let mut before: Vec<Option<usize>> = vec![None; smooth.len()];
-    for i in long..smooth.len() {
+    for i in short.max(1)..smooth.len() {
         let cost = |gap: usize| -24.0 * (gap as f32 / period as f32).ln().powi(2) * spread;
-        let last = (short.max(1)..=long).map(|gap| (best[i - gap] + cost(gap), i - gap)).max_by(|a, b| a.0.total_cmp(&b.0));
-        if let Some((value, at)) = last {
+        let last = (short.max(1)..=long.min(i)).map(|gap| (best[i - gap] + cost(gap), i - gap)).max_by(|a, b| a.0.total_cmp(&b.0));
+        // Near the start there may be no beat before this one.
+        if let Some((value, at)) = last.filter(|(_, at)| i >= long || smooth[*at] > spread) {
             best[i] += value;
             before[i] = Some(at);
         }

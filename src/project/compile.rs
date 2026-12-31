@@ -489,7 +489,14 @@ impl<'a> Compiler<'a> {
         let old = self.paint(before, pass).wanted.into_iter().filter(|(is_own, _)| *is_own).map(|(_, old)| old).max_by(largest);
         let new = wanted.iter_mut().filter(|(is_own, new)| *is_own && new.at < 0.5 / fps).map(|(_, new)| new).max_by(|a, b| largest(a, b));
         match (old, new) {
-            (Some(old), Some(new)) => new.entry.matched = Matched::of(Some(how), old.last(fps), new.from).map(Arc::new),
+            (Some(old), Some(new)) => {
+                let mut last = old.last(fps);
+                // The camera of the scene that comes is the last one by now.
+                if let Some(moves) = self.compiled.cameras.iter().rev().nth(1) {
+                    last.rect = camera::seen(moves, last.rect, end - 1.0 / fps, self.cx.format);
+                }
+                new.entry.matched = Matched::of(Some(how), last, new.from).map(Arc::new);
+            }
             _ => {
                 let message = "a match cut needs a video at the end of one scene and at the start of the next".to_string();
                 let fix = "use `morph` for texts and graphics, or a plain cut";

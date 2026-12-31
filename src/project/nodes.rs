@@ -116,6 +116,8 @@ pub struct Last {
     pub rect: Rect,
     pub focus: (f32, f32),
     pub steer: Option<Steer>,
+    /// The cut before it that came closer, and the seconds since then.
+    pub punch: Option<(Punch, f64)>,
 }
 
 impl Matched {
@@ -131,7 +133,8 @@ impl Wanted {
     pub fn last(&self, fps: f64) -> Last {
         let after = self.frames.saturating_sub(1) as f64 / fps;
         let second = self.paced.as_ref().map_or(self.from + after, |paced| paced.file_at(after));
-        Last { src: self.src.clone(), second, rect: self.rect, focus: self.focus, steer: self.steer.clone() }
+        let punch = self.entry.punch.map(|punch| (punch, self.entry.since + after));
+        Last { src: self.src.clone(), second, rect: self.rect, focus: self.focus, steer: self.steer.clone(), punch }
     }
 }
 
@@ -930,12 +933,15 @@ impl<'a> Painter<'a> {
         let fps = self.moments.fps;
         let parts = &self.slots[placed.element.id.as_str()];
         let mut nodes = Vec::new();
-        let mut before: Option<&Part> = None;
+        let mut before: Option<(&Part, Entry)> = None;
         for part in parts.iter().filter(|part| part.end > part.first) {
             let (at, end) = (part.first as f64 / fps, part.end as f64 / fps);
             let join = Join::of(part.clip.transition.as_ref(), fps, &self.template.tokens.colors);
             let join = join.map(|join| Join { at, seconds: join.seconds.min(end - at), ..join });
-            let cut_from = before.replace(part);
+            // What the cut before did to the old one, counted until now.
+            let (cut_from, old_entry) = before
+                .take()
+                .map_or((None, Entry::default()), |(old, entry)| (Some(old), Entry { since: at - old.first as f64 / fps, ..entry }));
             let below = cut_from.zip(join.as_ref()).and_then(|(old, join)| {
                 let wanted = Wanted {
                     key: String::new(),
@@ -950,7 +956,7 @@ impl<'a> Painter<'a> {
                     steer: steer(old, fps),
                     paced: paced(old, fps, at),
                     rect: placed.rect,
-                    entry: Entry::default(),
+                    entry: old_entry.clone(),
                     cutout: Cutout::used(&old.clip.cutout).cloned(),
                     is_matte: false,
                     sound: None,
@@ -967,9 +973,12 @@ impl<'a> Painter<'a> {
             let matched = cut_from.and_then(|old| {
                 let second_of = pace::reaches(Speed::used(&old.clip.speed), old.clip.r#in, (at - 1.0 / fps - old.start).max(0.0));
                 let (focus, steer) = (old.clip.focus.point(), steer(old, fps));
-                Matched::of(transition, Last { src: old.clip.src.clone(), second: second_of, rect: placed.rect, focus, steer }, second)
+                let punch = old_entry.punch.map(|punch| (punch, old_entry.since - 1.0 / fps));
+                let last = Last { src: old.clip.src.clone(), second: second_of, rect: placed.rect, focus, steer, punch };
+                Matched::of(transition, last, second)
             });
             let entry = Entry { punch: transition.and_then(Punch::of), matched: matched.map(Arc::new), since: 0.0 };
+            before = Some((part, entry.clone()));
             let wanted = Wanted {
                 key: String::new(),
                 element: placed.id.clone(),

@@ -142,6 +142,17 @@ pub fn under(moves: &[Move], nodes: Vec<Node>, (w, h): (usize, usize), shutter: 
     })
 }
 
+/// Where a box of the scene is in the picture at a second of the scene.
+pub fn seen(moves: &[Move], rect: Rect, t: f64, (w, h): (usize, usize)) -> Rect {
+    let (w, h) = (w as f32, h as f32);
+    moves.iter().rev().fold(rect, |rect, own| {
+        let bare = Node::new(Shape::Group { children: Vec::new() }, [0.0; 4]);
+        let State { scale, x, y, .. } = Node { base: own.base, tweens: own.tweens.clone(), ..bare }.at(t);
+        let to = |place: f32, side: f32, moved: f32| (place - side / 2.0) * scale + side / 2.0 + moved;
+        Rect { x: to(rect.x, w, x), y: to(rect.y, h, y), w: rect.w * scale, h: rect.h * scale }
+    })
+}
+
 /// A cut that comes with a jump closer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Punch {

@@ -9,6 +9,8 @@ use agentframes::model::Film;
 use agentframes::project::Project;
 use agentframes::system;
 
+pub mod filmed;
+
 pub struct TempDir(PathBuf);
 
 impl TempDir {

@@ -115,13 +115,16 @@ pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
     let seen = each(&compiled.clips, |job| {
         let Examined { path, media, .. } = examine(dir, job, fps)?;
         let steered = job.steer.as_ref().map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
-        Ok((media.channels, steered.transpose()?.unwrap_or_default()))
+        let mut missed: Vec<Finding> = steered.transpose()?.unwrap_or_default().into_iter().map(|message| lost(job, message)).collect();
+        let met = job.entry.matched.as_ref().map(|matched| met(dir, job, matched, (media.w, media.h), fps));
+        missed.extend(met.and_then(Result::err).map(|e| unmatched(job, &e)));
+        Ok((media.channels, missed))
     });
     let mut found = Vec::new();
     for (job, seen) in compiled.clips.iter().zip(seen) {
-        let missed = seen.as_ref().map_or_else(|_| Vec::new(), |(_, missed)| missed.clone());
-        found.extend(findings(job, seen.map(|(channels, _)| (channels, None))));
-        found.extend(missed.into_iter().map(|message| lost(job, message)));
+        let (seen, missed) = seen.map_or_else(|e| (Err(e), Vec::new()), |(channels, missed)| (Ok((channels, None)), missed));
+        found.extend(findings(job, seen));
+        found.extend(missed);
     }
     once(found)
 }
@@ -189,14 +192,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
             let matched = job.entry.matched.as_ref().and_then(|matched| match met(dir, job, matched, size, fps) {
                 Ok(view) => Some((view, matched)),
                 Err(e) => {
-                    let finding = lost(job, format!("{e:#}, so this is a plain cut"));
-                    unseen.push(Finding {
-                        code: "match-lost",
-                        fix: Some(
-                            "mark the thing in both recordings with the boxes `old` and `new`; `look` shows a frame with a scale".into(),
-                        ),
-                        ..finding
-                    });
+                    unseen.push(unmatched(job, &e));
                     None
                 }
             });
@@ -270,6 +266,7 @@ fn met(dir: &Path, job: &ClipJob, matched: &Matched, size: (usize, usize), fps: 
             View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 }
         }
     };
+    let seen = old.punch.map_or(seen, |(punch, since)| closer(seen, &punch, since));
     let thing =
         subject(&path, &media, old.second, boxes.0, own, Some(&seen)).context("no face was found in the last picture before the cut")?;
     let new_path = dir.join(&job.src);
@@ -320,6 +317,11 @@ fn lost(job: &ClipJob, message: String) -> Finding {
     let scene = place.starts_with("script/scenes/").then(|| job.scene.clone());
     let finding = Finding::error("focus-lost", place, format!("{place}: {message}"), Some(fix.into()));
     Finding { severity: Severity::Warning, scene, element: Some(job.element.clone()), ..finding }
+}
+
+fn unmatched(job: &ClipJob, e: &anyhow::Error) -> Finding {
+    let fix = "mark the thing in both recordings with the boxes `old` and `new`; `look` shows a frame with a scale";
+    Finding { code: "match-lost", fix: Some(fix.into()), ..lost(job, format!("{e:#}, so this is a plain cut")) }
 }
 
 /// The part of a video that shows in each of its frames, from the start of the clip on, and what could not be followed.
@@ -705,7 +707,7 @@ fn retimed(
     let clips = dir.join(CLIPS);
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", whole.src))?;
     let start = pace.file_at(0.0);
-    let what = format!("{RECIPE} {hash} {start} {count} {w}x{h} {fps} {taken} {} {filters}", serde_json::to_string(speed)?);
+    let what = format!("paced 2 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {taken} {} {filters}", serde_json::to_string(speed)?);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
     static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
@@ -787,7 +789,8 @@ fn picked(mut input: Command, mut encode: Command, size: usize, places: &[f64], 
         } else if to - from > 1.01 {
             // It plays fast: all that passes.
             sums.fill(0);
-            let last = (to.ceil() as usize - 1).max(frame);
+            // One that only begins where the next picture does belongs to that.
+            let last = ((two[1] - 1e-3).ceil() as usize).saturating_sub(1).max(frame);
             for n in frame..=last {
                 read(n, &mut before, &mut now);
                 sums.iter_mut().zip(&now).for_each(|(sum, v)| *sum += u32::from(*v));

@@ -194,7 +194,7 @@ fn shown_fields(value: &Value, fields: &mut Vec<String>) {
                     Some(name) if name != "caption" && !fields.iter().any(|known| known == name) => fields.push(name.into()),
                     Some(_) => {}
                     // What a repeat over rows reads belongs to the rows.
-                    None if key == "item" && map["items"]["field"].is_string() => {}
+                    None if key == "item" && map.get("items").is_some_and(|items| items["field"].is_string()) => {}
                     None => shown_fields(inside, fields),
                 }
             }
