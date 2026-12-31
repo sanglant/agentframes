@@ -84,7 +84,9 @@ fn filmed(dir: &TempDir, camera: Value) -> Project {
     let group =
         json!({ "id": "group", "kind": "group", "x": 200, "y": 100, "w": 200, "h": 100, "children": [dot("inner", (100.0, 50.0), GREEN)] });
     let pill = json!({ "id": "pill", "kind": "rect", "w": 60, "h": 24, "fill": hex(MAGENTA) });
-    let captions = json!({ "id": "said", "kind": "captions", "x": 210, "y": 240, "w": 60, "h": 24, "item": pill });
+    // As the guide shows it: in a group that places the line.
+    let captions = json!({ "id": "said", "kind": "captions", "x": 10, "y": 0, "w": 60, "h": 24, "item": pill });
+    let captions = json!({ "id": "below", "kind": "group", "x": 200, "y": 240, "w": 80, "h": 24, "children": [captions] });
     let elements = json!([back(), dot("red", NEAR_CORNER, RED), group, captions]);
     let voice = json!({ "text": "One two three four five six seven eight nine", "lead": 0.3, "tail": 0.2 });
     let scenes = json!([scene("a", 4.0, json!({ "camera": camera, "voice": voice }))]);
@@ -537,8 +539,9 @@ fn an_l_cut_is_heard_after_it_is_seen() {
     assert_eq!(found, []);
     assert_eq!((tones(&sound, 0.1, 0.95), tones(&sound, 1.02, 1.3)), (vec![500], vec![500]));
     assert!(tones(&sound, 1.55, 1.95).is_empty());
-    let p = talking(&dir, json!({}), with(json!({})), how);
-    assert_eq!(told(&check(&p)), [("cut-without-sound", "script/scenes/b/transition".to_string(), true)], "the old picture is silent");
+    let late = [("cut-without-sound", "script/scenes/b/transition".to_string(), true)];
+    assert_eq!(told(&check(&talking(&dir, with(json!({ "in": 2 })), json!({}), how.clone()))), late, "the old file is over");
+    assert_eq!(told(&check(&talking(&dir, json!({}), with(json!({})), how))), late, "the old picture is silent");
 }
 
 #[test]
@@ -583,6 +586,46 @@ fn other_names_for_the_same_cuts() {
     };
     let (usual, other) = (frames(["cut", "whip", "match"]), frames(["hard-cut", "whip-pan", "match-cut"]));
     assert!(usual.len() == 39 && usual == other);
+}
+
+#[test]
+fn wrong_values_of_cuts_are_told_with_their_place() {
+    let dir = TempDir::new();
+    two_discs(&dir);
+    let errors = |how: Value| {
+        let clips = |how: Option<&Value>| {
+            let mut second = clip("d", "two.mp4", json!({}));
+            how.into_iter().for_each(|how| second["transition"] = how.clone());
+            json!([clip("c", "one.mp4", json!({ "out": 0.2 })), second])
+        };
+        let scenes = json!([
+            scene("a", 0.4, json!({ "clips": clips(Some(&how)) })),
+            scene("b", 1.0, json!({ "clips": clips(None), "transition": how }))
+        ]);
+        let p = project(&dir, (W, H), json!([whole("screen", "clip", json!({}))]), json!({ "scenes": scenes }));
+        check(&p).into_iter().filter(|one| one.severity == Severity::Error).map(|one| (one.path, one.message)).collect::<Vec<_>>()
+    };
+    for (wrong, name) in [
+        (json!({ "kind": "punch-in", "scale": "big" }), "scale"),
+        (json!({ "kind": "punch-in", "scale": 0.5 }), "scale"),
+        (json!({ "kind": "punch-in", "x": 3 }), "x"),
+        (json!({ "kind": "punch-in", "zoom": 2 }), "zoom"),
+        (json!({ "kind": "punch-in", "length": -1 }), "length"),
+        (json!({ "kind": "j-cut", "length": "long" }), "length"),
+        (json!({ "kind": "match", "old": [2, 0, 0.1, 0.1], "new": [0, 0, 0.1, 0.1] }), "old"),
+        (json!({ "kind": "match", "old": [0, 0, 0.1, 0.1], "new": [0, 0, 0, 0] }), "new"),
+        (json!({ "kind": "match", "old": [0, 0.1] }), "old"),
+        (json!({ "kind": "cutout", "on": { "box": [0.9, 0.9, 0.5, 0.5] } }), "box"),
+        (json!({ "kind": "cutout", "on": "cat" }), "on"),
+        (json!({ "kind": "cutout", "outline": -5 }), "outline"),
+        (json!({ "kind": "cutout", "outline_color": "nocolour" }), "nocolour"),
+    ] {
+        let found = errors(wrong.clone());
+        for place in ["script/scenes/a/clips/d", "script/scenes/b"] {
+            let own = found.iter().filter(|(path, message)| path.starts_with(place) && message.contains(name)).count();
+            assert_eq!(own, 1, "{wrong} at {place}: {found:?}");
+        }
+    }
 }
 
 /// A picture with a thing that stands out: a dark red vase with a stripe, before a plain wall.
