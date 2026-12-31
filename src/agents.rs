@@ -2,11 +2,10 @@
 //! they tell about their work.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -14,14 +13,16 @@ use serde_json::{json, Value};
 
 use crate::app;
 use crate::project::notes::{self, Desk};
+use crate::system::{self, Ends, Group};
 
 /// How many steps of the work are kept.
 const STEPS: usize = 50;
 /// Characters of a step, and of what went wrong.
 const SHORT: usize = 90;
 const LONG: usize = 600;
-/// How long a program may take to end by itself once it was told to.
-const GRACE: Duration = Duration::from_secs(3);
+/// How long it is taken for granted which programs are installed. The editor asks every second, and looking through the `PATH` is
+/// slow on Windows and slower from a Linux inside of it.
+const FRESH: Duration = Duration::from_secs(5);
 /// What an agent sets for the commands it runs. A program that is started from here is not inside of that agent.
 const MARKS: [&str; 11] = [
     "CLAUDECODE",
@@ -76,12 +77,22 @@ impl Program {
     }
 
     fn file(self) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        std::env::split_paths(&path).map(|folder| folder.join(self.key())).find(|file| file.is_file())
+        // The installer of Claude Code for Windows leaves its folder out of the `PATH` and says so in a line that is easy to miss.
+        let own = system::home().filter(|_| cfg!(windows)).map(|home| home.join(".local").join("bin"));
+        system::program_in(system::paths().into_iter().chain(own), self.key())
     }
 
     pub fn installed() -> Vec<Program> {
-        PROGRAMS.into_iter().filter(|program| program.file().is_some()).collect()
+        static KNOWN: Mutex<Option<(Instant, Vec<Program>)>> = Mutex::new(None);
+        let mut known = KNOWN.lock().unwrap();
+        match known.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
+            Some((_, programs)) => programs.clone(),
+            None => {
+                let programs: Vec<Program> = PROGRAMS.into_iter().filter(|program| program.file().is_some()).collect();
+                *known = Some((Instant::now(), programs.clone()));
+                programs
+            }
+        }
     }
 
     pub fn named(key: &str) -> Result<Program> {
@@ -95,7 +106,7 @@ impl Program {
         let own = std::env::current_exe().context("the path of this program")?;
         let (own, folder) = (own.to_string_lossy(), dir.to_string_lossy());
         let servers = json!({ "mcpServers": { "agentframes": { "command": own, "args": ["mcp", folder] } } });
-        let mut command = Command::new(file);
+        let mut command = system::command(file);
         for mark in MARKS {
             command.env_remove(mark);
         }
@@ -104,7 +115,14 @@ impl Program {
         match self {
             Program::Claude => {
                 command.args(["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "auto"]);
-                command.args(["--mcp-config", &servers.to_string(), "--allowedTools", "mcp__agentframes"]);
+                let mut config = servers.to_string();
+                if cfg!(windows) {
+                    // Installed with npm it is a `.cmd` file there, and quotes do not survive every such file.
+                    let file = dir.join(".agentframes").join("agent").join("claude.json");
+                    std::fs::write(&file, config).with_context(|| file.display().to_string())?;
+                    config = file.to_string_lossy().into_owned();
+                }
+                command.args(["--mcp-config", &config, "--allowedTools", "mcp__agentframes"]);
                 command.args(conversation.iter().flat_map(|id| ["--resume", id]));
             }
             Program::Codex => {
@@ -208,8 +226,8 @@ fn step(tool: &str, given: &Value) -> Option<String> {
     let text_of = |keys: &[&str]| keys.iter().find_map(|key| given[*key].as_str());
     let first = |keys: &[&str]| text_of(keys).map(|text| short(text.lines().next().unwrap_or(""), SHORT));
     // What Antigravity reads there describes its own tools.
-    let path = |keys: &[&str]| text_of(keys).filter(|path| !path.contains("/.gemini/antigravity-cli/"));
-    let file = |keys: &[&str]| path(keys).map(|path| short(path.rsplit('/').next().unwrap_or(path), SHORT));
+    let path = |keys: &[&str]| text_of(keys).filter(|path| !path.replace('\\', "/").contains("/.gemini/antigravity-cli/"));
+    let file = |keys: &[&str]| path(keys).map(|path| short(path.rsplit(['/', '\\']).next().unwrap_or(path), SHORT));
     if let Some(own) = own {
         return Some(match own {
             "guide" => "Reads how a film is written".into(),
@@ -346,7 +364,7 @@ pub struct Run {
     /// The last thing it said, or why it failed.
     pub text: Option<String>,
     #[serde(skip)]
-    process: Option<u32>,
+    process: Option<Arc<Group>>,
 }
 
 /// The last run. One works at a time.
@@ -431,15 +449,12 @@ fn follow(
 ) -> Result<Option<String>> {
     let (mut command, input) = program.command(dir, conversation, request)?;
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // A group of its own, so that everything it starts can be stopped with it. It ends when the editor does.
-    command.process_group(0);
-    end_with_this(&mut command);
-    let mut child = command.spawn().with_context(|| program.name().to_string())?;
+    let (mut child, group) = system::start(&mut command, Ends::WithAll).with_context(|| program.name().to_string())?;
     if let Some(run) = runs.lock().unwrap().as_mut() {
-        run.process = Some(child.id());
         if run.state == RunState::Stopped {
-            end(child.id());
+            group.end();
         }
+        run.process = Some(Arc::new(group));
     }
     let errors = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -483,35 +498,27 @@ fn follow(
     }
     let last = errors.lines().rev().find(|line| !line.trim().is_empty()).map(String::from);
     let reason = failure.filter(|text| !text.is_empty()).or(trouble).or(last).unwrap_or_else(|| format!("it ended with {status}"));
-    bail!("{reason}")
+    bail!("{}", advised(program, reason))
 }
 
-/// Ends a program when the thread that starts it does, and with it this process.
-pub fn end_with_this(command: &mut Command) {
-    // SAFETY: only a system call that may be made between fork and exec.
-    unsafe {
-        command.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
+/// What went wrong, with what a person can do about it here: "Please run /login" means nothing to somebody who sees no terminal.
+fn advised(program: Program, reason: String) -> String {
+    let small = reason.to_lowercase();
+    if program != Program::Claude || !(small.contains("not logged in") || small.contains("/login")) {
+        return reason;
     }
-}
-
-/// Tells a program and all it started to end, and makes them if they do not.
-fn end(process: u32) {
-    let group = -(process as i32);
-    // SAFETY: a signal to the group that was made for this program.
-    unsafe { libc::kill(group, libc::SIGTERM) };
-    std::thread::spawn(move || {
-        std::thread::sleep(GRACE);
-        unsafe { libc::kill(group, libc::SIGKILL) };
-    });
+    let place = if system::is_wsl() {
+        "AgentFrames runs in WSL, where the login of Claude Code in Windows does not count. Open a WSL terminal"
+    } else {
+        "Open a terminal"
+    };
+    format!("Claude Code is not logged in on its own; being logged in to the Claude app is not enough. {place}, run `claude`, type `/login`, and send this again. It said: {reason}")
 }
 
 pub fn stop(runs: &Runs) {
     if let Some(run) = runs.lock().unwrap().as_mut().filter(|run| run.state == RunState::Running) {
         run.state = RunState::Stopped;
-        run.process.into_iter().for_each(end);
+        run.process.iter().for_each(|process| process.end());
     }
 }
 

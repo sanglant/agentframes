@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
-use std::os::unix::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,6 +13,7 @@ use skia_safe::{Image, Rect};
 use crate::draw::{Assets, Shared, LARGEST};
 use crate::frame::{self, SceneRenderer};
 use crate::model::{self, Film, Font, Scene};
+use crate::system;
 use crate::video::{self, Encoder};
 
 pub use crate::validate::validate;
@@ -55,7 +55,7 @@ pub fn load(path: &Path) -> Result<(Film, PathBuf)> {
 }
 
 fn folder(file: &Path) -> Result<PathBuf> {
-    let full = file.canonicalize().with_context(|| file.display().to_string())?;
+    let full = system::full(file).with_context(|| file.display().to_string())?;
     Ok(full.parent().context("a file has a folder")?.to_path_buf())
 }
 
@@ -67,7 +67,7 @@ fn checked(film: &Film, base: &Path) -> Result<()> {
 
 /// An output must not be one of the files the film reads, under this or another name.
 fn keeps_sources(film: &Film, base: &Path, out: &Path) -> Result<()> {
-    let file = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+    let file = system::identity;
     let Some(target) = file(out) else { return Ok(()) };
     if let Some(source) = model::sources(film).into_iter().find(|s| file(&base.join(s)) == Some(target)) {
         bail!("{} would overwrite `{source}`, which the film uses", out.display());
@@ -194,7 +194,7 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
         if !hit {
             let part = chunk.file.with_extension("part.mp4");
             painted = draw(chunk, &part).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-            std::fs::rename(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
+            system::rename(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
         } else {
             done(chunk.frames.len());
         }

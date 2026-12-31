@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +15,7 @@ use crate::app;
 use crate::project::film::Export;
 use crate::project::history::{Author, EditError, Store};
 use crate::project::notes::{self, By, Desk};
+use crate::system;
 
 const PORT: u16 = 7878;
 const PAGE: &str = include_str!("editor/index.html");
@@ -83,7 +83,7 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     };
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
-    let dir = dir.canonicalize()?;
+    let dir = system::full(dir)?;
     let opener = agents::around();
     // Before the address is told, or another one could be opened for the same film.
     notes::mark_editor(&dir, port)?;
@@ -98,7 +98,7 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
         );
     }
     if std::env::var_os("AGENTFRAMES_NO_BROWSER").is_none() {
-        let _ = Command::new("xdg-open").arg(&url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        let _ = system::show(url.as_ref());
     }
     let editor = Arc::new(Editor { dir, port, job: Mutex::default(), opener, runs: Runs::default() });
     for stream in listener.incoming().flatten() {
@@ -376,13 +376,7 @@ impl Editor {
         };
         let file = file.context("nothing has been exported since the editor was started")?;
         let folder = file.parent().context("the file has no folder")?;
-        Command::new("xdg-open")
-            .arg(folder)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("xdg-open")?;
+        system::show(folder.as_os_str()).with_context(|| folder.display().to_string())?;
         Ok(json!({ "folder": folder }))
     }
 

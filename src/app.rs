@@ -24,6 +24,7 @@ use crate::project::ops::{apply, Op};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
+use crate::system;
 use crate::video;
 
 const GUIDE: &str = include_str!("project/guide.md");
@@ -387,7 +388,7 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
         None => fps.map_or_else(|| output.name.clone(), |fps| format!("{}-{fps}fps", output.name)),
     };
     let file = into.join(format!("{name}.mp4"));
-    let is_same = |src: &str| matches!((p.dir.join(src).canonicalize(), file.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let is_same = |src: &str| matches!((system::full(&p.dir.join(src)), system::full(&file)), (Ok(a), Ok(b)) if a == b);
     let mut sources = Vec::new();
     texts(&p.script, &mut sources);
     texts(&p.template, &mut sources);
@@ -410,7 +411,7 @@ fn texts<'a>(value: &'a Value, into: &mut Vec<&'a str>) {
 pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
     let folder = place(dir, path.unwrap_or("out"));
     // The one that is asked for may not be made yet.
-    let folder = folder.ancestors().find(|folder| folder.is_dir()).context("there is no such folder")?.canonicalize()?;
+    let folder = system::full(folder.ancestors().find(|folder| folder.is_dir()).context("there is no such folder")?)?;
     let mut names: Vec<String> = std::fs::read_dir(&folder)
         .with_context(|| folder.display().to_string())?
         .flatten()
@@ -424,16 +425,18 @@ pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| name.ends_with(".mp4") && !name.starts_with('.'))
         .collect();
-    let home = std::env::var("HOME").ok();
+    let home = system::home();
     Ok(json!({ "path": folder, "parent": folder.parent(), "home": home, "folders": names, "films": films }))
 }
 
 /// A folder as a person writes it: `~` is home, and a path without a start begins at the film's folder.
 pub fn place(dir: &Path, path: &str) -> PathBuf {
     let path = path.trim();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = system::home();
     match (path.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
+            home.join(rest.trim_start_matches(std::path::is_separator))
+        },
         _ => dir.join(path),
     }
 }

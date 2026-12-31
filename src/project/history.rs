@@ -21,6 +21,7 @@ use super::read::id_of;
 use super::refs::Kind;
 use super::variant::Names;
 use super::{same, text, Project};
+use crate::system;
 
 /// How often an edit starts again because someone else wrote a file at that moment.
 const TRIES: usize = 5;
@@ -148,7 +149,7 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         let is_project = ["script.json", "template.json"].iter().any(|name| dir.join(name).symlink_metadata().is_ok());
         ensure!(is_project, "{}: there is no script.json", dir.display());
-        let dir = dir.canonicalize().with_context(|| dir.display().to_string())?;
+        let dir = system::full(dir).with_context(|| dir.display().to_string())?;
         let store = Store { journal: Journal::new(&dir), dir };
         let mut lock = store.lock()?;
         let _ = store.sync(&mut lock);
@@ -321,7 +322,7 @@ impl Store {
         let own = self.dir.join(".agentframes");
         let history = own.join("history");
         if fs::metadata(&history).is_ok_and(|found| !found.is_dir()) {
-            fs::rename(&history, own.join("history.damaged"))?;
+            system::rename(&history, &own.join("history.damaged"))?;
         }
         fs::create_dir_all(&history).with_context(|| history.display().to_string())?;
         let ignore = own.join(".gitignore");

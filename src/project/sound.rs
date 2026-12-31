@@ -13,6 +13,7 @@ use super::format::{Master, Role, Script, SoundRole, Track, TrackAt};
 use super::listen::heard;
 use super::media::{content_hash, part_of, CLIPS};
 use super::Project;
+use crate::system;
 use crate::video::{self, literal};
 
 const SOUND: &str = ".agentframes/cache/sound";
@@ -442,7 +443,7 @@ pub fn loudness(sound: &[f32]) -> Result<Option<(f64, f64)>> {
     if sound.iter().all(|s| *s == 0.0) {
         return Ok(None);
     }
-    let mut c = Command::new("ffmpeg");
+    let mut c = system::command("ffmpeg");
     c.args(["-hide_banner", "-nostats"]);
     from_samples(&mut c);
     c.args(["-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"]);
@@ -505,6 +506,6 @@ fn save(file: &Path, sound: &[f32]) -> Result<()> {
     let mut c = video::ffmpeg();
     from_samples(&mut c);
     c.args(["-c:a", "pcm_s24le"]).arg(literal(&part));
-    let saved = pipe(c, sound).and_then(|_| std::fs::rename(&part, file).with_context(|| file.display().to_string()));
+    let saved = pipe(c, sound).and_then(|_| system::rename(&part, file).with_context(|| file.display().to_string()));
     saved.inspect_err(|_| drop(std::fs::remove_file(&part)))
 }

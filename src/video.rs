@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
@@ -15,10 +14,11 @@ use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
 use crate::live;
 use crate::model::{Film, Reel, VideoLayer};
+use crate::system::{self, widen};
 use crate::tiles::Tiles;
 
 pub(crate) fn ffmpeg() -> Command {
-    let mut c = Command::new("ffmpeg");
+    let mut c = system::command("ffmpeg");
     c.args(["-y", "-nostats", "-loglevel", "error"]);
     c
 }
@@ -104,7 +104,7 @@ fn look(path: &Path, counts: bool) -> Result<Media> {
 }
 
 fn ask(path: &Path, counts: bool) -> Result<Media> {
-    let out = Command::new("ffprobe")
+    let out = system::command("ffprobe")
         .args(["-v", "error"])
         .args(counts.then_some("-count_packets"))
         .args(["-show_streams", "-show_format", "-of", "json"])
@@ -315,12 +315,6 @@ impl Drop for Player {
     }
 }
 
-/// A frame is megabytes; the default pipe holds 64 KB and would switch processes for each piece.
-pub(crate) fn widen(pipe: &impl AsRawFd) {
-    // SAFETY: plain fcntl on a descriptor we own. A refusal only leaves the pipe small.
-    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
-}
-
 /// x11grab recordings are untagged BT.601 and the film is BT.709: a 3x3 matrix on YUV, in 16.16 fixed point.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
 fn to_bt709(src: &[u8], dst: &mut [u8], w: usize, r: IRect) {
@@ -484,7 +478,7 @@ pub fn mix_audio(film: &Film, base: &Path, out: &Path) -> Result<()> {
     let part = out.with_extension("part.m4a");
     c.args(["-filter_complex", &graph, "-c:a", "aac", "-b:a", "192k"]).arg(&part);
     run(c, "audio mix").inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    std::fs::rename(part, out)?;
+    system::rename(&part, out)?;
     Ok(())
 }
 
@@ -493,7 +487,7 @@ pub fn concat(segments: &[PathBuf], audio: &Path, out: &Path) -> Result<()> {
     let mut lines = String::new();
     for segment in segments {
         // Inside the list's quotes, an apostrophe has to close them, stand escaped and open them again.
-        lines += &format!("file '{}'\n", segment.canonicalize()?.to_string_lossy().replace('\'', r"'\''"));
+        lines += &format!("file '{}'\n", system::full(segment)?.to_string_lossy().replace('\'', r"'\''"));
     }
     std::fs::write(&list, lines)?;
     let mut c = ffmpeg();

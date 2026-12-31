@@ -16,6 +16,7 @@ use super::{media, sound, Project};
 use crate::draw::load_image;
 use crate::model::{AudioClip, Film};
 use crate::render::{self, RenderOptions, RenderReport};
+use crate::system;
 
 /// Seconds. The sound of a film is mixed in memory, and a longer one is most likely a slip.
 const LONGEST: f64 = 3600.0;
@@ -267,7 +268,7 @@ pub fn export(
     let options =
         RenderOptions { encoder: how.encoder.clone(), scale: how.scale, jobs: None, threads: None, chunk: None, cache: Some(cache) };
     let report = render::render_telling(&compiled.film, &p.dir, &part, &options, done)
-        .and_then(|report| std::fs::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
+        .and_then(|report| system::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
         .inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     sweep(&p.dir.join(CACHE));
     Ok((report, found))
@@ -324,7 +325,7 @@ pub fn part(p: &Project, output: &Output, (from, to): (f64, f64), out: &Path) ->
     let cache = Some(p.dir.join(CACHE).join("render"));
     let options = RenderOptions { encoder: Export::default().encoder, scale: 1, jobs: None, threads: None, chunk: Some(15), cache };
     let done = render::render(&film, &p.dir, &part, &options)
-        .and_then(|_| std::fs::rename(&part, out).with_context(|| out.display().to_string()))
+        .and_then(|_| system::rename(&part, out).with_context(|| out.display().to_string()))
         .inspect_err(|_| drop(std::fs::remove_file(&part)));
     let _ = std::fs::remove_file(&wav);
     done.map(|()| (start, start + seconds))

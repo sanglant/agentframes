@@ -871,9 +871,8 @@ pub fn asset_digests(film: &Film, base: &Path) -> Result<Digests> {
 }
 
 fn key(parts: &[&str]) -> String {
-    // A rebuilt engine may draw differently, so its own binary is part of the key. This path leads to the program that runs,
-    // also after its file was replaced.
-    static OWN: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(&std::fs::read("/proc/self/exe").expect("the running program")));
+    // A rebuilt engine may draw differently, so its own binary is part of the key.
+    static OWN: LazyLock<blake3::Hash> = LazyLock::new(|| blake3::hash(&crate::system::own_file().expect("the running program")));
     let mut hasher = blake3::Hasher::new();
     hasher.update(OWN.as_bytes());
     for part in parts {

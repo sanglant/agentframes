@@ -7,6 +7,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize};
 
 use super::format::Voice;
+use crate::system;
 use crate::video;
 
 /// Seconds for a character of a planned voice, and for the pause after a sentence.
@@ -204,7 +205,7 @@ fn cached(dir: &Path, encoded: &str) -> Result<PathBuf> {
     if !mp3.exists() {
         std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
         let part = folder.join(format!("{hash}.{}.{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-        let written = std::fs::write(&part, bytes).and_then(|()| std::fs::rename(&part, &mp3));
+        let written = std::fs::write(&part, bytes).and_then(|()| system::rename(&part, &mp3));
         written.inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| mp3.display().to_string())?;
     }
     Ok(mp3)

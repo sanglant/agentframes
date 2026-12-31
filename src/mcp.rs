@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use crate::app;
 use crate::project::film::Export;
 use crate::project::history::Author;
 use crate::project::notes::{self, By};
+use crate::system::{self, Ends, Group};
 
 /// Newest first. A client that asks for another one gets the first and decides.
 const VERSIONS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
@@ -34,7 +35,7 @@ struct Session {
     /// Waits for notes that have not been answered, by their message, and whether the client gave up.
     waits: BTreeMap<String, Arc<AtomicBool>>,
     /// The editor that was opened from here. It ends with this process.
-    editor: Option<Child>,
+    editor: Option<(Child, Group)>,
 }
 
 fn write(message: &Value) -> Result<()> {
@@ -65,7 +66,7 @@ pub fn serve(project: Option<&Path>) -> Result<()> {
             write(&answer)?;
         }
     }
-    if let Some(mut editor) = session.editor {
+    if let Some((mut editor, _group)) = session.editor {
         let _ = editor.kill();
         let _ = editor.wait();
     }
@@ -133,11 +134,10 @@ impl Session {
         if let Some(port) = notes::editor(dir) {
             return Ok(told(port));
         }
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = system::command(std::env::current_exe()?);
         command.arg("open").arg(dir).env("AGENTFRAMES_AGENT", &self.client);
         command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        agents::end_with_this(&mut command);
-        let mut child = command.spawn().context("the editor")?;
+        let (mut child, group) = system::start(&mut command, Ends::Alone).context("the editor")?;
         let mut lines = BufReader::new(child.stdout.take().context("the editor's output")?).lines();
         let port = lines.next().and_then(Result::ok).and_then(|line| line.split("127.0.0.1:").nth(1)?.split('/').next()?.parse().ok());
         let Some(port) = port else {
@@ -148,7 +148,7 @@ impl Session {
         };
         // It writes one line more, which would fail if nobody could read it.
         lines.next();
-        self.editor = Some(child);
+        self.editor = Some((child, group));
         Ok(told(port))
     }
 }

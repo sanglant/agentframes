@@ -11,6 +11,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use super::media::save;
 use super::ops::Op;
 use super::Project;
+use crate::system::{self, born};
 
 const FILE: &str = "notes.json";
 const FOLDER: &str = ".agentframes/agent";
@@ -199,7 +200,7 @@ impl Desk {
     }
 
     pub fn drop_letter(&self) -> Result<()> {
-        match std::fs::remove_file(self.own("letter.json")) {
+        match system::remove(&self.own("letter.json")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).context("the letter cannot be taken"),
             _ => Ok(()),
         }
@@ -302,12 +303,6 @@ struct Mark {
     born: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     editor: Option<(u32, u16)>,
-}
-
-/// When a process began, which tells it from a later one with the same number.
-fn born(process: &str) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(19).map(String::from)
 }
 
 /// Tells that somebody waits, until it is dropped.

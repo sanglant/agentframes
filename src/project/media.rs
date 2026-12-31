@@ -2,8 +2,6 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +15,7 @@ use super::check::{rounded, Finding, Severity};
 use super::compile::{ClipJob, Compiled};
 use super::format::Look;
 use crate::model::{Node, Reel, Tween, VideoLayer};
+use crate::system;
 use crate::video::{self, Matrix, Media};
 
 pub(super) const CLIPS: &str = ".agentframes/cache/clips";
@@ -336,15 +335,16 @@ pub(super) fn part_of(file: &Path, extension: &str) -> PathBuf {
 /// Writes a text so that another process never reads half of it.
 pub(super) fn save(file: &Path, text: &str) -> Result<()> {
     let part = part_of(file, "");
-    std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, file)).with_context(|| file.display().to_string())
+    std::fs::write(&part, text).and_then(|()| system::rename(&part, file)).with_context(|| file.display().to_string())
 }
 
 /// The hash of the file's content, read again only when its size or time of change differ.
 pub(super) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
     let metadata = std::fs::metadata(path)?;
-    let stamp = format!("{} {} {}\n", metadata.len(), metadata.mtime(), metadata.mtime_nsec());
+    let (seconds, rest) = system::changed(&metadata)?;
+    let stamp = format!("{} {seconds} {rest}\n", metadata.len());
     let folder = clips.join("hashes");
-    let memo = folder.join(blake3::hash(path.as_os_str().as_bytes()).to_hex().as_str());
+    let memo = folder.join(blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex().as_str());
     let known = std::fs::read_to_string(&memo).ok();
     if let Some(hash) = known.as_deref().and_then(|text| text.strip_prefix(&stamp)) {
         return Ok(hash.into());
@@ -409,7 +409,7 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
                 true => drop(std::fs::remove_file(&log)),
                 false => save(&log, &said)?,
             }
-            std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
+            system::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
         });
         kept.inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     }
@@ -517,7 +517,7 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
 fn can_tone_map() -> bool {
     static CAN: OnceLock<bool> = OnceLock::new();
     *CAN.get_or_init(|| {
-        let listed = Command::new("ffmpeg").args(["-hide_banner", "-filters"]).output().map(|out| out.stdout).unwrap_or_default();
+        let listed = system::command("ffmpeg").args(["-hide_banner", "-filters"]).output().map(|out| out.stdout).unwrap_or_default();
         let listed = String::from_utf8_lossy(&listed);
         let has = |name| listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
         has("zscale") && has("tonemap")
@@ -595,8 +595,8 @@ fn zoom(mut input: Command, out: &Path, times: usize, to: (usize, usize), fps: f
     let mut encoder = Piped::start(encode)?;
     let mut source = decoder.child.stdout.take().context("no pipe from ffmpeg")?;
     let mut sink = encoder.child.stdin.take().context("no pipe to ffmpeg")?;
-    video::widen(&source);
-    video::widen(&sink);
+    system::widen(&source);
+    system::widen(&sink);
 
     let info = |(w, h): (usize, usize)| ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Opaque, None);
     let mut frame = vec![0; from.0 * from.1 * 4];

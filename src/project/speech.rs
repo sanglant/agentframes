@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use super::listen;
 use super::media::{content_hash, part_of, CLIPS};
+use crate::system;
 use crate::video::{self, literal};
 
 const FOLDER: &str = ".agentframes/cache/speech";
@@ -93,16 +94,13 @@ impl Program {
     /// Where its files are looked for.
     pub fn folder(self) -> PathBuf {
         let given = std::env::var_os("AGENTFRAMES_SPEECH").map(PathBuf::from);
-        let data = || std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
-        let home = || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share");
-        given.unwrap_or_else(|| data().unwrap_or_else(home).join("agentframes/speech")).join(self.key())
+        given.unwrap_or_else(|| system::data_folder().join("agentframes").join("speech")).join(self.key())
     }
 
     fn program(self) -> Result<PathBuf> {
         let file = self.about().file;
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let places = std::iter::once(self.folder()).chain(std::env::split_paths(&path));
-        places.map(|folder| folder.join(file)).find(|file| file.is_file()).with_context(|| format!("there is no program `{file}`"))
+        let places = std::iter::once(self.folder()).chain(system::paths());
+        system::program_in(places, file).with_context(|| format!("there is no program `{file}`"))
     }
 
     fn models(self) -> Vec<PathBuf> {
@@ -201,7 +199,7 @@ pub fn said(dir: &Path, path: &Path, language: &str, with: Program) -> Result<Sa
         Said { program: with, model: model_name, language, words: ordered(words, seconds), seconds, took: took.as_secs_f64(), memory };
     let part = part_of(&known, "");
     std::fs::write(&part, serde_json::to_string(&said)?)
-        .and_then(|()| std::fs::rename(&part, &known))
+        .and_then(|()| system::rename(&part, &known))
         .with_context(|| known.display().to_string())?;
     Ok(said)
 }
@@ -247,7 +245,7 @@ impl Work<'_> {
             end: f64,
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let mut c = Command::new(self.program);
+        let mut c = system::command(self.program);
         c.arg(self.model).arg(voices).args([self.language, &threads.to_string()]);
         let input: Vec<u8> = self.sound.iter().flat_map(|s| (f32::from(*s) / 32768.0).to_le_bytes()).collect();
         let (told, took, memory) = run(c, &input)?;
@@ -276,7 +274,7 @@ impl Work<'_> {
         }
         let files = Files::new(self.folder, &[self.sound])?;
         let answer = files.0[0].with_extension("json");
-        let mut c = Command::new(self.program);
+        let mut c = system::command(self.program);
         // One word per piece, which gives every word a time.
         c.args(["-l", self.language, "-ml", "1", "-sow", "-np", "-oj", "-of"]).arg(files.0[0].with_extension(""));
         c.arg("-m").arg(self.model).arg("-f").arg(&files.0[0]);
@@ -306,7 +304,7 @@ impl Work<'_> {
         let at = |t: f64| ((t * RATE as f64) as usize).min(self.sound.len());
         let pieces: Vec<&[i16]> = stretches.iter().map(|(from, to)| &self.sound[at((from - 0.15).max(0.0))..at(to + 0.15)]).collect();
         let files = Files::new(self.folder, &pieces)?;
-        let mut c = Command::new(self.program);
+        let mut c = system::command(self.program);
         c.args(["--model", "global", "--mode", "verbatim", "--json", "--lang", self.language, "--kbin"]).arg(self.model);
         for file in &files.0 {
             c.arg("--wav").arg(file);
@@ -379,7 +377,6 @@ fn run(mut c: Command, input: &[u8]) -> Result<(String, Duration, Option<f64>)> 
     let begun = Instant::now();
     let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("it does not start")?;
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let status = PathBuf::from(format!("/proc/{}/status", child.id()));
     std::thread::scope(|scope| {
         scope.spawn(move || {
             // A program that stops early says why itself.
@@ -389,9 +386,7 @@ fn run(mut c: Command, input: &[u8]) -> Result<(String, Duration, Option<f64>)> 
         let said = scope.spawn(move || read(stderr));
         let mut memory = None;
         let ended = loop {
-            let line = std::fs::read_to_string(&status).unwrap_or_default();
-            let most = line.lines().find_map(|line| line.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.trim().parse::<f64>().ok());
-            memory = most.map(|kb| kb / 1024.0).or(memory);
+            memory = system::most_memory(&child).or(memory);
             if let Some(ended) = child.try_wait()? {
                 break ended;
             }

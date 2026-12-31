@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::history::Entry;
+use crate::system::{self, sync_folder};
 
 /// What is about to be written. It is on disk before the first file changes.
 #[derive(Serialize, Deserialize)]
@@ -65,7 +66,7 @@ impl Target<'_> {
         if self.text().as_deref() != Some(expected) {
             return Err(Failure::Changed);
         }
-        fs::rename(&self.part, &self.path)?;
+        system::rename(&self.part, &self.path)?;
         step()?;
         Ok(sync_folder(&self.path)?)
     }
@@ -89,7 +90,7 @@ impl Journal {
         let files = [("script.json", &pending.script), ("template.json", &pending.template)];
         let target = |(name, change): (&str, &'a Option<Change>)| {
             let path = self.dir.join(name);
-            let path = path.canonicalize().unwrap_or(path);
+            let path = system::full(&path).unwrap_or(path);
             let file = path.file_name().unwrap_or_default().to_string_lossy();
             let part = path.with_file_name(format!(".{file}.{}.part", pending.entry.revision));
             change.as_ref().map(|change| Target { change, path, part })
@@ -215,18 +216,14 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
     step()?;
-    fs::rename(from, to)?;
+    system::rename(from, to)?;
     step()?;
     sync_folder(to)
 }
 
-fn sync_folder(of: &Path) -> io::Result<()> {
-    of.parent().map_or(Ok(()), |folder| File::open(folder)?.sync_all())
-}
-
 fn remove(path: &Path) -> io::Result<()> {
     step()?;
-    match fs::remove_file(path) {
+    match system::remove(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

@@ -20,11 +20,13 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "dunce",
  "libc",
  "multiversion",
  "serde",
  "serde_json",
  "skia-safe",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -159,6 +161,12 @@ checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "equivalent"

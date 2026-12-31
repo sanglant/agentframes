@@ -1,6 +1,6 @@
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use agentframes::project::film::Export;
 use agentframes::project::history::Author;
 use agentframes::project::notes::By;
 use agentframes::render::{self, RenderOptions};
-use agentframes::{agents, app, mcp, server};
+use agentframes::{agents, app, mcp, server, system};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -74,6 +74,9 @@ const COMMANDS: &[&str] = &[
     "measure",
     "help",
 ];
+
+/// How to get FFmpeg here.
+const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` in a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
 const FLAGS: &[&str] = &["--wait", "--open"];
@@ -164,8 +167,7 @@ fn main() {
 fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     // These only print, so whoever has read enough, such as `head`, may end them. Others write to programs of their own.
     if ["effects", "schema", "get", "history", "help"].contains(&command) {
-        // SAFETY: nothing else runs yet that could rely on the signal being ignored.
-        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        system::end_quietly();
     }
     let is_folder = command.is_empty() || command == "--port" || !COMMANDS.contains(&command) && Path::new(command).is_dir();
     if is_folder {
@@ -342,11 +344,11 @@ fn begin(args: &Args) -> Result<()> {
     args.only(1)?;
     let dir = Path::new(args.plain.first().map_or(".", String::as_str));
     for program in ["ffmpeg", "ffprobe"] {
-        let answer = Command::new(program).arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        ensure!(answer.is_ok(), "{program} is missing; AgentFrames needs FFmpeg, for example `sudo apt install ffmpeg`");
+        let answer = system::command(program).arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        ensure!(answer.is_ok(), "{program} is missing; AgentFrames needs FFmpeg, for example `{INSTALL}");
     }
     if !app::has_film(dir) {
-        let whole = dir.canonicalize().with_context(|| dir.display().to_string())?;
+        let whole = system::full(dir).with_context(|| dir.display().to_string())?;
         if !app::is_empty(dir) {
             ensure!(
                 std::io::stdin().is_terminal(),

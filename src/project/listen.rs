@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::media::{content_hash, part_of, CLIPS};
 use super::sound::decode_mono;
+use crate::system;
 
 const FOLDER: &str = ".agentframes/cache/listen";
 /// Goes into every key: raise it when the same file would be heard differently.
@@ -67,7 +68,7 @@ pub fn heard(dir: &Path, path: &Path) -> Result<Heard> {
     std::fs::create_dir_all(dir.join(FOLDER)).with_context(|| FOLDER.to_string())?;
     let part = part_of(&file, "");
     let text = serde_json::to_string(&heard)?;
-    std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &file)).with_context(|| file.display().to_string())?;
+    std::fs::write(&part, text).and_then(|()| system::rename(&part, &file)).with_context(|| file.display().to_string())?;
     Ok(heard)
 }
 

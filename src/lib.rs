@@ -12,6 +12,7 @@ pub mod passage;
 pub mod project;
 pub mod render;
 pub mod server;
+pub mod system;
 pub mod tiles;
 mod validate;
 pub mod video;

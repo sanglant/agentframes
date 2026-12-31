@@ -8,6 +8,7 @@ use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
 use super::media::{clear_decoder, part_of};
+use crate::system;
 use crate::video::{self, literal};
 
 const FOLDER: &str = "assets";
@@ -80,7 +81,7 @@ pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
                 }
                 std::fs::remove_file(&part)?;
             } else {
-                std::fs::rename(&part, &path)?;
+                system::rename(&part, &path)?;
             }
             return Ok(format!("{FOLDER}/{name}"));
         }
@@ -130,7 +131,7 @@ pub fn list(dir: &Path) -> Vec<Asset> {
         }
     }
     paths.sort();
-    let names = paths.iter().filter_map(|path| path.strip_prefix(dir).ok()?.to_str().map(String::from));
+    let names = paths.iter().filter_map(|path| system::as_written(path.strip_prefix(dir).ok()?));
     names.filter_map(|src| describe(dir, src).ok()).collect()
 }
 
