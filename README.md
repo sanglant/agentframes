@@ -51,7 +51,7 @@ The editor and the agent can work at the same time. Every change goes into one h
 
 ## Motion, effects and transitions
 
-A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 53 effects on any layer (colour, blur, transform, distort, noise), masks, blend modes, motion blur and 25 transitions. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
+A film is data, but it can do much of what is otherwise written in code: 35 eases with springs, elastic and bounce, loops, letters and words that come one after the other, colours, sizes and paths that turn into others, 70 effects on any layer (colour, blur, transform, distort, noise, motion such as shakes and beats, styles such as VHS, cartoon and neon), masks, blend modes, motion blur and 32 transitions, among them cut-out stickers and torn paper. `agentframes effects` lists them with their values, `agentframes effects blur` those that fit a word, and the editor shows each on your own picture before you choose it.
 
 ## Stabilized videos and a focus that follows
 

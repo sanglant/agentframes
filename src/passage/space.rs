@@ -426,7 +426,7 @@ impl<'a> Scaled<'a> {
 }
 
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn added(row: &mut [Points], more: &[Points], share: f32) {
+pub(super) fn added(row: &mut [Points], more: &[Points], share: f32) {
     Points::change_pair(row, more, [] as [&[f32]; 0], |now, more, _| {
         [now[0] + more[0] * share, now[1] + more[1] * share, now[2] + more[2] * share, now[3] + more[3] * share]
     });
@@ -434,7 +434,7 @@ fn added(row: &mut [Points], more: &[Points], share: f32) {
 
 /// The blurred picture where the speed is high, which it is far from the middle.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn softened(row: &mut [Points], soft: &[Points], columns: &[f32], down: f32, reach: f32) {
+pub(super) fn softened(row: &mut [Points], soft: &[Points], columns: &[f32], down: f32, reach: f32) {
     Points::change_pair(row, soft, [columns], |sharp, soft, [right]| {
         let share = rows::smooth(2.0, 14.0, (right + down).sqrt() * reach);
         let one = |sharp: f32, soft: f32| sharp + (soft - sharp) * share;

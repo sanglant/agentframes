@@ -13,6 +13,10 @@
 //!   does so for a whole picture. `places` gets the number of a row and changes x and y of its points, which are their own at
 //!   first. As in a shader, the middle of the first point is 0.5. Where the places of neighbours lie further apart than one
 //!   point, the mean of up to 4 x 4 reads is taken.
+//! - `Taker` reads each point once from the `Way` of a picture that is moved, turned or enlarged, which is faster but not for
+//!   pictures that get much smaller; `shrunk` makes those, and `Stretched` reads them again at the size they had.
+//! - `Slider` moves each row to the side by a way of its own, which is faster still.
+//! - `Around` gives sums of the colours for the points beside, above and below each one, for `steepness` (edges) and `nearby`.
 //! - `Coarse` holds numbers that change slowly, worked out for few points and read in between: `first` is the point of the picture
 //!   on which the first of them lies, `step` the way to the next one.
 //! - `softened` spreads such numbers by a bell curve. Beyond the edges lies 0, or with `around` the other side.
@@ -165,6 +169,10 @@ impl<'a> Bytes<'a> {
 
     pub(crate) fn row(&self, y: usize) -> &'a [u8] {
         &self.bytes[y * self.long..][..self.width as usize * 4]
+    }
+
+    pub(crate) fn points(&self, y: usize, row: &mut [Points]) {
+        split(self.row(y), row);
     }
 
     fn point(&self, x: i32, y: i32) -> u32 {
@@ -423,6 +431,355 @@ fn split_places(at: &[f32; LANES], last: f32, kept: impl Fn(f32) -> f32) -> ([i3
     (before, share)
 }
 
+/// Every point read once from its place in the picture.
+pub(crate) fn resized(image: &Image, to: [i32; 2]) -> Option<Image> {
+    let image = readable(image)?;
+    let mut from = Stretched::new(&image, to)?;
+    written(to, false, |y, row| from.row(y, row))
+}
+
+/// A picture that is read row by row as if it had another size.
+pub(crate) struct Stretched<'a> {
+    from: Bytes<'a>,
+    places: [Vec<f32>; 2],
+    step: f32,
+    /// Two rows of the picture in their new width, and which ones, for a picture that gets higher: most rows then lie between the
+    /// same two as the one before.
+    wide: [Vec<Points>; 2],
+    ready: [i32; 2],
+}
+
+impl<'a> Stretched<'a> {
+    pub(crate) fn new(image: &'a Image, to: [i32; 2]) -> Option<Stretched<'a>> {
+        let steps = [image.width() as f32 / to[0] as f32, image.height() as f32 / to[1] as f32];
+        let mut places = [line(to[0]), line(to[0])];
+        places[0].iter_mut().enumerate().for_each(|(x, place)| *place = (x as f32 + 0.5) * steps[0]);
+        let wide = [(); 2].map(|_| if steps[1] < 0.8 { Points::row(to[0]) } else { Vec::new() });
+        Some(Stretched { from: Bytes::of(image)?, places, step: steps[1], wide, ready: [-1; 2] })
+    }
+
+    pub(crate) fn row(&mut self, y: usize, row: &mut [Points]) {
+        let at = (y as f32 + 0.5) * self.step;
+        if self.wide[0].is_empty() {
+            return self.widened(at, row);
+        }
+        let at = (at - 0.5).clamp(0.0, self.from.height as f32 - 1.0);
+        let above = at.floor() as i32;
+        let below = (above + 1).min(self.from.height - 1);
+        if self.ready[1] == above {
+            self.wide.swap(0, 1);
+            self.ready.swap(0, 1);
+        }
+        for (i, which) in [above, below].into_iter().enumerate() {
+            if self.ready[i] != which {
+                let mut wide = std::mem::take(&mut self.wide[i]);
+                self.widened(which as f32 + 0.5, &mut wide);
+                (self.wide[i], self.ready[i]) = (wide, which);
+            }
+        }
+        between(row, [&self.wide[0], &self.wide[1]], at - above as f32);
+    }
+
+    fn widened(&mut self, y: f32, row: &mut [Points]) {
+        self.places[1].fill(y);
+        taken(row, &self.from, Beyond::Edge, [&self.places[0], &self.places[1]]);
+    }
+}
+
+#[inline(always)]
+fn on_the_way(from: &[f32; LANES], to: &[f32; LANES], share: f32) -> [f32; LANES] {
+    let mut now = [0.0; LANES];
+    for i in 0..LANES {
+        now[i] = from[i] + (to[i] - from[i]) * share;
+    }
+    now
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn between(row: &mut [Points], [above, below]: [&[Points]; 2], share: f32) {
+    for ((to, above), below) in row.iter_mut().zip(above).zip(below) {
+        to.r = on_the_way(&above.r, &below.r, share);
+        to.g = on_the_way(&above.g, &below.g, share);
+        to.b = on_the_way(&above.b, &below.b, share);
+        to.a = on_the_way(&above.a, &below.a, share);
+    }
+}
+
+/// Rows that are moved to the side, each by a way of its own.
+pub(crate) struct Slider {
+    /// The colours and the opacity of a row, with room on both sides for as far as it can go.
+    parts: [Vec<f32>; 4],
+    room: usize,
+}
+
+impl Slider {
+    pub(crate) fn new(width: i32, farthest: f32) -> Slider {
+        let room = farthest.ceil().max(0.0) as usize + 2;
+        Slider { parts: [(); 4].map(|_| vec![0.0; line(width).len() + 2 * room]), room }
+    }
+
+    /// Moves the row to the right by `far`. With `ends`, the first and the last point of what moves, their colours go on beyond
+    /// them and everything outside of them stays; otherwise nothing comes in.
+    pub(crate) fn row(&mut self, row: &mut [Points], far: f32, ends: Option<[usize; 2]>) {
+        let room = self.room;
+        apart(row, self.parts.each_mut().map(|part| &mut part[room..]));
+        let far = far.clamp(1.5 - room as f32, room as f32 - 1.5);
+        let long = row.len() * LANES;
+        let mut outside = Vec::new();
+        if let Some([first, last]) = ends {
+            outside = (0..first).chain(last + 1..long).map(|x| (x, row[x / LANES].at(x % LANES))).collect();
+            for part in &mut self.parts {
+                let (left, right) = (part[room + first], part[room + last]);
+                part[..room + first].fill(left);
+                part[room + last + 1..].fill(right);
+            }
+        } else {
+            for part in &mut self.parts {
+                part[..room].fill(0.0);
+                part[room + long..].fill(0.0);
+            }
+        }
+        let from = (room as f32 - far).floor();
+        slid(row, self.parts.each_ref().map(|part| &part[from as usize..]), room as f32 - far - from);
+        for (x, color) in outside {
+            row[x / LANES].put(x % LANES, color);
+        }
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn apart(row: &[Points], [r, g, b, a]: [&mut [f32]; 4]) {
+    let parts = r.as_chunks_mut().0.iter_mut().zip(g.as_chunks_mut().0).zip(b.as_chunks_mut().0).zip(a.as_chunks_mut().0);
+    for (points, (((r, g), b), a)) in row.iter().zip(parts) {
+        (*r, *g, *b, *a) = (points.r, points.g, points.b, points.a);
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn slid(row: &mut [Points], [r, g, b, a]: [&[f32]; 4], share: f32) {
+    for (block, points) in row.iter_mut().enumerate() {
+        let at = block * LANES;
+        let one = |part: &[f32]| {
+            let both = part[at..].first_chunk::<{ LANES + 1 }>().expect("there is room on both sides");
+            let (now, next) = (both.first_chunk().expect("the first ones"), both.last_chunk().expect("the last ones"));
+            on_the_way(now, next, share)
+        };
+        points.r = one(r);
+        points.g = one(g);
+        points.b = one(b);
+        points.a = one(a);
+    }
+}
+
+/// A copy that is `by` times smaller. Every step halves at most, so that no point is left out.
+pub(crate) fn shrunk(image: &Image, by: f32) -> Option<Image> {
+    let to = [image.width(), image.height()].map(|side| (side as f32 / by).ceil().max(1.0) as i32);
+    let mut now = image.clone();
+    while [now.width(), now.height()] != to {
+        let next = [to[0].max((now.width() + 1) / 2), to[1].max((now.height() + 1) / 2)];
+        now = resized(&now, next)?;
+    }
+    Some(now)
+}
+
+/// The mean colours of cells, row by row, whose columns and rows end at these points.
+pub(crate) fn means(from: &Bytes, columns: &[usize], lines: &[usize]) -> Vec<[f32; 4]> {
+    let mut all = Vec::with_capacity(columns.len() * lines.len());
+    let mut sums = vec![[0u32; 4]; columns.len()];
+    let mut top = 0;
+    for bottom in lines {
+        sums.fill([0; 4]);
+        (top..*bottom).for_each(|y| summed(&mut sums, from.row(y), columns));
+        let mut left = 0;
+        for ([b, g, r, a], right) in sums.iter().zip(columns) {
+            let part = 1.0 / (((right - left) * (bottom - top)).max(1) as f32 * 255.0);
+            all.push([r, g, b, a].map(|sum| *sum as f32 * part));
+            left = *right;
+        }
+        top = *bottom;
+    }
+    all
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn summed(sums: &mut [[u32; 4]], row: &[u8], columns: &[usize]) {
+    let mut left = 0;
+    for (sum, right) in sums.iter_mut().zip(columns) {
+        for point in row[left * 4..right * 4].as_chunks::<4>().0 {
+            for c in 0..4 {
+                sum[c] += u32::from(point[c]);
+            }
+        }
+        left = *right;
+    }
+}
+
+/// Light that spreads by about `radius`, made from smaller and smaller copies. It comes smaller than the picture.
+pub(crate) fn spread_light(image: &Image, radius: f32) -> Option<Image> {
+    let mut copies = vec![shrunk(image, (radius / 6.0).max(1.0))?];
+    for i in 0..3 {
+        copies.push(shrunk(&copies[i], 2.0)?);
+    }
+    let mut all = copies.pop()?;
+    while let Some(finer) = copies.pop() {
+        let mut coarser = Stretched::new(&all, [finer.width(), finer.height()])?;
+        let mut other = Points::row(finer.width());
+        let next = each_row(&finer, false, |y, row| {
+            coarser.row(y, &mut other);
+            mixed(row, &other, 0.6);
+        })?;
+        all = next;
+    }
+    Some(all)
+}
+
+/// `share` of the other row.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+pub(crate) fn mixed(row: &mut [Points], other: &[Points], share: f32) {
+    Points::change_pair(row, other, [] as [&[f32]; 0], |a, b, _| {
+        [a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share, a[2] + (b[2] - a[2]) * share, a[3] + (b[3] - a[3]) * share]
+    });
+}
+
+/// Where the points of a picture that is moved, turned or of another size come from: `x = right[0] * x + down[0] * y + first[0]`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Way {
+    first: [f32; 2],
+    right: [f32; 2],
+    down: [f32; 2],
+}
+
+impl Way {
+    /// For a picture that is turned by `angle` (radians) and enlarged around `middle`, and then moved by `by`.
+    pub(crate) fn new(middle: [f32; 2], angle: f32, scale: [f32; 2], by: [f32; 2]) -> Way {
+        let (sin, cos) = angle.sin_cos();
+        let (right, down) = ([cos / scale[0], -sin / scale[1]], [sin / scale[0], cos / scale[1]]);
+        let from = [middle[0] + by[0], middle[1] + by[1]];
+        Way { first: [0, 1].map(|i| middle[i] - right[i] * from[0] - down[i] * from[1]), right, down }
+    }
+
+    /// The places for the row `y`.
+    pub(crate) fn places(&self, y: usize, [xs, ys]: [&mut [f32]; 2]) {
+        let y = y as f32 + 0.5;
+        ramp(xs, self.first[0] + self.down[0] * y, self.right[0]);
+        ramp(ys, self.first[1] + self.down[1] * y, self.right[1]);
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn ramp(places: &mut [f32], first: f32, step: f32) {
+    for (x, place) in places.iter_mut().enumerate() {
+        *place = first + (x as i32 as f32 + 0.5) * step;
+    }
+}
+
+/// A picture that is read from other places row by row, each point once.
+pub(crate) struct Taker<'a> {
+    from: Bytes<'a>,
+    beyond: Beyond,
+    pub(crate) places: [Vec<f32>; 2],
+}
+
+impl<'a> Taker<'a> {
+    pub(crate) fn new(image: &'a Image, beyond: Beyond, width: i32) -> Option<Taker<'a>> {
+        Some(Taker { from: Bytes::of(image)?, beyond, places: [line(width), line(width)] })
+    }
+
+    pub(crate) fn row(&mut self, y: usize, way: &Way, row: &mut [Points]) {
+        let [xs, ys] = &mut self.places;
+        way.places(y, [xs, ys]);
+        self.read(row);
+    }
+
+    /// Only the blocks `part` of the row, for a picture of which little is seen.
+    pub(crate) fn part(&mut self, y: usize, way: &Way, row: &mut [Points], part: std::ops::Range<usize>) {
+        let [xs, ys] = &mut self.places;
+        way.places(y, [xs, ys]);
+        let from = part.start * LANES;
+        taken(&mut row[part], &self.from, self.beyond, [&self.places[0][from..], &self.places[1][from..]]);
+    }
+
+    /// From the `places` as they are.
+    pub(crate) fn read(&self, row: &mut [Points]) {
+        taken(row, &self.from, self.beyond, [&self.places[0], &self.places[1]]);
+    }
+}
+
+/// `N` sums of the colours and the opacity, for the points around each point: those `far` to the left, right, above and below.
+pub(crate) struct Around<'a, const N: usize> {
+    from: Bytes<'a>,
+    far: usize,
+    weights: [[f32; 4]; N],
+    /// The last `2 * far + 1` rows, each longer by `far` on both sides.
+    rows: Vec<[Vec<f32>; N]>,
+    ready: usize,
+    points: Vec<Points>,
+}
+
+impl<'a, const N: usize> Around<'a, N> {
+    pub(crate) fn new(image: &'a Image, far: usize, weights: [[f32; 4]; N]) -> Option<Around<'a, N>> {
+        let from = Bytes::of(image)?;
+        let row = || [(); N].map(|_| vec![0.0; line(from.width).len() + 2 * far]);
+        let rows = (0..2 * far + 1).map(|_| row()).collect();
+        Some(Around { from, far, weights, rows, ready: 0, points: Points::row(from.width) })
+    }
+
+    /// The rows above, at and below `y`, which has to come in its order. The point `x` is at `x + far`.
+    pub(crate) fn row(&mut self, y: usize) -> [[&[f32]; 3]; N] {
+        let last = self.from.height as usize - 1;
+        let count = self.rows.len();
+        while self.ready <= (y + self.far).min(last) {
+            split(self.from.row(self.ready), &mut self.points);
+            for (to, weights) in self.rows[self.ready % count].iter_mut().zip(&self.weights) {
+                weigh(&self.points, *weights, &mut to[self.far..]);
+                let (first, end) = (to[self.far], to[self.far + self.from.width as usize - 1]);
+                to[..self.far].fill(first);
+                to[self.far + self.from.width as usize..].fill(end);
+            }
+            self.ready += 1;
+        }
+        let rows = [y.saturating_sub(self.far), y, (y + self.far).min(last)];
+        std::array::from_fn(|i| rows.map(|y| self.rows[y % count][i].as_slice()))
+    }
+}
+
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn weigh(row: &[Points], [r, g, b, a]: [f32; 4], to: &mut [f32]) {
+    for (points, to) in row.iter().zip(to.as_chunks_mut::<LANES>().0) {
+        let mut sums = [0.0; LANES];
+        for i in 0..LANES {
+            sums[i] = points.r[i] * r + points.g[i] * g + points.b[i] * b + points.a[i] * a;
+        }
+        *to = sums;
+    }
+}
+
+/// How steeply the numbers rise or fall at each point, from rows of `Around`: 1 for an edge from 0 to 1.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+pub(crate) fn steepness([above, own, below]: [&[f32]; 3], far: usize, to: &mut [f32]) {
+    let long = to.len();
+    let (a0, a1, a2) = (&above[..long], &above[far..][..long], &above[2 * far..][..long]);
+    let (b0, b2) = (&own[..long], &own[2 * far..][..long]);
+    let (c0, c1, c2) = (&below[..long], &below[far..][..long], &below[2 * far..][..long]);
+    for x in 0..long {
+        let across = a2[x] + 2.0 * b2[x] + c2[x] - a0[x] - 2.0 * b0[x] - c0[x];
+        let down = c0[x] + 2.0 * c1[x] + c2[x] - a0[x] - 2.0 * a1[x] - a2[x];
+        to[x] = (across * across + down * down).sqrt() * 0.25;
+    }
+}
+
+/// The mean of each point with those around it, which count less the farther they are.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+pub(crate) fn nearby([above, own, below]: [&[f32]; 3], far: usize, to: &mut [f32]) {
+    let long = to.len();
+    let (a0, a1, a2) = (&above[..long], &above[far..][..long], &above[2 * far..][..long]);
+    let (b0, b1, b2) = (&own[..long], &own[far..][..long], &own[2 * far..][..long]);
+    let (c0, c1, c2) = (&below[..long], &below[far..][..long], &below[2 * far..][..long]);
+    for x in 0..long {
+        to[x] = (a0[x] + a2[x] + c0[x] + c2[x] + 2.0 * (a1[x] + b0[x] + b2[x] + c1[x]) + 4.0 * b1[x]) * 0.0625;
+    }
+}
+
 pub(crate) struct Coarse {
     numbers: Vec<f32>,
     width: usize,
@@ -578,6 +935,19 @@ pub(crate) fn power(x: f32, y: f32) -> f32 {
     exp2(log * y)
 }
 
+/// The angle of a point as `atan2` gives it.
+#[inline(always)]
+pub(crate) fn angle(y: f32, x: f32) -> f32 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let (long, short) = (x.abs().max(y.abs()), x.abs().min(y.abs()));
+    let t = short / long.max(1e-30);
+    let s = t * t;
+    let sum = 0.999_995_6 + s * (-0.332_994_6 + s * (0.195_635_93 + s * (-0.121_239_07 + s * (0.057_477_314 - s * 0.013_480_47))));
+    let near = t * sum;
+    let quarter = if y.abs() > x.abs() { FRAC_PI_2 - near } else { near };
+    (if x < 0.0 { PI - quarter } else { quarter }).copysign(y)
+}
+
 #[cfg(test)]
 mod tests {
     use skia_safe::{images, Data};
@@ -652,6 +1022,71 @@ mod tests {
     }
 
     #[test]
+    fn means_and_neighbours_are_what_they_are_called() {
+        let image = colorful([37, 21]);
+        let from = Bytes::of(&image).unwrap();
+        let means = means(&from, &[10, 37], &[4, 21]);
+        let plain = |x: std::ops::Range<usize>, y: std::ops::Range<usize>, channel: usize| {
+            let all: Vec<f32> =
+                y.flat_map(|y| x.clone().map(move |x| (x, y))).map(|(x, y)| f32::from(from.row(y)[x * 4 + channel]) / 255.0).collect();
+            all.iter().sum::<f32>() / all.len() as f32
+        };
+        assert!((means[0][2] - plain(0..10, 0..4, 0)).abs() < 1e-4 && (means[3][0] - plain(10..37, 4..21, 2)).abs() < 1e-4);
+
+        // An edge that runs down between two columns, two points wide on both sides.
+        let half = picture([37, 21], |x, _| if x < 20 { [0, 0, 0, 255] } else { [255; 4] });
+        let mut around = Around::new(&half, 2, [[1.0, 0.0, 0.0, 0.0]]).unwrap();
+        let mut steep = line(37);
+        for y in 0..21 {
+            steepness(around.row(y)[0], 2, &mut steep);
+            let found: Vec<usize> = (0..37).filter(|x| steep[*x] > 0.5).collect();
+            assert_eq!(found, [18, 19, 20, 21], "{y}");
+        }
+    }
+
+    #[test]
+    fn rows_slide_and_small_pictures_grow_as_if_each_point_was_read() {
+        let image = colorful([37, 21]);
+        let from = Bytes::of(&image).unwrap();
+        for far in [-4.3, 0.0, 0.5, 7.0] {
+            let slid = |ends: Option<[usize; 2]>| {
+                let mut slider = Slider::new(37, 8.0);
+                written([37, 21], false, |y, row| {
+                    from.points(y, row);
+                    slider.row(row, far, ends);
+                })
+            };
+            for (beyond, ends) in [(Beyond::Nothing, None), (Beyond::Edge, Some([0, 36]))] {
+                let read = moved(&image, beyond, |_, xs, _| xs.iter_mut().for_each(|x| *x -= far)).unwrap();
+                let is_near = |a: &[u8; 4], b: &[u8; 4]| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
+                assert!(levels(&slid(ends).unwrap()).iter().zip(&levels(&read)).all(|(a, b)| is_near(a, b)), "{far} {beyond:?}");
+            }
+            let kept = levels(&slid(Some([10, 20])).unwrap());
+            assert!((0..37).filter(|x| !(10..=20).contains(x)).all(|x| kept[37 * 3 + x] == levels(&image)[37 * 3 + x]), "{far}");
+        }
+        for to in [[80, 50], [30, 27], [111, 64]] {
+            let mut fast = Stretched::new(&image, to).unwrap();
+            assert!(!fast.wide[0].is_empty());
+            let mut exact = Stretched { wide: [Vec::new(), Vec::new()], ..Stretched::new(&image, to).unwrap() };
+            let one = levels(&written(to, false, |y, row| fast.row(y, row)).unwrap());
+            let other = levels(&written(to, false, |y, row| exact.row(y, row)).unwrap());
+            assert!(one.iter().zip(&other).all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)), "{to:?}");
+        }
+    }
+
+    #[test]
+    fn a_way_leads_back_to_where_a_point_was() {
+        let way = Way::new([10.0, 20.0], 0.7, [2.0, 2.0], [3.0, -4.0]);
+        let (mut xs, mut ys) = (line(64), line(64));
+        // What was 5 to the right of the middle is now 10 away from it, turned, and moved.
+        let now = [10.0 + 3.0 + 10.0 * 0.7f32.cos(), 20.0 - 4.0 + 10.0 * 0.7f32.sin()];
+        way.places(now[1] as usize, [&mut xs, &mut ys]);
+        let off = [now[0] - (now[0].floor() + 0.5), now[1] - (now[1].floor() + 0.5)];
+        let (x, y) = (xs[now[0] as usize], ys[now[0] as usize]);
+        assert!((x - 15.0).hypot(y - 20.0) < off[0].hypot(off[1]) / 2.0 + 1e-3, "{x} {y}");
+    }
+
+    #[test]
     fn the_fast_functions_are_exact_enough() {
         let near = |fast: f32, exact: f32, what: &str, x: f32, y: f32| {
             assert!((fast - exact).abs() < 3e-6 * exact.abs().max(1.0), "{what}({x}, {y}): {fast}, not {exact}");
@@ -668,5 +1103,9 @@ mod tests {
             }
         }
         assert!(power(0.0, 1.0) < 1e-6);
+        for i in -100..100 {
+            let (y, x) = (i as f32 * 0.07).sin_cos();
+            assert!((angle(y * 3.0, x * 3.0) - (y * 3.0).atan2(x * 3.0)).abs() < 3e-5, "angle({y}, {x})");
+        }
     }
 }

@@ -2,9 +2,11 @@
 //! Those that only move or fade layers are in `project::transition`.
 
 mod bend;
+mod cut;
 mod edge;
 mod light;
 mod space;
+mod swing;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -15,7 +17,7 @@ use skia_safe::runtime_effect::RuntimeShaderBuilder;
 use skia_safe::{images, surfaces, AlphaType, ColorType, Data, FilterMode, Image, ImageInfo, Matrix, MipmapMode, Paint};
 use skia_safe::{RuntimeEffect, SamplingOptions, Shader, TileMode};
 
-use crate::effects::rows::{line, readable, taken, written, Beyond, Bytes, Coarse, Points};
+use crate::effects::rows::{line, readable, shrunk, written, Bytes, Coarse, Points, Stretched};
 use crate::effects::{number, told_params, Field, Given, Param};
 
 pub struct Spec {
@@ -51,6 +53,13 @@ pub const PASSAGES: &[Spec] = &[
     bend::WARP,
     bend::GLITCH,
     bend::PIXELATE,
+    cut::SHAPE_CUTOUT,
+    cut::PAPER_TEAR,
+    cut::STRIPS,
+    swing::SPIN,
+    swing::STRETCH,
+    swing::SHAKE,
+    swing::FILM_ROLL,
 ];
 
 pub fn named(name: &str) -> Option<&'static Spec> {
@@ -193,45 +202,6 @@ fn coarse(of: &Image, by: f32, source: &'static str, uniforms: &[(&str, &[f32])]
         Coarse::new(own, points.width() as usize, by, -0.5 * by - 0.5, of.width() as usize)
     };
     Some(Slow { parts: [part(0), part(1), part(2), part(3)], lines: [(); 4].map(|_| line(of.width())) })
-}
-
-/// Every point read once from its place in the picture.
-fn resized(image: &Image, to: [i32; 2]) -> Option<Image> {
-    let image = readable(image)?;
-    let mut from = Stretched::new(&image, to)?;
-    written(to, false, |y, row| from.row(y, row))
-}
-
-/// A picture that is read row by row as if it had another size.
-struct Stretched<'a> {
-    from: Bytes<'a>,
-    places: [Vec<f32>; 2],
-    step: f32,
-}
-
-impl<'a> Stretched<'a> {
-    fn new(image: &'a Image, to: [i32; 2]) -> Option<Stretched<'a>> {
-        let steps = [image.width() as f32 / to[0] as f32, image.height() as f32 / to[1] as f32];
-        let mut places = [line(to[0]), line(to[0])];
-        places[0].iter_mut().enumerate().for_each(|(x, place)| *place = (x as f32 + 0.5) * steps[0]);
-        Some(Stretched { from: Bytes::of(image)?, places, step: steps[1] })
-    }
-
-    fn row(&mut self, y: usize, row: &mut [Points]) {
-        self.places[1].fill((y as f32 + 0.5) * self.step);
-        taken(row, &self.from, Beyond::Edge, [&self.places[0], &self.places[1]]);
-    }
-}
-
-/// A copy that is `by` times smaller. Every step halves at most, so that no point is left out.
-fn shrunk(image: &Image, by: f32) -> Option<Image> {
-    let to = size(image).map(|side| (side / by).ceil().max(1.0) as i32);
-    let mut now = image.clone();
-    while [now.width(), now.height()] != to {
-        let next = [to[0].max((now.width() + 1) / 2), to[1].max((now.height() + 1) / 2)];
-        now = resized(&now, next)?;
-    }
-    Some(now)
 }
 
 /// Chance that falls the same way at every render.
