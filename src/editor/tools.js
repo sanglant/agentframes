@@ -48,6 +48,7 @@ function useTool(e) {
   const tool = S.tool;
   if (tool === "hand") return dragView(e);
   if (tool === "note") return pressForNote(e);
+  if (tool === "aim") return S.aim ? pressAim(e) : setTool("select");
   e.preventDefault();
   if (S.writing) return;
   if (tool === "pen") return pressPen(e);

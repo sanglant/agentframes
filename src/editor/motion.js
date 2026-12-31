@@ -7,18 +7,19 @@ const ROWS = {
   place: ["Position", ["x", "y"]], size: ["Size", ["w", "h"]], scale: ["Scale", ["scale", "scaleX", "scaleY"]], rotation: ["Rotation", ["rotation"]], opacity: ["Opacity", ["opacity"]], blur: ["Blur", ["blur"]], radius: ["Corner radius", ["radius"]],
   fill: ["Fill", ["fill"]], color: ["Colour", ["color"]], stroke: ["Line colour", ["stroke"]], drawn: ["Drawn", ["drawn"]], d: ["Shape", ["d"]], cut: ["Cut off", ["clipRight", "clipBottom"]],
 };
-const rowAt = row => ROWS[row] ?? [nameOf(row.replace(".", " ")), [row]];
+const rowAt = row => ROWS[row] ?? [nameOf(row.startsWith("mask.") ? `mask ${(MASK_WORDS[row.slice(5)]?.[0] ?? row.slice(5)).toLowerCase()}` : row.replace(".", " ")), [row]];
 const rowOf = prop => Object.keys(ROWS).find(row => ROWS[row][1].includes(prop)) ?? prop;
 const isOfEffect = prop => prop.includes(".");
 function paramOf(item, prop) {
   const [id, value] = prop.split("."), own = list(read(item, "effects")).find(effect => effect.id === id);
+  if (id === "mask" && maskOf(item)?.shape) return maskParam(item, value);
   return own && list(S.kit?.effects).find(spec => spec.name === own.kind)?.params.find(param => param.name === value);
 }
 const SIZED = ["rect", "image", "svg", "video", "clip", "ellipse", "path", "cover", "radials"], ROUND = ["rect", "video", "clip", "cover"];
 /** Whether an element has what a row changes. A gradient cannot turn into another one, and a text keeps the size of its letters. */
 function hasRow(item, row) {
   const kind = read(item, "kind"), isPaint = value => value === undefined || typeof value === "string";
-  if (isOfEffect(row)) return list(read(item, "effects")).some(effect => effect.id === row.split(".")[0]);
+  if (isOfEffect(row)) return row.startsWith("mask.") && !!maskOf(item)?.shape ? !!maskParam(item, row.slice(5)) : list(read(item, "effects")).some(effect => effect.id === row.split(".")[0]);
   if (row === "size") return SIZED.includes(kind);
   if (row === "radius") return ROUND.includes(kind);
   if (row === "fill") return ["rect", "ellipse", "path", "radials"].includes(kind) && typeof read(item, "fill") === "string";
@@ -64,7 +65,7 @@ function motionModel(item, given = read(item, "motion"), more) {
   return { item, win, entries, told: [], props: new Set() };
 }
 function usualOf(item, prop) {
-  if (isOfEffect(prop)) { const [id, value] = prop.split("."); return list(read(item, "effects")).find(effect => effect.id === id)?.[value] ?? paramOf(item, prop)?.usual ?? 0; }
+  if (isOfEffect(prop)) { const [id, value] = prop.split("."); if (id === "mask" && maskOf(item)?.shape) return maskStill(item, value); return list(read(item, "effects")).find(effect => effect.id === id)?.[value] ?? paramOf(item, prop)?.usual ?? 0; }
   if (prop === "opacity" || prop === "scale") return read(item, prop) ?? 1;
   if (prop === "w" || prop === "h") { const own = read(item, prop); return typeof own === "number" ? own : Math.round(boxOf(item)?.[prop] ?? 0); }
   if (prop === "radius" || prop === "fill" || prop === "d") return read(item, prop) ?? { radius: 0, fill: "#00000000", d: "" }[prop];
@@ -383,7 +384,8 @@ const momentsOf = (model, row) => [...new Set(model.entries.flatMap(own => Objec
 function loopMove() {
   if (S.loop) return stop();
   const item = S.pick;
-  if (item?.kind === "cut") { const { at, length } = joinOf(item); return loopRange(at - 0.7, at + length + 0.7); }
+  if (item?.kind === "cut") { const join = joinOf(item), at = joinStart(join), { length } = join; return loopRange(at - 0.7, at + length + 0.7); }
+  if (item?.kind === "view") { const home = lineScene(item.scene), i = Number(item.id), views = viewsIn(item.scene); return loopRange(Math.max(home.from, home.from + viewOf(views[i]).at - 0.5), Math.min(home.to, home.from + viewStop(views, i) + 0.7)); }
   if (item?.kind !== "element") return toast("Select a layer that moves, or a cut. Then this plays it over and over.");
   const chosen = chosenKeys().map(key => key.at), model = motionModel(item), all = chosen.length > 1 ? chosen : momentsOf(model);
   if (!all.length) return loopRange(Math.max(model.win.from - 0.3, S.t - 1), Math.min(model.win.to + 0.3, S.t + 1.5));
