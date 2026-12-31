@@ -443,7 +443,6 @@ fn without_a_face_it_says_so_and_renders() {
 }
 
 #[test]
-#[ignore = "film::export puts what media::fill finds after the same from review::check, so a render tells a lost focus twice"]
 fn a_lost_focus_is_told_once() {
     let dir = TempDir::new();
     walking(&dir);
