@@ -51,9 +51,10 @@ function addTake(item, own) {
 /** What was found, in words. */
 function viewCloned(told) {
   if (!told.written) return told.findings.map((finding, n) => h("p", { key: `no${n}`, class: "lostnote", role: "alert" }, icon("warn"), h("span", null, `${nameOf(bare(finding.message)).trim()}. ${nameOf(finding.fix ?? "")}.`)));
-  const { by, why, shift, light, id, camera } = told.clone, scene = told.clone.path.split("/")[2], canGoCloser = camera && !resolve(`script/scenes/${scene}/camera`).value;
-  // The button does what this one says.
-  const notices = list(told.notices).filter(notice => !canGoCloser || !notice.startsWith("go a little closer"));
+  const { by, why, shift, light, id, camera } = told.clone, scene = told.clone.path.split("/")[2], there = resolve(`script/scenes/${scene}/camera`).value, canGoCloser = camera && !there;
+  // The button does what this one says, and a camera that is there already is for the person to change.
+  const notices = list(told.notices).filter(notice => !notice.startsWith("go a little closer"));
+  if (camera && there) notices.push(JSON.stringify(there) === JSON.stringify(camera) ? "the scene's camera is closer now, so that the edge is not seen" : "the scene has a camera of its own: let it go a little closer");
   return h("div", { key: "told", class: "cloned", role: "status" }, h("p", null, `Take ${told.clone.take}, “${id}”, is joined by a ${by === "cutout" ? by : `soft ${by}`}: ${why}.`),
     h("p", { class: "soft" }, `${shift.most ? `It was moved by ${shift.most} pixels to fit.` : "The camera stood still."} ${light.corrected ? `Its light was up to ${light.difference} levels off and is corrected${light.changes ? ", with every moment on its own" : ""}.` : "The light is the same."}`),
     notices.map((notice, n) => h("p", { key: `n${n}`, class: "soft" }, `${notice[0].toUpperCase()}${notice.slice(1)}.`)),
