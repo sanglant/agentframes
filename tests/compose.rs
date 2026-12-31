@@ -168,6 +168,88 @@ fn cases() -> Vec<(&'static str, Value)> {
                 json!({ "tweens": moved, "shutter": HALF, "stencil": { "kind": "heart", "values": { "feather": 9, "invert": true }, "changes": [{ "name": "w", "from": 0, "to": 0.9, "at": 0.1, "dur": 0.5, "ease": "none" }] } }),
             ),
         ),
+        ("effects that come and go", {
+            let blur =
+                json!({ "kind": "blur", "values": { "amount": 9 }, "during": { "from": 0.1, "to": 0.5, "fade_in": 0.1, "fade_out": 0.2 } });
+            let glow = json!({ "kind": "glow", "during": { "from": 0.3 } });
+            card(0, json!({ "effects": [blur, glow] }))
+        }),
+        (
+            "an effect that starts on a turning card",
+            card(
+                10,
+                json!({ "tweens": turned, "shutter": HALF, "effects": [{ "kind": "glow", "during": { "from": 0.3, "fade_in": 0.1 } }] }),
+            ),
+        ),
+    ]
+}
+
+/// What changes everything below it by its effects.
+fn adjust(area: [i32; 4], effects: Value, more: Value) -> Value {
+    let mut node = node("adjust", area, json!({ "effects": effects, "ground": true }));
+    node.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    node
+}
+
+/// Every way in which effects can change what lies below, each with a name.
+fn adjusted() -> Vec<(&'static str, Value)> {
+    let film = [0, 0, W as i32, H as i32];
+    let moved = json!([tween("x", -60.0, 90.0, 0.1, 0.4)]);
+    let turned = json!([tween("rotation", -90.0, 0.0, 0.1, 0.5), tween("scale", 0.5, 1.4, 0.0, 0.5)]);
+    let some_time = json!({ "from": 0.2, "to": 0.6, "fade_in": 0.1, "fade_out": 0.1 });
+    let blur = || json!([{ "kind": "blur", "values": { "amount": 8 } }]);
+    let group = |children: Value, more: Value| {
+        let mut group = node("group", [60, 30, 160, 100], json!({ "children": children }));
+        group.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        group
+    };
+    let ball = || rect([90, 60, 50, 50], "#f4a261", json!({}));
+    vec![
+        ("a blur of a part", adjust([90, 40, 100, 80], blur(), json!({}))),
+        ("a blur of everything", adjust(film, blur(), json!({}))),
+        ("an effect that comes and goes", adjust(film, json!([{ "kind": "invert", "during": some_time }]), json!({}))),
+        ("a grain that moves by itself", adjust([90, 40, 100, 80], json!([{ "kind": "grain" }, { "kind": "pixelate" }]), json!({}))),
+        ("a part that moves", adjust([60, 40, 100, 80], blur(), json!({ "tweens": moved, "radius": 12 }))),
+        (
+            "a part that turns",
+            adjust(
+                [90, 40, 100, 80],
+                json!([{ "kind": "halftone", "values": { "size": 6 } }]),
+                json!({ "tweens": turned, "shutter": HALF }),
+            ),
+        ),
+        (
+            "a part with a soft mask",
+            adjust(film, json!([{ "kind": "invert" }]), json!({ "stencil": { "kind": "circle", "values": { "feather": 20, "w": 0.4 } } })),
+        ),
+        ("a soft light", adjust(film, blur(), json!({ "blend": "screen", "base": { "opacity": 0.6 } }))),
+        (
+            "one that is alone in a group that fades",
+            group(json!([adjust([60, 30, 160, 100], blur(), json!({}))]), json!({ "tweens": [tween("opacity", 0.0, 1.0, 0.1, 0.4)] })),
+        ),
+        (
+            "one in a fast group with others",
+            group(
+                json!([ball(), adjust([60, 30, 60, 100], blur(), json!({ "ground": false }))]),
+                json!({ "tweens": moved, "shutter": HALF }),
+            ),
+        ),
+        (
+            "one on something fast in a fast group",
+            group(
+                json!([
+                    rect([60, 30, 40, 40], "#e63946", json!({ "tweens": moved, "shutter": HALF })),
+                    adjust([60, 30, 60, 100], json!([{ "kind": "invert" }]), json!({ "ground": false }))
+                ]),
+                json!({ "tweens": [tween("y", 0.0, 60.0, 0.1, 0.3)], "shutter": HALF }),
+            ),
+        ),
+        (
+            "a transition with one on each side",
+            json!({ "kind": "passage", "x": 0, "y": 0, "w": W, "h": H, "how": { "kind": "iris" },
+                "before": [ground(), ball(), adjust(film, blur(), json!({}))], "after": [rect([0, 0, 320, 180], "#c0a060", json!({})), adjust([0, 0, 160, 180], json!([{ "kind": "invert" }]), json!({}))],
+                "base": { "drawn": 0 }, "tweens": [tween("drawn", 0.0, 1.0, 0.2, 0.4)] }),
+        ),
     ]
 }
 
@@ -218,6 +300,12 @@ fn a_frame_looks_the_same_whatever_was_painted_before_it() {
     }
     let all: Vec<Value> = [ground(), below()].into_iter().chain(cases().into_iter().map(|(_, node)| node).take(16)).collect();
     check("all of them", all, 2);
+    for (name, node) in adjusted() {
+        check(name, vec![ground(), below(), node.clone()], 1);
+        check(name, vec![ground(), below(), node, rect([0, 100, 320, 20], "#ffffff80", json!({}))], 2);
+    }
+    let all: Vec<Value> = [ground(), below()].into_iter().chain(adjusted().into_iter().map(|(_, node)| node).take(11)).collect();
+    check("all that change what lies below", all, 1);
     assert!(bad.is_empty(), "\n{}", bad.join("\n"));
 }
 

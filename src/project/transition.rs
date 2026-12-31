@@ -177,7 +177,7 @@ fn line(transition: &Transition, colors: &BTreeMap<String, String>) -> Effect {
     let mut values = BTreeMap::from([("width".to_string(), Amount::Number(OUTLINE))]);
     let given = [("outline", "width"), ("outline_color", "color")];
     values.extend(given.into_iter().filter_map(|(own, name)| Some((name.to_string(), transition.values.get(own)?.clone()))));
-    let mut line = Effect { kind: "outline".into(), values, changes: Vec::new() };
+    let mut line = Effect { kind: "outline".into(), values, changes: Vec::new(), during: None };
     name_colors(&mut line, crate::effects::named("outline").map_or(&[], |spec| spec.params), colors);
     line
 }
@@ -338,6 +338,9 @@ pub fn shift(nodes: &mut [Node], seconds: f64) {
         for turn in &mut node.turns {
             turn.at += seconds;
             move_loop(&mut turn.again);
+        }
+        for during in node.effects.iter_mut().filter_map(|effect| effect.during.as_mut()) {
+            [&mut during.from, &mut during.to].into_iter().flatten().for_each(|at| *at += seconds);
         }
         let of_mask = node.stencil.iter_mut().map(|stencil| &mut stencil.how);
         for change in node.effects.iter_mut().chain(of_mask).flat_map(|effect| &mut effect.changes) {

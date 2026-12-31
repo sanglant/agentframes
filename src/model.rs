@@ -190,6 +190,14 @@ pub enum Shape {
         #[serde(default)]
         radius: f32,
     },
+    /// Shows nothing itself: the effects of its node change what lies below it.
+    Adjust {
+        #[serde(default)]
+        radius: f32,
+        /// Whether the whole picture lies below, which is black where nothing is painted.
+        #[serde(default)]
+        ground: bool,
+    },
     Text {
         font: String,
         size: f32,
@@ -384,6 +392,37 @@ pub struct Effect {
     pub values: BTreeMap<String, Amount>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
+    /// Without it an effect is there all the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub during: Option<During>,
+}
+
+/// When an effect is there, in seconds of the scene. Without `from` or `to` it was there before, or stays.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct During {
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+    /// Seconds in which it comes and goes.
+    pub fade_in: f64,
+    pub fade_out: f64,
+}
+
+impl During {
+    /// How much of the effect is seen, from 0 to 1.
+    pub fn weight(&self, t: f64) -> f32 {
+        if self.from.is_some_and(|from| t < from) || self.to.is_some_and(|to| t >= to) {
+            return 0.0;
+        }
+        let share = |passed: Option<f64>, fade: f64| passed.filter(|_| fade > 0.0).map_or(1.0, |passed| (passed / fade).min(1.0));
+        let weight = share(self.from.map(|from| t - from), self.fade_in).min(share(self.to.map(|to| to - t), self.fade_out)) as f32;
+        // Less than half a level of 255 is not seen, and mixing takes time.
+        match weight {
+            _ if weight < 1.0 / 512.0 => 0.0,
+            _ if weight > 511.0 / 512.0 => 1.0,
+            _ => weight,
+        }
+    }
 }
 
 fn share(at: f64, dur: f64, ease: Ease, t: f64) -> f32 {
@@ -439,19 +478,33 @@ impl Effect {
         Given::new(params, number, word, switch)
     }
 
+    /// How much of it is seen at a moment, from 0 to 1.
+    pub fn weight(&self, t: f64) -> f32 {
+        self.during.map_or(1.0, |during| during.weight(t))
+    }
+
     pub fn is_static(&self) -> bool {
+        self.during.is_none() && self.rests()
+    }
+
+    /// Whether it looks the same as long as it is there.
+    pub fn rests(&self) -> bool {
         self.changes.is_empty() && !effects::named(&self.kind).is_some_and(|spec| (spec.moves)(&self.given(0.0)))
     }
 
     /// Whether the picture differs between two moments although what it is made from does not.
     pub fn differs(&self, before: f64, now: f64) -> bool {
-        !self.is_static()
+        let (old, new) = (self.weight(before), self.weight(now));
+        if old != new || new == 0.0 {
+            return old != new;
+        }
+        !self.rests()
             && (self.given(before) != self.given(now) || effects::named(&self.kind).is_some_and(|spec| (spec.moves)(&self.given(now))))
     }
 
     /// How far it paints outside of its layer, in pixels of the film.
     pub fn reach(&self, t: f64, size: [f32; 2]) -> f32 {
-        effects::named(&self.kind).map_or(0.0, |spec| (spec.reach)(&self.given(t), size).max(0.0))
+        effects::named(&self.kind).filter(|_| self.weight(t) > 0.0).map_or(0.0, |spec| (spec.reach)(&self.given(t), size).max(0.0))
     }
 
     /// The values with a wrong name or type, or outside of their limits, each with what is wrong with it.
@@ -793,6 +846,21 @@ impl Node {
         a.iter().chain(b).chain(self.mask.as_deref().map(|mask| &mask.node))
     }
 
+    /// The one in here that changes what lies below, if this node holds nothing else: then it changes what lies below this
+    /// node. Next to others in a group it changes only them.
+    pub fn adjust(&self) -> Option<&Node> {
+        match &self.shape {
+            Shape::Adjust { .. } => Some(self),
+            Shape::Group { children } if children.len() == 1 && self.effects.is_empty() && self.drop.is_none() => children[0].adjust(),
+            _ => None,
+        }
+    }
+
+    /// Whether one of its effects is seen at this moment.
+    pub fn is_affected(&self, t: f64) -> bool {
+        self.effects.iter().any(|effect| effect.weight(t) > 0.0)
+    }
+
     /// The node with everything put in place that changes its shape at this moment. What its state says stays with the state.
     pub fn now(&self, t: f64) -> Cow<'_, Node> {
         let sizes = self.at(t).sizes();
@@ -804,7 +872,7 @@ impl Node {
         (now.w, now.h) = (w.unwrap_or(self.w), h.unwrap_or(self.h));
         if let Some(round) = round {
             match &mut now.shape {
-                Shape::Rect { radius, .. } | Shape::Cover { radius, .. } => *radius = round,
+                Shape::Rect { radius, .. } | Shape::Cover { radius, .. } | Shape::Adjust { radius, .. } => *radius = round,
                 _ => now.clip = Some(round),
             }
         }

@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 use skia_safe::{Matrix, Rect};
 
 use crate::draw::turned;
-use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
+use crate::model::{Again, Blend, During, Ease, Node, Shape, Turn, Tween};
 use crate::project::check::{Finding, Severity};
 use crate::project::compile::{Moves, Staggered};
 use crate::project::files;
@@ -1070,11 +1070,21 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                 told
             }));
         }
+        let effects = own.effects.iter().map(|effect| {
+            let during = moves.during.iter().find(|(id, _)| *id == effect.id).map(|(_, during)| *during);
+            let During { from: start, to: end, fade_in, fade_out } = during.unwrap_or_default();
+            json!({
+                "id": effect.id, "kind": effect.kind, "on": effect.on, "timed": during.is_some(), "from": rounded(begin + start.unwrap_or(from)),
+                "to": rounded(begin + end.unwrap_or(to)), "fade_in": rounded(fade_in), "fade_out": rounded(fade_out),
+            })
+        });
+        let effects: Vec<Value> = effects.collect();
         let source = source(laid.placed.id.as_str());
         json!({
             "id": laid.placed.id, "kind": own.kind.name(), "source": source, "from": rounded(begin + from), "to": rounded(begin + to),
             "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "speed": own.speed, "sound": own.sound,
             "children": laid.placed.children.len(), "moves": own.motion.len(), "base": laid.moves.state, "tweens": tweens, "inside": inside,
+            "effects": effects,
         })
     }
     let mut scenes = Vec::new();
@@ -1224,12 +1234,16 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
             let [w, h, _] = if element.children.is_empty() { state.sizes() } else { [None; 3] };
             let own_box = Rect::from_xywh(r.x, r.y, w.unwrap_or(r.w), h.unwrap_or(r.h));
             let mask = moves.stencil.as_ref().map(|stencil| stencil::Placed::of(stencil, own_box, t).told(own_box));
+            // How much of each effect is seen now, from 0 to 1.
+            let weight = |id: &str| moves.during.iter().find(|(known, _)| known == id).map_or(1.0, |(_, during)| during.weight(t));
+            let effects = element.effects.iter().filter(|effect| effect.on);
+            let effects: Vec<Value> = effects.map(|effect| json!({ "id": effect.id, "weight": weight(&effect.id) })).collect();
             all.push(json!({
                 "id": id, "kind": element.kind.name(), "source": if is_film { "film" } else if own.contains(id) { "scene" } else { "layout" },
                 "parent": parent.map(|parent| parent + before), "x": r.x, "y": r.y, "w": r.w, "h": r.h, "seen": is_seen, "opacity": state.opacity, "state": state,
                 "matrix": [m.scale_x(), m.skew_y(), m.skew_x(), m.scale_y(), m.translate_x(), m.translate_y()],
                 "free": parent.is_none_or(|parent| !arranges(&laid[parent].placed.element)), "rotation": element.rotation.unwrap_or(0.0),
-                "field": element.field, "style": element.style, "src": element.src, "text": words(placed), "mask": mask,
+                "field": element.field, "style": element.style, "src": element.src, "text": words(placed), "mask": mask, "effects": effects,
             }));
         }
     }

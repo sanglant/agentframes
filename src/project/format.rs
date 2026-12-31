@@ -687,7 +687,7 @@ impl Transition {
     /// The shader with its values, colours by their names in the template.
     pub fn how(&self, colors: &BTreeMap<String, String>) -> Option<model::Effect> {
         let TransitionKind::Passage(name) = self.kind else { return None };
-        let mut how = model::Effect { kind: name.into(), values: self.values.clone(), changes: Vec::new() };
+        let mut how = model::Effect { kind: name.into(), values: self.values.clone(), changes: Vec::new(), during: None };
         name_colors(&mut how, passage::params(name), colors);
         Some(how)
     }
@@ -865,10 +865,11 @@ pub enum Kind {
     Video,
     Ellipse,
     Cover,
+    Adjust,
 }
 
 impl Kind {
-    const ALL: [Kind; 13] = [
+    const ALL: [Kind; 14] = [
         Kind::Group,
         Kind::Rect,
         Kind::Radials,
@@ -882,6 +883,7 @@ impl Kind {
         Kind::Video,
         Kind::Ellipse,
         Kind::Cover,
+        Kind::Adjust,
     ];
 
     pub fn name(self) -> &'static str {
@@ -897,6 +899,7 @@ impl Kind {
             Kind::Path => &["d", "view", "fill", "stroke", "line"],
             Kind::Ellipse => &["fill", "stroke"],
             Kind::Cover => &["amount", "radius"],
+            Kind::Adjust => &["radius"],
             Kind::Text => &["field", "content", "count", "style", "color", "align", "valign", "max_lines"],
             Kind::Image => &["clip", "src", "field", "outline", "cutout"],
             Kind::Svg => &["clip", "src", "field"],
@@ -926,7 +929,12 @@ impl Kind {
             "mask",
             "motion_blur",
         ];
-        shared.contains(&property) && !(self == Kind::Cover && ["effects", "blend", "mask"].contains(&property)) || own.contains(&property)
+        let lacks: &[&str] = match self {
+            Kind::Cover => &["effects", "blend", "mask"],
+            Kind::Adjust => &["shadow", "motion_blur"],
+            _ => &[],
+        };
+        shared.contains(&property) && !lacks.contains(&property) || own.contains(&property)
     }
 }
 
@@ -1143,7 +1151,7 @@ impl<'de> Deserialize<'de> for Mask {
             (None, Some(_)) if by.is_some() => wrong("`by` belongs to a mask with a `child`, not to one with a `shape`".into()),
             (None, Some(kind)) => {
                 values.extend(invert.map(|is_on| ("invert".to_string(), Amount::Switch(is_on))));
-                Ok(Mask::Shape(Stencil { how: model::Effect { kind, values, changes: Vec::new() }, d, view }))
+                Ok(Mask::Shape(Stencil { how: model::Effect { kind, values, changes: Vec::new(), during: None }, d, view }))
             }
         }
     }
@@ -1155,10 +1163,16 @@ pub struct Effect {
     pub id: String,
     pub kind: String,
     pub on: bool,
+    /// Seconds from which and until which it is seen, counted as those of the element are.
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+    /// Seconds in which it comes and goes.
+    pub fade_in: f64,
+    pub fade_out: f64,
     pub values: BTreeMap<String, Amount>,
 }
 
-const EFFECT: [&str; 3] = ["id", "kind", "on"];
+const EFFECT: [&str; 7] = ["id", "kind", "on", "from", "to", "fade_in", "fade_out"];
 
 impl<'de> Deserialize<'de> for Effect {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -1169,7 +1183,17 @@ impl<'de> Deserialize<'de> for Effect {
             Some(Value::Bool(on)) => on,
             Some(other) => return Err(serde::de::Error::custom(format!("`on` is {other}, but has to be true or false"))),
         };
-        Ok(Effect { id: id.unwrap_or_default(), kind: kind.ok_or_else(|| missing("kind"))?, on, values: amounts(map)? })
+        let mut seconds = |key: &str| match map.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => {
+                let wrong = || serde::de::Error::custom(format!("`{key}` is {value}, but has to be a number of seconds"));
+                value.as_f64().map(Some).ok_or_else(wrong)
+            }
+        };
+        let (from, to) = (seconds("from")?, seconds("to")?);
+        let (fade_in, fade_out) = (seconds("fade_in")?.unwrap_or_default(), seconds("fade_out")?.unwrap_or_default());
+        let (id, kind) = (id.unwrap_or_default(), kind.ok_or_else(|| missing("kind"))?);
+        Ok(Effect { id, kind, on, from, to, fade_in, fade_out, values: amounts(map)? })
     }
 }
 
@@ -1876,6 +1900,21 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
                 Some(fix),
             ));
         }
+        if let Some((from, to)) = effect.from.zip(effect.to).filter(|(from, to)| to <= from) {
+            let message = format!("the effect ends at {to} s, which is not after its start at {from} s");
+            let fix = "set `to` to a later time, or remove it to let the effect stay";
+            found.push(effects.key(&effect.id).key("to").error("out-of-range", message, Some(fix.into())));
+        }
+        for (name, fade) in [("fade_in", effect.fade_in), ("fade_out", effect.fade_out)] {
+            if !(0.0..=3600.0).contains(&fade) {
+                let fix = Some("write how many seconds it takes, or remove it".into());
+                found.push(effects.key(&effect.id).key(name).error(
+                    "out-of-range",
+                    format!("`{name}` must be from 0 to 3600 seconds"),
+                    fix,
+                ));
+            }
+        }
         if effect.id.contains('.') {
             let fix = "choose another id: a track names a value of it as `id.value`";
             found.push(effects.key(&effect.id).error("invalid-value", format!("the id \"{}\" has a dot", effect.id), Some(fix.into())));
@@ -1924,7 +1963,7 @@ fn check_transition(transition: Option<&Transition>, at: &Spot, found: &mut Vec<
     let Some(transition) = transition else { return };
     let at = at.key("transition");
     let (kind, params) = (transition.kind.name(), transition.kind.params());
-    let how = model::Effect { kind: kind.into(), values: transition.values.clone(), changes: Vec::new() };
+    let how = model::Effect { kind: kind.into(), values: transition.values.clone(), changes: Vec::new(), during: None };
     // Names of colours are looked up in the template later.
     let is_name = |name: &String| params.iter().any(|param| param.name == name && matches!(param.takes, effects::Takes::Color(_)));
     let faults = how.faults(params).into_iter().filter(|(name, _)| !is_name(name));

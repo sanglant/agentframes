@@ -210,6 +210,11 @@ pub fn paint(image: &Image, work: impl FnOnce(&skia_safe::Canvas)) -> Option<Ima
     Some(surface.image_snapshot())
 }
 
+/// Two pictures of one size, with this share of the second.
+pub fn mixed(image: &Image, other: &Image, share: f32) -> Option<Image> {
+    rows::each_pair(image, other, false, |_, row, other| rows::mixed(row, other, share))
+}
+
 /// Runs a shader over a picture. It reads the picture as `uniform shader image`, where nothing lies outside of its edges, and
 /// gets the numbers as uniforms. Colours come and go multiplied by their opacity; points are pixels of the picture.
 ///
@@ -310,7 +315,10 @@ mod tests {
             let name = param.name;
             assert!(!params[..i].iter().any(|other| other.name == name), "{of}: `{name}` is there twice");
             assert!(name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'), "{of}: `{name}`");
-            assert!(!["id", "kind", "on"].contains(&name), "{of}: `{name}` means something else already");
+            assert!(
+                !["id", "kind", "on", "from", "to", "fade_in", "fade_out"].contains(&name),
+                "{of}: `{name}` means something else already"
+            );
             assert!(!param.about.is_empty() && !param.about.ends_with('.'), "{of}: `{name}` needs a few words about it");
             match param.takes {
                 Takes::Number { usual, least, most } => assert!(least <= usual && usual <= most && least < most, "{of}: `{name}`"),

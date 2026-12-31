@@ -219,7 +219,7 @@ mod tests {
     fn stencil(kind: &str, values: &[(&str, f32)]) -> Stencil {
         let values: BTreeMap<String, Amount> = values.iter().map(|(name, n)| (name.to_string(), Amount::Number(*n))).collect();
         let d = (kind == "path").then(|| "M10 10H40V30H10Z".to_string());
-        Stencil { how: Effect { kind: kind.into(), values, changes: Vec::new() }, d, view: None }
+        Stencil { how: Effect { kind: kind.into(), values, changes: Vec::new(), during: None }, d, view: None }
     }
 
     /// Holds for every shape that is ever added.

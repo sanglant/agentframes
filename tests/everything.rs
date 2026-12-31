@@ -88,6 +88,27 @@ fn every_effect_looks_the_same_everywhere() {
 }
 
 #[test]
+fn every_effect_on_what_lies_below_looks_the_same_everywhere() {
+    let dir = TempDir::new();
+    let names: Vec<&str> = effects::all().map(|spec| spec.name).collect();
+    // On the whole picture, and on a part of it that is half there.
+    let looks = names.iter().flat_map(|kind| {
+        let part = json!({ "x": 40, "y": 30, "w": 170, "h": 110, "radius": 12 });
+        [json!({}), part].into_iter().enumerate().map(move |(i, area)| {
+            let mut own =
+                json!({ "id": "fx", "kind": "adjust", "effects": [{ "id": "fx", "kind": kind, "fade_in": i as f64 * 4.0 / 30.0 }] });
+            own.as_object_mut().unwrap().extend(area.as_object().unwrap().clone());
+            (format!("{kind} on {}", ["everything", "a part"][i]), own)
+        })
+    });
+    let looks: Vec<(String, Value)> = looks.collect();
+    let scene = |(i, (_, own)): (usize, &(String, Value))| json!({ "id": format!("s{i}"), "layout": "photo", "length": SHORT as f64 / 30.0, "elements": [{ "element": own }] });
+    film(&dir, looks.iter().enumerate().map(scene).collect());
+    let moments: Vec<(String, usize)> = looks.iter().enumerate().map(|(i, (name, _))| (name.clone(), i * SHORT + 2)).collect();
+    compare(&dir, &moments);
+}
+
+#[test]
 fn every_transition_looks_the_same_everywhere() {
     let dir = TempDir::new();
     let mut scenes = vec![json!({ "id": "first", "layout": "photo", "length": FRAMES as f64 / 30.0 })];

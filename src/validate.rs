@@ -9,7 +9,7 @@ use skia_safe::Path as SkPath;
 use crate::color;
 use crate::draw::{load_face, load_image, load_svg, LARGEST};
 use crate::effects;
-use crate::model::{Fill, Film, Font, Node, Part, Reel, Scene, Shadow, Shape, Stencil, Stroke};
+use crate::model::{During, Fill, Film, Font, Node, Part, Reel, Scene, Shadow, Shape, Stencil, Stroke};
 use crate::passage;
 use crate::stencil;
 use crate::video::{self, Matrix, Media};
@@ -131,6 +131,13 @@ impl<'a> Check<'a> {
                 self.found.push(format!("{at}: there is no effect \"{}\"", effect.kind));
             }
             self.found.extend(effect.faults(effect.params()).into_iter().map(|(_, message)| format!("{at}: {message}")));
+            let Some(During { from, to, fade_in, fade_out }) = effect.during else { continue };
+            if from.zip(to).is_some_and(|(from, to)| to <= from) || [from, to].iter().flatten().any(|at| !at.is_finite()) {
+                self.found.push(format!("{at}: the effect \"{}\" has to end after it starts", effect.kind));
+            }
+            if ![fade_in, fade_out].iter().all(|fade| (0.0..=3600.0).contains(fade)) {
+                self.found.push(format!("{at}: the fades of the effect \"{}\" must be from 0 to 3600 s", effect.kind));
+            }
         }
         if let Some(Stencil { how, d, view }) = node.stencil.as_deref() {
             if stencil::named(&how.kind).is_none() {
@@ -215,6 +222,11 @@ impl<'a> Check<'a> {
                     self.found.push(format!("{at}: radius {radius} is below 0"));
                 }
             }
+            Shape::Adjust { radius, .. } => {
+                if !(*radius >= 0.0) {
+                    self.found.push(format!("{at}: radius {radius} is below 0"));
+                }
+            }
             Shape::Path { d, fill, view, stroke, line } => {
                 self.outline(at, stroke.as_ref());
                 self.view(at, *view);
@@ -250,6 +262,9 @@ impl<'a> Check<'a> {
     fn video(&mut self, film: &Film, scene: &Scene, probed: &BTreeMap<&str, Result<Media>>) {
         let Some(v) = &scene.video else { return };
         let at = format!("scene `{}`: clip `{}`", scene.id, v.src);
+        if adjusts(&scene.over) {
+            self.found.push(format!("{at}: is copied in after everything else, so an `adjust` above cannot change it; draw it as a node"));
+        }
         if [v.x, v.y, v.w, v.h].iter().any(|n| n % 2 != 0) || v.w == 0 || v.h == 0 {
             self.found.push(format!("{at}: x {}, y {}, w {} and h {} must be even, with a size above 0", v.x, v.y, v.w, v.h));
         }
@@ -294,6 +309,10 @@ impl<'a> Check<'a> {
             self.found.push(format!("{at}: the file is tagged {}; set \"matrix\": \"{name}\" on the clip", media.color_space));
         }
     }
+}
+
+fn adjusts(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| matches!(node.shape, Shape::Adjust { .. }) || node.inside().any(|inner| adjusts(std::slice::from_ref(inner))))
 }
 
 /// Every file is probed once, all of them at the same time.

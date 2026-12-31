@@ -214,6 +214,7 @@ Any element can have a time, and the film can have elements of its own over all 
 - `from` and `to` are seconds from the start of what is around the element: the scene, a group with a time of its own, or the film for `script/elements`. Without them it shows all the time. Its motion counts from there too, and `{"end": ...}` from its end.
 - The order in the list is the order of the layers: later ones lie above. Use `move` to change it.
 - In one scene put such an element into the scene's `elements`; over several scenes into the film's: `{"op": "insert", "path": "script/elements", "value": {...}}`.
+- An element of the kind `adjust` is a layer of effects, for a part of a scene or of the film: see "Effects over a part of the film".
 - A `video` element covers its box as a clip does, with `in`, `focus`, `stabilize`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
 
 ### Planning
@@ -307,6 +308,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `ellipse` | `fill`, `stroke` |
 | `path` | `d` (SVG path data) with `fill`, `stroke` or both. `d` counts in pixels of its box, or in the size `view` `[w, h]`, and is then stretched to the box. The stroke lies on the path, half on each side; `line` `{"dash": [12, 8], "start": "dot", "end": "arrow"}` gives it gaps and ends (`none`, `arrow`, `dot`, `bar`) |
 | `cover` | Blurs what lies below its box, such as private data in a recording: `amount` (24), `radius` |
+| `adjust` | Shows nothing itself: its `effects` change what lies below its box; `radius`. Without `x`, `y`, `w` and `h` that is the whole picture. See "Effects over a part of the film" |
 | `radials` | `fill` and `layers`: `{"cx", "cy", "rx", "ry", "stops": [[0, colour], [1, colour]]}` |
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
@@ -355,6 +357,12 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 
 `"effects": [{"id": "grain", "kind": "grain", "amount": 0.2}, {"id": "wave", "kind": "wave", "amplitude": 12, "on": false}]` on any element but a `cover`; on a group they change all of it as one picture. They run in the order of the list on the finished picture of the element, before its place, size, angle and opacity. Lengths are pixels of the film.
 
+An effect can have a time: `{"id": "soft", "kind": "blur", "amount": 20, "from": 1.5, "to": 4, "fade_in": 0.3, "fade_out": 0.5}`.
+
+- `from` and `to` are seconds that count from the same moment as `from` and `to` of the element itself: the start of the scene, of the film for `script/elements`, or of a group around it that has a `from`. They do not count from the element's own `from`, on which its motion does count. Without them the effect is there as long as the element.
+- `fade_in` and `fade_out` are seconds after `from` and before `to`, or after the element comes and before it goes, in which the picture without the effect turns evenly into the one with it, and back. If both are longer than the effect they are shortened. To let a blur grow from 0 instead of fading in, give `<id>.amount` keyframes; both work together.
+- While it is off it is not calculated.
+
 {effects}
 
 Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
@@ -362,6 +370,25 @@ Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge":
 Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake` or `rgb-shake` with a track that takes `strength` or `amount` down to 0.
 
 `effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
+
+### Effects over a part of the film
+
+An element of the kind `adjust` is an effect track: its `effects` change everything that lies below it, as one picture, from its `from` to its `to`.
+
+```json
+{ "id": "dream", "kind": "adjust", "from": 2, "to": 6, "effects": [
+  { "id": "soft", "kind": "blur", "amount": 12, "fade_in": 0.5, "fade_out": 0.5 },
+  { "id": "warm", "kind": "white-balance", "temperature": 0.4, "from": 3 }
+] }
+```
+
+- Among the `elements` of a scene it changes what lies below it in that scene. In `script/elements` it lies over all scenes, so it goes on over cuts and also changes the pictures of a transition. In a group with others, or in a rectangle, it changes only what is below it in there.
+- What lies above it stays as it is, so put titles that should stay clear above it. This is true of captions too: those above an `adjust` are not touched, those below are. An `adjust` of the film lies above all captions of the scenes; to keep these clear, put the `captions` into `script/elements`, above the `adjust`.
+- Without `x`, `y`, `w` and `h` it is the whole picture. With a box, a `radius` or a `mask` with a `shape` only what lies in there changes; a soft edge comes from the `feather` of the mask.
+- `opacity` is how strong it is, also in `motion`. Its box can move, turn and grow; it has no motion blur and casts no shadow. With `blend` the changed picture is mixed with the one below: `blur` with `"blend": "screen"` gives a soft light.
+- For colours use the effects of the section `color`, such as `brightness`, `contrast`, `saturation`, `white-balance` or `lut`. It has no `look`, which belongs to recordings.
+- Effects that draw around a shape, such as `outline` and `drop-shadow`, find no shape in a whole picture. A blur or a glow needs no `edge` here: it knows what lies around the box, and at the edge of the film the picture goes on mirrored.
+- While a scene has one, its clips are drawn and not copied, and its box is painted anew in every frame in which something in it moves, so the scene renders slower. A small box costs less.
 
 ### Blending, masks and motion blur
 
@@ -429,4 +456,5 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `sound-over-cut` | Warning: an effect is still heard in the next scene; set `carry` |
 | `shot-too-long`, `shot-too-short`, `too-many-effects` | Warning: outside the template's `rules` |
 | `chapters-unusable` | Warning: give the first scene a `chapter`, and have at least 3 of 10 s or more |
+| `effect-unseen` | Warning: an effect has its time outside of that of its element, or an `adjust` has no effects or nothing below it. Correct `from` and `to`, or move the element up |
 | `field-unused`, `override-unused` | Warning: remove it, or correct the name |

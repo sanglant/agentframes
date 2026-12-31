@@ -1,11 +1,11 @@
 ---
-refs: ["src/effects/mod.rs", "src/effects/rows.rs", "src/effects/motion.rs", "src/effects/screen.rs", "src/effects/drawn.rs", "src/passage.rs", "src/passage/cut.rs", "src/passage/swing.rs"]
+refs: ["src/draw.rs", "src/frame.rs", "src/effects/mod.rs", "src/effects/rows.rs", "src/effects/motion.rs", "src/effects/screen.rs", "src/effects/drawn.rs", "src/passage.rs", "src/passage/cut.rs", "src/passage/swing.rs"]
 tags: []
 ---
 
 # Effects and transitions
 
-Scope: Why the entries of the two tables are made as they are, and what to watch when one is added.
+Scope: Why the entries of the two tables are made as they are, what to watch when one is added, and how effects come and go and change what lies below.
 
 ## Decisions
 
@@ -15,9 +15,16 @@ Scope: Why the entries of the two tables are made as they are, and what to watch
 - `strobe` flashes three times a second unless told otherwise: more can harm people with photosensitive epilepsy, and its description says so.
 - `shape-cutout` and `paper-tear` first paint a picture that tells what lies where (`cut::laid`): red is paper or a border, green and blue stand for pictures. Skia only fills paths in it, which is fast and gives soft edges; loops then read the pictures. A turned picture painted by Skia takes several times as long.
 - `shake` and `rgb-shake` leave the outline unless `edge` is `kept`, as the blurs do: a text has to shake as a whole. For `vhs` it is the other way round, because it is meant for whole pictures.
+- An effect with a time (`model::During`) is mixed with the picture that it got, by `rows::mixed`, and not by changing its values: many effects have no value that means "nothing", and an opacity works for all of them. While its weight is 0 the node is drawn as if it had no such effect, so those frames are the same bytes as in a film without it.
+- An `adjust` (`Shape::Adjust`) reads what is on the surface so far (`draw::below`), runs its effects on that, and puts the result in its place (`draw::replaced`), because the changed picture may be see-through where the old one was not. Where it is seen is painted as a white shape by the same code that paints everything else (`shape_of`), so opacity, masks, corners, angle and motion need nothing of their own.
+- Beyond the edge of the film the picture is mirrored, as for a `cover`, or a blur would darken the edges. `Assets::screen` tells where that edge is. It is unset while something is painted on a surface of its own, where nothing really lies beyond.
+- An `adjust` next to others in a group changes only these, whether the group fades or not, as `blend` does (`is_mixed`). Alone in its groups it works through them (`Node::adjust`), because the camera, times and transitions all put groups around nodes. For the same reason `Compiler::paint` gives it a camera group of its own.
+- An `adjust` is never exposed for motion blur: what lies below has its blur already, and an effect would run up to 64 times for a frame.
 
 ## Gotchas
 
+- `Plate::update` has to paint the whole area anew that an `adjust` or a cover reads (`draw::covers`), and never a part of it: outside of the painted boxes the plate still holds the finished picture, with the effect in it, which would then be changed twice. So `adjust` also works on the same area whatever the clip is.
+- An `adjust` cannot change the recording that the engine copies in, which is not on the plate. `nodes::covers` lets clips be drawn then, and `validate` refuses such a `film.json`.
 - A pattern finer than about two points, as the lines of `crt` in the small picture of the editor, shows a coarse one that is not there. Its strength is multiplied by what a point averages out of it (`seen` in `screen::crt`).
 - `rows::Taker` reads each point once. A picture that gets more than about 1.5 times smaller flickers with it; use `shrunk` first, or `Reader`.
 - A number that enters a loop as `usize` and becomes `f32` keeps the loop slow; go through `i32`, or let `Way::places` fill the line.
