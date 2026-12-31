@@ -541,7 +541,7 @@ function endTrials() {
   Object.assign(S, { easeText: "", easeSeen: null, easeTrial: null });
   if (isTried) tryEase(null, null, null, !S.busy);
 }
-addEventListener("pointerdown", e => { if (S.pop && !e.target.closest("#pop")) closePop(); }, true);
+addEventListener("pointerdown", e => { if (S.pop && !e.target.closest(S.stretch ? "#pop, .ratepart" : "#pop")) closePop(); }, true);
 $("pop").onkeydown = e => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePop(); $("lanes")?.focus({ preventScroll: true }); }
   const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -5, ArrowDown: 5 }[e.key];
@@ -580,6 +580,7 @@ function viewPop() {
   if (kind === "gallery") return viewGallery();
   if (kind === "color") return viewColorPop();
   if (kind === "pauses") return viewPausePop();
+  if (kind === "stretch") return viewPartPop();
   return null;
 }
 

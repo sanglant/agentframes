@@ -45,7 +45,7 @@ claude mcp add agentframes -- agentframes mcp                 # Linux, and Windo
 claude mcp add agentframes -- cmd /c agentframes mcp          # Windows after `npm install`
 ```
 
-It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `velocity`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `velocity`, `speed`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 
@@ -57,7 +57,7 @@ A film is data, but it can do much of what is otherwise written in code: 35 ease
 
 A clip can be stabilized, up to a camera as on a tripod, and its crop can follow a face or any other thing: calmly, as a person with a camera would, or locked, so that the thing stays in one place, in one size and upright while the world moves around it. It also goes to places of a screen recording and back. Faces are found on your computer by a small network inside the program; nothing is sent or downloaded. "A focus that follows" in `agentframes schema` has all of it.
 
-**For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
+**For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between, and `speed` gives a ready curve (montage, hero, bullet, jump cut, flash in, flash out) or makes a part slower with soft edges. In the editor the curve opens in place of the timeline, with handles to bend it, frames of the file and beats to stick to. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
 
 ## Tell the agent what to change
 

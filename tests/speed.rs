@@ -10,6 +10,7 @@ use agentframes::app;
 use agentframes::project::check::Severity;
 use agentframes::project::history::Author;
 use agentframes::project::pace::Frames;
+use agentframes::project::ramp::Wish;
 use agentframes::project::Project;
 use common::filmed::*;
 use common::{ffmpeg, write, TempDir};
@@ -548,6 +549,126 @@ fn velocity_over_the_command_line_and_mcp() {
     assert!(!is_wrong, "{message}");
     let made = speed("elements/v");
     assert_eq!((&made["frames"], &made["rate"][0]["rate"], &made["rate"][0]["at"]), (&json!("flow"), &json!(0.4), &json!(0.2)));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+// ---------- Ready curves, and a part at another speed
+
+fn value(dir: &TempDir, path: &str) -> Value {
+    Project::open(dir.path()).unwrap().value(path).unwrap_or_default()
+}
+
+#[test]
+fn a_part_of_a_clip_is_slow_and_the_rest_as_before() {
+    let dir = TempDir::new();
+    numbered(&dir);
+    let clips = json!([{ "id": "c", "slot": "screen", "src": "numbered.mp4", "in": 0.2, "out": 2.2 }, { "id": "d", "slot": "screen", "src": "numbered.mp4" }]);
+    let scenes = json!([{ "id": "a", "layout": "main", "length": 3, "clips": clips }]);
+    let p = project(&dir, (W, H), json!([filled("screen", "clip", 0, json!({}))]), json!({ "scenes": scenes }));
+    write(&p, dir.path());
+    let part = |after: &str| Wish::of(&json!({ "from": 1.2, "to": 1.5, "rate": 0.5, "soft": 0, "after": after })).unwrap();
+
+    // The part takes 0.6 s instead of 0.3, so the clip behind it begins later, and the scene is longer.
+    let told = app::speed(dir.path(), "c", None, &part("moves"), None, None, Author::Agent).unwrap();
+    assert_eq!((&told["played"], &told["plays"], &told["frames"]), (&json!(2.0), &json!(2.3), &json!("flow")));
+    assert_eq!((value(&dir, "script/scenes/a/length"), value(&dir, "script/scenes/a/clips/c/out")), (json!(3.3), json!(2.2)));
+    let second = |n: usize| match n as f64 / 30.0 {
+        t if t < 1.0 => 0.2 + t,
+        t if t < 1.6 => 1.2 + (t - 1.0) / 2.0,
+        t if t < 2.3 => 1.5 + t - 1.6,
+        t => t - 2.3,
+    };
+    let told = app::speed(dir.path(), "c", Some("a"), &part("moves"), Some(Frames::Sharp), None, Author::Agent).unwrap();
+    assert_eq!((&told["plays"], value(&dir, "script/scenes/a/length")), (&json!(2.3), json!(3.3)), "once more changes nothing");
+    let (pictures, found) = export(&Project::open(dir.path()).unwrap());
+    assert_eq!((pictures.len(), found), (99, vec![]));
+    shows(&pictures, "the scene", second);
+
+    // As long as before: it is over earlier in its file.
+    write(&p, dir.path());
+    app::speed(dir.path(), "c", None, &part("stays"), None, None, Author::Agent).unwrap();
+    assert_eq!((value(&dir, "script/scenes/a/length"), value(&dir, "script/scenes/a/clips/c/out")), (json!(3), json!(1.9)));
+}
+
+#[test]
+fn what_follows_a_slow_part_moves() {
+    let dir = TempDir::new();
+    let p = to_music(&dir);
+    let part = |from: f64, to: f64, rate: f64| Wish::of(&json!({ "from": from, "to": to, "rate": rate, "soft": 0 })).unwrap();
+    let speed = |id: &str, scene: Option<&str>, wish: &Wish| app::speed(dir.path(), id, scene, wish, None, None, Author::Agent);
+    // The video plays from 0.6 to 2.8 s of a scene of 2.8 s: it ends later, and so does the scene.
+    speed("v", None, &part(1.0, 1.2, 0.5)).unwrap();
+    assert_eq!((value(&dir, "script/scenes/a/elements/v/to"), value(&dir, "script/scenes/a/length")), (json!(3.0), json!(3.0)));
+    // One that ends before its scene pushes nothing.
+    write(&p, dir.path());
+    speed("v", None, &part(1.0, 1.2, 2.0)).unwrap();
+    assert_eq!((value(&dir, "script/scenes/a/elements/v/to"), value(&dir, "script/scenes/a/length")), (json!(2.7), json!(2.8)));
+    // A track, which needs no scene and has no pictures.
+    let told = speed("flat", None, &Wish::of(&json!({ "from": 2, "to": 3, "rate": 2, "soft": 0, "after": "stays" })).unwrap()).unwrap();
+    assert_eq!((&told["frames"], value(&dir, "script/audio/flat/speed/0")["at"].clone()), (&json!("sharp"), json!(2.0)));
+
+    for (refused, words) in [
+        (speed("c", None, &part(1.0, 1.2, 0.5)), "more than one \"c\""),
+        (speed("x", None, &part(1.0, 1.2, 0.5)), "no clip, video or track \"x\""),
+        (speed("c", Some("b"), &part(1.0, 1.2, 0.5)), "no scene \"b\""),
+        (speed("fixed", Some("a"), &part(0.1, 0.2, 0.5)), "belongs to the layout"),
+        (speed("c", Some("a"), &part(0.1, 0.2, 0.5)), "from second 0.3 to"),
+    ] {
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains(words), "{refused}");
+    }
+}
+
+#[test]
+fn a_curve_ends_where_it_did() {
+    let dir = TempDir::new();
+    to_music(&dir);
+    let plain = export(&Project::open(dir.path()).unwrap()).0;
+    for curve in app::effects(None)["curves"].as_array().unwrap() {
+        let wish = Wish::of(&json!({ "curve": curve["name"] })).unwrap();
+        let told = app::speed(dir.path(), "c", Some("a"), &wish, Some(Frames::Sharp), None, Author::Agent).unwrap();
+        assert_eq!(told["played"], told["plays"], "{curve}");
+        let pictures = export(&Project::open(dir.path()).unwrap()).0;
+        let (now, before) = (pictures.last().unwrap().rows(0, H).number(), plain.last().unwrap().rows(0, H).number());
+        // A fast end goes over several frames of the recording in one of the film.
+        assert!(pictures.len() == plain.len() && now.abs_diff(before) <= 6, "{curve}: {now} and {before}");
+    }
+}
+
+#[test]
+fn speed_over_the_command_line_and_mcp() {
+    let dir = TempDir::new();
+    to_music(&dir);
+    let place = dir.path().to_str().unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_agentframes")).args(args).output().unwrap();
+    let code = |args: &[&str]| run(&[&["speed", place], args].concat()).status.code();
+    assert_eq!(code(&["c"]), Some(2), "without a wish");
+    assert_eq!(code(&["c", "--curve", "her", "--scene", "a"]), Some(2));
+    assert_eq!(code(&["c", "--curve", "hero", "--frames", "soft", "--scene", "a"]), Some(2));
+    assert_eq!(code(&["c", "--curve", "hero"]), Some(1), "two scenes have it");
+    assert_eq!(code(&["c", "--curve", "hero", "--scene", "a", "--frames", "blend"]), Some(0));
+    let made = value(&dir, "script/scenes/a/clips/c/speed");
+    assert_eq!((&made["frames"], made["rate"].as_array().unwrap().len()), (&json!("blend"), 6));
+    assert_eq!(code(&["v", "--curve", "[[0, 1], [1, 3, \"none\"]]", "--after", "stays"]), Some(0));
+    assert_eq!(value(&dir, "script/scenes/a/elements/v/speed/1")["ease"], "none");
+
+    let mut child =
+        Command::new(env!("CARGO_BIN_EXE_agentframes")).args(["mcp", place]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut input, mut output) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    let mut ask = |arguments: Value| {
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "speed", "arguments": arguments } });
+        writeln!(input, "{call}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        (answer["result"]["isError"] == true, answer["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string())
+    };
+    let (is_wrong, message) = ask(json!({ "id": "v", "from": 1 }));
+    assert!(is_wrong && message.contains("`to` is missing"), "{message}");
+    let (is_wrong, message) = ask(json!({ "id": "flat", "from": 1, "to": 2, "rate": 0.5 }));
+    assert!(!is_wrong, "{message}");
+    assert_eq!(value(&dir, "script/audio/flat/speed/1"), json!({ "at": 1.0, "rate": 0.5 }));
     drop(input);
     assert!(child.wait().unwrap().success());
 }

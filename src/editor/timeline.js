@@ -12,6 +12,8 @@ const zoom = () => S.zoom == null ? fitZoom() : S.zoom;
 const LARGEST_ZOOM = 400;
 
 function setZoom(next, clientX) {
+  const wide = wideRate();
+  if (wide) return zoomRate(wide, next / zoom(), clientX);
   const lanes = $("lanes"), box = lanes?.getBoundingClientRect(), old = zoom(), least = Math.min(fitZoom(), LARGEST_ZOOM);
   const pin = clientX == null ? clamp(S.t * old - lanes.scrollLeft, 0, room()) : clientX - box.left - LABEL, t = (lanes.scrollLeft + pin) / old;
   S.zoom = next <= least * 1.001 ? null : Math.min(next, LARGEST_ZOOM);
@@ -45,7 +47,7 @@ function shownLine() {
     const grown = bar => longer && bar ? { ...bar, to: bar.to >= end - 1e-3 || bar.to > end + longer ? end + longer : bar.to } : bar;
     const next = { ...moved(scene), to: scene.to + own + longer };
     next.elements = scene.elements.map(bar => moved(grown(lived(ofScene(scene.id, bar.id, bar.source), bar))));
-    next.clips = (live.clips?.scene === scene.id ? layClips(scene, live.clips.all) : scene.clips).map(grown).map(moved);
+    next.clips = (live.clips?.scene === scene.id ? layClips({ ...scene, to: scene.to + Math.max(0, longer) }, live.clips.all) : scene.clips).map(grown).map(moved);
     next.voice = scene.voice && moved(lived({ kind: "voice", id: "voice", scene: scene.id }, scene.voice));
     by += longer;
     return next;
@@ -431,19 +433,19 @@ function barView(item, bar, { label, title, height, tiles, wave, speed, onpointe
   return h("div", {
     key: barKey(item), class: "bar", role: "button", tabindex: "0", "aria-pressed": String(isOn), "aria-label": title, title: S.isDragging ? null : title, "data-kind": item.kind === "element" ? bar.kind : item.kind, "data-from": item.source, "data-on": isOn, "data-lift": !!lift,
     "data-open": isOpen || null, style: `left:${(bar.from * pps).toFixed(1)}px;width:${width.toFixed(1)}px;${lift ? `transform:translateY(${lift}px)` : ""}`, ...extra,
-    onpointerdown: e => { e.stopPropagation(); if (e.button) return; onpointerdown(e, e.target.dataset.edge); },
+    onpointerdown: e => { e.stopPropagation(); if (e.button) return; if ((e.ctrlKey || e.metaKey) && !e.target.dataset.edge && hasSpeed(item)) return drawPart(e, item); onpointerdown(e, e.target.dataset.edge); },
     onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); choose(item); } },
     oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isPicked(item)) choose(item); openMenu(barEntries(item), e.clientX, e.clientY); },
   },
     tiles, wave, width > 34 && h("span", { key: "name", class: "name", translate: "no" }, h("span", { style: `left:${Math.max(0, S.view.x - bar.from * pps).toFixed(0)}px` }, label)), width > 72 && viewSpeedMark(speed),
-    width > 14 && edges.map(edge => h("b", { key: edge, class: `edge ${edge}`, "data-edge": edge })));
+    width > 14 && edges.map(edge => h("b", { key: edge, class: `edge ${edge}`, "data-edge": edge })), viewPartOn(item, bar));
 }
 
 /** The menu of a bar. */
 function barEntries(item) {
   if (item.kind === "element") return layerEntries(item);
   if (item.kind === "voice") return [["Delete the voice", () => deleteItem(), "Del"], null, ["Note to the agent", () => noteOn(item), "C"]];
-  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"], null, ["Note to the agent", () => noteOn(item), "C"]];
+  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Speed of a part…", () => partHere(item), "Ctrl drag"], ["Speed as a curve", () => openRate(item), "G"], null, ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"], null, ["Note to the agent", () => noteOn(item), "C"]];
 }
 const sceneEntries = id => [["Split at the playhead", () => split(null), "S"], ["Duplicate", () => duplicate(id), "Ctrl D"], ["Delete the scene", () => remove(id), "Del"], null, ["Earlier", () => step(id, -1), "Alt ↑"], ["Later", () => step(id, 1), "Alt ↓"], null, ["Work area on this scene", () => { const time = timesOf(id); setArea(time.start, time.start + time.seconds); }], ["Zoom the timeline to it", () => { const time = timesOf(id); S.zoom = Math.min(LARGEST_ZOOM, (room() - 40) / time.seconds); draw(); $("lanes").scrollLeft = time.start * zoom() - 20; }], null, ["Note to the agent", () => beginNote(placeAt({ scene: id })), "C"]];
 
@@ -476,6 +478,8 @@ function laneNames(all) {
 
 function viewTime() {
   if (!S.film || !total() || !S.line) return [h("div", { key: "empty", class: "none" }, h("p", { class: "soft" }, !S.film ? "" : scenes().length ? "The timeline appears when the errors are fixed. See “Problems”." : "The timeline appears with the first scene."))];
+  const curved = wideRate();
+  if (curved) return viewRateWide(curved);
   const line = shownLine(), pps = zoom(), wide = Math.max(room(), line.seconds * pps + 28), live = S.live;
   const every = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find(step => step * pps >= 64) ?? 1200;
   const first = Math.max(0, Math.floor(S.view.x / pps / every)), last = Math.min(Math.floor(line.seconds / every), Math.ceil((S.view.x + room()) / pps / every));
@@ -570,6 +574,7 @@ function viewTime() {
   (live?.tip || spot?.label) && h("div", { key: "tip", class: "tip", role: "status" }, live?.tip ?? spot.label)];
 }
 
+const showAll = () => { if (wideRate()) S.rateView = null; else S.zoom = null; render(); };
 /** Keeps the playhead in sight while the film plays. */
 function keepInSight() {
   const lanes = $("lanes"), x = S.t * zoom();
@@ -582,6 +587,7 @@ function viewTransport() {
   const toStart = () => { const start = timesOf(sceneAt(S.t))?.start ?? 0; const before = sceneAt(start - frame); seek(S.t > start + frame / 2 ? start : timesOf(before)?.start ?? 0); };
   const preview = S.playError ? ["warn", S.playError] : S.job && !S.job.export ? [null, `Rendering preview${shareOf(S.job) == null ? "…" : ` ${shareOf(S.job)}%`}`] : isOff ? [null, ""]
     : [null, ""];
+  const curved = wideRate();
   const ratio = Math.log(zoom() / fitZoom()) / Math.log(LARGEST_ZOOM / fitZoom());
   return [
     h("div", { key: "edit", class: "tools" },
@@ -589,7 +595,7 @@ function viewTransport() {
       iconButton("copy", `Duplicate ${item && item.kind !== "view" ? item.id : "the scene"} (Ctrl+D)`, { disabled: isOff || ["voice", "view"].includes(item?.kind), onclick: () => copyItem() }),
       iconButton("bin", `Delete ${item ? allPicked().length > 1 ? "the selected layers" : item.kind === "marker" ? "the marker" : item.kind === "view" ? "the camera move" : item.id : "the scene"} (Del)`, { disabled: isOff, onclick: () => deleteItem() }),
       ["clip", "element"].includes(item?.kind) && S.more.length === 0 && iconButton("close", `Delete ${item.id} and close the gap (Shift Del)`, { disabled: isOff, onclick: () => closeGap() }),
-      h("button", { class: "bare", "aria-pressed": String(S.isSnapping), title: "Bars and pictures stick to edges (N). Hold Alt to turn it off for one drag.", onclick: () => { S.isSnapping = !S.isSnapping; remember(); render(); } }, icon("magnet"), "Snap"), h("button", { class: "bare", "aria-pressed": String(!!S.graph), disabled: isOff, title: "Values and speed over time as curves (G)", onclick: toggleGraph }, icon("graph"), "Graph"), iconButton("mark", "Add a marker at the playhead, also while playing (M)", { disabled: isOff, onclick: addMarker })),
+      h("button", { class: "bare", "aria-pressed": String(S.isSnapping), title: "Bars and pictures stick to edges (N). Hold Alt to turn it off for one drag.", onclick: () => { S.isSnapping = !S.isSnapping; remember(); render(); } }, icon("magnet"), "Snap"), h("button", { class: "bare", "aria-pressed": String(!!S.graph || !!wideRate()), disabled: isOff, title: "Values and speed over time as curves (G)", onclick: toggleGraph }, icon("graph"), "Graph"), hasSpeed(item) && S.more.length === 0 && iconButton("watch", `Speed of a part of ${item.id} (Ctrl drag over its bar)`, { class: "icon bare roomy", disabled: isOff, "aria-pressed": String(!!S.stretch), onclick: () => partHere(item) }), iconButton("mark", "Add a marker at the playhead, also while playing (M)", { disabled: isOff, onclick: addMarker })),
     h("div", { key: "play", class: "tools middle" },
       iconButton("start", "To the start of the scene", { disabled: isOff, onclick: toStart }),
       iconButton("back", "One frame back (,)", { disabled: isOff, onclick: () => seek(S.t - frame, true) }),
@@ -599,10 +605,10 @@ function viewTransport() {
       h("span", { class: "clock" }, h("b", null, clock(S.t)), h("span", null, ` / ${clock(total())}`))),
     h("div", { key: "zoom", class: "tools right" },
       h("span", { class: "preview soft cut", "data-kind": preview[0], role: "status", title: preview[1] }, preview[0] && icon("warn"), h("span", { class: "cut" }, preview[1])),
-      iconButton("minus", "Zoom out (−)", { disabled: isOff || S.zoom == null, onclick: () => setZoom(zoom() / 1.5) }),
-      h("input", { type: "range", min: "0", max: "1", step: "0.01", "aria-label": "Zoom of the timeline", disabled: isOff, value: String(clamp(ratio || 0, 0, 1).toFixed(2)), oninput: e => setZoom(fitZoom() * (LARGEST_ZOOM / fitZoom()) ** Number(e.target.value)) }),
+      iconButton("minus", "Zoom out (−)", { disabled: isOff || !curved && S.zoom == null, onclick: () => setZoom(zoom() / 1.5) }),
+      !curved && h("input", { type: "range", min: "0", max: "1", step: "0.01", "aria-label": "Zoom of the timeline", disabled: isOff, value: String(clamp(ratio || 0, 0, 1).toFixed(2)), oninput: e => setZoom(fitZoom() * (LARGEST_ZOOM / fitZoom()) ** Number(e.target.value)) }),
       iconButton("plus", "Zoom in (+)", { disabled: isOff, onclick: () => setZoom(zoom() * 1.5) }),
-      h("button", { class: "bare", disabled: isOff || S.zoom == null, title: "Show the whole film (\\)", onclick: () => { S.zoom = null; render(); } }, "Fit")),
+      h("button", { class: "bare", disabled: isOff || (curved ? !S.rateView : S.zoom == null), title: curved ? "Show all that plays (\\)" : "Show the whole film (\\)", onclick: showAll }, "Fit")),
   ];
 }
 
