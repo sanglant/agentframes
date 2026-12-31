@@ -2,7 +2,7 @@
 
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
-use skia_safe::{Path, Point};
+use skia_safe::{Path, Point, Rect};
 
 /// The outline of this name. What is not listed here is a circle.
 pub(crate) fn named(name: &str) -> Path {
@@ -11,6 +11,8 @@ pub(crate) fn named(name: &str) -> Path {
         "diamond" => corners(4, FRAC_1_SQRT_2),
         "hexagon" => corners(6, 0.75_f32.sqrt()),
         "star" => corners(5, 0.46),
+        "burst" => corners(14, 0.78),
+        "square" => Path::rect(Rect::new(-0.88, -0.88, 0.88, 0.88), None),
         "heart" => {
             const HEART: &str = "M0 -.55 C.2 -.98 1 -.98 1 -.3 C1 .25 .4 .6 0 1 C-.4 .6 -1 .25 -1 -.3 C-1 -.98 -.2 -.98 0 -.55Z";
             Path::from_svg(HEART).expect("a path")

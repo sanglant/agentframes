@@ -98,7 +98,7 @@ pub const EFFECTS: &[Spec] = &[
 
 /// Calculates with whole numbers only, so that every processor gives the same noise.
 #[inline(always)]
-fn chance(x: u32, y: u32, z: u32) -> u32 {
+pub(super) fn chance(x: u32, y: u32, z: u32) -> u32 {
     let mut n = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca77) ^ z.wrapping_mul(0xc2b2_ae3d);
     n = (n ^ (n >> 15)).wrapping_mul(0x2c1b_3c6d);
     n = (n ^ (n >> 12)).wrapping_mul(0x297a_2d39);
@@ -109,14 +109,14 @@ fn moment(field: &Field, given: &Given) -> u32 {
     chance(if given.on("still") { 0 } else { field.frame + 1 }, given.n("seed") as u32, 7)
 }
 
-const SPREAD: f32 = 36.0;
+pub(super) const SPREAD: f32 = 36.0;
 
-struct Tile {
-    side: usize,
-    channels: [Vec<i8>; 3],
+pub(super) struct Tile {
+    pub(super) side: usize,
+    pub(super) channels: [Vec<i8>; 3],
 }
 
-fn tile(sigma: u32) -> Arc<Tile> {
+pub(super) fn tile(sigma: u32) -> Arc<Tile> {
     static KNOWN: Mutex<Vec<(u32, Arc<Tile>)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|broken| broken.into_inner());
     if let Some((_, tile)) = known.iter().find(|(of, _)| *of == sigma) {
