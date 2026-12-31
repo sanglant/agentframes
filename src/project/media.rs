@@ -132,7 +132,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         let size = (layer.w, layer.h);
         let (seconds, crop) = (if job.is_held { reel.seconds } else { *frames as f64 / fps }, Some(window(size, area, job.focus)));
         let plays = job.is_held.then_some(*frames);
-        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays };
+        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays, views: Vec::new() };
         true
     };
     for scene in &mut compiled.film.scenes {

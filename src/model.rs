@@ -242,6 +242,22 @@ pub struct Reel {
     /// How many frames of the file play; the last of them stays for the rest of the time. All that are asked for without this.
     #[serde(default)]
     pub plays: Option<usize>,
+    /// The part of the picture that fills the box in every frame, from the first one that shows on; the last one stays. It takes the
+    /// place of `crop`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<View>,
+}
+
+/// A part of a picture that can be turned. What lies outside of the picture is mirrored at its edge.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    /// Its middle and its size in pixels of the file.
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Degrees, clockwise.
+    pub turn: f32,
 }
 
 fn bt709() -> Matrix {
@@ -249,6 +265,12 @@ fn bt709() -> Matrix {
 }
 
 impl Reel {
+    /// The part that shows at a time of the scene. `fps` is the film's.
+    pub fn view(&self, t: f64, fps: f64) -> Option<View> {
+        let n = ((t - self.at) * fps).round().max(0.0) as usize;
+        self.views.get(n.min(self.views.len().saturating_sub(1))).copied()
+    }
+
     pub fn shows(&self, t: f64) -> bool {
         t >= self.at - 1e-6 && t < self.at + self.seconds - 1e-6
     }

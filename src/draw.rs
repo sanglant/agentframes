@@ -19,7 +19,7 @@ use skia_safe::{
 
 use crate::effects::{self, Field};
 use crate::live::Kept;
-use crate::model::{Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Reel, Shadow, Shape, Span, State, Stroke, Tip};
+use crate::model::{Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Reel, Shadow, Shape, Span, State, Stroke, Tip, View};
 use crate::passage;
 
 /// The longest side of a picture, a film or a surface drawn ahead.
@@ -73,6 +73,8 @@ pub struct Assets<'s> {
     moment: RefCell<(f64, HashMap<String, Option<Image>>)>,
     /// The time of the frame while something is painted at several times for it.
     frame: Cell<Option<f64>>,
+    /// Frames a second of the film.
+    pub fps: f64,
 }
 
 /// For colours that `render::validate` has already accepted.
@@ -210,7 +212,7 @@ fn pieces(spans: &[Span], part: Option<(usize, usize)>) -> Vec<(&str, Option<&Fi
 }
 
 impl<'s> Assets<'s> {
-    pub fn new(base: &Path, fonts: &BTreeMap<String, Font>, shared: &'s Shared) -> Result<Self> {
+    pub fn new(base: &Path, fonts: &BTreeMap<String, Font>, fps: f64, shared: &'s Shared) -> Result<Self> {
         let mut provider = TypefaceFontProvider::new();
         for (alias, font) in fonts {
             provider.register_typeface(load_face(base, font)?, Some(alias.as_str()));
@@ -227,6 +229,7 @@ impl<'s> Assets<'s> {
             done: Default::default(),
             moment: Default::default(),
             frame: Cell::new(None),
+            fps,
         })
     }
 
@@ -1143,6 +1146,21 @@ fn picture(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect) {
     });
 }
 
+/// Fills `r` with a part of a picture that can be turned. `k` is how many pixels a unit takes.
+fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View, k: f32) {
+    let (sx, sy) = (r.width() / view.w, r.height() / view.h);
+    let mut to_box = Matrix::translate((r.center_x(), r.center_y()));
+    to_box.pre_scale((sx, sy), None).pre_rotate(-view.turn, None).pre_translate((-view.x, -view.y));
+    let sampling = if k * sx < 0.99 {
+        SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
+    } else {
+        SamplingOptions::from(CubicResampler::catmull_rom())
+    };
+    let mut paint = Paint::default();
+    paint.set_shader(image.to_shader((TileMode::Mirror, TileMode::Mirror), sampling, &to_box));
+    canvas.draw_rect(r, &paint);
+}
+
 /// Draws the picture `src` into `r`, of which only `shown` can be seen. While it is not scaled or turned, its pixels
 /// are made once for its resting place and then moved by whole pixels.
 fn resting(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect, paint: impl Fn(&Canvas)) {
@@ -1298,6 +1316,10 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             let reels = assets.reels.borrow();
             let Some(image) = reels.get(&reel_key(reel)).filter(|_| reel.shows(t)) else { return };
             let m = canvas.local_to_device_as_3x3();
+            // The picture is that of a whole frame, also while it is painted at several times.
+            if let Some(view) = reel.view(assets.frame.get().unwrap_or(t), assets.fps) {
+                return steered(canvas, image, r, view, m.scale_x().hypot(m.skew_y()));
+            }
             let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
             let part = Rect::from_xywh(x, y, w, h);
             let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < w * 0.99;

@@ -115,6 +115,7 @@ pub fn quick(
             crop: whole,
             matrix: v.matrix,
             plays: None,
+            views: Vec::new(),
         }
     });
     let still = |reel: &Reel, n: usize| Player::still(&base.join(&reel.src), reel, n, film.fps).with_context(|| reel.src.clone());
@@ -230,7 +231,7 @@ impl<'a> SceneRenderer<'a> {
     ) -> Result<Self> {
         let (w, h) = (film.width * scale, film.height * scale);
         let ctm = Matrix::scale((scale as f32, scale as f32));
-        let assets = Assets::new(base, &film.fonts, shared)?;
+        let assets = Assets::new(base, &film.fonts, film.fps, shared)?;
         let open = |v: &VideoLayer| {
             let (src, first) = (base.join(&v.src), v.first + frames.start);
             let decoder = if shared.is_live {

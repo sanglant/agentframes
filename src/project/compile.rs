@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::check::{rounded, Finding, Site};
+use super::focus::Steer;
 use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
@@ -85,6 +86,8 @@ pub struct ClipJob {
     pub w: usize,
     pub h: usize,
     pub focus: (f32, f32),
+    /// How what shows of it changes with time.
+    pub steer: Option<Steer>,
     /// Times count from the first of these frames. It is 1 before the first tween, and empty if it is always 1.
     pub scale: Vec<Tween>,
     /// The clip's own sound; without it the clip is silent.
@@ -129,7 +132,7 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
         return (None, found);
     }
     let shared = Shared::default();
-    let assets = match Assets::new(&p.dir, &template.tokens.fonts, &shared) {
+    let assets = match Assets::new(&p.dir, &template.tokens.fonts, script.fps, &shared) {
         Ok(assets) => assets,
         // The file was there a moment ago.
         Err(e) => {
@@ -446,6 +449,7 @@ impl<'a> Compiler<'a> {
                 w: wanted.size.0,
                 h: wanted.size.1,
                 focus: wanted.focus,
+                steer: wanted.steer,
                 scale: Vec::new(),
                 sound: wanted.sound,
                 look: self.look(wanted.look),
@@ -596,7 +600,9 @@ impl<'a> Compiler<'a> {
                     y: shown.y,
                     w: shown.w,
                     h: shown.h,
-                    focus: *focus,
+                    // One that is steered is no plain one.
+                    focus: focus.point(),
+                    steer: None,
                     scale: scale_between(shown, phase, (to - 1) as f64 / fps, fps),
                     sound: *sound,
                     look: self.look(*look),

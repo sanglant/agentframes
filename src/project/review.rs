@@ -317,10 +317,7 @@ fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
         if clip.out.is_some_and(|out| out <= clip.r#in) {
             note(place.clone(), "`out` is not after `in`".into(), "set `out` to a later time, or remove it");
         }
-        let (x, y) = clip.focus;
-        if ![x, y].iter().all(|share| (0.0..=1.0).contains(share)) {
-            note(place, format!("`focus` is [{x}, {y}], outside the picture"), "use shares of the width and height from 0 to 1");
-        }
+        clip.focus.faults().into_iter().for_each(|(message, fix)| note(place.clone(), message, fix));
     }
     let pads = scene.voice.iter().flat_map(|voice| [("lead", voice.lead), ("tail", voice.tail)]);
     for (name, seconds) in pads.filter_map(|(name, seconds)| Some((name, seconds?))).filter(|(_, seconds)| *seconds < 0.0) {

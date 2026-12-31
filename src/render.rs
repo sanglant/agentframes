@@ -275,7 +275,7 @@ pub fn quick(film: &Film, base: &Path, seconds: f64, width: usize, area: Option<
     let scene = found.with_context(|| format!("time {seconds} s is outside the film"))?;
     let i = n as usize - scene.first;
     let shared = Shared::live();
-    let assets = Assets::new(base, &film.fonts, &shared)?;
+    let assets = Assets::new(base, &film.fonts, film.fps, &shared)?;
     let whole = Rect::from_wh(film.width as f32, film.height as f32);
     let area = area.map_or(Some(whole), |area| {
         let mut seen = area;
@@ -303,7 +303,7 @@ pub fn measure(fonts: &Path, items: &str) -> Result<Vec<f32>> {
     let items: Vec<Item> = serde_json::from_str(items).context("the list of texts")?;
     let base = folder(fonts)?;
     let shared = Shared::default();
-    let assets = Assets::new(&base, &map, &shared)?;
+    let assets = Assets::new(&base, &map, 1.0, &shared)?;
     let width = |i: &Item| {
         ensure!(map.contains_key(&i.font), "font `{}` is not listed in `fonts`", i.font);
         Ok(assets.text_width(&i.font, i.size, i.ls, &i.text))

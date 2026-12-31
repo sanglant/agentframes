@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::check::Finding;
+use super::focus::{Focus, OnParts, ShotParts, Steady};
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::variant::{check_only, Names};
@@ -506,9 +507,12 @@ pub struct Clip {
     pub r#in: f64,
     #[serde(default)]
     pub out: Option<f64>,
-    /// The point that stays visible when the picture is cropped, as shares of its width and height.
-    #[serde(default = "centre")]
-    pub focus: (f32, f32),
+    /// What stays visible when the picture is cropped.
+    #[serde(default)]
+    pub focus: Focus,
+    /// How much of the camera's shaking is taken out.
+    #[serde(default)]
+    pub stabilize: Option<Steady>,
     /// Its own sound; without it the clip is silent.
     #[serde(default)]
     pub sound: Option<Sound>,
@@ -518,10 +522,6 @@ pub struct Clip {
     /// How it replaces the clip before it in its slot.
     #[serde(default)]
     pub transition: Option<Transition>,
-}
-
-fn centre() -> (f32, f32) {
-    (0.5, 0.5)
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -815,7 +815,7 @@ impl Kind {
             Kind::Image => &["clip", "src", "field", "outline"],
             Kind::Svg => &["clip", "src", "field"],
             Kind::Clip => &["radius"],
-            Kind::Video => &["src", "field", "in", "focus", "radius", "sound", "look"],
+            Kind::Video => &["src", "field", "in", "focus", "stabilize", "radius", "sound", "look"],
             Kind::Captions => &["style", "color", "align", "valign", "max_lines", "max_chars", "item"],
             Kind::Repeat => &["item", "items", "where", "gap", "column", "states"],
         };
@@ -907,9 +907,12 @@ pub struct Element {
     /// Seconds of the video's file at its first frame.
     #[serde(default)]
     pub r#in: Option<f64>,
-    /// The point of a video that stays visible when it is cropped, as shares of its width and height.
+    /// What of a video stays visible when it is cropped.
     #[serde(default)]
-    pub focus: Option<(f32, f32)>,
+    pub focus: Option<Focus>,
+    /// How much of the camera's shaking is taken out of a video.
+    #[serde(default)]
+    pub stabilize: Option<Steady>,
     /// A video's own sound; without it the video is silent.
     #[serde(default)]
     pub sound: Option<Sound>,
@@ -1073,7 +1076,7 @@ macro_rules! changeable {
     };
 }
 
-changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in focus sound look outline field style color align valign
+changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in focus stabilize sound look outline field style color align valign
     max_lines max_chars content row column items r#where gap states motion effects blend mask motion_blur);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1558,6 +1561,8 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         Line,
         SoundParts,
         LookParts,
+        ShotParts,
+        OnParts,
         Rules,
         Format,
         Pads,
@@ -1666,6 +1671,9 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
             let message = "a part of the content needs either `text` or `field`";
             found.push(at.key("content").key(&i.to_string()).error("invalid-value", message.into(), None));
         }
+    }
+    for (message, fix) in element.focus.iter().flat_map(Focus::faults) {
+        found.push(at.key("focus").error("out-of-range", message, Some(fix.into())));
     }
     check_motion(&element.motion, &at.key("motion"), found);
     let effects = at.key("effects");

@@ -5,6 +5,7 @@ use std::path::Path;
 
 use super::check::Finding;
 use super::compile::Part;
+use super::focus::Steer;
 use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
@@ -58,6 +59,7 @@ pub struct Wanted {
     pub frames: usize,
     pub size: (usize, usize),
     pub focus: (f32, f32),
+    pub steer: Option<Steer>,
     pub sound: Option<Sound>,
     /// Its own colours, instead of the film's.
     pub look: Option<Colours>,
@@ -118,6 +120,10 @@ pub type Files = BTreeMap<(String, bool), Option<(&'static str, String)>>;
 
 type Item = Option<(f64, f64)>;
 type Window = (f64, f64);
+
+/// Seconds after the end of a clip for which its crop is planned as well, and the longest video that is steered.
+const AFTER: f64 = 2.0;
+const LONGEST: f64 = 3600.0;
 
 /// The element whose motion is read, the caption around it, and when it shows.
 type Around<'p> = (&'p Placed, Item, Window);
@@ -754,7 +760,9 @@ impl<'a> Painter<'a> {
         let has_joins = self.slots[own.id.as_str()]
             .iter()
             .any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps, &self.template.tokens.colors).is_some());
+        let is_steered = self.slots[own.id.as_str()].iter().any(|part| steer(part, self.moments.fps).is_some());
         let is_alone = !self.pass.is_drawn
+            && !is_steered
             && !self.has_cover
             && !has_joins
             && self.shown.is_none()
@@ -787,7 +795,8 @@ impl<'a> Painter<'a> {
                     at,
                     frames: 0,
                     size: (0, 0),
-                    focus: old.clip.focus,
+                    focus: old.clip.focus.point(),
+                    steer: steer(old, fps),
                     sound: None,
                     look: old.clip.look,
                     is_loose: false,
@@ -806,7 +815,8 @@ impl<'a> Painter<'a> {
                 at,
                 frames: 0,
                 size: (0, 0),
-                focus: part.clip.focus,
+                focus: part.clip.focus.point(),
+                steer: steer(part, fps),
                 sound: part.clip.sound,
                 look: part.clip.look,
                 is_loose: false,
@@ -831,16 +841,18 @@ impl<'a> Painter<'a> {
         if placed.rect.w <= 0.0 || placed.rect.h <= 0.0 {
             return self.lacks(placed, "the video has no size", "give it `w` and `h`");
         }
+        let (focus, from) = (own.focus.clone().unwrap_or_default(), own.r#in.unwrap_or_default());
         let wanted = Wanted {
             key: String::new(),
             element: placed.id.clone(),
             clip: None,
             src,
-            from: own.r#in.unwrap_or_default(),
+            from,
             at: window.0,
             frames: 0,
             size: (0, 0),
-            focus: own.focus.unwrap_or((0.5, 0.5)),
+            focus: focus.point(),
+            steer: Steer::of(&focus, own.stabilize, (from, from + (window.1 - window.0).min(LONGEST))),
             sound: own.sound,
             look: own.look,
             is_loose: own.to.is_none(),
@@ -882,8 +894,17 @@ impl<'a> Painter<'a> {
         let even = |side: f32| ((side / 2.0).round() as usize).max(1) * 2;
         let size = (even(placed.rect.w), even(placed.rect.h));
         let key = format!("video {} of scene {}{}", self.wanted.len() + 1, self.moments.scene.id, self.pass.name);
-        let reel =
-            Reel { src: key.clone(), at, seconds: frames as f64 / fps, size, first: 0, crop: None, matrix: Matrix::Bt709, plays: None };
+        let reel = Reel {
+            src: key.clone(),
+            at,
+            seconds: frames as f64 / fps,
+            size,
+            first: 0,
+            crop: None,
+            matrix: Matrix::Bt709,
+            plays: None,
+            views: Vec::new(),
+        };
         let from = from_at(at);
         self.wanted.push(Wanted { key, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
         self.drawable(placed, node(Shape::Video(reel), placed.rect))
@@ -905,6 +926,13 @@ impl<'a> Painter<'a> {
             self.found.push(finding);
         }
     }
+}
+
+/// How the crop of a clip changes, planned for all the time in which it shows, and a little more for the clip or scene that comes
+/// over it.
+fn steer(part: &Part, fps: f64) -> Option<Steer> {
+    let from = part.clip.r#in;
+    Steer::of(&part.clip.focus, part.clip.stabilize, (from, from + (part.end as f64 / fps - part.start) + AFTER))
 }
 
 impl Piece {
