@@ -95,7 +95,7 @@ function toFilm(item, { from, to, above } = {}) {
   element.from = ms(Math.max(0, from ?? now.begin));
   element.to = ms(Math.min(total(), to ?? now.stop));
   const others = list(S.film.script.elements).map(idOf), before = above === undefined ? null : others[above == null ? 0 : others.indexOf(above) + 1];
-  return [...unfollow(item.scene, item.id), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` },
+  return [...unfollow(item.scene, item.id), ...forgetViews([item]), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` },
     { op: "insert", path: "script/elements", value: element, ...(before && { before }) }];
 }
 function toScene(item, scene, { from, to, above } = {}) {
@@ -230,10 +230,13 @@ function splitScene(id, t, texts) {
     if (at != null) texts = [text.slice(0, at), text.slice(at).trim()];
   }
   if (voice?.src && time.voice && t < time.voice.to) return toast(`The recorded voice of ${id} runs over this moment and cannot be cut. Split after it, or split the recording first.`);
+  const moves = viewsIn(id), isOnTheWay = moves.some((view, i) => viewOf(view).at < cut - 0.5 / fps() && viewStop(moves, i) > cut + 0.5 / fps());
   const next = freeId(id), isLed = texts && resolve(`script/scenes/${id}/length`).value === "voice";
   return tryTo(() => {
-    const [clips, laterClips] = cutClips(scene.clips, cut), [elements, laterElements] = cutElements(scene.elements, cut), [views, laterViews] = cutViews(pick(scene.camera), cut);
-    const kept = (value, key) => value.length ? { [key]: value } : {}, { clips: _, elements: __, camera: ___, ...rest } = structuredClone(scene);
+    const [clips, laterClips] = cutClips(scene.clips, cut), [elements, laterElements] = cutElements(scene.elements, cut);
+    // An element that is only in one of the parts cannot be gone to in the other.
+    const [views, laterViews] = [elements, laterElements].map((there, i) => everyCamera(scene.camera, all => viewsWithout(cutViews(all, cut)[i], list(scene.elements).filter(extra => !elementIn(there, idOf(extra))).flatMap(extra => namesIn(extra.element)))));
+    const kept = (value, key) => value.length !== 0 ? { [key]: value } : {}, { clips: _, elements: __, camera: ___, ...rest } = structuredClone(scene);
     const first = { ...rest, length: isLed ? "voice" : cut, ...kept(clips, "clips"), ...kept(elements, "elements"), ...kept(views, "camera") };
     const second = { ...structuredClone(rest), id: next, length: isLed ? "voice" : ms(time.to - time.from - cut), ...kept(laterClips, "clips"), ...kept(laterElements, "elements"), ...kept(laterViews, "camera") };
     delete second.transition;
@@ -241,7 +244,7 @@ function splitScene(id, t, texts) {
     else delete second.voice;
     const all = scenes(), before = all[all.findIndex(other => other.id === id) + 1]?.id;
     return [{ op: "set", path: `script/scenes/${id}`, value: first }, { op: "insert", path: "script/scenes", value: second, ...(before && { before }) }];
-  }, "Split the scene", () => { S.sel = next; S.pick = null; });
+  }, "Split the scene", () => { S.sel = next; S.pick = null; }).then(seq => { if (seq && isOnTheWay) toast(`The camera was on its way here. In ${next} it has arrived from the start.`, undoStep(seq), "info"); return seq; });
 }
 
 // ---------- Copies, and taking things away
@@ -300,10 +303,10 @@ function deleteItem(item = S.pick) {
     return [...(length.value === "voice" ? [{ op: "set", path: length.path, value: time?.seconds ?? 3 }] : []), { op: "remove", path: `script/scenes/${item.scene}/voice` }];
   }, "Delete the voice", clear).then(undoable(`Deleted the voice of ${item.scene}`));
   const { base, over } = homeOf(item);
-  if (over && S.scope === "scene") return act(() => [{ op: "set", path: `${over}/hidden`, value: true }], "Hide", clear).then(undoable(`${item.id} is hidden in scene ${item.scene}. The other scenes keep it.`));
-  if (over) return act(() => [...scenes().filter(scene => scene.overrides?.[item.id] && scene.layout === sceneOf(item.scene).layout).map(scene => ({ op: "remove", path: `script/scenes/${scene.id}/overrides/${item.id}` })), { op: "remove", path: base }],
+  if (over && S.scope === "scene") return act(() => [...forgetViews([item]), { op: "set", path: `${over}/hidden`, value: true }], "Hide", clear).then(undoable(`${item.id} is hidden in scene ${item.scene}. The other scenes keep it.`));
+  if (over) return act(() => [...forgetViews([item]), ...scenes().filter(scene => scene.overrides?.[item.id] && scene.layout === sceneOf(item.scene).layout).map(scene => ({ op: "remove", path: `script/scenes/${scene.id}/overrides/${item.id}` })), { op: "remove", path: base }],
     "Delete from the template", clear).then(undoable(`Deleted ${item.id} from the layout and every scene that uses it`));
-  act(() => [...(item.source === "film" ? [] : unfollow(item.scene, item.id)), { op: "remove", path: base }], "Delete", clear).then(undoable(`Deleted ${item.id}`));
+  act(() => [...(item.source === "film" ? [] : unfollow(item.scene, item.id)), ...forgetViews([item]), { op: "remove", path: base }], "Delete", clear).then(undoable(`Deleted ${item.id}`));
 }
 
 // ---------- Adding

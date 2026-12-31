@@ -467,6 +467,33 @@ fn velocity_is_slow_on_every_beat() {
 }
 
 #[test]
+fn velocity_shows_as_much_of_a_fast_video_as_before() {
+    let dir = TempDir::new();
+    to_music(&dir);
+    let end = |rate: Value, at: f64| {
+        let points: Vec<(f64, f64)> =
+            rate.as_array().unwrap().iter().map(|point| (point["at"].as_f64().unwrap(), point["rate"].as_f64().unwrap())).collect();
+        // Rounded to a thousandth, so the last point can miss the end by a little.
+        assert!((points.last().unwrap().0 - at).abs() < 0.01, "{points:?} should end at {at}");
+    };
+    // In at 0.2, twice as fast for 0.8 s of the film: up to second 1.8 of the file, and not to 1.0 as at its own speed.
+    let v = "script/scenes/a/elements/v";
+    let how = || app::Velocity { slow: 0.6, every: 1, frames: Frames::Sharp };
+    let edit = |ops: Value| {
+        let base = Project::open(dir.path()).unwrap().revision();
+        app::edit(dir.path(), &base, ops, Author::Agent).unwrap()
+    };
+    edit(json!([{ "op": "set", "path": format!("{v}/speed"), "value": 2 }, { "op": "set", "path": format!("{v}/to"), "value": 1.4 }]));
+    app::velocity(dir.path(), "a", "v", "beat", how(), None, Author::Agent).unwrap();
+    end(Project::open(dir.path()).unwrap().value(&format!("{v}/speed/rate")).unwrap(), 1.8);
+    // A clip that ends at a second of its file cannot show less of it, or what follows would move.
+    let c = "script/scenes/a/clips/c";
+    edit(json!([{ "op": "set", "path": format!("{c}/speed"), "value": 4 }, { "op": "set", "path": format!("{c}/out"), "value": 3.1 }]));
+    let refused = app::velocity(dir.path(), "a", "c", "beat", how(), None, Author::Agent).unwrap_err();
+    assert!(format!("{refused:#}").contains("a higher `slow`"), "{refused:#}");
+}
+
+#[test]
 fn velocity_tells_what_is_missing() {
     let dir = TempDir::new();
     to_music(&dir);

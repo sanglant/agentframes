@@ -241,7 +241,7 @@ function intoScene(item, scene, { from, to }, above) {
   if (elementIn(sceneOf(scene).elements, item.id) || elementIn(S.film.template.layouts?.[pick(sceneOf(scene).layout)]?.elements, item.id)) throw new Error(`${scene} has a ${item.id} already. Rename one of them first.`);
   if (from - home.from > 1e-3) element.from = ms(from - home.from); else delete element.from;
   if (home.to - to > 1e-3 && now.to != null || element.to != null) element.to = ms(to - home.from);
-  return [...unfollow(item.scene, item.id), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` }, { op: "insert", path: `script/scenes/${scene}/elements`, value: { ...(after && { after }), element }, ...(before && { before }) }];
+  return [...unfollow(item.scene, item.id), ...forgetViews([item]), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` }, { op: "insert", path: `script/scenes/${scene}/elements`, value: { ...(after && { after }), element }, ...(before && { before }) }];
 }
 const moveOps = (item, { from, to }, now) => writes(item, { from: from - now.start < 1e-3 && now.from == null ? undefined : ms(from - now.start), ...(now.to != null && { to: ms(to - now.start) }) });
 function trimOps(item, edge, t, now = timesOfItem(item), inAt = read(item, "in") ?? 0) {

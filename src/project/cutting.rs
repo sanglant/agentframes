@@ -109,8 +109,9 @@ pub fn beats(p: &Project, track: &str, heard: &Heard, every: usize, starts: f64,
 }
 
 /// Points of speed for a video that shows from one second of the film to another: slow on every beat and fast between, so that it is
-/// over at the same second of its file as before. `beats` are seconds of the film.
-pub fn velocity(from: f64, (begin, end): (f64, f64), whole: f64, beats: &[f64], slow: f64) -> Result<Value> {
+/// over at the same second of its file as before, `whole` seconds after `from`. `beats` are seconds of the film. One that `is_open` has no
+/// end of its own in the file, so it may show less of it if it was too fast for that.
+pub fn velocity(from: f64, (begin, end): (f64, f64), whole: f64, is_open: bool, beats: &[f64], slow: f64) -> Result<Value> {
     ensure!((0.1..=0.95).contains(&slow), "`slow` must be from 0.1 to 0.95: how fast it is on the beat");
     let inside: Vec<f64> = beats.iter().copied().filter(|beat| *beat > begin + 0.05 && *beat < end - 0.05).collect();
     ensure!(!inside.is_empty(), "no beat falls into this video");
@@ -126,7 +127,9 @@ pub fn velocity(from: f64, (begin, end): (f64, f64), whole: f64, beats: &[f64], 
     };
     let used = |fast: f64| 2.0 * passes(slow, fast) * (end - begin) / 2.0;
     let (mut least, mut most) = (slow, 10.0);
-    ensure!(used(least) <= whole && used(most) >= whole, "with `slow` at {slow} this video cannot show the same part of its file");
+    let whole = if is_open { whole.min(used(most)) } else { whole };
+    let hint = if used(least) > whole { "a lower `slow`" } else { "a higher `slow`, or let it play slower first" };
+    ensure!(used(least) <= whole && used(most) >= whole, "with `slow` at {slow} it cannot show the same part of its file: take {hint}");
     for _ in 0..50 {
         let middle = (least + most) / 2.0;
         if used(middle) < whole {
@@ -240,7 +243,7 @@ mod tests {
     #[test]
     fn it_is_slow_on_the_beat_and_ends_where_it_would() {
         let beats: Vec<f64> = (0..20).map(|n| 0.3 + f64::from(n) * 0.6).collect();
-        let points = velocity(5.0, (2.0, 8.0), 6.0, &beats, 0.4).unwrap();
+        let points = velocity(5.0, (2.0, 8.0), 6.0, false, &beats, 0.4).unwrap();
         let speed: Speed = serde_json::from_value(points).unwrap();
         assert!(speed.faults().is_empty());
         let pace = Pace::new(&speed, 5.0);
@@ -250,6 +253,9 @@ mod tests {
             assert!((rate(beat - 2.0) - 0.4).abs() < 0.03, "{beat}: {}", rate(beat - 2.0));
         }
         assert!(rate(1.0) > 1.3, "{}", rate(1.0));
-        assert!(velocity(0.0, (0.0, 1.0), 1.0, &[], 0.5).is_err());
+        assert!(velocity(0.0, (0.0, 1.0), 1.0, false, &[], 0.5).is_err());
+        // Four times as fast is too much to be slow on every beat.
+        assert!(velocity(5.0, (2.0, 8.0), 24.0, false, &beats, 0.4).is_err());
+        assert!(velocity(5.0, (2.0, 8.0), 24.0, true, &beats, 0.4).is_ok());
     }
 }

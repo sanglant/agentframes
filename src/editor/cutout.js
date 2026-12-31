@@ -22,8 +22,9 @@ function viewCutoutPart(how, isImage) {
     kind === "thing" && h("div", { key: "frame", class: "f" }, viewStage({ key: path, id: "cutout-stage", label: "Box around the thing that stays", src: how.src, t: isImage ? 0 : fileTime(how), kind, on: isThing ? own.on : { box: null }, isWanted: !isThing, hasSecond: !isImage, goTo: goToSecond(how),
       live: on => how.cutout.ops(put(on)(cutoutOf(how.cutout.get()))), end: (on, base) => { S.thingWant = null; return send(put(on), "Mark what stays", base); } })),
     own && numberControl(GROW, { key: `${path}#grow`, path: () => `${path}#grow`, get: () => cutoutOf(how.cutout.shown())?.grow ?? 0, ops: (_, grow) => how.cutout.ops(cutoutFrom({ ...(cutoutOf(how.cutout.get()) ?? { on: "person" }), grow: grow ?? 0 })) }),
+    own && viewFaults(({ message, code }) => code === "cutout-lost" && message.startsWith(`${how.told}: `)),
     own && S.picture.slow ? h("p", { key: "slow", class: "lookingat soft", role: "status" }, h("progress", { "aria-hidden": "true" }), "Cutting it out…")
-      : own && !isImage && h("p", { key: "about", class: "soft" }, "What lies below it is seen around it. Every second takes some seconds to prepare, once.")],
+      : own && !isImage && h("p", { key: "about", class: "soft" }, "What lies below it is seen around it. Every second takes some seconds to prepare, and again when its speed changes.")],
   own && h("span", { class: "soft" }, isThing ? "a thing" : "a person"));
 }
 
@@ -62,5 +63,16 @@ function viewJoinMarks(item, join) {
       (values.old == null) !== (values.new == null) && h("p", { key: "half", class: "soft" }, "On the side without a box it takes the largest face.")]
       : stage("on", sides.here, `In ${sides.here?.name ?? item.id}`)));
 }
-/** What the check says about this transition. */
-const viewJoinFaults = item => item.of !== "layer" && S.findings.filter(finding => finding.message.startsWith(`${joinPath(item)}: `) && (!finding.outputs.length || finding.outputs.includes(S.out))).map((finding, n) => h("p", { key: `fault${n}`, class: "lostnote", role: "status", title: finding.fix }, icon("warn"), h("span", null, `${nameOf(bare(finding.message)).trim()}. ${finding.fix ? `${nameOf(finding.fix)}.` : ""}`)));
+/** What the check says, for this output. What to do about somebody who was not found is a click away here. */
+const MARK_IT = { "cutout-lost": "Choose “Thing” and draw a box closely around who or what should stay", "match-lost": "Choose “A thing” and mark it on both sides" };
+const viewFaults = isIt => S.findings.filter(finding => (!finding.outputs.length || finding.outputs.includes(S.out)) && isIt(finding)).map((finding, n) => { const fix = MARK_IT[finding.code] ?? (finding.fix && nameOf(finding.fix)); return h("p", { key: `fault${n}`, class: "lostnote", role: "status", title: finding.fix }, icon("warn"), h("span", null, `${nameOf(bare(finding.message)).trim()}.${fix ? ` ${fix}.` : ""}`)); });
+/** Also that no face or person was found, which is told of the video or picture that comes. */
+const viewJoinFaults = (item, join) => item.of !== "layer" && viewFaults(({ message, code }) => message.startsWith(`${joinPath(item)}: `)
+  || code === { match: "match-lost", cutout: "cutout-lost" }[join.kind] && message.startsWith(item.of === "scene" ? `script/scenes/${item.id}/` : `script/scenes/${item.scene}/clips/${item.id}:`));
+/** A sound that is heard over the cut belongs to a clip that is silent unless it is asked for. */
+function viewJoinSound(item, join) {
+  const id = { "j-cut": item.id, "l-cut": join.before }[join.kind];
+  if (!id || item.of !== "clip") return null;
+  const path = `script/scenes/${item.scene}/clips/${id}`, src = resolve(`${path}/src`).value;
+  return resolve(`${path}/sound`).value === undefined && assetOf(src)?.has_sound && h("button", { key: "heard", disabled: !!S.busy, title: `As loud as in ${fileName(src)}`, onclick: () => act(() => write(`${path}/sound`, 0), `Let ${id} be heard`) }, icon("sound"), `Let ${id} be heard`);
+}

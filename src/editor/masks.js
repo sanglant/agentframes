@@ -6,6 +6,8 @@
 Object.assign(S, {
   /** The element whose mask has the handles on the picture, in place of the element itself. */
   maskOn: null,
+  /** Path data that somebody typed and that cannot be drawn, by the path of the mask. */
+  badPath: null,
 });
 
 const maskOf = item => read(item, "mask");
@@ -50,6 +52,7 @@ const maskHow = item => {
 /** Another shape keeps the place, the size and the edge. Only a path has data of its own. */
 function setShape(item, shape) {
   const old = maskOf(item);
+  S.badPath = null;
   if ((old?.shape ?? null) === shape) return;
   return tryTo(() => {
     if (!shape) { const motion = motionAfter(item, "mask"); return [...(motion === null ? [] : writes(item, { motion })), ...writes(item, { mask: undefined })]; }
@@ -69,14 +72,21 @@ function takePath(item, own) {
   return act(() => maskOps(item, { d: read(own, "d"), view }), `Take the shape of ${own.id}`);
 }
 
+/** Data that cannot be drawn would hide the whole element, so they wait in the field. */
+function setPath(item, d) {
+  S.badPath = d && !CSS.supports("clip-path", `path("${d.replace(/["\\\n]/g, " ")}")`) ? { key: maskKey(item), d } : null;
+  render();
+  if (d && !S.badPath && d !== pick(maskOf(item)?.d)) act(() => maskOps(item, { d }), "Change the shape of the mask");
+}
+
 /** The shapes and the values of the one that is chosen, for the section of the mask. */
 function viewShapeMask(item) {
-  const mask = maskOf(item), { shape } = mask ?? {}, spec = shapeSpec(shape), isOn = S.maskOn === barKey(item), paths = shape === "path" ? pathsAround(item) : [];
+  const mask = maskOf(item), { shape } = mask ?? {}, spec = shapeSpec(shape), isOn = S.maskOn === barKey(item), paths = shape === "path" ? pathsAround(item) : [], bad = S.badPath?.key === maskKey(item) ? S.badPath.d : null;
   return [h("div", { key: "shapes", class: "maskshapes", role: "group", "aria-label": "Shape of the mask" }, [{ name: null, about: "All of it is seen" }, ...kitOf("masks")].map(({ name, about }) => h("button", { key: name ?? "none", class: "icon", "aria-pressed": String((shape ?? null) === name && !mask?.child), "aria-label": name ? kitName(name) : "No mask", title: name ? `${kitName(name)}. ${about}` : "No mask", disabled: !S.kit, onclick: () => name || !mask?.child ? setShape(item, name) : act(() => writes(item, { mask: undefined }), "Take the mask away") },
       name ? SHAPE_ICONS[name] ? h("svg", { class: "i", viewBox: "0 0 16 16", "aria-hidden": "true" }, h("path", { d: SHAPE_ICONS[name] })) : icon("mask") : icon("x")))),
     shape && !spec && S.kit && h("p", { key: "lost", class: "fault" }, `There is no shape called “${shape}”.`),
     spec && [h("div", { key: "on", class: "acts" }, h("button", { "aria-pressed": String(isOn), title: "Its middle, size and angle by handles on the picture (Esc ends it)", onclick: () => { S.maskOn = isOn ? null : barKey(item); render(); } }, icon("mask"), isOn ? "Done on the picture" : "Change it on the picture")),
-      shape === "path" && h("div", { key: "path", class: "f" }, h("label", { for: "mask-d" }, "Path data"), h("input", { id: "mask-d", class: "mono", spellcheck: "false", autocomplete: "off", value: mask.d ?? "", title: "As in an SVG file, such as M0 0H100V60Z", onchange: e => { const d = e.target.value.trim(); if (d) act(() => maskOps(item, { d }), "Change the shape of the mask"); else e.target.value = mask.d ?? ""; }, onkeydown: e => { if (e.key === "Enter") e.target.blur(); } }),
+      shape === "path" && h("div", { key: "path", class: "f" }, h("label", { for: "mask-d" }, "Path data"), h("input", { id: "mask-d", class: "mono", spellcheck: "false", autocomplete: "off", value: bad ?? mask.d ?? "", title: "As in an SVG file, such as M0 0H100V60Z", "aria-invalid": bad != null ? "true" : null, onchange: e => setPath(item, e.target.value.trim()), onkeydown: e => { if (e.key === "Enter") e.target.blur(); } }), bad != null && h("p", { key: "bad", class: "fault", role: "alert" }, "This cannot be drawn. Path data starts with M, as in M0 0H100V60Z."),
         paths.length > 0 && h("select", { value: "", "aria-label": "Take the shape of a layer", onchange: e => { const own = paths.find(own => own.id === e.target.value); e.target.value = ""; if (own) takePath(item, own); } }, h("option", { key: "", value: "" }, "Take the shape of…"), paths.map(own => h("option", { key: own.id, value: own.id }, own.id)))),
       h("div", { key: "values", class: "fxvalues" }, spec.params.map(param => paramControl(param.takes === "number" ? maskParam(item, param.name) : param, maskHow(item))))]];
 }
@@ -94,7 +104,9 @@ const isMasking = box => !!box?.seen && !!box.mask && S.maskOn === barKey(S.pick
 function viewMaskHandles(k, box) {
   const item = S.pick, mask = maskThere(item, box), shape = maskShape(box, mask), { shape: kind } = mask, at_ = (x, y) => { const p = point(shape.matrix, x, y); return `left:${p.x * k}px;top:${p.y * k}px`; }, isLong = ["line", "band"].includes(kind);
   const handles = kind === "line" ? [] : HANDLES.filter(([name]) => kind !== "band" || name === "n" || name === "s"), along = turnOnly(shape.matrix, 0, -1), long = Math.hypot(along.x, along.y) || 1, top = point(shape.matrix, 0, shape.y), off = 26;
-  const keys = e => { const by = ARROWS[e.key]; if (!by || S.busy || e.ctrlKey || e.metaKey || e.altKey) return; e.preventDefault(); e.stopPropagation(); const step = e.shiftKey ? 0.1 : 0.01; act(() => maskOps(item, { x: ms(mask.x + by[0] * step), y: ms(mask.y + by[1] * step) }), "Move the mask"); };
+  const keys = e => { const by = ARROWS[e.key]; if (!by || e.ctrlKey || e.metaKey || e.altKey) return; e.preventDefault(); e.stopPropagation(); const step = e.shiftKey ? 0.1 : 0.01, values = { x: ms(mask.x + by[0] * step), y: ms(mask.y + by[1] * step) }, scrub = { key: maskKey(item), tip: `${Math.round(values.x * 100)}%, ${Math.round(values.y * 100)}%`, values };
+    S.scrub = scrub; tryLive(() => maskOps(item, values)); render();
+    restKeys(maskKey(item), () => act(() => maskOps(item, values), "Move the mask").then(() => { if (S.scrub === scrub) S.scrub = null; render(); })); };
   const d = kind === "line" ? `M${[[shape.x, 0], [-shape.x, 0]].map(([x, y]) => { const p = point(shape.matrix, x, y); return `${(p.x * k).toFixed(1)} ${(p.y * k).toFixed(1)}`; }).join("L")}` : pathOf(cornersOf(shape), k);
   return [h("svg", { key: "mask", class: "lines", "aria-hidden": "true" }, h("path", { key: "own", class: "open", d: pathOf(cornersOf(shapeOf(box)), k) }), h("path", { key: "grab", class: `maskgrab${kind === "line" ? " thin" : ""}`, d, onpointerdown: e => dragMask(e, box, "move") }), h("path", { key: "shape", class: "on", d })),
     h("b", { key: "mask-middle", class: "fxpoint", role: "slider", tabindex: "0", "aria-label": "Middle of the mask", "aria-valuetext": `${Math.round(mask.x * 100)} % across, ${Math.round(mask.y * 100)} % down`, title: S.isDragging ? null : "Drag the mask", style: at_(0, 0), onkeydown: keys, onpointerdown: e => dragMask(e, box, "move") }),

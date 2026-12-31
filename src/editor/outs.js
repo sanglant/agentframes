@@ -48,7 +48,7 @@ async function postChange(path, body, label, after) {
       if (e.isOffline) S.offline = true; else toast(`${label}: ${reason(e)}`);
     } finally {
       S.busy--;
-      if (!S.busy) S.live = null;
+      if (!S.busy) S.live = S.rest?.live ?? null;
       render();
       wantPicture();
     }
