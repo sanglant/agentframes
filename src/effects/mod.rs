@@ -11,6 +11,7 @@ pub(crate) mod rows;
 mod screen;
 mod transform;
 
+pub(crate) use color::{daylight_gains, lit, to_light};
 pub use transform::{scaled, window};
 
 use std::cell::RefCell;

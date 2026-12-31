@@ -52,9 +52,10 @@ function addTake(item, own) {
 function viewCloned(told) {
   if (!told.written) return told.findings.map((finding, n) => h("p", { key: `no${n}`, class: "lostnote", role: "alert" }, icon("warn"), h("span", null, `${nameOf(bare(finding.message)).trim()}. ${nameOf(finding.fix ?? "")}.`)));
   const { by, why, shift, light, id, camera } = told.clone, scene = told.clone.path.split("/")[2], canGoCloser = camera && !resolve(`script/scenes/${scene}/camera`).value;
-  const edge = "go a little closer to both with the scene's `camera`";
-  return h("div", { key: "told", class: "cloned", role: "status" }, h("p", null, `Take ${told.clone.take}, “${id}”, is joined by a ${by}: ${why}.`),
-    h("p", { class: "soft" }, `${shift.most ? `It was moved by ${shift.most} pixels to fit.` : "The camera stood still."} ${light.corrected ? `Its light was ${light.difference} levels off and is corrected.` : "The light is the same."}`),
-    list(told.notices).map((notice, n) => h("p", { key: `n${n}`, class: "soft" }, `${notice[0].toUpperCase()}${notice.includes(edge) ? notice.slice(1).split(`: ${edge}`)[0] : notice.slice(1)}.`)),
+  // The button does what this one says.
+  const notices = list(told.notices).filter(notice => !canGoCloser || !notice.startsWith("go a little closer"));
+  return h("div", { key: "told", class: "cloned", role: "status" }, h("p", null, `Take ${told.clone.take}, “${id}”, is joined by a ${by === "cutout" ? by : `soft ${by}`}: ${why}.`),
+    h("p", { class: "soft" }, `${shift.most ? `It was moved by ${shift.most} pixels to fit.` : "The camera stood still."} ${light.corrected ? `Its light was up to ${light.difference} levels off and is corrected${light.changes ? ", with every moment on its own" : ""}.` : "The light is the same."}`),
+    notices.map((notice, n) => h("p", { key: `n${n}`, class: "soft" }, `${notice[0].toUpperCase()}${notice.slice(1)}.`)),
     canGoCloser && h("button", { key: "closer", title: "The scene's camera goes closer to everything in it, so that this edge is not seen", onclick: () => setAt(`script/scenes/${scene}/camera`, camera, "Go a little closer") }, icon("camera"), "Go a little closer"));
 }

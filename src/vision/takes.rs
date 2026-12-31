@@ -24,6 +24,8 @@ pub struct Take {
     frames: Vec<Colour>,
     /// The moments at which people were looked for, and where they are.
     people: Vec<(usize, Vec<u8>)>,
+    /// How far down a cutout of a person reaches in each of these, below every face: about their hips.
+    hips: Vec<Vec<[f32; 2]>>,
 }
 
 /// How the picture of one recording lies on that of another.
@@ -48,7 +50,18 @@ impl Take {
         let looks = (count / 3).clamp(*LOOKS.start(), *LOOKS.end()).min(count);
         let moments: Vec<usize> = (0..looks).map(|i| (i * 2 + 1) * count / (2 * looks)).collect();
         let masks = at_once(&moments, |m| people(&frames[*m]));
-        Ok(Take { people: moments.into_iter().zip(masks).collect(), frames })
+        let (masks, hips): (Vec<_>, Vec<_>) = masks.into_iter().unzip();
+        Ok(Take { people: moments.into_iter().zip(masks).collect(), hips, frames })
+    }
+
+    /// Looks for people at every moment, for a seam that moves with them.
+    pub fn look_everywhere(&mut self) {
+        let left: Vec<usize> = (0..self.frames.len()).filter(|m| self.people.iter().all(|(moment, _)| moment != m)).collect();
+        let masks = at_once(&left, |m| people(&self.frames[*m]));
+        let known = std::mem::take(&mut self.people).into_iter().zip(std::mem::take(&mut self.hips));
+        let mut all: Vec<_> = known.chain(left.into_iter().zip(masks).map(|(m, (mask, hips))| ((m, mask), hips))).collect();
+        all.sort_by_key(|((moment, _), _)| *moment);
+        (self.people, self.hips) = all.into_iter().unzip();
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -62,6 +75,11 @@ impl Take {
     /// The moment of a look.
     pub fn moment(&self, look: usize) -> usize {
         self.people[look].0
+    }
+
+    /// The places at which a cutout of a person ends in a look.
+    pub fn hips(&self, look: usize) -> &[[f32; 2]] {
+        &self.hips[look]
     }
 
     /// The look that is nearest to a moment.
@@ -162,8 +180,10 @@ fn evened(grey: Grey, (w, h): (usize, usize)) -> Pyramid {
     Pyramid::new(&Grey { w, h, px })
 }
 
-/// The people in a picture: all that the small network finds, and around every face what the large one does.
-fn people(frame: &Colour) -> Vec<u8> {
+/// The people in a picture: all that the small network finds, and around every face what the large one does. With them comes where
+/// that ends below each face.
+fn people(frame: &Colour) -> (Vec<u8>, Vec<[f32; 2]>) {
+    let mut hips = Vec::new();
     let picture = frame.picture();
     let mut all = CUTTER.with_borrow_mut(|cutter| cutter.cut(&picture, None));
     let faces = FINDER.with_borrow_mut(|finder| found(finder, frame));
@@ -172,6 +192,7 @@ fn people(frame: &Colour) -> Vec<u8> {
         let (x, y) = (face.x + face.w / 2.0, face.y + face.h / 2.0);
         // From the hair to the hips, as `media::cut_out` draws it.
         let (top, low) = ((y - 1.3 * face.h).max(0.0), (y + 4.0 * face.h).min(h));
+        hips.push([x, low]);
         let wide = (1.2 + 2.2 * (((low - y) / face.h - 1.0) / 1.5).clamp(0.0, 1.0)) * face.h;
         let area = [(x - wide / 2.0).max(0.0), top, wide.min(w), low - top];
         let own = CUTTER.with_borrow_mut(|cutter| cutter.cut(&picture, Some(area)));
@@ -182,7 +203,7 @@ fn people(frame: &Colour) -> Vec<u8> {
             all[y * frame.w + left..y * frame.w + right.max(left)].fill(255);
         }
     }
-    all
+    (all, hips)
 }
 
 /// A picture whose masked places are filled softly from around them: every level holds the mean of what is known, and what is missing

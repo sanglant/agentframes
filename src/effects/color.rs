@@ -567,7 +567,7 @@ pub(super) fn luma([r, g, b]: [f32; 3]) -> f32 {
     r * LUMA[0] + g * LUMA[1] + b * LUMA[2]
 }
 
-fn to_light(x: f32) -> f32 {
+pub(crate) fn to_light(x: f32) -> f32 {
     if x <= 0.04045 {
         x / 12.92
     } else {
@@ -583,7 +583,8 @@ fn from_light(x: f32) -> f32 {
     }
 }
 
-fn lit(x: f32, gain: f32, soft: bool) -> f32 {
+/// A value of a picture under more or less light; `soft` keeps what is bright from burning out.
+pub(crate) fn lit(x: f32, gain: f32, soft: bool) -> f32 {
     const KNEE: f32 = 0.5;
     let (bright, most) = (from_light(gain * to_light(x)), from_light(gain));
     if !soft || most <= 1.0 || bright <= KNEE {
@@ -603,7 +604,8 @@ fn contrasted(x: f32, amount: f32, pivot: f32, soft: bool) -> f32 {
     }
 }
 
-fn daylight_gains(temperature: f32, tint: f32) -> [f32; 3] {
+/// What the light of another day does to red, green and blue. White stays as bright as it is.
+pub(crate) fn daylight_gains(temperature: f32, tint: f32) -> [f32; 3] {
     let light = |temperature: f32| {
         let t = 1000.0 / (1e6 / (153.75 + 95.0 * temperature));
         let x = if t >= 1.0 / 7.0 {

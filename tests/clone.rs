@@ -82,6 +82,18 @@ const COAT: Rgb = [150, 34, 46];
 
 /// Films somebody at this place, given in the picture of the first camera, who sways a little.
 fn film(file: &Path, camera: Camera, other: f64, place: impl Fn(usize) -> Option<(f64, f64)>) {
+    film_in(file, camera, other, [1.0; 3], |_| 1.0, place);
+}
+
+/// The same, in light of another colour that changes with every frame.
+fn film_in(
+    file: &Path,
+    camera: Camera,
+    other: f64,
+    shade: [f64; 3],
+    light: impl Fn(usize) -> f64,
+    place: impl Fn(usize) -> Option<(f64, f64)>,
+) {
     let empty: Vec<[f64; 3]> = (0..W * H)
         .map(|i| {
             let (x, y) = camera.sees((i % W) as f64 + 0.5, (i / W) as f64 + 0.5);
@@ -89,11 +101,11 @@ fn film(file: &Path, camera: Camera, other: f64, place: impl Fn(usize) -> Option
         })
         .collect();
     record(file, FRAMES, None, |n| {
-        let at = place(n);
+        let (at, light) = (place(n), camera.light * light(n));
         let point = |i: usize| {
             let p = camera.sees((i % W) as f64 + 0.5, (i / W) as f64 + 0.5);
             let color = at.and_then(|at| person(at, p)).unwrap_or(empty[i]);
-            color.map(|c| (c * camera.light).round().clamp(0.0, 255.0) as u8)
+            [0, 1, 2].map(|c| (color[c] * light * shade[c]).round().clamp(0.0, 255.0) as u8)
         };
         Picture { w: W, h: H, rgb: (0..W * H).flat_map(point).collect() }
     });
@@ -213,6 +225,81 @@ fn a_second_take_is_joined_without_a_seam() {
     assert_eq!(read(&std::fs::read(dir.join("script.json")).unwrap()), read(&before));
 }
 
+/// A cloud comes in the first take, goes in the second one, and the camera took the wall for greener.
+#[test]
+fn light_that_changes_is_followed() {
+    let dir = TempDir::new();
+    let first = |n: usize| 1.0 - 0.006 * n as f64;
+    film_in(&dir.join("one.mp4"), FIRST, 0.0, [1.0; 3], first, standing(230.0));
+    film_in(&dir.join("two.mp4"), FIRST, 0.0, [0.96, 1.0, 0.93], |n| 0.86 + 0.006 * n as f64, standing(720.0));
+    scene(&dir);
+    let told = clone(&dir, "two.mp4", By::Auto);
+    let light = &told["clone"]["light"];
+    assert!(light["corrected"] == true && light["changes"] == true && light["left"].as_f64().unwrap() < 2.0, "{told:#}");
+    for (n, picture) in pictures(&dir).iter().enumerate() {
+        // Each colour by itself: a wall that is greener on one side is seen at once.
+        for (c, name) in ["red", "green", "blue"].iter().enumerate() {
+            let mean = |x: usize| {
+                let points = (20..380).flat_map(|y| (x..x + 60).map(move |x| (x, y)));
+                let off =
+                    |(x, y): (usize, usize)| f64::from(picture.pixel(x, y)[c]) - room(x as f64 + 0.5, y as f64 + 0.5, 0.0)[c] * first(n);
+                points.map(off).sum::<f64>() / (360.0 * 60.0)
+            };
+            let step = mean(560) - mean(330);
+            assert!(step.abs() < 3.0, "{step} levels of {name} from one side of the seam to the other in frame {n}");
+        }
+    }
+}
+
+/// The first goes away to the left, and the second comes to where the first one was. Nobody is cut out, so shadows and legs stay.
+#[test]
+fn a_seam_goes_along_with_people_whose_ways_cross() {
+    let dir = TempDir::new();
+    let (first, second) = (|n: usize| 520.0 - 45.0 * n.min(8) as f64, |n: usize| 900.0 - 42.0 * n as f64);
+    film(&dir.join("one.mp4"), FIRST, 0.0, move |n| Some((first(n), 130.0)));
+    film(&dir.join("two.mp4"), Camera { x: 3.0, ..FIRST }, 0.0, move |n| Some((second(n), 130.0)));
+    scene(&dir);
+    let told = clone(&dir, "two.mp4", By::Auto);
+    assert_eq!((&told["clone"]["by"], &told["clone"]["seam"]["moves"]), (&json!("line"), &json!(true)), "{told:#}");
+    for (n, picture) in pictures(&dir).iter().enumerate().step_by(2) {
+        is_whole(picture, (first(n), 130.0));
+        is_whole(picture, (second(n), 130.0));
+    }
+
+    // Somebody between a wall and them is judged by where the seam is at that moment.
+    film(&dir.join("three.mp4"), FIRST, 0.0, move |_| Some((890.0, 130.0)));
+    let wish = Wish { scene: "a", video: "first", src: Some("three.mp4"), from: None, by: By::Auto, output: None };
+    let told = app::clone(dir.path(), &wish, Author::Agent).unwrap();
+    assert_eq!(told["clone"]["take"], json!(3), "{told:#}");
+    let last = &pictures(&dir)[FRAMES - 1];
+    for x in [first(FRAMES - 1), second(FRAMES - 1), 890.0] {
+        is_whole(last, (x, 130.0));
+    }
+}
+
+/// A box that is smaller than the film: what reaches beyond it is told, and so is the edge at which somebody is missing a strip.
+#[test]
+fn edges_are_told_for_every_format() {
+    let dir = TempDir::new();
+    film(&dir.join("one.mp4"), FIRST, 0.0, standing(230.0));
+    film(&dir.join("two.mp4"), Camera { x: -9.0, y: 7.0, ..FIRST }, 0.0, standing(930.0));
+    let slot = json!([{ "id": "screen", "kind": "clip", "x": 0, "y": { "wide": 0, "tall": 200 }, "w": "fill", "h": 540 }]);
+    let clips = json!([{ "id": "first", "slot": "screen", "src": "one.mp4", "focus": { "wide": [0.5, 0.5], "tall": [0.85, 0.5] } }]);
+    let formats = json!([{ "name": "wide", "w": 960, "h": 540 }, { "name": "tall", "w": 540, "h": 960 }]);
+    let scenes = json!([{ "id": "a", "layout": "main", "length": 0.3, "clips": clips }]);
+    let mut p = project(&dir, (W, H), slot, json!({ "formats": formats, "outputs": ["en-wide", "en-tall"], "scenes": scenes }));
+    p.template["layouts"]["main"]["formats"] = json!(["wide", "tall"]);
+    common::write(&p, dir.path());
+    let told = clone(&dir, "two.mp4", By::Auto);
+    let notices = told["notices"].to_string();
+    for words in [
+        "in the format \\\"wide\\\" the person reaches the right edge",
+        "in the format \\\"tall\\\" the second take reaches up to 7 pixels beyond",
+    ] {
+        assert!(notices.contains(words), "{words}: {told:#}");
+    }
+}
+
 #[test]
 fn people_who_cross_are_cut_out() {
     let dir = TempDir::new();
@@ -222,13 +309,19 @@ fn people_who_cross_are_cut_out() {
     let told = clone(&dir, "two.mp4", By::Auto);
     assert_eq!((&told["written"], &told["clone"]["by"]), (&json!(true), &json!("cutout")), "{told:#}");
     let element = app::get(dir.path(), Some("script/scenes/a/elements/first-take-2")).unwrap()["value"]["element"].clone();
-    assert!(element["cutout"] == "person" && element.get("mask").is_none(), "{element:#}");
+    // By the box around all of them, because what is found by a face ends at the hips.
+    let area = |i: usize| element["cutout"]["on"]["box"][i].as_f64().unwrap();
+    assert!(element.get("mask").is_none() && (area(0) - 0.47).abs() < 0.04 && area(1) + area(3) > 0.95, "{element:#}");
     let picture = &pictures(&dir)[FRAMES / 2];
     let face = |x: f64| off(picture, [x as usize - 14, 110, 28, 40], |px, py| person((x, 130.0), (px, py)).unwrap());
     let sway = 3.0 * ((FRAMES / 2) as f64 / 5.0).sin();
     // Both faces are there although they stand in each other's place, and the wall beside them is the first one's.
     assert!(face(400.0 + sway) < 14.0 && face(490.0 + sway) < 14.0, "{} {}", face(400.0 + sway), face(490.0 + sway));
     assert!(off(picture, [700, 20, 200, 480], |x, y| room(x, y, 0.0)) < 4.0);
+    for (dx, dy) in [(-30.0, 260.0), (30.0, 260.0), (30.0, 330.0), (-30.0, 395.0), (30.0, 395.0)] {
+        let seen = picture.pixel((490.0 + sway + dx) as usize, (130.0 + dy) as usize);
+        assert!(seen.iter().all(|c| *c < 90), "{seen:?} instead of a leg at {dx}, {dy}");
+    }
 
     // Asked for a mask, it tells that somebody is cut.
     app::undo(dir.path(), told["seq"].as_u64().unwrap(), Author::Agent).unwrap();

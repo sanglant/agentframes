@@ -22,10 +22,13 @@ Scope: How faces and things are followed and a camera is stabilized, what keeps 
 - New frames for slow motion are made by `vision/flow.rs` and not by ffmpeg's `minterpolate`: that runs on one core and needed 2.4 s for every source frame of 2592x1080, about nine times as much, and showed ghosts around fast things.
 - A sound at another speed is made by `project/stretch.rs`, which pins strikes to their place, because the filters of ffmpeg move them by 8 to 60 ms and take no ramps.
 
-- `clone` writes one plain video element with a place, a mask and a look, and nothing of its own: so it can be corrected by hand in the editor, and the film does not depend on the measuring. Takes that lie there already are known by their place and by their seam or cutout (`First::is_take`), not by their name.
+- `clone` writes one plain video element with a place, a mask, two effects for the light and their motion, and nothing of its own: so it can be corrected by hand in the editor, and the film does not depend on the measuring. Takes that lie there already are known by their place and by their seam or cutout (`First::is_take`), not by their name.
 - Before the backgrounds of two takes are compared, people are filled softly from around them (`takes::filled`). Painted in one colour, their outline would be the clearest thing in the picture, and would move with them.
 - What the networks take for a person counts for `clone` only where the takes differ. A coat on a chair, or somebody who sits there in both takes, would otherwise block every seam.
-- A seam is judged by how different both takes look along it (root of the mean square) and by its distance to the people together. The difference finds shadows and reflections, which no network does.
+- A seam is judged by how different both takes look along it (root of the mean square) and by its distance to the people together. The difference finds shadows and reflections, which no network does. Its worst part counts too (`Seam::worst`), because a shadow that is cut in two is short beside the whole seam.
+- A seam that moves (`seam::moving`) comes before a cutout: a cutout loses the shadow, often a foot, and flickers at its edge, while a seam over the same background is not seen at all. People are looked for at every moment then, and it is not tried where those are further apart than `STRIDE`.
+- The light of a second take is corrected with the effects `exposure` and `white-balance` and not with `look`. A camera multiplies light, and a look has only curves that hold black and white in place, and no green against magenta: with it a grey wall kept a step of 3 to 5 levels in blue at the seam, which is seen at once. The two effects cost about 40 ms of CPU for a frame of 1080p, so they are written only where at least one level differs.
+- What the light differs by is the middle one of all answers (`clone::middle_of`), weighed by the distance to the seam. A mean would count shadows and leaves.
 
 ## Gotchas
 
@@ -37,4 +40,4 @@ Scope: How faces and things are followed and a camera is stabilized, what keeps 
 - YuNet finds faces from about 10 to 300 pixels high. They are looked for at half of 960 pixels, and at all of it where there is none.
 - Skia takes about eight times as long to read a turned video frame as `effects::window`; it stays only for boxes that are turned themselves.
 - A video that lies askew by a hundredth of a degree is drawn anew by Skia and becomes softer. `clone::settled` leaves out a turn or a change of size that moves nothing by more than 0.15 pixels.
-- `look` has no gain: its curves hold black and white in place. An exposure that is off by 15% is corrected to about one level on average, but near white some difference stays.
+- A cutout by the word `person` is drawn by the face and ends at the hips (`media::cut_out`). For somebody whose legs are seen `clone` writes a box around the whole person instead, for which the other network keeps the legs. The box comes from what differs between the takes, without shadows (`clone::is_shaded`).

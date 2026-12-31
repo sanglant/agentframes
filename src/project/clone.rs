@@ -17,10 +17,11 @@ use super::media::{end_of, window};
 use super::nodes::Moves;
 use super::ops::Op;
 use super::pace::{self, Speed};
-use super::seam::{self, Field, Shape};
+use super::seam::{self, Field, Moving, Shape};
 use super::variant::{self, Output};
 use super::Project;
 use crate::effects::{self, Section};
+use crate::model;
 use crate::stencil;
 use crate::video::{self, Media};
 use crate::vision::motion::Shift;
@@ -28,15 +29,21 @@ use crate::vision::takes::{self, Take};
 
 /// Cells along the longer side of the box, on which people and differences are kept.
 const CELLS: f64 = 240.0;
-/// The fewest cells between a person and a seam.
+/// The fewest cells between a person and a seam, and what will do before anybody is cut out, who loses their shadow and often more.
 const LEAST: f32 = 3.0;
+const CLOSE: f32 = 1.0;
+/// How much of the people a seam may take, as the shares of both added: a finger, or the edge of a sleeve.
+const NICK: f32 = 0.02;
+/// The longest time between two looks at people who walk, in seconds.
+const STRIDE: f64 = 0.4;
 /// Takes are the same place if so much of the background looks the same, within so many levels.
 const SAME: f32 = 0.6;
 const LEVELS: f32 = 14.0;
 /// A seam along which the takes differ by more is seen, whatever is done.
 const SEEN: f32 = 20.0;
-/// A difference of the light that nobody sees, in levels.
+/// A difference of the light that nobody sees, in levels, and in stops.
 const UNSEEN: f32 = 1.0;
+const STEADY: f64 = 0.015;
 /// How far the camera may stand from where it was, as a share of the picture, and how far it may move during a take.
 const AWAY: f64 = 0.12;
 const SWAY: f64 = 0.006;
@@ -119,7 +126,7 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
     let watch = |src: &str, media: &Media, from: f64| {
         Take::watch(&dir.join(src), media, from + step / 2.0, step, count).with_context(|| format!("looking at \"{src}\""))
     };
-    let (old, new) = (watch(&first.src, &old_media, first.from)?, watch(src, &media, from)?);
+    let (old, mut new) = (watch(&first.src, &old_media, first.from)?, watch(src, &media, from)?);
 
     // ---------- Where it lies
     let mut notices = Vec::new();
@@ -173,7 +180,7 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
     // ---------- What shows in every cell
     let grid = Grid::over(first, judged.format);
     let look = first.look.unwrap_or(PLAIN);
-    let mut layers = vec![Layer { take: old, lie: base.clone(), seen: Seen::All, look, window: first.window }];
+    let mut layers = vec![Layer { take: old, lie: base.clone(), seen: Seen::All, look, lights: Vec::new(), window: first.window }];
     for other in &judged.takes {
         let second = other.from - late(other, first);
         let media = probe(&other.src)?;
@@ -182,28 +189,37 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
             lie: other.beside(first, &media),
             seen: other.seen(),
             look: other.look.unwrap_or(PLAIN),
+            lights: other.lights.clone(),
             window: other.window,
         };
         layers.push(own);
     }
-    let (looks, cells) = (new.looks().min(layers[0].take.looks()), grid.w * grid.h);
-    let new_raw: Vec<Vec<Option<[f32; 3]>>> = (0..count).map(|m| grid.each(|p| lie.colour(&new, m, p, grid.step))).collect();
-    let under = &layers[0].take;
-    let old_raw: Vec<Vec<Option<[f32; 3]>>> =
-        (0..looks).map(|look| grid.each(|p| base.colour(under, under.moment(look), p, grid.step))).collect();
-    let people_new: Vec<Vec<bool>> = (0..looks).map(|look| grid.each(|p| lie.is_person(&new, look, p))).collect();
-    let people_first: Vec<Vec<bool>> = (0..looks).map(|look| grid.each(|p| base.is_person(under, look, p))).collect();
+    let cells = grid.w * grid.h;
+    // The second of the scene at which a moment of the takes is seen.
+    let seconds: Vec<f64> =
+        (0..count).map(|m| first.window.0 + pace::takes(first.speed.as_ref(), first.from, first.from + (m as f64 + 0.5) * step)).collect();
+    let moments: Vec<usize> = (0..count).collect();
+    let coloured = |take: &Take, lie: &Lie| -> Vec<Vec<Option<[f32; 3]>>> {
+        moments.iter().map(|m| grid.each(|p| lie.colour(take, *m, p, grid.step).map(|colour| looked(colour, &look)))).collect()
+    };
+    let (olds, news) = (coloured(&layers[0].take, &base), coloured(&new, &lie));
+    let seen_by =
+        |take: &Take, lie: &Lie| -> Vec<Vec<bool>> { (0..take.looks()).map(|look| grid.each(|p| lie.is_person(take, look, p))).collect() };
+    let mut people_new = seen_by(&new, &lie);
 
     // ---------- The light, by the background alone
-    let mut pairs = Vec::new();
-    for look in 0..looks {
-        let near: Vec<bool> = (0..cells).map(|i| people_new[look][i] || people_first[look][i]).collect();
-        let far = seam::distances(&near, grid.w, grid.h);
-        let both = old_raw[look].iter().zip(&new_raw[new.moment(look)]).zip(&far).filter(|(_, far)| **far > LEAST);
-        pairs.extend(both.filter_map(|((old, new), _)| Some(((*old)?, (*new)?))));
-    }
-    let light = Light::between(&pairs, first.look.unwrap_or(PLAIN));
-    if pairs.len() < cells * looks / 50 {
+    let people_first = seen_by(&layers[0].take, &base);
+    let clear = |new: &[Vec<bool>], old: &[Vec<bool>]| -> Vec<Vec<bool>> {
+        let far = |(new, old): (&Vec<bool>, &Vec<bool>)| {
+            let near: Vec<bool> = new.iter().zip(old).map(|(new, old)| *new || *old).collect();
+            seam::distances(&near, grid.w, grid.h).into_iter().map(|far| far > LEAST).collect()
+        };
+        new.iter().zip(old).map(far).collect()
+    };
+    let free = clear(&people_new, &people_first);
+    let look_of: Vec<usize> = moments.iter().map(|m| new.look_at(*m)).collect();
+    let light = Light::between(&olds, &news, &|m, i| f32::from(u8::from(free[look_of[m]][i])));
+    if light.room < 0.02 {
         notices.push("people fill nearly the whole picture, so there is little background to compare".into());
     } else if light.same < SAME {
         let message = format!(
@@ -216,44 +232,59 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
         notices
             .push("the background is so plain that no shift between the takes can be measured; they lie on each other as they are".into());
     }
-    if light.after > 4.0 {
-        notices.push(format!("the light of the takes still differs by {:.0} levels, which `look` cannot correct: lock exposure and white balance while filming", light.after));
-    }
 
     // ---------- Where people are, and how the takes differ
-    let mut field = Field { w: grid.w, h: grid.h, old: vec![false; cells], new: vec![false; cells], apart: vec![0.0; cells] };
-    let mut most = vec![0.0f32; cells];
-    let seens: Vec<Vec<bool>> = layers.iter().map(|layer| (0..cells).map(|i| layer.shows(grid.middle(i))).collect()).collect();
-    for (m, news) in new_raw.iter().enumerate() {
-        let second = first.window.0 + pace::takes(first.speed.as_ref(), first.from, first.from + (m as f64 + 0.5) * step);
-        let mut below: Vec<Option<[f32; 3]>> = vec![None; cells];
-        for (layer, seen) in layers.iter().zip(&seens).filter(|(layer, _)| second >= layer.window.0 && second <= layer.window.1) {
-            let (take, lie) = (&layer.take, &layer.lie);
+    let ways: Vec<Vec<Vec<bool>>> = layers
+        .iter()
+        .map(|layer| {
+            let at = |second: f64| layer.shown(&grid, second);
+            if layer.seen.is_moving() {
+                seconds.iter().map(|second| at(*second)).collect()
+            } else {
+                vec![at(first.window.0)]
+            }
+        })
+        .collect();
+    let seen = |layer: usize, m: usize| &ways[layer][m.min(ways[layer].len() - 1)];
+    // What the scene shows there without the new take.
+    let mut below = olds;
+    for (n, layer) in layers.iter().enumerate().skip(1) {
+        let (take, lie) = (&layer.take, &layer.lie);
+        for (m, below) in below.iter_mut().enumerate().filter(|(m, _)| seconds[*m] >= layer.window.0 && seconds[*m] <= layer.window.1) {
             let own = grid.each(|p| lie.colour(take, m, p, grid.step));
             let is_cut = matches!(layer.seen, Seen::People);
-            let there = if is_cut { grid.each(|p| lie.is_person(take, take.look_at(m), p)) } else { seen.clone() };
+            let there = if is_cut { grid.each(|p| lie.is_person(take, take.look_at(m), p)) } else { seen(n, m).clone() };
+            let gains = layer.gains(seconds[m]);
             for i in (0..cells).filter(|i| there[*i]) {
-                below[i] = own[i].map(|colour| looked(colour, &layer.look)).or(below[i]);
-            }
-        }
-        for i in 0..cells {
-            if let (Some(old), Some(new)) = (below[i], news[i]) {
-                let off = levels(old, looked(new, &light.look));
-                field.apart[i] += off * off / count as f32;
-                most[i] = most[i].max(off);
+                below[i] = own[i].map(|colour| lit(looked(colour, &layer.look), gains)).or(below[i]);
             }
         }
     }
-    // Somebody who crosses a place for one moment counts too, although the mean over a long take hardly shows them.
-    field.apart.iter_mut().zip(&most).for_each(|(sum, most)| *sum = sum.sqrt().max(most * 0.35));
-    for look in 0..looks {
-        for (layer, seen) in layers.iter().zip(&seens) {
-            let (take, lie) = (&layer.take, &layer.lie);
-            let own = grid.each(|p| lie.is_person(take, look, p));
-            (0..cells).filter(|i| own[*i] && seen[*i]).for_each(|i| field.old[i] = true);
+    let differ = |light: &Light| -> Vec<Vec<f32>> {
+        let off = |(old, new): (&Option<[f32; 3]>, &Option<[f32; 3]>), gains| {
+            old.zip(*new).map_or(0.0, |(old, new)| levels(old, lit(new, gains)))
+        };
+        let row = |m: &usize| below[*m].iter().zip(&news[*m]).map(|pair| off(pair, light.gains(*m))).collect::<Vec<f32>>();
+        crate::vision::at_once(&moments, row)
+    };
+    let apart = differ(&light);
+    let mut most = vec![0.0f32; cells];
+    apart.iter().for_each(|own| most.iter_mut().zip(own).for_each(|(most, own)| *most = most.max(*own)));
+    let mut field = Field { w: grid.w, h: grid.h, old: vec![false; cells], new: vec![false; cells], apart: over_time(&apart) };
+    let old_people = |layers: &[Layer]| -> Vec<Vec<bool>> {
+        let looks = layers.iter().map(|layer| layer.take.looks()).min().unwrap_or_default();
+        let mut all = vec![vec![false; cells]; looks];
+        for (n, layer) in layers.iter().enumerate() {
+            for (look, own) in seen_by(&layer.take, &layer.lie).into_iter().take(looks).enumerate() {
+                let there = seen(n, layer.take.moment(look));
+                (0..cells).filter(|i| own[*i] && there[*i]).for_each(|i| all[look][i] = true);
+            }
         }
-        (0..cells).filter(|i| people_new[look][*i]).for_each(|i| field.new[i] = true);
-    }
+        all
+    };
+    let mut people_old = old_people(&layers);
+    people_old.iter().for_each(|own| field.old.iter_mut().zip(own).for_each(|(all, own)| *all |= own));
+    people_new.iter().for_each(|own| field.new.iter_mut().zip(own).for_each(|(all, own)| *all |= own));
     // What the networks take for a person and looks the same in both takes is a thing, or somebody who sat there all the time.
     let differs = |part: &[usize]| part.iter().filter(|i| most[**i] > 10.0).count() as f32 / part.len().max(1) as f32;
     let real = |of: &[bool]| {
@@ -276,33 +307,101 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
     }
 
     // ---------- How they are joined
-    let found = seam::best(&field, LEAST, wish.by == By::Mask);
-    let (seam, why) = match (wish.by, found) {
-        (By::Cutout, _) => (None, "asked for".to_string()),
-        (_, None) => (None, "the people cross or come too close for a seam between them".into()),
-        (By::Auto, Some(seam)) if seam.apart > SEEN => {
+    let (is_free, is_forced) = (wish.by != By::Cutout, wish.by == By::Mask);
+    let found = seam::best(&field, LEAST, false).or_else(|| seam::best(&field, CLOSE, false)).filter(|_| is_free);
+    // One that nobody comes near can also move, as long as the people do not stand in each other's place at the same moment.
+    let mut path: Option<Moving> = None;
+    if is_free && step <= STRIDE && found.is_none_or(|seam| seam.apart > SEEN) {
+        layers.iter_mut().for_each(|layer| layer.take.look_everywhere());
+        new.look_everywhere();
+        (people_old, people_new) = (old_people(&layers), seen_by(&new, &lie));
+        let of = |all: &[bool], real: &[bool]| all.iter().zip(real).map(|(own, real)| *own && *real).collect();
+        // Somebody who was seen only now counts as well.
+        let whole = |all: &[Vec<bool>]| real(&(0..cells).map(|i| all.iter().any(|own| own[i])).collect::<Vec<bool>>());
+        (field.old, field.new) = (whole(&people_old), whole(&people_new));
+        let one = |m: usize| Field {
+            w: grid.w,
+            h: grid.h,
+            old: of(&people_old[m], &field.old),
+            new: of(&people_new[m], &field.new),
+            apart: apart[m].clone(),
+        };
+        let all: Vec<Field> = (0..count).map(one).collect();
+        path = seam::moving(&all, LEAST).or_else(|| seam::moving(&all, CLOSE)).filter(|path| path.apart <= SEEN);
+    }
+    let found = if path.is_some() { None } else { found };
+    // Before somebody is cut out, a seam may take a finger.
+    let nicked = || seam::best(&field, LEAST, true).filter(|seam| is_forced || is_free && seam.cut <= NICK && seam.apart <= SEEN);
+    let found = found.or_else(|| if path.is_some() { None } else { nicked() });
+    let pixels_of = |margin: f32| f64::from(margin.min(1e4)) * grid.step;
+    let (mut seam, why) = match (found, &path) {
+        (_, Some(path)) => {
+            (None, format!("their ways cross, so it moves with them, and keeps {:.0} pixels away from everybody", pixels_of(path.margin)))
+        }
+        (None, None) if wish.by == By::Cutout => (None, "asked for".to_string()),
+        (None, None) => (None, "the people cross or come too close for a seam between them".into()),
+        (Some(seam), _) if seam.apart > SEEN && !is_forced => {
             (None, format!("the takes differ by {:.0} levels along the best seam, which would be seen", seam.apart))
         }
-        (_, Some(seam)) if seam.cut > 0.0 => {
-            notices.push(format!("the seam goes through a person: {:.0}% of them are on the wrong side; try `cutout`", seam.cut * 50.0));
-            (Some(seam), "asked for".into())
+        (Some(seam), _) if seam.cut > 0.0 => {
+            notices.push(format!("the seam goes through a person: {:.1}% of them are on the wrong side; try `cutout`", seam.cut * 50.0));
+            (
+                Some(seam),
+                if is_forced { "asked for".into() } else { "the people nearly touch, and a cutout would lose more of them".into() },
+            )
         }
-        (_, Some(seam)) => (Some(seam), format!("it keeps {:.0} pixels away from everybody", f64::from(seam.margin) * grid.step)),
+        (Some(seam), _) => (Some(seam), format!("it keeps {:.0} pixels away from everybody", pixels_of(seam.margin))),
     };
-    let feather = seam.map_or(0.0, |seam| (f64::from(seam.margin) * grid.step * 1.2).min(first.rect.w as f64 * 0.04).max(4.0).round());
-    if let Some(seam) = seam.filter(|seam| seam.apart > 6.0) {
+    let is_cut = seam.is_none() && path.is_none();
+
+    // Where it is seen, along the seam, the light has to fit best; elsewhere a window may have become darker.
+    let along = seam.map(|seam| vec![seam.shape]).or_else(|| path.as_ref().map(|path| path.shapes.clone()));
+    let near: Option<Vec<f32>> = along.map(|shapes| {
+        let far = |i: usize| {
+            shapes.iter().map(|shape| shape.away([(i % grid.w) as f32 + 0.5, (i / grid.w) as f32 + 0.5])).fold(f32::MAX, f32::min)
+        };
+        (0..cells).map(|i| 1.0 / (1.0 + (far(i) / 8.0).powi(2))).collect()
+    });
+    let light = match near.as_deref() {
+        Some(near) if light.room >= 0.02 => {
+            let free = clear(&people_new, &people_old);
+            Light::between(&below, &news, &|m, i| if free[new.look_at(m)][i] { near[i] } else { 0.0 })
+        }
+        _ => light,
+    };
+    let apart = differ(&light);
+    field.apart = over_time(&apart);
+    seam = seam.map(|seam| seam.seen_in(&field));
+    if light.after > 4.0 {
+        notices.push(format!("the light of the takes still differs by up to {:.0} levels, which cannot be corrected: lock exposure and white balance while filming", light.after));
+    }
+    let margin = seam.map(|seam| seam.margin).or(path.as_ref().map(|path| path.margin));
+    let feather = margin.map_or(0.0, |margin| (f64::from(margin) * grid.step * 1.2).min(first.rect.w as f64 * 0.04).max(4.0).round());
+    if let Some(seam) = seam.filter(|seam| seam.apart > 6.0 || seam.worst.0 > 14.0) {
+        let [x, y] = grid.place(seam.worst.1);
         notices.push(format!(
-            "beside the seam the takes differ by {:.0} levels, such as by a shadow or a reflection that crosses it: look at it",
-            seam.apart
+            "at the seam near x {x:.0}, y {y:.0} the takes differ by {:.0} levels, such as by a shadow or a reflection that ends there: look at it",
+            seam.worst.0
         ));
     }
-    if seam.is_none() {
-        notices.push("a cutout does not take the shadow of the person along; look at their feet and at the edge of the hair".into());
-    }
-    let cutout = seam.is_none().then(|| cutout(&grid, &lie, &new, &people_new, &most, |moment| from + (moment as f64 + 0.5) * step));
+    let cutout = is_cut.then(|| {
+        let is_new = |look: usize, i: usize| {
+            let m = new.moment(look);
+            let pair = below[m][i].zip(news[m][i]).map(|(old, new)| (old, lit(new, light.gains(m))));
+            apart[m][i] > 24.0 && pair.is_some_and(|(old, new)| !is_shaded(old, new))
+        };
+        let hips = |look: usize| -> Vec<[f32; 2]> {
+            let share = |hip: &[f32; 2]| [0, 1].map(|i| (f64::from(hip[i]) + 0.5) / [new.size().0, new.size().1][i] as f64);
+            new.hips(look).iter().map(|hip| grid.cell(lie.at(share(hip)))).collect()
+        };
+        let (cutout, told) =
+            cutout(&grid, &lie, (&people_old, &people_new), (is_new, hips), |look| from + (new.moment(look) as f64 + 0.5) * step);
+        notices.extend(told);
+        cutout
+    });
 
     // ---------- The element, with a place for every format
-    let mut places: BTreeMap<String, (Lie, Rect)> = BTreeMap::new();
+    let mut places: BTreeMap<String, (Lie, First, (f64, f64))> = BTreeMap::new();
     let mut order = Vec::new();
     for output in variant::outputs(&p.script)? {
         if places.contains_key(&output.format) {
@@ -310,11 +409,12 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
         }
         if let Some(base) = scene_of(p, &output, wish).ok().flatten() {
             order.push(output.format.clone());
-            places.insert(output.format.clone(), (lie_in(&base.first), base.first.parent));
+            places.insert(output.format.clone(), (lie_in(&base.first), base.first, base.format));
         }
     }
     let varied = |value: &dyn Fn(&Lie, Rect) -> Value| {
-        let all: Vec<(String, Value)> = order.iter().map(|format| (format.clone(), value(&places[format].0, places[format].1))).collect();
+        let all: Vec<(String, Value)> =
+            order.iter().map(|format| (format.clone(), value(&places[format].0, places[format].1.parent))).collect();
         if all.iter().all(|(_, value)| *value == all[0].1) {
             all[0].1.clone()
         } else {
@@ -350,24 +450,53 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
     put("in", json!(from));
     put("speed", first.speed_from(from));
     put("focus", first.raw["focus"].clone());
-    put("look", light.written.as_ref().map_or(first.raw["look"].clone(), |look| {
-        json!({ "contrast": look.contrast, "saturation": look.saturation, "brightness": look.brightness, "warmth": look.warmth })
-    }));
-    if let Some(seam) = &seam {
-        put("mask", varied(&|other, _| mask(seam.shape, &grid, &lie, other, feather)));
+    put("look", first.raw["look"].clone());
+    let shown = seam.map(|seam| seam.shape).or_else(|| path.as_ref().map(|path| path.shapes[0]));
+    if let Some(shape) = shown {
+        put("mask", varied(&|other, _| mask(shape, &grid, &lie, other, feather)));
     }
     put("cutout", cutout.clone().unwrap_or_default());
     for key in ["opacity", "scale", "radius", "blend", "motion_blur"] {
         put(key, first.own[key].clone());
     }
-    put("motion", first.motion());
-    match first.effects() {
-        Some(effects) => put("effects", effects),
-        None => notices.push(format!(
+    // The light comes first, so that what the first take gets for its look does the same to both.
+    let theirs = first.effects();
+    if theirs.is_none() {
+        notices.push(format!(
             "the effects of \"{}\" are not on the second take: put both into a group, and the effects on that",
             first.anchor
-        )),
+        ));
     }
+    // Nothing of the first take may have the same id.
+    let is_taken =
+        |id: &str| ["effects", "motion"].iter().any(|list| first.own[*list].as_array().into_iter().flatten().any(|own| own["id"] == id));
+    let free = |word: &str| {
+        (1..)
+            .map(|n| if n == 1 { word.to_string() } else { format!("{word}-{n}") })
+            .find(|id| !is_taken(id))
+            .expect("there is always a next number")
+    };
+    let (shine, balance, way) = (free("light"), free("balance"), free("seam"));
+    let mut effects = light.effects(&shine, &balance);
+    effects.extend(theirs.unwrap_or_default().as_array().cloned().unwrap_or_default());
+    put("effects", if effects.is_empty() { Value::Null } else { json!(effects) });
+    // Times count from where the element begins, which can be before the scene.
+    let times: Vec<f64> = seconds.iter().map(|second| rounded(second - first.begins)).collect();
+    let motion = varied(&|other, _| {
+        let mut all = first.motion().as_array().cloned().unwrap_or_default();
+        all.extend(light.motion(&shine, &times));
+        if let Some(path) = &path {
+            let ends = [first.window.0, first.window.1].map(|second| rounded(second - first.begins));
+            let times: Vec<f64> = std::iter::once(ends[0]).chain(times.iter().copied()).chain([ends[1]]).collect();
+            all.push(led(&way, &path.shapes, &times, |shape| mask(shape, &grid, &lie, other, feather)));
+        }
+        if all.is_empty() {
+            Value::Null
+        } else {
+            json!(all)
+        }
+    });
+    put("motion", motion);
 
     let after = judged.takes.last().map_or(&first.anchor, |last| &last.id);
     let value = json!({ "after": after, "element": element });
@@ -388,18 +517,44 @@ pub fn plan(p: &Project, wish: &Wish) -> Result<Result<Plan, Finding>> {
     if first.is_mixed {
         notices.push(format!("\"{}\" comes with a transition, and the second take is there at once: begin it later with `from`, or put both into a scene of their own", first.id));
     }
-    let edge = missing_edge(first, &lie, &grid, &field.new, judged.format);
-    let closer = edge.as_ref().and_then(|(_, camera)| camera.clone());
-    notices.extend(edge.map(|(told, _)| told));
+    // Every format shows another part of the picture, with other edges.
+    let mut boxes = Vec::new();
+    for name in &order {
+        let (other, own, format) = &places[name];
+        let there = |p: [f64; 2]| lie.at(other.share(p));
+        let words = if order.len() > 1 { format!("in the format \"{name}\" ") } else { String::new() };
+        let is_seen = |p: [f64; 2]| shown.is_some_and(|shape| shape.shows(grid.cell(there(p))));
+        notices.extend(beyond(own, other, is_seen, *format).map(|told| format!("{words}{told}")));
+        let is_person = |p: [f64; 2]| {
+            let [x, y] = grid.cell(there(p));
+            x >= 0.0 && y >= 0.0 && x < grid.w as f32 && y < grid.h as f32 && field.new[y as usize * grid.w + x as usize]
+        };
+        let edge = missing_edge(own, other, &Grid::over(own, *format), is_person, *format);
+        boxes.push(edge.as_ref().map(|(_, area)| *area));
+        notices.extend(edge.map(|(told, _)| format!("{words}{told}")));
+    }
+    let closer = boxes.iter().flatten().all(Option::is_some) && boxes.iter().any(Option::is_some);
+    let closer = closer.then(|| {
+        let whole = |name: &String| [0.0, 0.0, places[name].2 .0, places[name].2 .1];
+        let all = order.iter().zip(&boxes).map(|(name, area)| (name.clone(), json!(area.flatten().unwrap_or_else(|| whole(name)))));
+        let areas: Map<String, Value> = all.collect();
+        let area = if areas.len() == 1 { areas[&order[0]].clone() } else { Value::Object(areas) };
+        json!([{ "at": 0, "box": area, "size": 1, "length": 0 }])
+    });
+    if let Some(camera) = &closer {
+        notices.push(format!("go a little closer to both with the scene's `camera`, and no edge is missing: {camera}"));
+    }
     let nth = judged.takes.len() + 2;
     let told = json!({
         "id": id, "path": format!("{list}/{id}"), "take": nth, "src": src, "in": from,
         "shift": { "x": tenth(centre_way(&lie, &base)[0]), "y": tenth(centre_way(&lie, &base)[1]), "most": tenth(if is_moved { away * pixels } else { 0.0 }),
             "rotation": rounded(lie.turn), "scale": rounded(lie.rect[2] / base.rect[2]) },
         "fit": { "sure": hundredth(f64::from(sure)), "background": hundredth(f64::from(light.same)) },
-        "by": match seam.map(|seam| seam.shape) { None => "cutout", Some(Shape::Line { .. }) => "line", Some(_) => "rectangle" }, "why": why,
-        "seam": seam.map(|seam| json!({ "margin": (f64::from(seam.margin.min(1e4)) * grid.step).round(), "feather": feather, "difference": tenth(f64::from(seam.apart)) })),
-        "light": { "difference": tenth(f64::from(light.before)), "left": tenth(f64::from(light.after)), "corrected": light.written.is_some() },
+        "by": match shown { None => "cutout", Some(Shape::Line { .. }) => "line", Some(_) => "rectangle" }, "why": why,
+        "seam": margin.map(|margin| json!({ "margin": pixels_of(margin).round(), "feather": feather, "moves": path.is_some(),
+            "difference": tenth(f64::from(seam.map_or_else(|| path.as_ref().map_or(0.0, |path| path.apart), |seam| seam.apart))),
+            "worst": seam.map(|seam| tenth(f64::from(seam.worst.0))) })),
+        "light": { "difference": tenth(f64::from(light.before)), "left": tenth(f64::from(light.after)), "corrected": light.is_written, "changes": light.is_changing() },
         "camera": closer,
     });
     Ok(Ok(Plan { ops: vec![serde_json::from_value(op)?], told, notices }))
@@ -460,11 +615,15 @@ struct First {
     is_arranged: bool,
     /// Seconds of the scene.
     window: (f64, f64),
+    /// Where its motion counts from, which can be before the scene.
+    begins: f64,
     src: String,
     from: f64,
     speed: Option<Speed>,
     focus: Focus,
     look: Option<Look>,
+    /// Its effects that change the light, as `clone` writes them.
+    lights: Vec<model::Effect>,
     stencil: Option<crate::model::Stencil>,
     sound: bool,
     is_steady: bool,
@@ -597,11 +756,21 @@ fn first_of(
         parent: parts(parent).map_or_else(Rect::default, |parent| parent.rect),
         is_arranged: parts(parent).is_some_and(arranges) || anchor.contains('/'),
         window: (moves.window.0.max(0.0), moves.window.1.min(end)),
+        begins: moves.window.0,
         src: element.src.clone().unwrap_or_default(),
         from: element.r#in.unwrap_or_default(),
         speed: element.speed.clone(),
         focus: element.focus.clone().unwrap_or_default(),
         look: element.look.or(script.look),
+        lights: element
+            .effects
+            .iter()
+            .filter(|effect| effect.on && ["exposure", "white-balance"].contains(&effect.kind.as_str()))
+            .map(|effect| {
+                let changes = moves.changes.iter().filter(|(id, _)| *id == effect.id).map(|(_, change)| change.clone()).collect();
+                model::Effect { kind: effect.kind.clone(), values: effect.values.clone(), changes }
+            })
+            .collect(),
         stencil: moves.stencil.clone(),
         sound: element.sound.is_some(),
         is_steady: element.stabilize.is_some(),
@@ -626,6 +795,7 @@ fn first_of(
     let kind = transition.as_ref().map(|how| how.kind).filter(|_| start > 0.0);
     Ok(First {
         window: (start, stop),
+        begins: start,
         src: src.clone(),
         from: *r#in,
         speed: Speed::used(speed).cloned(),
@@ -728,8 +898,15 @@ impl First {
         let own = Box4::from_xywh(x, y, w, h);
         match &self.stencil {
             Some(stencil) => {
-                let placed = stencil::Placed::of(stencil, own, 0.0);
-                Seen::In(placed.path(own, own), placed.is_inverted())
+                let stencil = stencil.clone();
+                let is_moving = !stencil.how.changes.is_empty();
+                Seen::In(
+                    Box::new(move |t| {
+                        let placed = stencil::Placed::of(&stencil, own, t);
+                        (placed.path(own, own), placed.is_inverted())
+                    }),
+                    is_moving,
+                )
             }
             None if self.element.cutout.is_some() => Seen::People,
             None => Seen::All,
@@ -826,6 +1003,11 @@ impl Lie {
         [0, 1].map(|i| self.window[i] + (p[i] - self.rect[i]) / self.rect[i + 2] * self.window[i + 2])
     }
 
+    /// The place in the film at which a place of the picture is seen.
+    fn at(&self, share: [f64; 2]) -> [f64; 2] {
+        self.outside([0, 1].map(|i| self.rect[i] + (share[i] - self.window[i]) / self.window[i + 2] * self.rect[i + 2]))
+    }
+
     /// Whether the box covers a place.
     fn within(&self, p: [f64; 2]) -> bool {
         let p = self.inside(p);
@@ -892,6 +1074,10 @@ impl Grid {
         [self.x + f64::from(x) * self.step, self.y + f64::from(y) * self.step]
     }
 
+    fn cell(&self, [x, y]: [f64; 2]) -> [f32; 2] {
+        [((x - self.x) / self.step) as f32, ((y - self.y) / self.step) as f32]
+    }
+
     fn middle(&self, i: usize) -> [f64; 2] {
         self.place([(i % self.w) as f32 + 0.5, (i / self.w) as f32 + 0.5])
     }
@@ -905,9 +1091,15 @@ impl Grid {
 
 enum Seen {
     All,
-    /// In this outline, or outside of it.
-    In(Outline, bool),
+    /// In this outline, or outside of it, at a second of the scene; and whether that changes.
+    In(Box<dyn Fn(f64) -> (Outline, bool) + Sync>, bool),
     People,
+}
+
+impl Seen {
+    fn is_moving(&self) -> bool {
+        matches!(self, Seen::In(_, true))
+    }
 }
 
 struct Layer {
@@ -915,18 +1107,36 @@ struct Layer {
     lie: Lie,
     seen: Seen,
     look: Look,
+    lights: Vec<model::Effect>,
     window: (f64, f64),
 }
 
 impl Layer {
-    fn shows(&self, p: [f64; 2]) -> bool {
-        match &self.seen {
-            Seen::All | Seen::People => true,
-            Seen::In(outline, is_inverted) => {
-                let [x, y] = self.lie.inside(p);
-                outline.contains(Point::new(x as f32, y as f32)) != *is_inverted
-            }
+    /// The cells of the grid that show it at a second of the scene.
+    fn shown(&self, grid: &Grid, second: f64) -> Vec<bool> {
+        let all = grid.w * grid.h;
+        let Seen::In(outline, _) = &self.seen else { return vec![true; all] };
+        let (outline, is_inverted) = outline(second);
+        let is_in = |i: usize| {
+            let [x, y] = self.lie.inside(grid.middle(i));
+            outline.contains(Point::new(x as f32, y as f32)) != is_inverted
+        };
+        (0..all).map(is_in).collect()
+    }
+
+    /// What its own light does to red, green and blue at a second of the scene.
+    fn gains(&self, second: f64) -> [f32; 3] {
+        let mut all = [1.0; 3];
+        for effect in &self.lights {
+            let Some(spec) = effects::named(&effect.kind) else { continue };
+            let given = effect.values_at(spec.params, second);
+            let own = match effect.kind.as_str() {
+                "exposure" => [given.n("stops").exp2(); 3],
+                _ => effects::daylight_gains(given.n("temperature"), given.n("tint")),
+            };
+            (0..3).for_each(|c| all[c] *= own[c]);
         }
+        all
     }
 }
 
@@ -953,93 +1163,242 @@ fn levels(a: [f32; 3], b: [f32; 3]) -> f32 {
     255.0 * ((a[0] - b[0]).abs() + 0.5 * ((a[1] - b[1]).abs() + (a[2] - b[2]).abs()))
 }
 
-/// How the light of the second take differs, and what corrects it.
+/// A colour under other light, as the effects `exposure` and `white-balance` do it.
+fn lit([y, u, v]: [f32; 3], gains: [f32; 3]) -> [f32; 3] {
+    if gains == [1.0; 3] {
+        return [y, u, v];
+    }
+    let (r, b) = (y + 1.5748 * v, y + 1.8556 * u);
+    let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+    let [r, g, b] = [(r, gains[0]), (g, gains[1]), (b, gains[2])].map(|(x, gain)| effects::lit(x.clamp(0.0, 1.0), gain, false).min(1.0));
+    parted([b * 255.0, g * 255.0, r * 255.0])
+}
+
+/// The value below which half of the weight lies.
+fn middle_of(mut all: Vec<(f32, f32)>) -> Option<f32> {
+    all.retain(|(value, weight)| *weight > 0.0 && value.is_finite());
+    all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let half = all.iter().map(|(_, weight)| f64::from(*weight)).sum::<f64>() / 2.0;
+    let mut sum = 0.0;
+    all.iter()
+        .find(|(_, weight)| {
+            sum += f64::from(*weight);
+            sum >= half
+        })
+        .map(|(value, _)| *value)
+}
+
+/// Whether a place is only darker, as in a shadow: all colours by the same share, and not nearly black.
+fn is_shaded(old: [f32; 3], new: [f32; 3]) -> bool {
+    let share = |c: usize| {
+        let of = |[y, u, v]: [f32; 3]| {
+            let (r, b) = (y + 1.5748 * v, y + 1.8556 * u);
+            [r, (y - 0.2126 * r - 0.0722 * b) / 0.7152, b][c]
+        };
+        of(new) / of(old).max(0.02)
+    };
+    let all = [share(0), share(1), share(2)];
+    let (least, most) = all.iter().fold((f32::MAX, f32::MIN), |(a, b), share| (a.min(*share), b.max(*share)));
+    least > 0.35 && most < 0.98 && most - least < 0.1
+}
+
+/// How the light of the second take differs, and what corrects it: more or less light, which can change with every moment as clouds
+/// and cameras change it, and a white balance for all of it. Both do to a picture what the camera did, so they fit every wall.
 struct Light {
-    /// What the second take gets, and whether that has to be written.
-    look: Look,
-    written: Option<Look>,
-    /// The share of the background that looks the same afterwards.
+    /// For every moment of the takes.
+    stops: Vec<f64>,
+    temperature: f64,
+    tint: f64,
+    is_written: bool,
+    /// The share of the background that looks the same afterwards, and how much of the picture that is.
     same: f32,
-    /// How far the light is off on average, in levels, before and after.
+    room: f32,
+    /// How far the light is off where it is worst, in levels, before and after.
     before: f32,
     after: f32,
 }
 
 impl Light {
-    /// `pairs` are the same places in both takes; `base` is what the first one gets.
-    fn between(pairs: &[([f32; 3], [f32; 3])], base: Look) -> Light {
-        let off = |look: &Look| {
-            let mut sum = [0.0f64; 3];
-            for (old, new) in pairs {
-                let (old, new) = (looked(*old, &base), looked(*new, look));
-                (0..3).for_each(|c| sum[c] += f64::from(new[c] - old[c]) * 255.0 / pairs.len() as f64);
+    /// Between what is seen at the same places and moments. `weigh` says how much a cell counts, which is nothing where people are.
+    /// What differs for another reason, such as a shadow, has no say, because it is the middle one of all answers that counts.
+    fn between(olds: &[Vec<Option<[f32; 3]>>], news: &[Vec<Option<[f32; 3]>>], weigh: &(dyn Fn(usize, usize) -> f32 + Sync)) -> Light {
+        type Cell = (f32, [f32; 3], [f32; 3]);
+        let moments: Vec<usize> = (0..olds.len()).collect();
+        let cells = |m: usize| -> Vec<Cell> {
+            let all = olds[m].iter().zip(&news[m]).enumerate();
+            all.filter_map(|(i, (old, new))| Some((weigh(m, i), (*old)?, (*new)?))).filter(|(weight, ..)| *weight > 0.0).collect()
+        };
+        let all: Vec<Vec<Cell>> = crate::vision::at_once(&moments, |m| cells(*m));
+        let count: usize = all.iter().map(Vec::len).sum();
+        let room = count as f32 / olds.iter().map(Vec::len).sum::<usize>().max(1) as f32;
+        let none = |same: f32, before: f32| Light {
+            stops: vec![0.0; olds.len()],
+            temperature: 0.0,
+            tint: 0.0,
+            is_written: false,
+            same,
+            room,
+            before,
+            after: before,
+        };
+        // As light, and only what is neither cut off at white nor lost in the dark.
+        let light = |colour: [f32; 3]| -> Option<[f32; 3]> {
+            let [y, u, v] = colour;
+            let (r, b) = (y + 1.5748 * v, y + 1.8556 * u);
+            let all = [r, (y - 0.2126 * r - 0.0722 * b) / 0.7152, b];
+            all.iter().all(|x| (0.06..0.97).contains(x)).then(|| all.map(effects::to_light))
+        };
+        let luma = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        // Of a long take every so many-th cell will do.
+        let some = (count / 200_000).max(1);
+        let clear: Vec<(f32, [f32; 3], [f32; 3])> = all
+            .iter()
+            .flatten()
+            .step_by(some)
+            .filter_map(|(weight, old, new)| Some((weight * new[0], light(*old)?, light(*new)?)))
+            .collect();
+        let ratio = |a: usize, b: usize| {
+            middle_of(clear.iter().map(|(weight, old, new)| ((old[a] / new[a] / (old[b] / new[b])).ln(), *weight)).collect())
+        };
+        // How far each moment is off, as the middle one of all differences: a mean would count a shadow too.
+        let off = |gains: &(dyn Fn(usize) -> [f32; 3] + Sync)| {
+            let one = |m: &usize| {
+                let pairs: Vec<_> = all[*m]
+                    .iter()
+                    .step_by((all[*m].len() / 8000).max(1))
+                    .map(|(weight, old, new)| (*weight, *old, lit(*new, gains(*m))))
+                    .collect();
+                let part = |c: usize| {
+                    middle_of(pairs.iter().map(|(weight, old, new)| (new[c] - old[c], *weight)).collect()).unwrap_or(0.0).abs() * 255.0
+                };
+                (0..3).map(part).fold(0.0, f32::max)
+            };
+            crate::vision::at_once(&moments, one).into_iter().fold(0.0, f32::max)
+        };
+        let same = |gains: &(dyn Fn(usize) -> [f32; 3] + Sync)| {
+            let (mut same, mut whole) = (0.0, 0.0f64);
+            for (m, cells) in all.iter().enumerate() {
+                let gains = gains(m);
+                for (weight, old, new) in cells.iter().step_by(some) {
+                    whole += f64::from(*weight);
+                    same += if levels(*old, lit(*new, gains)) < LEVELS { f64::from(*weight) } else { 0.0 };
+                }
             }
-            sum.map(|sum| sum.abs() as f32)
+            (same / whole.max(1e-9)) as f32
         };
-        let share = |look: &Look| {
-            let is_same = |(old, new): &&([f32; 3], [f32; 3])| levels(looked(*old, &base), looked(*new, look)) < LEVELS;
-            pairs.iter().filter(is_same).count() as f32 / pairs.len().max(1) as f32
+        let still = |_: usize| [1.0; 3];
+        let before = off(&still);
+        let (Some(warmer), Some(greener)) = (ratio(0, 2), ratio(1, 0)) else { return none(same(&still), before) };
+        if clear.len() < 100 {
+            return none(same(&still), before);
+        }
+
+        // The temperature by red against blue, which the tint does not change, and then the tint by what is missing in green.
+        let (mut low, mut high) = (-1.0f32, 1.0f32);
+        let balance = |temperature: f32| effects::daylight_gains(temperature, 0.0);
+        for _ in 0..24 {
+            let middle = (low + high) / 2.0;
+            let [r, _, b] = balance(middle);
+            if (r / b).ln() < warmer {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+        let temperature = rounded(f64::from(low + high) / 2.0);
+        let [r, g, _] = balance(temperature as f32);
+        let tint = rounded(f64::from((-2.0 * (greener - (g / r).ln()) / std::f32::consts::LN_2).clamp(-1.0, 1.0)));
+        let gains = effects::daylight_gains(temperature as f32, tint as f32);
+        let more = |cells: &mut dyn Iterator<Item = &Cell>| {
+            let of = |(weight, old, new): &Cell| {
+                let (old, new) = (light(*old)?, light(*new)?);
+                Some(((luma(old) / luma([new[0] * gains[0], new[1] * gains[1], new[2] * gains[2]])).log2(), weight * luma(new)))
+            };
+            middle_of(cells.filter_map(of).collect())
         };
-        let worst = |off: [f32; 3]| off.into_iter().fold(0.0, f32::max);
-        let before = worst(off(&base));
-        if pairs.len() < 100 {
-            return Light { look: base, written: None, same: share(&base), before, after: before };
+        let whole = more(&mut all.iter().flatten().step_by(some)).unwrap_or(0.0);
+        let one = |m: &usize| more(&mut all[*m].iter()).unwrap_or(whole);
+        let mut stops: Vec<f64> =
+            crate::vision::at_once(&moments, one).into_iter().map(|stops| f64::from(stops.clamp(-10.0, 10.0))).collect();
+        let (least, most) = stops.iter().fold((f64::MAX, f64::MIN), |(a, b), stops| (a.min(*stops), b.max(*stops)));
+        if most - least < 2.0 * STEADY {
+            stops.fill(f64::from(whole));
         }
-        // What differs for another reason, such as leaves in the wind, is left out more and more.
-        let mut look = base;
-        for round in 0..5 {
-            let error = |(old, new): &([f32; 3], [f32; 3])| levels(looked(*old, &base), looked(*new, &look));
-            let mut errors: Vec<f32> = pairs.iter().map(error).collect();
-            let middle = errors.len() / 2;
-            let limit = if round == 0 { f32::MAX } else { errors.select_nth_unstable_by(middle, f32::total_cmp).1.max(1.0) * 2.5 };
-            let used: Vec<_> = pairs.iter().filter(|pair| error(pair) <= limit).collect();
-            look = fitted(&used, &base);
+        stops.iter_mut().for_each(|stops| *stops = rounded(*stops));
+        let gained = |m: usize| gains.map(|gain| gain * (stops[m] as f32).exp2());
+        let after = off(&gained);
+        if before < UNSEEN || after > before * 0.8 {
+            return none(same(&still), before);
         }
-        let after = worst(off(&look));
-        // Two places that have nothing in common can also be brought to the same mean.
-        let is_better = before >= UNSEEN && after < before * 0.8;
-        let look = if is_better { look } else { base };
-        Light { look, written: is_better.then_some(look), same: share(&look), before, after: if is_better { after } else { before } }
+        Light { same: same(&gained), room, before, after, is_written: true, temperature, tint, stops }
+    }
+
+    fn gains(&self, moment: usize) -> [f32; 3] {
+        if !self.is_written {
+            return [1.0; 3];
+        }
+        effects::daylight_gains(self.temperature as f32, self.tint as f32).map(|gain| gain * (self.stops[moment] as f32).exp2())
+    }
+
+    fn is_changing(&self) -> bool {
+        self.stops.windows(2).any(|two| two[0] != two[1])
+    }
+
+    /// With these ids.
+    fn effects(&self, light: &str, balance: &str) -> Vec<Value> {
+        let mut all = Vec::new();
+        if self.is_written && (self.is_changing() || self.stops[0].abs() >= STEADY / 2.0) {
+            all.push(json!({ "id": light, "kind": "exposure", "stops": self.stops[0], "soft": false }));
+        }
+        if self.is_written && self.temperature.abs().max(self.tint.abs()) >= 0.01 {
+            all.push(json!({ "id": balance, "kind": "white-balance", "temperature": self.temperature, "tint": self.tint }));
+        }
+        all
+    }
+
+    /// `times` are those of the moments, from where the element begins.
+    fn motion(&self, id: &str, times: &[f64]) -> Option<Value> {
+        // The first and the last moment are half a step away from the ends, and the light goes on until there.
+        let mut points: Vec<[f64; 2]> = times.iter().zip(&self.stops).map(|(time, stops)| [*time, *stops]).collect();
+        if let [a, b, .., c, d] = points[..] {
+            let on = |from: [f64; 2], to: [f64; 2]| [0, 1].map(|i| rounded(to[i] + (to[i] - from[i]) / 2.0));
+            points.insert(0, on(b, a));
+            points.push(on(c, d));
+        }
+        let keys: Vec<Value> = fewest(&points, STEADY / 2.0).into_iter().map(|i| json!([points[i][0], points[i][1], "none"])).collect();
+        self.is_changing().then(|| json!({ "id": id, "tracks": { format!("{id}.stops"): keys } }))
     }
 }
 
-/// The look that brings the second colours nearest to the first ones, as they are shown: least squares, with a slight pull towards
-/// what the first ones get.
-fn fitted(pairs: &[&([f32; 3], [f32; 3])], base: &Look) -> Look {
-    /// `a * p + b * q` nearest to `c`, for rows of a, b and c.
-    fn solved(rows: impl Iterator<Item = [f64; 3]>, start: [f64; 2], pull: [f64; 2]) -> [f64; 2] {
-        let (mut aa, mut ab, mut bb, mut ac, mut bc) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        let mut count = 0.0;
-        for [a, b, c] in rows {
-            let c = c - a * start[0] - b * start[1];
-            (aa, ab, bb, ac, bc) = (aa + a * a, ab + a * b, bb + b * b, ac + a * c, bc + b * c);
-            count += 1.0;
+/// The points of a line that are needed so that none of the others is off by more than `most`.
+fn fewest<const N: usize>(points: &[[f64; N]], most: f64) -> Vec<usize> {
+    let mut kept = vec![0, points.len() - 1];
+    let mut parts = vec![(0, points.len() - 1)];
+    while let Some((start, end)) = parts.pop() {
+        let (a, b) = (points[start], points[end]);
+        let off = |i: &usize| {
+            let share = (points[*i][0] - a[0]) / (b[0] - a[0]).max(1e-9);
+            (1..N).map(|n| (points[*i][n] - a[n] - share * (b[n] - a[n])).abs()).fold(0.0, f64::max)
+        };
+        if let Some(far) = (start + 1..end).max_by(|i, j| off(i).total_cmp(&off(j))).filter(|i| off(i) > most) {
+            kept.push(far);
+            parts.extend([(start, far), (far, end)]);
         }
-        (aa, bb) = (aa + pull[0] * count, bb + pull[1] * count);
-        let whole = aa * bb - ab * ab;
-        if whole.abs() < 1e-12 {
-            return start;
-        }
-        [start[0] + (ac * bb - bc * ab) / whole, start[1] + (bc * aa - ac * ab) / whole]
     }
-    // Near black and white nothing can be told, because the recording was cut off there.
-    let clear = pairs.iter().filter(|(old, new)| (0.03..0.97).contains(&old[0]) && (0.03..0.97).contains(&new[0]));
-    let light = clear.map(|(old, new)| {
-        let (goal, y) = (f64::from(looked(*old, base)[0]), f64::from(new[0]));
-        [y * y * (3.0 - 2.0 * y) - y, 2.0 * y * (1.0 - y), goal - y]
-    });
-    let [contrast, brightness] = solved(light, [base.contrast, base.brightness], [2e-6, 2e-6]);
-    let colour = pairs.iter().flat_map(|(old, new)| {
-        let goal = looked(*old, base);
-        [[f64::from(new[1]), -20.0 / 224.0, goal[1].into()], [f64::from(new[2]), 20.0 / 224.0, goal[2].into()]]
-    });
-    let [saturation, warmth] = solved(colour, [base.saturation, base.warmth], [2e-5, 1e-6]);
-    Look {
-        contrast: rounded(contrast.clamp(-1.0, 1.0)),
-        saturation: rounded(saturation.clamp(0.0, 3.0)),
-        brightness: rounded(brightness.clamp(-1.0, 1.0)),
-        warmth: rounded(warmth.clamp(-1.0, 1.0)),
-    }
+    kept.sort_unstable();
+    kept.dedup();
+    kept
+}
+
+/// How different two takes are in every cell, over all moments. Somebody who crosses a place for one moment counts too, although the
+/// mean over a long take hardly shows them.
+fn over_time(apart: &[Vec<f32>]) -> Vec<f32> {
+    let cells = apart.first().map_or(0, Vec::len);
+    let one = |i: usize| {
+        let (sum, most) = apart.iter().fold((0.0, 0.0f32), |(sum, most), own| (sum + own[i] * own[i], most.max(own[i])));
+        (sum / apart.len() as f32).sqrt().max(most * 0.35)
+    };
+    (0..cells).map(one).collect()
 }
 
 // ---------- What is written
@@ -1077,61 +1436,146 @@ fn mask(shape: Shape, grid: &Grid, judged: &Lie, other: &Lie, feather: f64) -> V
     }
 }
 
-/// Who of the new take is cut out: the only person, or the one who is not in the picture yet.
-fn cutout(grid: &Grid, lie: &Lie, new: &Take, people: &[Vec<bool>], most: &[f32], second: impl Fn(usize) -> f64) -> Value {
+/// The way of a line, as an entry of motion with as few keyframes as it needs.
+fn led(id: &str, shapes: &[Shape], times: &[f64], mask: impl Fn(Shape) -> Value) -> Value {
+    let points: Vec<[f64; 3]> = shapes
+        .iter()
+        .zip(times)
+        .map(|(shape, time)| {
+            let mask = mask(*shape);
+            [*time, mask["x"].as_f64().unwrap_or(0.5), mask["y"].as_f64().unwrap_or(0.5)]
+        })
+        .collect();
+    let keys = fewest(&points, 0.002);
+    let track = |n: usize| keys.iter().map(|i| json!([points[*i][0], points[*i][n], "none"])).collect::<Vec<_>>();
+    json!({ "id": id, "tracks": { "mask.x": track(1), "mask.y": track(2) } })
+}
+
+/// Who of the new take is cut out, and what to look at then. The only person is found by their face. If there are more, or if that
+/// misses a part of them, the box says who it is. It does so for everybody whose legs are seen, because what is found by a face ends at
+/// the hips, which are at `hips` in every look. `is_new` tells what the second take has at a place that is neither
+/// in the first nor a shadow.
+fn cutout(
+    grid: &Grid,
+    lie: &Lie,
+    (old, new): (&[Vec<bool>], &[Vec<bool>]),
+    (is_new, hips): (impl Fn(usize, usize) -> bool, impl Fn(usize) -> Vec<[f32; 2]>),
+    second: impl Fn(usize) -> f64,
+) -> (Value, Vec<String>) {
     struct Part {
         look: usize,
-        ends: [usize; 4],
-        size: usize,
-        own: f32,
+        cells: Vec<usize>,
+        /// The first and last column.
+        ends: (usize, usize),
     }
-    let mut all: Vec<Vec<Part>> = Vec::new();
-    for (look, mask) in people.iter().enumerate() {
+    let mut all: Vec<(Part, f32)> = Vec::new();
+    let (mut most, mut missed, mut whole, mut close) = (0, 0, 0, Vec::new());
+    for (look, (old, new)) in old.iter().zip(new).enumerate() {
+        let field = Field { w: grid.w, h: grid.h, old: old.clone(), new: new.clone(), apart: vec![0.0; new.len()] };
+        let is_close = new.contains(&true) && seam::best(&field, CLOSE, false).is_none();
+        if is_close {
+            close.push(second(look));
+        }
+        // What the networks missed of the old one, such as their legs, is the old one's.
+        let added: Vec<bool> = (0..new.len()).map(|i| is_new(look, i)).collect();
+        let (theirs, body) = seam::divided(&added, old, new, grid.w);
+        let (from_old, from_new) = (seam::distances(&theirs, grid.w, grid.h), seam::distances(new, grid.w, grid.h));
         let mut parts: Vec<Part> = Vec::new();
-        for cells in seam::parts(mask, grid.w).into_iter().filter(|cells| cells.len() >= 12) {
-            let (mut ends, mut own) = ([usize::MAX, usize::MAX, 0, 0], 0.0);
-            for i in &cells {
-                let (x, y) = (i % grid.w, i / grid.w);
-                ends = [ends[0].min(x), ends[1].min(y), ends[2].max(x + 1), ends[3].max(y + 1)];
-                own += f32::from(u8::from(most[*i] > 10.0));
-            }
+        for cells in seam::parts(&body, grid.w).into_iter().filter(|cells| cells.len() >= 12) {
+            let columns = cells.iter().map(|i| i % grid.w);
+            let ends = columns.fold((usize::MAX, 0), |(low, high), x| (low.min(x), high.max(x + 1)));
             // Legs below a railing belong to who stands behind it.
             let is_over = |part: &Part| {
-                part.ends[2].min(ends[2]) as f32 - part.ends[0].max(ends[0]) as f32
-                    > 0.5 * (part.ends[2] - part.ends[0]).min(ends[2] - ends[0]) as f32
+                let both = part.ends.1.min(ends.1) as f32 - part.ends.0.max(ends.0) as f32;
+                both > 0.5 * (part.ends.1 - part.ends.0).min(ends.1 - ends.0) as f32
             };
             match parts.iter_mut().find(|part| is_over(part)) {
                 Some(part) => {
-                    part.ends =
-                        [part.ends[0].min(ends[0]), part.ends[1].min(ends[1]), part.ends[2].max(ends[2]), part.ends[3].max(ends[3])];
-                    (part.size, part.own) = (part.size + cells.len(), part.own + own);
+                    part.ends = (part.ends.0.min(ends.0), part.ends.1.max(ends.1));
+                    part.cells.extend(cells);
                 }
-                None => parts.push(Part { look, ends, size: cells.len(), own }),
+                None => parts.push(Part { look, cells, ends }),
             }
         }
-        all.push(parts);
+        // Things that were moved are none of them.
+        parts.retain(|part| part.cells.iter().filter(|i| new[**i]).count() >= 12);
+        most = most.max(parts.len());
+        for part in parts {
+            let count = |is: &dyn Fn(usize) -> bool| part.cells.iter().filter(|i| is(**i)).count();
+            let own = count(&|i| added[i]) as f32;
+            whole += part.cells.len();
+            missed += count(&|i| from_new[i] > 2.0);
+            // Best is all of them, and nobody else near.
+            let room = part.cells.iter().map(|i| from_old[*i]).fold(f32::MAX, f32::min);
+            let worth = own * own / part.cells.len() as f32 * if is_close { 0.01 } else { 0.1 + (room / 12.0).min(1.0) };
+            all.push((part, worth));
+        }
     }
-    if all.iter().all(|parts| parts.len() <= 1) {
-        return json!("person");
+    let mut told =
+        vec!["a cutout does not take the shadow of the person along; look at their feet and at the edge of the hair".to_string()];
+    if let (Some(start), Some(end)) = (close.first(), close.last().filter(|_| close.len() < new.len())) {
+        told.push(format!("they are too close to each other between {start:.1} s and {end:.1} s of the file: a seam, with their shadows, needs seconds without that"));
     }
-    let Some(best) = all.iter().flatten().max_by(|a, b| (a.own * a.own / a.size as f32).total_cmp(&(b.own * b.own / b.size as f32))) else {
-        return json!("person");
+    let best = all.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(part, _)| part);
+    let has_legs = |part: &Part| {
+        let low = part.cells.iter().map(|i| i / grid.w).max().unwrap_or_default() as f32;
+        let is_own = |hip: &[f32; 2]| (part.ends.0 as f32..part.ends.1 as f32).contains(&hip[0]);
+        hips(part.look).iter().any(|hip| is_own(hip) && low > hip[1] + LEAST)
     };
-    let [left, top, right, low] = best.ends.map(|n| n as f32);
-    let (a, b) = (lie.share(grid.place([left, top])), lie.share(grid.place([right, low])));
+    let Some(best) = best.filter(|best| most > 1 || missed as f32 > 0.1 * whole as f32 || has_legs(best)) else {
+        return (json!("person"), told);
+    };
+    // Without single cells at its edges, such as the end of a shadow.
+    let ends = |of: &dyn Fn(usize) -> usize, count: usize| {
+        let mut sums = vec![0; count];
+        best.cells.iter().for_each(|i| sums[of(*i)] += 1);
+        let is_there = |n: &usize| sums[*n] >= 3;
+        ((0..count).find(is_there).unwrap_or(0) as f32, (0..count).rfind(is_there).map_or(count, |n| n + 1) as f32)
+    };
+    let ((left, right), (top, low)) = (ends(&|i| i % grid.w, grid.w), ends(&|i| i / grid.w, grid.h));
     let share = |n: f64| rounded(n.clamp(0.0, 1.0));
-    let (a, b) = (a.map(share), b.map(share));
-    json!({ "on": { "box": [a[0], a[1], rounded(b[0] - a[0]), rounded(b[1] - a[1])], "at": rounded(second(new.moment(best.look))) } })
+    let (a, b) = (lie.share(grid.place([left, top])).map(share), lie.share(grid.place([right, low])).map(share));
+    let area = [a[0], a[1], rounded(b[0] - a[0]), rounded(b[1] - a[1])];
+    (json!({ "on": { "box": area, "at": rounded(second(best.look)) } }), told)
+}
+
+/// The second take reaches beyond the box of the first where it was moved, and is seen there if the box is smaller than the film.
+fn beyond(first: &First, lie: &Lie, is_seen: impl Fn([f64; 2]) -> bool, format: (f64, f64)) -> Option<String> {
+    let Rect { x, y, w, h } = first.rect;
+    let [left, top, right, low] = [x, y, x + w, y + h].map(f64::from);
+    let mut most = 0.0f64;
+    for step in 0..=40 {
+        let share = f64::from(step) / 40.0;
+        let [x, y, w, h] = lie.rect;
+        for p in [[x + w * share, y], [x + w * share, y + h], [x, y + h * share], [x + w, y + h * share]].map(|p| lie.outside(p)) {
+            let far = (left - p[0]).max(p[0] - right).max(top - p[1]).max(p[1] - low);
+            if p[0] > 0.0 && p[1] > 0.0 && p[0] < format.0 && p[1] < format.1 && is_seen(p) {
+                most = most.max(far);
+            }
+        }
+    }
+    let told = || {
+        format!("the second take reaches up to {:.0} pixels beyond the box of \"{}\": put both into a group with `clip` and the size of that box", most.round().max(1.0), first.anchor)
+    };
+    (most > 0.7).then(told)
 }
 
 /// Where the second take was moved, a strip of its box is empty and shows the first one. That is seen only on a person who reaches
-/// the edge there.
-fn missing_edge(first: &First, lie: &Lie, grid: &Grid, people: &[bool], format: (f64, f64)) -> Option<(String, Option<Value>)> {
+/// the edge there. With it comes the part of the film that has no such strip.
+fn missing_edge(
+    first: &First,
+    lie: &Lie,
+    grid: &Grid,
+    is_person: impl Fn([f64; 2]) -> bool,
+    format: (f64, f64),
+) -> Option<(String, Option<[f64; 4]>)> {
     let [x, y, w, h] = lie.rect;
     let corners = [[x, y], [x + w, y], [x, y + h], [x + w, y + h]].map(|corner| lie.outside(corner));
     let (left, top) = (grid.x, grid.y);
     let (right, low) = (left + grid.w as f64 * grid.step, top + grid.h as f64 * grid.step);
-    let near = |is_there: &dyn Fn(usize, usize) -> bool| (0..people.len()).any(|i| people[i] && is_there(i % grid.w, i / grid.w));
+    let near = |is_there: &dyn Fn(usize, usize) -> bool| {
+        (0..grid.w * grid.h).any(|i| is_there(i % grid.w, i / grid.w) && is_person(grid.middle(i)))
+    };
     let strips = [
         (corners[0][0].max(corners[2][0]) - left, near(&|x, _| x < 3), "left"),
         (right - corners[1][0].min(corners[3][0]), near(&|x, _| x + 3 >= grid.w), "right"),
@@ -1148,8 +1592,7 @@ fn missing_edge(first: &First, lie: &Lie, grid: &Grid, people: &[bool], format: 
     }
     let share = strip / format.0.min(format.1);
     let area = [format.0 * share, format.1 * share, format.0 * (1.0 - 2.0 * share), format.1 * (1.0 - 2.0 * share)].map(tenth);
-    let camera = json!([{ "at": 0, "box": area, "size": 1, "length": 0 }]);
-    Some((format!("{told}: go a little closer to both with the scene's `camera`: {camera}"), Some(camera)))
+    Some((told, Some(area)))
 }
 
 #[cfg(test)]
@@ -1188,18 +1631,22 @@ mod tests {
 
     #[test]
     fn light_is_brought_to_that_of_the_first() {
+        let colour = |i: usize| parted([(i * 37 % 120 + 95) as f32, (i * 11 % 110 + 100) as f32, (i * 23 % 100 + 110) as f32]);
         let base = Look { contrast: 0.12, saturation: 1.07, brightness: 0.0, warmth: 0.06 };
-        let colour = |i: usize| parted([(i * 37 % 200 + 25) as f32, (i * 11 % 180 + 40) as f32, (i * 23 % 190 + 30) as f32]);
-        // Darker and bluer, and every tenth place has something else.
-        let pairs: Vec<_> = (0..4000)
-            .map(|i| {
-                let [y, u, v] = colour(i);
-                (if i % 10 == 0 { colour(i * 7 + 3) } else { [y, u, v] }, [y * 0.88, u * 0.88 + 0.01, v * 0.88 - 0.01])
-            })
+        // Darker, bluer and greener, less so with every moment, and every tenth place has something else.
+        let filmed = |m: usize, i: usize| lit(colour(i), [0.62, 0.68, 0.71].map(|gain| gain + 0.02 * m as f32));
+        let olds: Vec<Vec<_>> = (0..9)
+            .map(|_| (0..4000).map(|i| Some(looked(if i % 10 == 0 { colour(i * 7 + 3) } else { colour(i) }, &base))).collect())
             .collect();
-        let light = Light::between(&pairs, base);
-        assert!(light.before > 10.0 && light.after < 1.5 && light.same > 0.85, "{} {} {}", light.before, light.after, light.same);
-        let same: Vec<_> = (0..4000).map(|i| (colour(i), colour(i))).collect();
-        assert!(Light::between(&same, base).written.is_none());
+        let news: Vec<Vec<_>> = (0..9).map(|m| (0..4000).map(|i| Some(looked(filmed(m, i), &base))).collect()).collect();
+        let light = Light::between(&olds, &news, &|_, _| 1.0);
+        assert!(light.before > 20.0 && light.after < 2.0 && light.same > 0.85, "{} {} {}", light.before, light.after, light.same);
+        assert!(light.is_changing() && light.stops[0] - light.stops[8] > 0.2, "{:?}", light.stops);
+        let effects = light.effects("light", "balance");
+        assert!(light.temperature > 0.02 && effects.len() == 2, "{effects:?}");
+        // As evenly as it goes, two keyframes will do.
+        let times: Vec<f64> = (0..9).map(f64::from).collect();
+        assert!(light.motion("light", &times).unwrap()["tracks"]["light.stops"].as_array().unwrap().len() <= 4);
+        assert!(Light::between(&olds, &olds, &|_, _| 1.0).effects("light", "balance").is_empty());
     }
 }
