@@ -1,7 +1,7 @@
 //! Finds faces with YuNet (libfacedetection of Shiqi Yu, MIT), a small network of 53 000 numbers, and gives the same places as
 //! `cv2.FaceDetectorYN` of OpenCV.
 //!
-//! - `yunet.bin` holds nothing but the numbers, as `tools/pack.py` wrote them. What is done with them stands in `STEPS`.
+//! - `yunet.bin` holds nothing but the numbers, as `pack-yunet.py` wrote them. What is done with them stands in `STEPS`.
 //! - The channels of a point lie beside each other in blocks of 16, so that a loop over one block becomes one or two instructions.
 //!   As in `effects/rows.rs`, only functions with `#[multiversion(…)]`, and what is inlined into them, are compiled for wide
 //!   registers.
@@ -467,7 +467,7 @@ mod tests {
     use super::*;
 
     /// 112 x 112 points of a portrait of Eileen Collins by NASA, which is in the public domain.
-    const FACE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/face.bgr"));
+    const FACE: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/face.bgr"));
     const SIDE: usize = 112;
 
     /// A grey picture with the face in it, each time with its left upper corner, every how many points, and whether it is mirrored.
@@ -543,7 +543,7 @@ mod tests {
         for (w, h) in sides.into_iter().flat_map(|w| sides.map(|h| (w, h))) {
             finder.find(&Picture { w, h, bgr: &FACE[..w * h * 3] }, 0.0);
         }
-        for (w, h) in [(0, 0), (0, 5), (5, 0), (SIDE, SIDE + 1), (usize::MAX, usize::MAX), (usize::MAX, 1), (1 << 63, 2)] {
+        for (w, h) in [(0, 0), (0, 5), (5, 0), (SIDE, SIDE + 1), (usize::MAX, usize::MAX), (usize::MAX, 1), (usize::MAX / 2 + 1, 2)] {
             assert_eq!(finder.find(&Picture { w, h, bgr: FACE }, 0.0), []);
         }
         let picture = Picture { w: SIDE, h: SIDE, bgr: FACE };

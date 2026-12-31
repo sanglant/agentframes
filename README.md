@@ -137,6 +137,11 @@ Export times for one 59-second film on a Ryzen 7 8845HS (16 threads). The film i
 
 The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 4K was measured once.
 
+## Work of others in here
+
+- YuNet, the network that finds faces, by Shiqi Yu and others: its numbers (`src/vision/yunet.bin`) are part of the program, under the MIT license (`src/vision/LICENSE-YuNet`). They were taken from `face_detection_yunet_2023mar.onnx` of the OpenCV Zoo, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, by `src/vision/pack-yunet.py`. `tests/fixtures/face.bgr` is cut out of a portrait of Eileen Collins by NASA, which is in the public domain.
+- Jost, the font of the first film, under the Open Font License (`tests/fixtures/fonts/OFL.txt`).
+
 ## Limits
 
 - HyperFrames HTML is not converted. The test film was transcribed by hand, and that is the main cost of using the engine.
