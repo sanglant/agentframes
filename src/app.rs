@@ -1194,6 +1194,21 @@ pub fn draft(
     film::quick(&p, &film::output(&p, output)?, seconds, width, area, is_clear)
 }
 
+/// Like `draft`, but at once, also where a clip has just been cut or got another speed. Tells whether it differs from what `draft`
+/// gives once the clip is prepared.
+pub fn soon(
+    dir: &Path,
+    output: Option<&str>,
+    seconds: f64,
+    width: usize,
+    area: Option<[f32; 4]>,
+    is_clear: bool,
+    ops: Value,
+) -> Result<(Vec<u8>, bool)> {
+    let p = drafted(dir, ops)?;
+    film::soon(&p, &film::output(&p, output)?, seconds, width, area, is_clear)
+}
+
 pub fn draft_boxes(dir: &Path, output: Option<&str>, seconds: f64, ops: Value) -> Result<Value> {
     placed_at(&drafted(dir, ops)?, output, seconds)
 }

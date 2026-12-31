@@ -230,7 +230,14 @@ impl Editor {
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;
-                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, false, json!([]))?;
+                let area = word("area").map(area).transpose()?;
+                if word("soon").is_some() {
+                    let (body, is_rough) = app::soon(dir, word("output"), time, width, area, false, json!([]))?;
+                    // This status tells the page that the exact picture still has to be made.
+                    let status = if is_rough { "203 Non-Authoritative Information" } else { "200 OK" };
+                    return Ok(Answer { status, kind: "image/jpeg", body });
+                }
+                let body = app::draft(dir, word("output"), time, width, area, false, json!([]))?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/edit") => {
@@ -325,7 +332,7 @@ impl Editor {
         }
         let width = asked["w"].as_u64().unwrap_or(1280) as usize;
         let is_clear = asked["clear"] == true;
-        let body = app::draft(dir, output, time, width, asked["area"].as_str().map(area).transpose()?, is_clear, ops)?;
+        let (body, _) = app::soon(dir, output, time, width, asked["area"].as_str().map(area).transpose()?, is_clear, ops)?;
         Ok(Answer { status: "200 OK", kind: if is_clear { "image/png" } else { "image/jpeg" }, body })
     }
 
