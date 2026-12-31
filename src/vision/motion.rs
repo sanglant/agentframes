@@ -283,6 +283,8 @@ struct Window {
 struct Pair {
     from: [f64; 2],
     to: [f64; 2],
+    /// How well the place is known in each direction (xx, xy, yy), at most 1: on an edge only across it.
+    known: [f64; 3],
 }
 
 /// The move of the background from one frame to the next, and how sure it is, from 0 to 1. Where there is nothing to go by (a
@@ -307,11 +309,15 @@ pub fn camera(before: &Pyramid, after: &Pyramid) -> (Shift, f32) {
     let Some((found, near)) = common_move(&pairs, long) else { return NOTHING };
     let share = near as f64 / most as f64;
     let sure = ((share - 0.15) / 0.35).clamp(0.0, 1.0) * (near as f64 / 16.0).min(1.0);
-    let shift = Shift::from(found);
     if near < 6 || sure <= 0.0 || !found.is_finite() {
         return NOTHING;
     }
-    (shift, sure as f32)
+    // A picture that stands still has no move at all, rather than a ten thousandth of a pixel.
+    let is_still = [[0.0, 0.0], [w as f64, h as f64]].into_iter().all(|[x, y]| {
+        let [to_x, to_y] = found.apply([x, y]);
+        (to_x - x).abs().max((to_y - y).abs()) < 1e-4
+    });
+    (if is_still { Shift::IDENTITY } else { found.into() }, sure as f32)
 }
 
 /// Corners and spots, at most one in each field of a grid (Shi-Tomasi).
@@ -489,12 +495,47 @@ fn cut<const N: usize, const TALL: usize>(level: &Level, x: f32, y: f32) -> [[f3
     out
 }
 
+/// As `cut`, but softer, with 4 x 4 pixels for each value (a cubic B-spline). The mean of two pixels is softer in the middle
+/// between them than close to one, which draws places towards the middle by up to a hundredth of a pixel, and over the frames
+/// of a slow move that adds up. This curve is equally soft everywhere.
+#[inline(always)]
+fn cut_well<const N: usize, const TALL: usize>(level: &Level, x: f32, y: f32) -> [[f32; N]; TALL] {
+    let x = (x + PAD as f32).max(1.0).min((level.w + 2 * PAD - N - 2) as f32);
+    let y = (y + PAD as f32).max(1.0).min((level.h + 2 * PAD - TALL - 2) as f32);
+    let (left, top) = (x as usize - 1, y as usize - 1);
+    let curve = |t: f32| {
+        let (square, cube) = (t * t, t * t * t);
+        let back = 1.0 - t;
+        let ends = [back * back * back / 6.0, cube / 6.0];
+        [ends[0], 2.0 / 3.0 - square + 0.5 * cube, 1.0 / 6.0 + 0.5 * (t + square - cube), ends[1]]
+    };
+    let (wide, tall) = (curve(x - 1.0 - left as f32), curve(y - 1.0 - top as f32));
+    let across = |y: usize| -> [f32; N] {
+        let part = |i: usize| -> &[i16; N] { level.row(y)[left + i..].first_chunk().expect("kept inside") };
+        let (a, b, c, d) = (part(0), part(1), part(2), part(3));
+        let mut out = [0.0; N];
+        for i in 0..N {
+            out[i] = a[i] as f32 * wide[0] + b[i] as f32 * wide[1] + c[i] as f32 * wide[2] + d[i] as f32 * wide[3];
+        }
+        out
+    };
+    let mut rows = [[0.0; N], across(top), across(top + 1), across(top + 2)];
+    let mut out = [[0.0; N]; TALL];
+    for (y, out) in out.iter_mut().enumerate() {
+        rows = [rows[1], rows[2], rows[3], across(top + 3 + y)];
+        for i in 0..N {
+            out[i] = rows[0][i] * tall[0] + rows[1][i] * tall[1] + rows[2][i] * tall[2] + rows[3][i] * tall[3];
+        }
+    }
+    out
+}
+
 impl Window {
     #[inline(always)]
-    fn around(level: &Level, x: f32, y: f32) -> Window {
+    fn around<const WELL: bool>(level: &Level, x: f32, y: f32) -> Window {
         const MORE: usize = WIDE + 2;
         let half = WIDE as f32 / 2.0 + 0.5;
-        let wide: [[f32; MORE]; MORE] = cut(level, x - half, y - half);
+        let wide: [[f32; MORE]; MORE] = if WELL { cut_well(level, x - half, y - half) } else { cut(level, x - half, y - half) };
         let mut window = Window {
             px: [[0.0; WIDE]; WIDE],
             right: [[0.0; WIDE]; WIDE],
@@ -538,9 +579,9 @@ impl Window {
 
     /// How alike the window is to the pixels around x, y, from -1 to 1, and the step that makes them fit better.
     #[inline(always)]
-    fn compare(&self, level: &Level, x: f32, y: f32) -> (f32, [f32; 2]) {
+    fn compare<const WELL: bool>(&self, level: &Level, x: f32, y: f32) -> (f32, [f32; 2]) {
         let half = WIDE as f32 / 2.0 - 0.5;
-        let other: [[f32; WIDE]; WIDE] = cut(level, x - half, y - half);
+        let other: [[f32; WIDE]; WIDE] = if WELL { cut_well(level, x - half, y - half) } else { cut(level, x - half, y - half) };
         let near = other[WIDE / 2][WIDE / 2];
         let mut sums = [[0.0; WIDE]; 5];
         for y in 0..WIDE {
@@ -566,9 +607,9 @@ impl Window {
     }
 
     #[inline(always)]
-    fn settle(&self, level: &Level, [mut x, mut y]: [f32; 2], turns: usize) -> [f32; 2] {
+    fn settle<const WELL: bool>(&self, level: &Level, [mut x, mut y]: [f32; 2], turns: usize) -> [f32; 2] {
         for _ in 0..turns {
-            let (_, [right, down]) = self.compare(level, x, y);
+            let (_, [right, down]) = self.compare::<WELL>(level, x, y);
             let (right, down) = (right.clamp(-3.0, 3.0), down.clamp(-3.0, 3.0));
             (x, y) = (x + right, y + down);
             if right * right + down * down < 1e-4 {
@@ -587,11 +628,11 @@ fn follow(before: &Pyramid, after: &Pyramid, points: &[[f32; 2]], starts: &[[f32
     let (w, h) = (before.levels[0].w as f32 - 1.0, before.levels[0].h as f32 - 1.0);
     for &[x, y] in points {
         let size = (1 << top) as f32;
-        let window = Window::around(&before.levels[top], x / size, y / size);
+        let window = Window::around::<false>(&before.levels[top], x / size, y / size);
         let mut best = (f32::MIN, [x, y]);
         for start in starts {
-            let to = window.settle(&after.levels[top], [(x + start[0]) / size, (y + start[1]) / size], 6);
-            let (alike, _) = window.compare(&after.levels[top], to[0], to[1]);
+            let to = window.settle::<false>(&after.levels[top], [(x + start[0]) / size, (y + start[1]) / size], 6);
+            let (alike, _) = window.compare::<false>(&after.levels[top], to[0], to[1]);
             if alike > best.0 {
                 best = (alike, [to[0] * size, to[1] * size]);
             }
@@ -599,24 +640,27 @@ fn follow(before: &Pyramid, after: &Pyramid, points: &[[f32; 2]], starts: &[[f32
         let mut to = best.1;
         for at in (0..top).rev() {
             let size = (1 << at) as f32;
-            let window = Window::around(&before.levels[at], x / size, y / size);
-            let found = window.settle(&after.levels[at], [to[0] / size, to[1] / size], if at == 0 { 8 } else { 6 });
+            let window = Window::around::<false>(&before.levels[at], x / size, y / size);
+            let found = window.settle::<false>(&after.levels[at], [to[0] / size, to[1] / size], 6);
             to = [found[0] * size, found[1] * size];
         }
         if !(to[0] >= 0.0 && to[1] >= 0.0 && to[0] <= w && to[1] <= h) {
             gone += 1;
             continue;
         }
-        let window = Window::around(&before.levels[0], x, y);
-        if window.compare(&after.levels[0], to[0], to[1]).0 < 0.6 {
+        let window = Window::around::<true>(&before.levels[0], x, y);
+        to = window.settle::<true>(&after.levels[0], to, 4);
+        if window.compare::<true>(&after.levels[0], to[0], to[1]).0 < 0.6 {
             continue;
         }
         // The way back has to end where it began.
-        let back = Window::around(&after.levels[0], to[0], to[1]).settle(&before.levels[0], [x, y], 4);
+        let back = Window::around::<false>(&after.levels[0], to[0], to[1]).settle::<false>(&before.levels[0], [x, y], 4);
         if (back[0] - x).powi(2) + (back[1] - y).powi(2) > 0.25 {
             continue;
         }
-        pairs.push(Pair { from: [x as f64, y as f64], to: [to[0] as f64, to[1] as f64] });
+        let [xx, xy, yy] = [window.xx, window.xy, window.yy].map(|value| value as f64);
+        let most = (xx + yy) * 0.5 + ((xx - yy) * (xx - yy) * 0.25 + xy * xy).sqrt() + 1e-3;
+        pairs.push(Pair { from: [x as f64, y as f64], to: [to[0] as f64, to[1] as f64], known: [xx, xy, yy].map(|value| value / most) });
     }
     gone
 }
@@ -683,7 +727,9 @@ fn common_move(pairs: &[Pair], long: f64) -> Option<(Exact, usize)> {
 
 fn off(pair: &Pair, shift: Exact) -> f64 {
     let [x, y] = shift.apply(pair.from);
-    (x - pair.to[0]).powi(2) + (y - pair.to[1]).powi(2)
+    let (x, y) = (x - pair.to[0], y - pair.to[1]);
+    let [xx, xy, yy] = pair.known;
+    (xx * x * x + 2.0 * xy * x * y + yy * y * y).max(0.0)
 }
 
 fn cost(pairs: &[Pair], shift: Exact, tight: f64, most: f64) -> f64 {
@@ -706,23 +752,58 @@ fn weighted(pairs: &[Pair], weight: impl Fn(&Pair) -> f64) -> Option<Exact> {
     if all.is_nan() || all < 1e-9 {
         return None;
     }
-    let mut middle = [0.0; 4];
+    let mut middle = [0.0; 2];
     for (pair, weight) in pairs.iter().zip(&weights) {
-        for (sum, value) in middle.iter_mut().zip([pair.from[0], pair.from[1], pair.to[0], pair.to[1]]) {
-            *sum += value * weight / all;
+        middle[0] += pair.from[0] * weight / all;
+        middle[1] += pair.from[1] * weight / all;
+    }
+    // In numbers near 1, so that none of the four gets lost beside the others.
+    let long = pairs.iter().fold(1.0f64, |long, pair| long.max((pair.from[0] - middle[0]).abs()).max((pair.from[1] - middle[1]).abs()));
+    let mut equations = Equations::default();
+    for (pair, weight) in pairs.iter().zip(&weights) {
+        let from = [(pair.from[0] - middle[0]) / long, (pair.from[1] - middle[1]) / long];
+        let [xx, xy, yy] = pair.known.map(|value| value * weight);
+        let (x, y) = (pair.to[0] - pair.from[0], pair.to[1] - pair.from[1]);
+        equations.add(from, [xx, xy, yy], [xx * x + xy * y, xy * x + yy * y]);
+    }
+    let [x, y, s, r] = equations.solve(1e-9 * all)?;
+    let (a, b) = (1.0 + s / long, r / long);
+    let [x, y] = [x + middle[0], y + middle[1]];
+    let shift = Exact { a, b, x: x - a * middle[0] + b * middle[1], y: y - b * middle[0] - a * middle[1] };
+    shift.is_finite().then_some(shift)
+}
+
+/// For the move (u + s x - r y, v + s y + r x) that fits best in many places x, y.
+#[derive(Default)]
+struct Equations {
+    matrix: [[f64; 4]; 4],
+    pull: [f64; 4],
+}
+
+impl Equations {
+    /// `known` says how much each direction counts (xx, xy, yy), and `pull` is that times the move seen here.
+    #[inline(always)]
+    fn add(&mut self, [x, y]: [f64; 2], [xx, xy, yy]: [f64; 3], [right, down]: [f64; 2]) {
+        let (s_x, s_y) = (xx * x + xy * y, xy * x + yy * y);
+        let (r_x, r_y) = (xy * x - xx * y, yy * x - xy * y);
+        let upper =
+            [[xx, xy, s_x, r_x], [0.0, yy, s_y, r_y], [0.0, 0.0, x * s_x + y * s_y, x * r_x + y * r_y], [0.0, 0.0, 0.0, x * r_y - y * r_x]];
+        let pull = [right, down, x * right + y * down, x * down - y * right];
+        for i in 0..4 {
+            for j in i..4 {
+                self.matrix[i][j] += upper[i][j];
+            }
+            self.pull[i] += pull[i];
         }
     }
-    let (mut same, mut cross, mut size) = (0.0, 0.0, 0.0);
-    for (pair, weight) in pairs.iter().zip(&weights) {
-        let (x, y) = (pair.from[0] - middle[0], pair.from[1] - middle[1]);
-        let (to_x, to_y) = (pair.to[0] - middle[2], pair.to[1] - middle[3]);
-        same += weight * (x * to_x + y * to_y);
-        cross += weight * (x * to_y - y * to_x);
-        size += weight * (x * x + y * y);
+
+    /// `more` keeps at zero what nothing is known about.
+    fn solve(mut self, more: f64) -> Option<[f64; 4]> {
+        for (i, row) in self.matrix.iter_mut().enumerate() {
+            row[i] += more;
+        }
+        solve(self.matrix, self.pull)
     }
-    let (a, b) = if size > 1e-6 { (same / size, cross / size) } else { (1.0, 0.0) };
-    let shift = Exact { a, b, x: middle[2] - a * middle[0] + b * middle[1], y: middle[3] - b * middle[0] - a * middle[1] };
-    shift.is_finite().then_some(shift)
 }
 
 // ---------------------------------------------------------------- one thing
@@ -752,16 +833,25 @@ struct Layer {
     step: f64,
     /// Middles of the blocks, in cells from the middle of the box.
     spots: Vec<[f32; 2]>,
-    /// How well each block has moved along with the thing so far, from 0 to 1.
+    /// How well each block has moved along with the thing lately, from 0 to 1.
     trust: Vec<f32>,
+    /// The mean square by which each cell was off so far.
+    offs: Vec<Cells>,
 }
 
-/// One block of a look, as a `Window` but smaller.
+type Cells = [[f32; SIDE]; SIDE];
+
+/// One block of a look, as a `Window` but smaller, and with a weight for each cell.
 #[derive(Clone, Debug)]
 struct Block {
-    px: [[f32; SIDE]; SIDE],
-    right: [[f32; SIDE]; SIDE],
-    down: [[f32; SIDE]; SIDE],
+    /// Values and slopes as they were read.
+    read: [Cells; 3],
+    weight: Cells,
+    all: f32,
+    /// Values and slopes without their means, times the weight.
+    px: Cells,
+    right: Cells,
+    down: Cells,
     power: f32,
     xx: f32,
     xy: f32,
@@ -824,13 +914,15 @@ pub struct Tracker {
     speed: [f64; 2],
     usual: f32,
     frame: usize,
+    /// How many frames `offs` of the layers knows.
+    learned: usize,
     lost_for: usize,
     /// Where the search through the whole picture goes on.
     turn: usize,
 }
 
 impl Tracker {
-    /// `area` is the box of the thing: x, y, width and height in pixels.
+    /// `area` is the box of the thing: x, y, width and height in pixels, so its middle is the place x + width / 2 - 0.5.
     pub fn new(first: &Pyramid, area: [f32; 4]) -> Tracker {
         let [w, h] = first.size().map(|size| size as f64);
         let [x, y, wide, tall] = area.map(|value| if value.is_finite() { (value as f64).clamp(-1e5, 1e5) } else { 0.0 });
@@ -847,6 +939,7 @@ impl Tracker {
             speed: [0.0; 2],
             usual: 0.9,
             frame: 0,
+            learned: 0,
             lost_for: 0,
             turn: 0,
         };
@@ -855,6 +948,7 @@ impl Tracker {
         tracker
     }
 
+    /// The frames have to come in their order, without the first one.
     pub fn next(&mut self, frame: &Pyramid) -> Seen {
         self.frame += 1;
         let found = if self.lost_for == 0 { self.go_on(frame) } else { self.find_again(frame) };
@@ -953,10 +1047,16 @@ impl Tracker {
         (self.place, self.lost_for) = (found.place, 0);
         self.usual += 0.05 * (found.sure - self.usual);
         self.looks[self.now].used = self.frame;
-        self.learn_trust(frame);
+        self.learn(frame, found);
         // All blocks fit worse: the thing itself looks different now, it is not just covered.
         if found.best < 0.86 && found.sure > 0.5 && !was_lost {
-            let look = self.look(frame, self.place);
+            let mut look = self.look(frame, self.place);
+            for (blocks, known) in look.blocks.iter_mut().zip(&self.looks[self.now].blocks) {
+                for (block, known) in blocks.iter_mut().zip(known) {
+                    block.weight = known.weight;
+                    block.sum_up();
+                }
+            }
             if self.looks.len() >= LOOKS {
                 let oldest = (1..self.looks.len()).filter(|&i| i != self.now).min_by_key(|&i| self.looks[i].used);
                 self.looks.remove(oldest.unwrap_or(1));
@@ -966,15 +1066,35 @@ impl Tracker {
         }
     }
 
-    fn learn_trust(&mut self, frame: &Pyramid) {
-        for (layer, blocks) in self.layers.iter_mut().zip(&self.looks[self.now].blocks) {
+    /// Finds out which blocks and cells go along with the thing.
+    fn learn(&mut self, frame: &Pyramid, found: Fit) {
+        // While something passes in front, nothing is learned about single cells.
+        let is_clear = found.best > 0.8 && found.sure > 0.75 * self.usual;
+        self.learned += usize::from(is_clear);
+        let share = 1.0 / self.learned.clamp(1, 40) as f32;
+        for (at, layer) in self.layers.iter_mut().enumerate() {
+            let blocks = &self.looks[self.now].blocks[at];
+            let view = View::new(frame, self.place, layer.step);
             let mut sums = vec![Sums::default(); blocks.len()];
-            compare(&View::new(frame, self.place, layer.step), &layer.spots, blocks, &mut sums);
+            compare(&view, &layer.spots, blocks, &mut sums);
             let gain = gain(blocks, &sums, &layer.trust);
             for ((trust, block), sums) in layer.trust.iter_mut().zip(blocks).zip(&sums) {
                 if block.is_seen && sums.is_seen {
                     let fits = if difference(block, sums, gain) < 0.6 { 1.0 } else { 0.1 };
                     *trust += 0.06 * (fits - *trust);
+                }
+            }
+            if is_clear {
+                learn_cells(&view, &layer.spots, blocks, gain, share, &mut layer.offs);
+            }
+        }
+        if is_clear && (self.learned == 4 || self.learned.is_multiple_of(10)) {
+            for (at, layer) in self.layers.iter().enumerate() {
+                let mut all: Vec<f32> = layer.offs.iter().flatten().flatten().copied().collect();
+                let half = all.len() / 2;
+                let normal = *all.select_nth_unstable_by(half, f32::total_cmp).1;
+                for look in &mut self.looks {
+                    look.blocks[at].iter_mut().zip(&layer.offs).for_each(|(block, offs)| block.weigh_by(offs, normal));
                 }
             }
         }
@@ -994,18 +1114,24 @@ impl Tracker {
     fn find_again(&mut self, frame: &Pyramid) -> Option<Fit> {
         let end = self.layers.len();
         let looks = if self.now == 0 { vec![0] } else { vec![self.now, 0] };
+        // Something that looks the same but is too far away for the time that has passed is another thing.
         let wide = self.size[0].max(self.size[1]) * self.place.scale();
-        let far = (wide * (0.5 + 0.05 * self.lost_for as f64)).min(1.5 * wide);
+        let far = (wide * (0.3 + 0.03 * self.lost_for as f64)).max(20.0).min(1.5 * wide.max(20.0));
+        let place = self.place;
+        let is_near = |fit: &Fit| (fit.place.x - place.x).hypot(fit.place.y - place.y) <= far;
         for look in looks {
             let starts = self.search_near(look, frame, self.place, far, 0.0);
             let Some(start) = self.best_start(look, frame, &starts) else { continue };
             let fit = self.fit(look, frame, start.place, 1.min(end - 1)..end);
-            if fit.sure > 0.55 && fit.best > 0.75 && self.is_possible(frame, fit.place) {
+            if fit.sure > 0.55 && fit.best > 0.75 && is_near(&fit) && self.is_possible(frame, fit.place) {
                 self.now = look;
                 return Some(fit);
             }
         }
-        let look = if self.lost_for % 2 == 0 { self.now } else { 0 };
+        if self.lost_for < 20 {
+            return None;
+        }
+        let look = if self.lost_for.is_multiple_of(2) { self.now } else { 0 };
         let starts = self.search_all(look, frame);
         let start = self.best_start(look, frame, &starts)?;
         let fit = self.fit(look, frame, start.place, 1.min(end - 1)..end);
@@ -1025,7 +1151,7 @@ impl Tracker {
         let view = View::new(frame, around, self.small_step);
         let canvas = view.canvas([-0.5 * (wide as f32 - 1.0), -0.5 * (tall as f32 - 1.0)], wide, tall);
         let mut scores = vec![0.0; (2 * reach + 1) * (2 * reach + 1)];
-        small.slide(&canvas, wide + WIDE, 2 * reach + 1, &mut scores);
+        slide(small, &canvas, wide + WIDE, 2 * reach + 1, &mut scores);
         let spots = peaks(&mut scores, 2 * reach + 1, 2, |x, y| {
             let far = (x as f32 - reach as f32).powi(2) + (y as f32 - reach as f32).powi(2);
             calm * far / (reach * reach) as f32
@@ -1060,7 +1186,7 @@ impl Tracker {
         let corner = [-0.5 * (wide as f32 - 1.0), first as f32 - 0.5 * ((small.rows + down) as f32 - 2.0)];
         let canvas = View::new(frame, around, self.small_step).canvas(corner, wide, tall);
         let mut scores = vec![0.0; across * rows];
-        small.slide(&canvas, wide + WIDE, across, &mut scores);
+        slide(small, &canvas, wide + WIDE, across, &mut scores);
         let spots = peaks(&mut scores, across, 3, |_, _| 0.0);
         let middle = [(across as f64 - 1.0) / 2.0, (down as f64 - 1.0) / 2.0];
         spots.into_iter().map(|[x, y]| self.moved(around, [x as f64 - middle[0], (y + first) as f64 - middle[1]])).collect()
@@ -1071,7 +1197,7 @@ impl Tracker {
 fn layers([wide, tall]: [f64; 2]) -> Vec<Layer> {
     let mut step = (wide * tall / (CELLS as f64 * BLOCKS)).sqrt().max(1.0);
     // A small or a narrow thing also needs some blocks next to each other.
-    step = step.min(wide.min(tall) / (2.5 * SIDE as f64)).max(0.5);
+    step = step.min(wide.min(tall) / (6.0 * SIDE as f64)).max(0.5);
     let mut layers = Vec::new();
     loop {
         let count = |size: f64| ((size / step / SIDE as f64).round() as usize).clamp(1, 48);
@@ -1082,8 +1208,8 @@ fn layers([wide, tall]: [f64; 2]) -> Vec<Layer> {
         };
         let spots: Vec<[f32; 2]> =
             (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).map(|(x, y)| [spread(x, cols, wide), spread(y, rows, tall)]).collect();
-        let trust = vec![1.0; spots.len()];
-        layers.push(Layer { step, spots, trust });
+        let (trust, offs) = (vec![1.0; spots.len()], vec![[[0.0; SIDE]; SIDE]; spots.len()]);
+        layers.push(Layer { step, spots, trust, offs });
         if cols.min(rows) < 6 || layers.len() >= 4 {
             break;
         }
@@ -1210,12 +1336,12 @@ impl Small {
         let cells = view.canvas([-half[0], -half[1]], cols, rows);
         let (mut px, mut weight) = (vec![[0.0; WIDE]; rows], vec![[0.0; WIDE]; rows]);
         let mut all = 0.0;
-        for y in 0..rows {
-            for x in 0..cols {
+        for (y, weight) in weight.iter_mut().enumerate() {
+            for (x, weight) in weight[..cols].iter_mut().enumerate() {
                 // The corners of a box are often background.
                 let far = ((x as f32 - half[0]) / (half[0] + 0.5)).powi(2) + ((y as f32 - half[1]) / (half[1] + 0.5)).powi(2);
-                weight[y][x] = (1.3 - far).clamp(0.05, 1.0);
-                all += weight[y][x];
+                *weight = (1.3 - far).clamp(0.05, 1.0);
+                all += *weight;
             }
         }
         let mut mean = 0.0;
@@ -1235,13 +1361,9 @@ impl Small {
         }
         Small { cols, rows, px, weight, power }
     }
-
-    /// How alike the small copy is to each place of a canvas, whose rows are `long`. `across` places lie in a row.
-    fn slide(&self, canvas: &[f32], long: usize, across: usize, scores: &mut [f32]) {
-        slide(self, canvas, long, across, scores);
-    }
 }
 
+/// How alike the small copy is to each place of a canvas, whose rows are `long`. `across` places lie in a row.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
 fn slide(small: &Small, canvas: &[f32], long: usize, across: usize, scores: &mut [f32]) {
     for (y, scores) in scores.chunks_exact_mut(across).enumerate() {
@@ -1266,10 +1388,14 @@ fn slide(small: &Small, canvas: &[f32], long: usize, across: usize, scores: &mut
 
 impl Block {
     fn new(view: &View, spot: [f32; 2]) -> Block {
+        const NONE: Cells = [[0.0; SIDE]; SIDE];
         let mut block = Block {
-            px: [[0.0; SIDE]; SIDE],
-            right: [[0.0; SIDE]; SIDE],
-            down: [[0.0; SIDE]; SIDE],
+            read: [NONE; 3],
+            weight: [[1.0; SIDE]; SIDE],
+            all: CELLS as f32,
+            px: NONE,
+            right: NONE,
+            down: NONE,
             power: 0.0,
             xx: 0.0,
             xy: 0.0,
@@ -1278,34 +1404,80 @@ impl Block {
             px_y: 0.0,
             is_seen: view.has::<SIDE>(spot),
         };
-        if !block.is_seen {
-            return block;
-        }
-        let wide: [[f32; SIDE + 2]; SIDE + 2] = view.cells(spot);
-        let mut mean = [0.0; 3];
-        for y in 0..SIDE {
-            for x in 0..SIDE {
-                block.px[y][x] = wide[y + 1][x + 1];
-                block.right[y][x] = (wide[y + 1][x + 2] - wide[y + 1][x]) * 0.5;
-                block.down[y][x] = (wide[y + 2][x + 1] - wide[y][x + 1]) * 0.5;
-                mean[0] += block.px[y][x] / CELLS as f32;
-                mean[1] += block.right[y][x] / CELLS as f32;
-                mean[2] += block.down[y][x] / CELLS as f32;
+        if block.is_seen {
+            let wide: [[f32; SIDE + 2]; SIDE + 2] = view.cells(spot);
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    block.read[0][y][x] = wide[y + 1][x + 1];
+                    block.read[1][y][x] = (wide[y + 1][x + 2] - wide[y + 1][x]) * 0.5;
+                    block.read[2][y][x] = (wide[y + 2][x + 1] - wide[y][x + 1]) * 0.5;
+                }
             }
-        }
-        for y in 0..SIDE {
-            for x in 0..SIDE {
-                let (px, right, down) = (block.px[y][x] - mean[0], block.right[y][x] - mean[1], block.down[y][x] - mean[2]);
-                (block.px[y][x], block.right[y][x], block.down[y][x]) = (px, right, down);
-                block.power += px * px;
-                block.xx += right * right;
-                block.xy += right * down;
-                block.yy += down * down;
-                block.px_x += px * right;
-                block.px_y += px * down;
-            }
+            block.sum_up();
         }
         block
+    }
+
+    /// Cells that are off by much more than is `normal`, and than their slopes explain, count for little.
+    fn weigh_by(&mut self, offs: &Cells, normal: f32) {
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let slopes = self.read[1][y][x].powi(2) + self.read[2][y][x].powi(2);
+                let ratio = offs[y][x] / (4.0 * normal + 0.1 * slopes + 4.0 * STEP * STEP);
+                self.weight[y][x] = (1.0 / (1.0 + ratio * ratio)).max(0.02);
+            }
+        }
+        self.sum_up();
+    }
+
+    fn sum_up(&mut self) {
+        let mut mean = [0.0; 3];
+        self.all = 0.0;
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                self.all += self.weight[y][x];
+                for (mean, read) in mean.iter_mut().zip(&self.read) {
+                    *mean += self.weight[y][x] * read[y][x];
+                }
+            }
+        }
+        let mean = mean.map(|sum| sum / self.all);
+        let mut sums = [0.0; 6];
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let weight = self.weight[y][x];
+                let [px, right, down] = [0, 1, 2].map(|i| self.read[i][y][x] - mean[i]);
+                (self.px[y][x], self.right[y][x], self.down[y][x]) = (weight * px, weight * right, weight * down);
+                let products = [px * px, right * right, right * down, down * down, px * right, px * down];
+                sums.iter_mut().zip(products).for_each(|(sum, product)| *sum += weight * product);
+            }
+        }
+        [self.power, self.xx, self.xy, self.yy, self.px_x, self.px_y] = sums;
+    }
+}
+
+/// Adds to `offs` how far each cell of the frame is from the look.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn learn_cells(view: &View, spots: &[[f32; 2]], blocks: &[Block], gain: f32, share: f32, offs: &mut [Cells]) {
+    for ((spot, block), offs) in spots.iter().zip(blocks).zip(offs) {
+        if !block.is_seen || !view.has::<SIDE>(*spot) {
+            continue;
+        }
+        let cells: Cells = view.cells(*spot);
+        let (mut one, mut other) = (0.0, 0.0);
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                one += block.weight[y][x] * block.read[0][y][x];
+                other += block.weight[y][x] * cells[y][x];
+            }
+        }
+        let (one, other) = (one / block.all, other / block.all);
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let off = cells[y][x] - other - gain * (block.read[0][y][x] - one);
+                offs[y][x] += share * (off * off - offs[y][x]);
+            }
+        }
     }
 }
 
@@ -1316,21 +1488,22 @@ fn compare(view: &View, spots: &[[f32; 2]], blocks: &[Block], out: &mut [Sums]) 
         if !block.is_seen || !view.has::<SIDE>(*spot) {
             continue;
         }
-        let cells: [[f32; SIDE]; SIDE] = view.cells(*spot);
+        let cells: Cells = view.cells(*spot);
         let near = cells[SIDE / 2][SIDE / 2];
         let mut sums = [[0.0f32; SIDE]; 5];
         for y in 0..SIDE {
             for x in 0..SIDE {
                 let px = cells[y][x] - near;
-                sums[0][x] += px;
-                sums[1][x] += px * px;
+                let weighted = block.weight[y][x] * px;
+                sums[0][x] += weighted;
+                sums[1][x] += weighted * px;
                 sums[2][x] += px * block.px[y][x];
                 sums[3][x] += px * block.right[y][x];
                 sums[4][x] += px * block.down[y][x];
             }
         }
         let [sum, squares, both, right, down] = sums.map(|lanes| total(&lanes));
-        *out = Sums { power: (squares - sum * sum / CELLS as f32).max(0.0), both, right, down, is_seen: true };
+        *out = Sums { power: (squares - sum * sum / block.all).max(0.0), both, right, down, is_seen: true };
     }
 }
 
@@ -1379,41 +1552,20 @@ fn settle(layer: &Layer, blocks: &[Block], frame: &Pyramid, start: Exact, turns:
         let normal = order.get(order.len() / 3).copied().unwrap_or(0.5);
         let most = (3.0 * normal).clamp(0.12, 1.0);
 
-        let (mut matrix, mut pull) = ([[0.0f64; 4]; 4], [0.0f64; 4]);
+        let mut equations = Equations::default();
         for (i, (block, sums)) in blocks.iter().zip(&sums).enumerate() {
             let near = differences[i] / most;
             if !sums.is_seen || near >= 1.0 {
                 continue;
             }
             let weight = (layer.trust[i] * (1.0 - near * near) * (1.0 - near * near)) as f64;
-            let [x, y] = layer.spots[i].map(|value| value as f64 / reach);
-            let (xx, xy, yy) = (weight * block.xx as f64, weight * block.xy as f64, weight * block.yy as f64);
-            let right = weight * (sums.right / gain - block.px_x) as f64;
-            let down = weight * (sums.down / gain - block.px_y) as f64;
-            // The move at this block is (u + s x - r y, v + s y + r x).
-            let (s_x, s_y) = (xx * x + xy * y, xy * x + yy * y);
-            let (r_x, r_y) = (xy * x - xx * y, yy * x - xy * y);
-            matrix[0][0] += xx;
-            matrix[0][1] += xy;
-            matrix[1][1] += yy;
-            matrix[0][2] += s_x;
-            matrix[1][2] += s_y;
-            matrix[0][3] += r_x;
-            matrix[1][3] += r_y;
-            matrix[2][2] += x * s_x + y * s_y;
-            matrix[2][3] += x * r_x + y * r_y;
-            matrix[3][3] += x * r_y - y * r_x;
-            pull[0] += right;
-            pull[1] += down;
-            pull[2] += x * right + y * down;
-            pull[3] += x * down - y * right;
+            let known = [block.xx, block.xy, block.yy].map(|value| weight * value as f64);
+            let pull = [sums.right / gain - block.px_x, sums.down / gain - block.px_y].map(|value| weight * value as f64);
+            equations.add(layer.spots[i].map(|value| value as f64 / reach), known, pull);
         }
         // What the picture says nothing about (the turn of a ball) stays as it is.
-        let more = (matrix[0][0] + matrix[1][1]) * 2e-3 + 1.0;
-        for (i, row) in matrix.iter_mut().enumerate() {
-            row[i] += more;
-        }
-        let Some([u, v, s, r]) = solve(matrix, pull) else { break };
+        let more = (equations.matrix[0][0] + equations.matrix[1][1]) * 2e-3 + 1.0;
+        let Some([u, v, s, r]) = equations.solve(more) else { break };
         let (s, r) = ((s / reach).clamp(-0.12, 0.12), (r / reach).clamp(-0.12, 0.12));
         let (u, v) = (u.clamp(-3.0, 3.0) * layer.step, v.clamp(-3.0, 3.0) * layer.step);
         let Some(back) = (Exact { a: 1.0 + s, b: r, x: u, y: v }).inverse() else { break };
@@ -1483,4 +1635,215 @@ fn solve(matrix: [[f64; 4]; 4], right: [f64; 4]) -> Option<[f64; 4]> {
         out[row] = (out[row] - sum) / low[row][row];
     }
     out.iter().all(|value| value.is_finite()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Soft spots without an end, always the same for one `kind`: a picture that can be read at any place.
+    fn spots(kind: u32, x: f64, y: f64) -> f64 {
+        let corner = |x: i64, y: i64| {
+            let mixed = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77) ^ kind.wrapping_mul(0xc2b2_ae3d);
+            let mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x2c1b_3c6d);
+            ((mixed ^ (mixed >> 12)) & 0xffff) as f64 / 65535.0
+        };
+        let layer = |x: f64, y: f64| {
+            let (left, top) = (x.floor(), y.floor());
+            let ease = |t: f64| t * t * (3.0 - 2.0 * t);
+            let (fx, fy) = (ease(x - left), ease(y - top));
+            let row = |y: i64| corner(left as i64, y) * (1.0 - fx) + corner(left as i64 + 1, y) * fx;
+            row(top as i64) * (1.0 - fy) + row(top as i64 + 1) * fy
+        };
+        30.0 + 130.0 * layer(x / 17.0, y / 17.0) + 65.0 * layer(x / 6.0 + 9.5, y / 6.0 + 4.5)
+    }
+
+    fn picture(w: usize, h: usize, value: impl Fn(f64, f64) -> f64) -> Pyramid {
+        let px = (0..w * h).map(|i| value((i % w) as f64, (i / w) as f64).round().clamp(0.0, 255.0) as u8).collect();
+        Pyramid::new(&Grey { w, h, px })
+    }
+
+    fn turned(scale: f64, angle: f64, x: f64, y: f64) -> Shift {
+        Shift { a: (scale * angle.cos()) as f32, b: (scale * angle.sin()) as f32, x: x as f32, y: y as f32 }
+    }
+
+    fn moved(w: usize, h: usize, shift: Shift, change: impl Fn(f64) -> f64) -> Pyramid {
+        let back = Exact::from(shift).inverse().unwrap();
+        picture(w, h, |x, y| {
+            let [x, y] = back.apply([x, y]);
+            change(spots(1, x, y))
+        })
+    }
+
+    fn apart(one: [f32; 2], other: [f32; 2]) -> f32 {
+        (one[0] - other[0]).hypot(one[1] - other[1])
+    }
+
+    const W: usize = 400;
+    const H: usize = 240;
+    const BOX: [f32; 4] = [150.0, 80.0, 80.0, 80.0];
+    const MIDDLE: [f32; 2] = [189.5, 119.5];
+
+    /// A round thing that `place` has moved, on a background that moves by `world`, and a bar in front with its left edge at `bar`.
+    fn thing(place: Shift, world: Shift, bar: f64) -> Pyramid {
+        let (back, still) = (Exact::from(place).inverse().unwrap(), Exact::from(world).inverse().unwrap());
+        picture(W, H, |x, y| {
+            if x >= bar && x < bar + 130.0 {
+                return spots(3, x - bar, y);
+            }
+            let [px, py] = back.apply([x, y]);
+            if (px - MIDDLE[0] as f64).hypot(py - MIDDLE[1] as f64) < 39.0 {
+                return spots(2, px, py);
+            }
+            let [x, y] = still.apply([x, y]);
+            spots(1, x, y)
+        })
+    }
+
+    #[test]
+    fn moves_can_be_joined_and_turned_back() {
+        let (one, other) = (turned(1.5, 0.3, 12.0, -7.0), turned(0.7, -1.1, 3.0, 40.0));
+        let point = [31.0, -4.5];
+        assert!(apart(one.then(other).apply(point), other.apply(one.apply(point))) < 1e-4);
+        assert!(apart(one.then(one.inverse()).apply(point), point) < 1e-4);
+        assert!((one.scale() - 1.5).abs() < 1e-6 && (one.angle() - 0.3).abs() < 1e-6);
+        assert_eq!(Shift { a: 0.0, b: 0.0, x: 5.0, y: 5.0 }.inverse(), Shift::IDENTITY);
+        assert_eq!(Shift::IDENTITY.apply(point), point);
+    }
+
+    #[test]
+    fn the_camera_is_found_also_in_other_light() {
+        let before = moved(W, H, Shift::IDENTITY, |v| v);
+        for (shift, gain, add) in [
+            (turned(1.0, 0.0, 0.3, -0.45), 1.0, 0.0),
+            (turned(1.02, 0.02, -6.3, 4.2), 1.0, 0.0),
+            (turned(0.99, -0.01, 41.7, -23.4), 1.0, 0.0),
+            (turned(1.0, 0.01, 5.5, 3.25), 0.6, 30.0),
+        ] {
+            let (found, sure) = camera(&before, &moved(W, H, shift, |v| v * gain + add));
+            for point in [[200.0, 120.0], [20.0, 20.0]] {
+                let off = apart(found.apply(point), shift.apply(point));
+                assert!(off < 0.1, "{shift:?} became {found:?}, off by {off}");
+            }
+            assert!(sure > 0.8, "{shift:?}: {sure}");
+        }
+        assert_eq!(camera(&before, &before).0, Shift::IDENTITY);
+    }
+
+    #[test]
+    fn a_slow_move_adds_up() {
+        let at = |i: usize| Shift { x: 0.16 * i as f32, y: -0.21 * i as f32, ..Shift::IDENTITY };
+        let film: Vec<Pyramid> = (0..25).map(|i| moved(W, H, at(i), |v| v)).collect();
+        let whole = film.windows(2).fold(Shift::IDENTITY, |whole, pair| whole.then(camera(&pair[0], &pair[1]).0));
+        let off = apart(whole.apply([200.0, 120.0]), at(24).apply([200.0, 120.0]));
+        assert!(off < 0.05, "off by {off}");
+    }
+
+    #[test]
+    fn something_in_front_does_not_move_the_camera() {
+        // 38 % of the picture.
+        let film = |x: f64, world: Shift| {
+            let back = Exact::from(world).inverse().unwrap();
+            picture(W, H, |px, py| {
+                if (px - 200.0 - x).abs() < 120.0 && (py - 120.0).abs() < 76.0 {
+                    return spots(2, px - x, py);
+                }
+                let [px, py] = back.apply([px, py]);
+                spots(1, px, py)
+            })
+        };
+        let world = turned(1.0, 0.004, 1.6, -0.7);
+        for x in [0.0, 1.0, 9.0] {
+            let (found, sure) = camera(&film(0.0, Shift::IDENTITY), &film(x, world));
+            let off = apart(found.apply([200.0, 120.0]), world.apply([200.0, 120.0]));
+            assert!(off < 0.1 && sure > 0.3, "{x}: off by {off}, {sure}");
+        }
+    }
+
+    #[test]
+    fn nothing_to_go_by_gives_no_move() {
+        let nothing = (Shift::IDENTITY, 0.0);
+        let one = moved(W, H, Shift::IDENTITY, |v| v);
+        let (cut, black) = (picture(W, H, |x, y| spots(7, x, y)), picture(W, H, |_, _| 0.0));
+        for (before, after) in [(&one, &cut), (&one, &black), (&black, &one), (&black, &black)] {
+            assert_eq!(camera(before, after), nothing);
+        }
+        assert_eq!(camera(&one, &picture(H, W, |x, y| spots(1, x, y))), nothing);
+    }
+
+    #[test]
+    fn a_thing_is_followed_without_drift() {
+        let still = Shift::IDENTITY;
+        let mut tracker = Tracker::new(&thing(still, still, 1e4), BOX);
+        for i in 1..=60 {
+            let t = i as f64;
+            let (scale, angle) = (1.0 + 0.4 * (t * 0.07).sin(), 0.4 * (t * 0.05).sin());
+            let middle = Exact::by(-MIDDLE[0] as f64, -MIDDLE[1] as f64);
+            let to = Exact::by(MIDDLE[0] as f64 + 60.0 * (t * 0.09).sin(), MIDDLE[1] as f64 + 25.0 * (t * 0.13).sin());
+            let place = Shift::from(middle.then(Exact::from(turned(scale, angle, 0.0, 0.0))).then(to));
+            let seen = tracker.next(&thing(place, turned(1.0, 0.0, -1.3 * t, 0.4 * t), 1e4));
+            let off = apart(seen.place.apply(MIDDLE), place.apply(MIDDLE));
+            assert!(!seen.is_lost && seen.sure > 0.6 && off < 0.3, "{i}: {seen:?}, off by {off}");
+            assert!((seen.place.scale() / place.scale() - 1.0).abs() < 0.01, "{i}: {} for {}", seen.place.scale(), place.scale());
+            assert!((seen.place.angle() - place.angle()).abs() < 0.006, "{i}: {} for {}", seen.place.angle(), place.angle());
+        }
+    }
+
+    #[test]
+    fn a_covered_thing_is_found_again() {
+        let still = Shift::IDENTITY;
+        let mut tracker = Tracker::new(&thing(still, still, 1e4), BOX);
+        let mut lost = 0;
+        for i in 1..=45 {
+            let place = Shift { x: 1.5 * i as f32, ..still };
+            // The bar comes from the right and covers everything for some frames.
+            let bar = 500.0 - 22.0 * i as f64 + if (16..30).contains(&i) { 22.0 * (i as f64 - 16.0) } else { 0.0 };
+            let bar = if i >= 30 { bar - 60.0 } else { bar };
+            let seen = tracker.next(&thing(place, still, bar));
+            lost += usize::from(seen.is_lost);
+            if !(12..34).contains(&i) {
+                let off = apart(seen.place.apply(MIDDLE), place.apply(MIDDLE));
+                assert!(!seen.is_lost && off < 0.4, "{i}: {seen:?}, off by {off}");
+            }
+        }
+        assert!(lost >= 8, "lost in {lost} frames");
+    }
+
+    #[test]
+    fn a_thing_that_is_gone_is_not_seen() {
+        let still = Shift::IDENTITY;
+        let mut tracker = Tracker::new(&thing(still, still, 1e4), BOX);
+        let empty = picture(W, H, |x, y| spots(5, x, y));
+        for _ in 0..40 {
+            let seen = tracker.next(&empty);
+            assert!(seen.is_lost && seen.sure < 0.5, "{seen:?}");
+        }
+        let place = Shift { x: -90.0, y: 30.0, ..still };
+        let found = (0..12).map(|_| tracker.next(&thing(place, still, 1e4))).find(|seen| !seen.is_lost);
+        assert!(found.is_some_and(|seen| apart(seen.place.apply(MIDDLE), place.apply(MIDDLE)) < 0.3), "{found:?}");
+    }
+
+    #[test]
+    fn any_size_and_any_numbers_are_taken() {
+        let sizes = [[0, 0], [1, 1], [1, 90], [2, 3], [90, 1], [17, 16], [33, 40], [64, 65], [300, 9]];
+        let odd = [0.0, -50.0, 3.0, 1e9, -1e9, f32::NAN, f32::INFINITY, f32::MIN_POSITIVE];
+        for [w, h] in sizes {
+            let frames: Vec<Pyramid> = (0..3).map(|i| picture(w, h, |x, y| spots(i / 2, x + i as f64, y))).collect();
+            let (shift, sure) = camera(&frames[0], &frames[1]);
+            assert!(Exact::from(shift).is_finite() && (0.0..=1.0).contains(&sure));
+            for i in 0..odd.len() {
+                let area = [odd[i], odd[(i + 1) % 8], odd[(i * 3 + 2) % 8], odd[(i * 5 + 3) % 8]];
+                for area in [area, [0.0, 0.0, w as f32, h as f32]] {
+                    let mut tracker = Tracker::new(&frames[0], area);
+                    for frame in frames.iter().chain([&picture(40, 30, |x, y| spots(1, x, y))]) {
+                        let seen = tracker.next(frame);
+                        assert!(Exact::from(seen.place).is_finite() && (0.0..=1.0).contains(&seen.sure), "{w}x{h} {area:?}: {seen:?}");
+                    }
+                }
+            }
+        }
+        // Fewer pixels than the size says.
+        let short = Pyramid::new(&Grey { w: 40, h: 40, px: vec![9; 70] });
+        assert_eq!(camera(&short, &short), (Shift::IDENTITY, 0.0));
+    }
 }

@@ -17,7 +17,7 @@ fn with_assets<T>(f: impl FnOnce(&Assets) -> T) -> T {
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts");
     let fonts = BTreeMap::from([("jost".to_string(), Font::File("Jost-VariableFont_wght.ttf".into()))]);
     let shared = Shared::default();
-    f(&Assets::new(&base, &fonts, &shared).unwrap())
+    f(&Assets::new(&base, &fonts, 30.0, &shared).unwrap())
 }
 
 fn width(size: f32, spacing: f32, text: &str) -> f32 {

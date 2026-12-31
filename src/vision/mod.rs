@@ -266,10 +266,17 @@ fn thing(at: &Stretch, (first, end): (usize, usize), area: [f64; 4], n: usize) -
     let (w, h) = small(at.media);
     let (w, h) = (w as f64, h as f64);
     let area = [area[0] * w, area[1] * h, area[2] * w, area[3] * h].map(|side| side as f32);
-    let middle = (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0);
+    // The first pixel lies at 0, so the middle of a box is half a pixel before that of its edges.
+    let middle = (area[0] + area[2] / 2.0 - 0.5, area[1] + area[3] / 2.0 - 0.5);
     let place = |shift: Shift, is_seen: bool| {
         let [x, y] = shift.apply([middle.0, middle.1]);
-        Place { x: f64::from(x) / h, y: f64::from(y) / h, h: f64::from(area[3] * shift.scale()) / h, turn: shift.angle().into(), is_seen }
+        Place {
+            x: (f64::from(x) + 0.5) / h,
+            y: (f64::from(y) + 0.5) / h,
+            h: f64::from(area[3] * shift.scale()) / h,
+            turn: shift.angle().into(),
+            is_seen,
+        }
     };
     let mut frames = Frames::open(at, n, end - n)?;
     let mut some = frames.some(TOGETHER);
