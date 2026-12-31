@@ -39,6 +39,15 @@ jobs:
           ffmpeg -version | head -1
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-fail-fast
+      - name: Install it as a person does, and make a film
+        env:
+          AGENTFRAMES_NO_BROWSER: 1
+        run: |
+          npm install -g --install-links .
+          cd "$RUNNER_TEMP"
+          agentframes new film
+          time agentframes render film
+          ffprobe -v error -show_entries stream=codec_name,nb_frames -of csv film/out/en-wide.mp4
       # The program for Windows, for whoever has no Rust to build it.
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() && matrix.os == 'windows-latest' }}

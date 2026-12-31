@@ -5,7 +5,7 @@ Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out,
 ## Goal and requirements
 
 - **Faster than HyperFrames at the same picture.** Target set by the user: the 59 s test film in 4K, encoded with **x264**, in 12 s. Met on a quiet Ryzen 7 8845HS (16 threads).
-- **One binary for any x86-64 CPU.** Hot loops choose AVX-512, AVX2 or SSE4.1 at run time through `#[multiversion]`; keep `target-cpu` out of the build flags.
+- **One binary for any x86-64 CPU**, on Linux and on Windows. Hot loops choose AVX-512, AVX2 or SSE4.1 at run time through `#[multiversion]`; keep `target-cpu` out of the build flags.
 - **Agents write the film.** The project's JSON is the interface for them; `src/project/guide.md` (`agentframes schema`) explains it and has to stay complete.
 - **The editor is an editing room** with many layers over time, direct work on the picture, and a script view to plan a film first. The user asked for this; a form for texts is not enough.
 - **One set of actions.** Whatever the editor can change, MCP and the command line can change too, and the other way round: all three call `src/app.rs`.
@@ -17,7 +17,7 @@ The test film lives in the sibling repo `../grank-videos/global-dashboard-linked
 ```bash
 python3 -m venv .venv && .venv/bin/pip install fonttools brotli
 .venv/bin/python fonts.py          # brand woff2 -> fonts/*.ttf
-cargo build --release              # the first build downloads a prebuilt Skia
+cargo build --release              # the first build downloads a prebuilt Skia; needs the freetype and fontconfig headers
 node export-linkedin.mjs           # writes film.json; needs the binary to measure text
 ./target/release/agentframes render film.json -o out/film.mp4 --scale 2 --encoder x264-quick
 ```
@@ -34,6 +34,8 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 6. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
 7. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
+What differs between Linux and Windows is in `system.rs` and its two files in `system/`: starting programs, paths, replacing files, processes, folders. Elsewhere stands at most a `cfg!(windows)` around a value or a line.
+
 Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
 
 ## How a frame is made
@@ -49,11 +51,12 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 
 ## Verifying a change
 
-`cargo test --release` covers the engine, the project format, clips, sound, checks, commands, MCP and the server; speed and picture quality are checked by the picture and the clock.
+`cargo test --release` (on every push also on Windows: `.github/workflows/test.yml`) covers the engine, the project format, clips, sound, checks, commands, MCP and the server; speed and picture quality are checked by the picture and the clock.
 
 - **Same pixels:** render with `--encoder lossless` before and after, and compare `ffmpeg -v error -i F.mp4 -map 0:v -f md5 -`. An optimisation keeps the hash.
 - **Changed pixels on purpose:** `node compare.mjs <film.mp4> <hyperframes.mp4>` prints PSNR per scene. The film scores about 40 dB in 1080p and 4K; the intro is lowest at about 36. Then look at decoded frames.
 - **Speech programs:** `node compare-speech.mjs` compares the installed ones on ElevenLabs narration, all of it English.
+- **Windows from Linux:** `cargo check --tests --target x86_64-pc-windows-msvc` finds what does not compile. It needs `rustup target add`, `CARGO_FEATURE_PURE=1`, and `CC_x86_64_pc_windows_msvc` as `clang-cl`. Only the workflow links and runs it.
 - **Speed:** `./quiet-bench.sh 3 x264-quick` for 4K; `node bench.mjs 3` against HyperFrames in 1080p. Other programs on this machine often take a third of the CPU, so compare CPU seconds and the "other programs" column, not wall time alone.
 
 ## Measured (59 s film, Ryzen 7 8845HS)
@@ -79,10 +82,11 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **Clip times get 1 ms of tolerance** in `media::filters`, because MKV, WebM and some MP4 files round to milliseconds; less makes every third frame disappear. Formats without an index (`.ts`, `.mpg`) are refused: ffmpeg's seek lands on wrong frames.
 - **A baked zoom works on a copy exactly 1 or 2 times the box**, so that at rest it matches the clip without a zoom.
 - **Videos among the elements are converted in pieces of 20 s and in their own shape** (`media::reel`); the engine picks the frames and the part shown. Otherwise every cut or resize in the editor would convert again.
-- **Probes are kept in memory by size and time of change** (`video::look`), because the editor asks for the same files with every picture.
+- **What the editor asks for with every picture is kept in memory by size and time of change**: probes (`video::look`), the film (`history::read`), voices, small pictures (`live::Kept`). A picture opens no file of the project, which matters on Windows and in WSL. `history::read` trusts no file that is younger than two seconds.
 - **The editor's picture is not the export's** (`frame::quick`): it is drawn in RGB at the size of the window, with fonts, pictures and frames of videos kept in memory (`live.rs`), in about 25 ms instead of 1.4 s. `tests/live.rs` compares it with the exact one. `Shared::live()` switches the frame memory on; an export must not use it. Changes that are not saved yet are drawn by `/api/draft`.
-- **The npm package holds one program** for Linux on x86-64. `prepare` builds it, so `npm install -g github:…` needs Rust while a package from the registry would not. A package that is published should be built on an old distribution: the program needs the glibc of the machine that built it.
-- **Speech recognizers are separate programs**, found in `~/.local/share/agentframes/speech/<name>` (or `AGENTFRAMES_SPEECH`), and never downloaded by AgentFrames. TinyASR is under the GPL, so it must not be linked; `speech/tinyasr.c` is a program of its own. The user chose TinyASR as the default. The connections were written from documentation and tested only with stand-ins (`tests/kit.rs`).
+- **The features of `skia-safe` are chosen by what is published.** rust-skia publishes a built library only for a few sets; with only `svg` and `textlayout` the build compiles all of Skia. Look for the archive before changing the version or the features.
+- **The npm package holds one program**, for Linux or Windows on x86-64. On Windows `npm/agentframes` is a script for Node that starts `agentframes.exe`, because npm makes the command from its first line. `prepare` builds it, so `npm install -g github:…` needs Rust while a package from the registry would not. A package that is published should be built on an old distribution: the program needs the glibc of the machine that built it.
+- **Speech recognizers are separate programs**, found in `~/.local/share/agentframes/speech/<name>`, on Windows `%LOCALAPPDATA%\agentframes\speech\<name>` (or `AGENTFRAMES_SPEECH`), and never downloaded by AgentFrames. TinyASR is under the GPL, so it must not be linked; `speech/tinyasr.c` is a program of its own. The user chose TinyASR as the default. The connections were written from documentation and tested only with stand-ins (`tests/kit.rs`).
 - **Kirinki has no word times** (its timestamp heads were removed), so `Work::kirinki` gives it each stretch of speech alone and spreads the words over it.
 - **A known text keeps its spelling** (`cutting::aligned`): a recognizer only gives it the times, or captions would show misheard names.
 - **`Node::now(t)`** is the node with everything put in place that changes its shape (colours, paths, sizes), so drawing and bounds need not know about it. Loops are not unrolled: `Again::first(t)` maps the time into the first play.
@@ -109,6 +113,7 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - Nothing converts HyperFrames HTML. The test film was transcribed by hand in 187 lines.
 - The test recording is 1600x900, so in 4K it is enlarged; only text and graphics gain sharpness.
 - ARM and other physical CPUs are untested.
+- `quiet-bench.sh`, `bench.mjs` and the encoder `vaapi` need Linux.
 
 ## Open questions for the user
 

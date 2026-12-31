@@ -8,9 +8,9 @@ It exists because exporting with HyperFrames, which captures HTML frame by frame
 
 ## Requirements
 
-- Linux on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
-- A stable Rust toolchain, for building it.
-- `ffmpeg` with libx264, and `ffprobe`, on the `PATH`.
+- Linux, or Windows 10 and 11, on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
+- A stable Rust toolchain, for building it; on Windows the one for MSVC, with the Visual Studio Build Tools.
+- `ffmpeg` with libx264, and `ffprobe`, on the `PATH`. On Windows `winget install Gyan.FFmpeg` puts them there, for terminals opened afterwards.
 
 ## Make a film
 
@@ -21,6 +21,8 @@ npm install -g --install-links github:sanglant/agentframes    # or: cargo instal
 ```
 
 npm needs `--install-links` here: without it npm 10 links to a folder that it then deletes.
+
+On Windows use the program for Windows and not the one for Linux inside WSL. In WSL every look at a film under `/mnt/c` is slow, and Claude Code has a login of its own there, apart from the one in Windows. Before an update close the editor and the agents that use it, because Windows does not replace a program that runs. If PowerShell refuses to run scripts, call `agentframes.cmd`.
 
 Then, in any folder:
 
@@ -39,7 +41,8 @@ In an empty folder `agentframes` makes a small film to start from and opens the 
 For Claude Code, in the folder where you keep the film:
 
 ```bash
-claude mcp add agentframes -- agentframes mcp
+claude mcp add agentframes -- agentframes mcp                 # Linux, and Windows after `cargo install`
+claude mcp add agentframes -- cmd /c agentframes mcp          # Windows after `npm install`
 ```
 
 It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
@@ -55,7 +58,7 @@ A film is data, but it can do much of what is otherwise written in code: 35 ease
 In the editor press `C` and click an element, a clip or a moment on the timeline, and write what you want: "too linear", "let these fade in and up". In the Script view every scene has a field for it, and the film has a brief on top. Then send the notes; the agent changes the film, answers each one, and you see its changes as they come.
 
 - **An agent opened the editor** (it ran `agentframes open` or used the tool `open`): the notes go to it, into the conversation you are in.
-- **You opened the editor:** choose Claude Code, Codex or Antigravity (`agy`) among those on your `PATH`. The program runs in the background with your account and its own limits, and the next notes continue the same conversation.
+- **You opened the editor:** choose Claude Code, Codex or Antigravity (`agy`) among those on your `PATH`. The program runs in the background with your account and its own limits, and the next notes continue the same conversation. It needs a login of its own: if it says "Not logged in", run `claude` in a terminal and type `/login`. The login of the Claude app does not count, and that of Windows does not in WSL.
 
 A program that was started from the editor may use other files and commands in the film's folder without asking. Codex and Antigravity keep it there with their sandboxes, Antigravity without network. Claude Code runs in its `auto` mode, in which it judges every command itself; it is told to stay in the folder, but nothing forces it to. The history of the film can undo changes of the film, not of other files.
 
@@ -116,7 +119,7 @@ Choose one with `--encoder`:
 | `x264` | The default for a `film.json`, with the same settings as HyperFrames |
 | `x264-quick` | The default for a project. Faster; files are about 36% larger than with `x264` |
 | `x264-<preset>` | The `x264` settings with another libx264 preset, such as `x264-veryfast` |
-| `vaapi` | H.264 on the GPU |
+| `vaapi` | H.264 on the GPU, only on Linux |
 | `lossless` | A reference for judging quality |
 | `null` | Times the drawing alone; the video is not usable |
 
@@ -139,3 +142,4 @@ The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 
 - HyperFrames HTML is not converted. The test film was transcribed by hand, and that is the main cost of using the engine.
 - MPEG transport streams (`.ts`) and `.mpg` files have to be converted to MP4 first.
 - ARM and other physical CPUs are untested.
+- On Windows letters are drawn by DirectWrite and on Linux by FreeType, so their edges differ a little between the two.

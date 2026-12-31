@@ -46,7 +46,7 @@ agentframes mcp [project]                    the same actions as MCP tools
 agentframes schema                           this text
 ```
 
-With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K, `--fps 60` with more frames a second than the film's own: nothing moves in time, motion only gets smoother, and a recording gains only if it has the frames. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi`, `lossless`.
+With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K, `--fps 60` with more frames a second than the film's own: nothing moves in time, motion only gets smoother, and a recording gains only if it has the frames. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi` (only on Linux), `lossless`.
 
 ## A complete film
 
