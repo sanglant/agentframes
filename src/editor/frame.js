@@ -53,6 +53,7 @@ function commands() {
   add("Add", "Captions", addCaptions, null, isMontage);
   add("Add", "Import files", () => { S.side = "media"; $("files").click(); render(); }, "Ctrl I");
   add("Add", "Marker at the playhead", addMarker, "M", isMontage);
+  add("Add", "Camera: go closer from the playhead on", () => beginAim(sceneNow()), null, isMontage && !!S.line);
   for (const tool of TOOLS) if (tool && (HAS_SHAPES || ["select", "hand", "text", "rect"].includes(tool[0]))) add("Tool", tool[1], () => setTool(tool[0]), tool[2], isMontage);
   add("Agent", "Send the notes to the agent", () => { S.mode === "script" || showNotes(); sendNotes(); }, null, !!targetNow() && toSend().length + typedNotes().length > 0 && S.agent.run?.state !== "running");
   for (const thing of THINGS()) add("Insert", thing.name, () => insertThing(thing), null, isMontage);
@@ -62,6 +63,7 @@ function commands() {
   add("Edit", "Delete", () => deleteItem(), "Del", isMontage);
   add("Edit", "Delete and close the gap", () => closeGap(), "Shift Del", isMontage && ["clip", "element"].includes(S.pick?.kind));
   if (item) {
+    add("Layer", "Let the camera go to it", () => addView(item.scene, { look_at: item.id }), null, isMontage && !!viewCameraHint(item));
     add("Layer", S.anim ? "Stop animating" : "Animate", toggleAnimate, "A"); add("Layer", "Add a keyframe", () => keyHere(), "K"); add("Layer", "Ready-made entrances: letters, words, lines, one after the other", () => openEntrances(item), null, !!hasParts(item)); add("Layer", "Group", groupPicked, "Ctrl G"); add("Layer", "Take the group apart", ungroupPicked, "Ctrl Shift G", read(item, "kind") === "group");
     add("Layer", "Bring forward", () => shiftLayer(item, 1), "PgUp"); add("Layer", "Send backward", () => shiftLayer(item, -1), "PgDn"); add("Layer", isLocked(item) ? "Unlock" : "Lock", () => toggleLock(), "Ctrl Shift L"); add("Layer", read(item, "hidden") === true ? "Show" : "Hide", () => toggleHidden(item), "Ctrl Shift H");
     add("Layer", "Copy the look", () => copyLook(), "Ctrl Alt C"); add("Layer", "Paste the look", () => pasteLook(), "Ctrl Alt V", !!S.copiedLook); add("Layer", "Take to the next scene", () => takeAlong(item), null, !!item.scene);

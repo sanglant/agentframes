@@ -25,7 +25,7 @@ macro_rules! parts {
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
     "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
-    "focus.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
+    "speed.js" "focus.js" "cutout.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
@@ -75,6 +75,7 @@ fn json_answer(status: &'static str, told: &Value) -> Answer {
 /// Serves the editor until the program is stopped, and opens it in the browser.
 pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     Store::open(dir)?;
+    system::give_back_memory();
     let listener = match port {
         Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| format!("port {port}"))?,
         None => (PORT..PORT + 20)

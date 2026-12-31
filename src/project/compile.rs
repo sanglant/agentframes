@@ -160,9 +160,13 @@ pub(super) struct Part<'a> {
     pub end: usize,
 }
 
+/// How far over a frame a time may be and still mean that frame. Whoever writes 0.467 for 14 of 30 frames a second would otherwise
+/// get 15, and after some scenes the pictures would lag behind the music.
+pub(super) const ROUNDED: f64 = 0.031;
+
 /// The first frame at or after this time.
 fn frame_at(seconds: f64, fps: f64) -> usize {
-    (seconds * fps - 1e-6).ceil() as usize
+    (seconds * fps - ROUNDED).ceil() as usize
 }
 
 /// A film is there also with findings, unless the files cannot be read or nothing is left to show.
@@ -873,4 +877,22 @@ fn scale_between(shown: &Shown, start: f64, last: f64, fps: f64) -> Vec<Tween> {
         );
     }
     tweens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_written_with_three_digits_means_its_frame() {
+        for fps in [24.0, 25.0, 30.0, 30000.0 / 1001.0, 60.0] {
+            for n in 0..200 {
+                let seconds = n as f64 / fps;
+                for digits in [1e3, 1e4, 1e9] {
+                    assert_eq!(frame_at((seconds * digits).round() / digits, fps), n, "{n} at {fps}");
+                }
+            }
+        }
+        assert_eq!(frame_at(0.47, 30.0), 15);
+    }
 }

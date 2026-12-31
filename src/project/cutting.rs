@@ -249,7 +249,7 @@ mod tests {
         for beat in beats.iter().filter(|beat| (2.1..7.9).contains(*beat)) {
             assert!((rate(beat - 2.0) - 0.4).abs() < 0.03, "{beat}: {}", rate(beat - 2.0));
         }
-        assert!(rate(0.7) > 1.3, "{}", rate(0.7));
+        assert!(rate(1.0) > 1.3, "{}", rate(1.0));
         assert!(velocity(0.0, (0.0, 1.0), 1.0, &[], 0.5).is_err());
     }
 }

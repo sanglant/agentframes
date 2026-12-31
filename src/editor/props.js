@@ -133,9 +133,9 @@ const heardIn = src => { const asset = assetOf(src); return asset?.kind === "sou
 function beatsOf(bar) {
   const heard = bar.role === "music" && bar.from != null && heardIn(bar.src), long = heard?.seconds;
   if (!heard?.beats?.length) return [];
-  const all = [], end = bar.out ?? long;
-  for (let start = bar.from - bar.in; start < bar.to; start += Math.max(0.1, bar.loop ? end - bar.in : Infinity)) {
-    for (const beat of heard.beats) if (beat >= bar.in && beat <= end && start + beat <= bar.to) all.push(start + beat);
+  const all = [], end = bar.out ?? long, speed = speedAt({ kind: "audio", id: bar.id });
+  for (let start = bar.from; start < bar.to; start += Math.max(0.1, bar.loop ? lastsFor(speed, bar.in, end) : Infinity)) {
+    for (const beat of heard.beats) { const at = start + lastsFor(speed, bar.in, beat); if (beat >= bar.in && beat <= end && at <= bar.to) all.push(at); }
     if (!bar.loop) break;
   }
   return all;
