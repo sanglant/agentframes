@@ -286,6 +286,28 @@ fn a_program_that_fails_or_is_stopped_gives_the_notes_back() {
 }
 
 #[test]
+fn a_program_that_ends_late_does_not_touch_the_next_one() {
+    let dir = TempDir::new();
+    let film = film(&dir);
+    let editor = Editor::open(program(&dir, &["open", film.to_str().unwrap(), "--port", "0"]), 1);
+    stand_in(&dir, "codex", "agent-works");
+    let send = || editor.post("/api/send", json!({ "to": "codex", "notes": [], "message": "Hello" }));
+    send();
+    let first = number(&dir, "bin/codex.child");
+    std::fs::remove_file(dir.join("bin/codex.child")).unwrap();
+    editor.post("/api/agent/stop", json!({}));
+    send();
+    let second = number(&dir, "bin/codex.child");
+    ends(first);
+    std::thread::sleep(Duration::from_millis(500));
+    let run = editor.get("/api/notes")["agent"]["run"].clone();
+    assert_eq!((&run["state"], &run["text"]), (&json!("running"), &Value::Null), "{run}");
+    assert!(system::born(&second.to_string()).is_some());
+    editor.post("/api/agent/stop", json!({}));
+    ends(second);
+}
+
+#[test]
 fn a_program_does_not_outlive_the_editor() {
     let dir = TempDir::new();
     let film = film(&dir);
@@ -392,11 +414,18 @@ fn notes_over_the_command_line_and_mcp() {
     let port: u16 = url.split(':').nth(2).unwrap().trim_end_matches('/').parse().unwrap();
     tell(call(10, "open", json!({})));
     assert_eq!(read(&hear())["url"], url.as_str(), "it is not opened twice");
-    assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+    // Another film gets an editor of its own, and the first one stays.
+    let other = dir.join("other");
+    app::create(&other).unwrap();
+    tell(call(11, "open", json!({ "project": other })));
+    let url = read(&hear())["url"].as_str().unwrap().to_string();
+    let second: u16 = url.split(':').nth(2).unwrap().trim_end_matches('/').parse().unwrap();
+    assert_ne!(port, second);
+    assert!([port, second].iter().all(|port| TcpStream::connect(("127.0.0.1", *port)).is_ok()));
     drop(input);
     assert!(child.wait().unwrap().success());
     let began = Instant::now();
-    while TcpStream::connect(("127.0.0.1", port)).is_ok() {
+    while [port, second].iter().any(|port| TcpStream::connect(("127.0.0.1", *port)).is_ok()) {
         assert!(began.elapsed() < Duration::from_secs(5), "the editor goes on without its agent");
         std::thread::sleep(Duration::from_millis(50));
     }

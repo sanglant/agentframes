@@ -76,7 +76,7 @@ const COMMANDS: &[&str] = &[
 ];
 
 /// How to get FFmpeg here.
-const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` in a new terminal" } else { "sudo apt install ffmpeg`" };
+const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` and then a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
 const FLAGS: &[&str] = &["--wait", "--open"];

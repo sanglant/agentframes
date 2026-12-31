@@ -9,7 +9,7 @@ It exists because exporting with HyperFrames, which captures HTML frame by frame
 ## Requirements
 
 - Linux, or Windows 10 and 11, on an x86-64 CPU. The program picks AVX-512, AVX2 or SSE4.1 at run time.
-- A stable Rust toolchain, for building it; on Windows the one for MSVC, with the Visual Studio Build Tools.
+- A stable Rust toolchain, for building it; on Windows the one for MSVC, with the Visual Studio Build Tools, and on Linux the headers of two libraries (`sudo apt install libfontconfig-dev libfreetype-dev`).
 - `ffmpeg` with libx264, and `ffprobe`, on the `PATH`. On Windows `winget install Gyan.FFmpeg` puts them there, for terminals opened afterwards.
 
 ## Make a film

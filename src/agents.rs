@@ -4,6 +4,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -375,6 +376,25 @@ pub struct Run {
     pub text: Option<String>,
     #[serde(skip)]
     process: Option<Arc<Group>>,
+    /// Tells it from the next one, which can begin before one that was stopped has ended.
+    #[serde(skip)]
+    number: u64,
+}
+
+/// The run that a thread works for, as long as no other has taken its place.
+struct Own {
+    runs: Runs,
+    number: u64,
+}
+
+impl Own {
+    fn change<T>(&self, work: impl FnOnce(&mut Run) -> T) -> Option<T> {
+        self.runs.lock().unwrap().as_mut().filter(|run| run.number == self.number).map(work)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.change(|run| run.state == RunState::Stopped).unwrap_or(true)
+    }
 }
 
 /// The last run. One works at a time.
@@ -396,6 +416,8 @@ pub fn start(dir: &Path, program: Program, ids: &[String], message: Option<&str>
     let told = app::send_notes(dir, program.name(), program.key(), ids, message)?;
     let request = request(&told, true);
     let (agent, name) = (program.key(), program.name());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let own = Own { runs: runs.clone(), number: NEXT.fetch_add(1, Ordering::Relaxed) };
     *run = Some(Run {
         agent,
         name,
@@ -405,27 +427,28 @@ pub fn start(dir: &Path, program: Program, ids: &[String], message: Option<&str>
         steps: vec![],
         text: None,
         process: None,
+        number: own.number,
     });
-    let (dir, ids, runs) = (dir.to_path_buf(), ids.to_vec(), runs.clone());
+    let (dir, ids) = (dir.to_path_buf(), ids.to_vec());
     std::thread::spawn(move || {
-        let work = std::panic::AssertUnwindSafe(|| work(&dir, program, &request, &runs));
+        let work = std::panic::AssertUnwindSafe(|| work(&dir, program, &request, &own));
         let done = std::panic::catch_unwind(work).unwrap_or_else(|_| bail!("this went wrong unexpectedly; the terminal shows why"));
         // What nobody answered can be sent again.
         let opened = app::unsent(&dir, &ids);
-        if let Some(run) = runs.lock().unwrap().as_mut() {
+        own.change(|run| {
             run.process = None;
             match done.and_then(|text| opened.map(|()| text)) {
                 _ if run.state == RunState::Stopped => {}
                 Ok(text) => (run.state, run.text) = (RunState::Done, text),
                 Err(e) => (run.state, run.text) = (RunState::Failed, Some(short(&format!("{e:#}"), LONG))),
             }
-        }
+        });
     });
     Ok(())
 }
 
 /// Lets the program work and answers with the last thing it said.
-fn work(dir: &Path, program: Program, request: &str, runs: &Runs) -> Result<Option<String>> {
+fn work(dir: &Path, program: Program, request: &str, own: &Own) -> Result<Option<String>> {
     let past = |change: &dyn Fn(&mut notes::Past)| -> Result<notes::Past> {
         let desk = Desk::open(dir)?;
         let mut past = desk.past();
@@ -435,16 +458,15 @@ fn work(dir: &Path, program: Program, request: &str, runs: &Runs) -> Result<Opti
     };
     let known = past(&|_| ())?.conversations.get(program.key()).cloned();
     let mut is_begun = false;
-    let done = follow(dir, program, known.as_deref(), request, runs, &mut |id| {
+    let done = follow(dir, program, known.as_deref(), request, own, &mut |id| {
         is_begun = true;
         // Without it the next notes start a new conversation, which works as well.
         let _ = past(&|past| drop(past.conversations.insert(program.key().into(), id.clone())));
     });
-    let is_stopped = runs.lock().unwrap().as_ref().is_none_or(|run| run.state == RunState::Stopped);
-    if known.is_some() && done.is_err() && !is_begun && !is_stopped {
+    if known.is_some() && done.is_err() && !is_begun && !own.is_stopped() {
         // The program has forgotten the conversation.
         past(&|past| drop(past.conversations.remove(program.key())))?;
-        return work(dir, program, request, runs);
+        return work(dir, program, request, own);
     }
     done
 }
@@ -454,17 +476,16 @@ fn follow(
     program: Program,
     conversation: Option<&str>,
     request: &str,
-    runs: &Runs,
+    own: &Own,
     begun: &mut dyn FnMut(String),
 ) -> Result<Option<String>> {
     let (mut command, input) = program.command(dir, conversation, request)?;
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut child, group) = system::start(&mut command, Ends::WithAll).with_context(|| program.name().to_string())?;
-    if let Some(run) = runs.lock().unwrap().as_mut() {
-        if run.state == RunState::Stopped {
-            group.end();
-        }
-        run.process = Some(Arc::new(group));
+    let group = Arc::new(group);
+    own.change(|run| run.process = Some(group.clone()));
+    if own.is_stopped() {
+        group.end();
     }
     let errors = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
@@ -481,17 +502,17 @@ fn follow(
             match heard {
                 Heard::Conversation(id) if !id.is_empty() => begun(id),
                 Heard::Step(step) => {
-                    if let Some(run) = runs.lock().unwrap().as_mut().filter(|run| run.steps.last() != Some(&step)) {
-                        run.steps.push(step);
-                        let extra = run.steps.len().saturating_sub(STEPS);
-                        run.steps.drain(..extra);
-                    }
+                    own.change(|run| {
+                        if run.steps.last() != Some(&step) {
+                            run.steps.push(step);
+                            let extra = run.steps.len().saturating_sub(STEPS);
+                            run.steps.drain(..extra);
+                        }
+                    });
                 }
                 Heard::Said(text) if !text.trim().is_empty() => {
                     let text = short(&text, LONG);
-                    if let Some(run) = runs.lock().unwrap().as_mut() {
-                        run.text = Some(text.clone());
-                    }
+                    own.change(|run| run.text = Some(text.clone()));
                     said = Some(text);
                 }
                 Heard::Trouble(text) => trouble = Some(text),
@@ -501,6 +522,9 @@ fn follow(
         }
     }
     let status = child.wait().context("waiting for the program")?;
+    if !own.is_stopped() {
+        group.release();
+    }
     let errors = errors.and_then(|reader| reader.join().ok()).unwrap_or_default();
     drop(writer.map(|writer| writer.join()));
     if failure.is_none() && status.success() {
@@ -517,12 +541,12 @@ fn advised(program: Program, reason: String) -> String {
     if program != Program::Claude || !(small.contains("not logged in") || small.contains("/login")) {
         return reason;
     }
-    let place = if system::is_wsl() {
-        "AgentFrames runs in WSL, where the login of Claude Code in Windows does not count. Open a WSL terminal"
-    } else {
-        "Open a terminal"
+    // The page shows the first line or two, so what to do comes first.
+    let (place, other) = match system::is_wsl() {
+        true => ("a WSL terminal", "The logins of Windows and of the Claude app do not count here"),
+        false => ("a terminal", "The login of the Claude app does not count here"),
     };
-    format!("Claude Code is not logged in on its own; being logged in to the Claude app is not enough. {place}, run `claude`, type `/login`, and send this again. It said: {reason}")
+    format!("Claude Code is not logged in. In {place} run `claude`, type `/login`, and send this again. {other}. It said: {reason}")
 }
 
 pub fn stop(runs: &Runs) {

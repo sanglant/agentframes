@@ -185,6 +185,7 @@ pub fn said(dir: &Path, path: &Path, language: &str, with: Program) -> Result<Sa
         &blake3::hash(format!("{RECIPE} {with:?} {model_name} {size} {language}").as_bytes()).to_hex()[..16]
     ));
     if let Some(said) = std::fs::read(&known).ok().and_then(|text| serde_json::from_slice(&text).ok()) {
+        system::touch(&known);
         return Ok(said);
     }
 

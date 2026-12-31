@@ -101,6 +101,8 @@ pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<
     if !file.is_file() {
         let mixed = mixed(&pieces, &talk, total, script.master)?;
         save(&file, &mixed)?;
+    } else {
+        system::touch(&file);
     }
     Ok((Some(name), found))
 }

@@ -88,19 +88,24 @@ pub fn glance(path: &Path) -> Result<Media> {
 
 /// The editor asks for the same files again with every picture, so what ffprobe said is kept until a file changes.
 fn look(path: &Path, counts: bool) -> Result<Media> {
-    type Told = Option<((u64, SystemTime), bool, Media)>;
-    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<Told>>>>> = LazyLock::new(Mutex::default);
+    type Told = Option<((u64, SystemTime), Media)>;
+    static KNOWN: LazyLock<Mutex<HashMap<(PathBuf, bool), Arc<Mutex<Told>>>>> = LazyLock::new(Mutex::default);
     let stamp = std::fs::metadata(path).and_then(|metadata| Ok((metadata.len(), metadata.modified()?)));
     let Ok(stamp) = stamp else { return ask(path, counts) };
-    let known = KNOWN.lock().unwrap().entry(path.to_path_buf()).or_default().clone();
+    let slot = |counts: bool| KNOWN.lock().unwrap().entry((path.to_path_buf(), counts)).or_default().clone();
+    let of = |told: &Told| told.as_ref().filter(|(at, _)| *at == stamp).map(|(_, media)| media.clone());
+    // An answer with the frames counted is one for a glance, too, but nobody waits here until a long file is counted.
+    if let Some(media) = slot(true).try_lock().ok().and_then(|told| of(&told)) {
+        return Ok(media);
+    }
+    let known = slot(counts);
     // Others that ask for the same file meanwhile wait for this answer, and need no program of their own.
     let mut known = known.lock().unwrap();
-    // An answer with the frames counted is one for a glance, too.
-    if let Some((_, _, media)) = known.as_ref().filter(|(at, counted, _)| *at == stamp && (*counted || !counts)) {
-        return Ok(media.clone());
+    if let Some(media) = of(&known) {
+        return Ok(media);
     }
     let media = ask(path, counts)?;
-    *known = Some((stamp, counts, media.clone()));
+    *known = Some((stamp, media.clone()));
     Ok(media)
 }
 

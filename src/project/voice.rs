@@ -102,6 +102,7 @@ fn read(dir: &Path, v: &Voice) -> Result<Spoken> {
             KNOWN.get(&src, "", || take().map(|(audio, letters)| ((audio, letters.clone()), letters.len() * size_of::<Letter>())))?;
         // The cache may have been cleared since.
         if known.0.exists() {
+            system::touch(&known.0);
             known
         } else {
             take()?

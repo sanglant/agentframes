@@ -113,7 +113,18 @@ pub fn as_written(path: &Path) -> Option<String> {
 
 /// Puts a finished file in the place of another one, which a program that looks through new files may hold for a moment.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+    unprotect(to);
     own::patiently(|| std::fs::rename(from, to))
+}
+
+/// Windows replaces no file that may only be read, where Linux asks whether the folder may be changed.
+pub fn unprotect(file: &Path) {
+    let rights = std::fs::metadata(file).ok().map(|data| data.permissions());
+    if let Some(mut rights) = rights.filter(|rights| cfg!(windows) && rights.readonly()) {
+        #[allow(clippy::permissions_set_readonly_false)]
+        rights.set_readonly(false);
+        let _ = std::fs::set_permissions(file, rights);
+    }
 }
 
 /// Puts a file in place that is named by its content. One that is there already is the same, and may be in use.

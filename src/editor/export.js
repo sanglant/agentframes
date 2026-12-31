@@ -21,7 +21,7 @@ function choose_(change) {
 async function lookInto(path) {
   const asked = S.askedPlace = path || "out";
   try { const told = await api(`/api/folders?path=${encodeURIComponent(asked)}`); if (S.askedPlace === asked) S.places = told; }
-  catch (e) { if (S.askedPlace === asked) S.places = { ...S.places, error: reason(e), folders: [], films: [] }; }
+  catch (e) { if (S.askedPlace === asked) S.places = { ...S.places, path: undefined, parent: S.places?.path ?? S.places?.parent, error: reason(e), folders: [], films: [] }; }
   render();
 }
 function openExport() {

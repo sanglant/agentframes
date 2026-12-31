@@ -48,6 +48,9 @@ pub fn start(command: &mut Command, ends: Ends) -> io::Result<(Child, Group)> {
 }
 
 impl Group {
+    /// Lets what it started go on alone, as it does here anyway.
+    pub fn release(&self) {}
+
     /// Tells it to end, and makes it if it does not.
     pub fn end(&self) {
         let process = self.process;

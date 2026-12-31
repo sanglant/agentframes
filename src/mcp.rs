@@ -34,8 +34,8 @@ struct Session {
     client: String,
     /// Waits for notes that have not been answered, by their message, and whether the client gave up.
     waits: BTreeMap<String, Arc<AtomicBool>>,
-    /// The editor that was opened from here. It ends with this process.
-    editor: Option<(Child, Group)>,
+    /// The editors that were opened from here, one for each film. They end with this process.
+    editors: Vec<(Child, Group)>,
 }
 
 fn write(message: &Value) -> Result<()> {
@@ -66,7 +66,7 @@ pub fn serve(project: Option<&Path>) -> Result<()> {
             write(&answer)?;
         }
     }
-    if let Some((mut editor, _group)) = session.editor {
+    for (mut editor, _group) in session.editors {
         let _ = editor.kill();
         let _ = editor.wait();
     }
@@ -148,7 +148,7 @@ impl Session {
         };
         // It writes one line more, which would fail if nobody could read it.
         lines.next();
-        self.editor = Some((child, group));
+        self.editors.push((child, group));
         Ok(told(port))
     }
 }

@@ -65,7 +65,10 @@ impl Target<'_> {
         step()?;
         // Looked at anew with each try, where another program can hold the file for a moment.
         let is_done = system::patiently(|| match self.text().as_deref() == Some(expected) {
-            true => fs::rename(&self.part, &self.path).map(|()| true),
+            true => {
+                system::unprotect(&self.path);
+                fs::rename(&self.part, &self.path).map(|()| true)
+            }
             false => Ok(false),
         })?;
         if !is_done {

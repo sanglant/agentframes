@@ -14,7 +14,8 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_LOCK_VIOLATION, ERROR_NO_DATA, ERROR_SHARING_VIOLATION, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, GetLogicalDrives, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
@@ -86,15 +87,21 @@ pub struct Group {
     job: OwnedHandle,
 }
 
+fn limit(job: &OwnedHandle, flags: u32) -> io::Result<()> {
+    // SAFETY: the structure is plain numbers and is given with its size.
+    unsafe {
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        limits.BasicLimitInformation.LimitFlags = flags;
+        let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+        told(SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size))
+    }
+}
+
 /// Starts a program that ends with this process.
 pub fn start(command: &mut Command, ends: Ends) -> io::Result<(Child, Group)> {
-    // SAFETY: a new job without a name; the structure is plain numbers.
+    // SAFETY: a new job without a name.
     let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    limits.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | if ends == Ends::Alone { JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK } else { 0 };
-    let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-    told(unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) })?;
+    limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | if ends == Ends::Alone { JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK } else { 0 })?;
     // It stands still until it belongs to the job, or what it starts at once would not.
     let mut child = command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
     let begun = told(unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) }).and_then(|()| resume(child.id()));
@@ -133,6 +140,11 @@ fn resume(process: u32) -> io::Result<()> {
 }
 
 impl Group {
+    /// Lets what it started go on alone.
+    pub fn release(&self) {
+        let _ = limit(&self.job, 0);
+    }
+
     /// Ends it at once. A program without a window cannot be asked to end by itself.
     pub fn end(&self) {
         // SAFETY: the job was made for this.
@@ -220,7 +232,11 @@ pub fn widen<T>(_: &T) {}
 pub fn end_quietly() {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if info.payload().downcast_ref::<String>().is_some_and(|text| text.starts_with("failed printing to stdout")) {
+        let is_closed = |text: &String| {
+            let codes = [ERROR_BROKEN_PIPE, ERROR_NO_DATA].map(|code| format!("(os error {code})"));
+            text.starts_with("failed printing to stdout") && codes.iter().any(|code| text.contains(code))
+        };
+        if info.payload().downcast_ref::<String>().is_some_and(is_closed) {
             std::process::exit(0);
         }
         usual(info);
