@@ -101,6 +101,8 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **An effect and a transition may share a name** (`blur`), so each is looked up only in its own table.
 - **Every part of a split text keeps the shaping of its line** (`Shape::Text { part }`): kerning, gradients and outlines stay as they are in the whole text, and only the letters of the part are painted.
 - **The page repeats the engine's order of parts** (`partSteps` and `delaysOf` in `loops.js`, `delays` in `project/motion.rs`), also the one of `random`. Change both together, or the lanes show other times than the film plays.
+- **The page works out the pace of a speed itself** (`paceOf` in `speed.js`, as `Pace` in `project/pace.rs`), because bars are cut and get their pictures while a pointer moves. Change both together; the timeline has the engine's `pace` to compare with.
+- **Boxes on the picture have the camera of the scene in their `matrix`**, and `/api/boxes` tells it alone as `camera`: what is outermost in a scene lies in that (`outerOf` in `canvas.js`), or a drag would go too far while the camera is close.
 - **Notes are no part of the film** (`notes.json`, own lock): they change no picture and must not cause a conflict. `app::after` renames them with scenes and elements. The brief is `script/brief` and has the film's history.
 - **An agent that is open gets notes only when it asks**: nothing can write into another program's terminal. `agentframes notes --wait` ends when the person sends, which wakes an agent that ran it in the background. `agents::around` knows by the environment who opened the editor.
 - **The server reads a refused request to its end** (`server::finish`); closed with unread data, the browser loses the answer.

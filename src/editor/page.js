@@ -30,6 +30,7 @@ function draw() {
   // The page shows the change of a pointer until the server has drawn the film with it.
   if (S.ghosts?.isDone && !S.busy && S.film && S.picture.key === wantedPicture().key && S.boxes.key === wantedBoxes().key) S.ghosts = null;
   if (S.ghost?.isDone && !S.busy && S.film && S.picture.key === wantedPicture().key && S.boxes.key === wantedBoxes().key) S.ghost = null;
+  settleAim();
   patch($("bar"), viewBar());
   patch($("notices"), viewNotices());
   $("script").hidden = !isScript;
@@ -244,7 +245,7 @@ function viewOver() {
   if (S.wantPlay && S.isSlow) {
     return [h("span", { class: "badge", role: "status" }, "Rendering the next seconds…")];
   }
-  return [viewNoting() ?? viewAnimating(), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, isLooking() ? "Looking at the video…" : "Drawing…"))].filter(Boolean);
+  return [viewNoting() ?? (viewAiming() || viewAnimating()), viewZoom(), viewUnseen() ?? (S.picture.slow && h("span", { key: "slow", class: "badge" }, isLooking() ? "Looking at the video…" : "Drawing…"))].filter(Boolean);
 }
 
 /** Says all the time that changes become keyframes, and where. */
@@ -319,7 +320,7 @@ document.onkeydown = e => {
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     // Zooms what the pointer is over.
     ...Object.fromEntries([["+", 1.5], ["=", 1.5], ["-", 1 / 1.5]].map(([key, by]) => [key, () => S.over === "view" ? zoomView(camera().k * by) : setZoom(zoom() * by)])), "\\": () => { S.zoom = null; render(); },
-    Escape: () => { if (S.pop) closePop(); else if (S.tool !== "select") setTool("select"); else if (S.loop) stop(); else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
+    Escape: () => { if (S.pop) closePop(); else if (S.tool !== "select") setTool("select"); else if (S.loop) stop(); else if (S.maskOn) S.maskOn = null; else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];
   if (work) done(work);

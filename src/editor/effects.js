@@ -25,8 +25,8 @@ setTimeout(readTable);
 // `ops(name, value)` and, if it can have keyframes, `track(name)` with `item`.
 
 /** How a number is shown: a share as per cent, and with as many digits as make a difference. */
-function wayOf({ usual, least, most, unit }) {
-  const isShare = !unit && least >= -1 && most <= 1, range = most - least;
+function wayOf({ usual, least, most, unit, isPart }) {
+  const isShare = isPart || !unit && least >= -1 && most <= 1, range = most - least;
   return { factor: isShare ? 100 : 1, unit: isShare ? "%" : unit, digits: isShare ? 0 : unit === "°" ? 0 : range > 100 && Math.abs(usual) >= 3 || range > 1000 ? 0 : range > 20 ? 1 : 2 };
 }
 /** What a slider goes through. A value without a real end, such as an angle, gets the part that one would want; typing goes further. */
@@ -42,7 +42,7 @@ function slideOf({ usual, least, most, unit, soft }, now) {
 }
 
 function numberControl(param, how) {
-  const { name, usual, least, most, about } = param, { factor, unit, digits } = wayOf(param), label = kitName(name), key = `${how.key}/${name}`, path = how.path(name), id = `fx-${key}`, draft = S.drafts.get(path);
+  const { name, usual, least, most, about } = param, { factor, unit, digits } = wayOf(param), label = param.label ?? kitName(name), key = `${how.key}/${name}`, path = how.path(name), id = `fx-${key}`, draft = S.drafts.get(path);
   const round = shown => +shown.toFixed(digits), now = S.scrub?.key === key ? S.scrub.value : draft && draft.value !== INVALID && draft.value !== undefined ? draft.value : how.get(name), reach = slideOf(param, now), ops = value => how.ops(name, value);
   const wrong = () => new Error(`Write a number from ${round(least * factor)} to ${round(most * factor)}.`), kept = shown => clamp(+(shown / factor).toFixed(5), least, most);
   const parse = raw => { const text = String(raw).trim().replace(",", "."); if (!text) return undefined; let n; try { n = sumOf(text, now * factor) / factor; } catch { throw wrong(); } if (n < least - 1e-6 || n > most + 1e-6) throw wrong(); return kept(n * factor); };
@@ -92,7 +92,7 @@ function motionAfter(item, id, next) {
 
 const effectsOf = item => list(read(item, "effects"));
 const canHaveEffects = item => item?.kind === "element" && !item.id.includes("/") && read(item, "kind") !== "cover";
-const canHaveMask = item => ["group", "rect"].includes(read(item, "kind")) && list(elementOf(item)?.children).length > 0;
+const canHaveChildMask = item => ["group", "rect"].includes(read(item, "kind")) && list(elementOf(item)?.children).length > 0;
 /** Where the list is written: to the element, or to the changes of this scene. */
 const fxHome = item => { const { base, over } = homeOf(item); return `${over && S.scope === "scene" ? over : base}/effects`; };
 /** One operation on the list, or the whole list where it is not written yet or differs by output. */
@@ -211,14 +211,15 @@ function viewIsMask(item, group) {
 function viewEffects(item) {
   if (!canHaveEffects(item)) return null;
   const all = effectsOf(item), blend = read(item, "blend"), mask = read(item, "mask"), kids = list(elementOf(item)?.children).map(child => child.id), film = pick(S.film.script.motion_blur), group = parentGroupOf(item), isMask = isMaskOf(item, group);
-  const setMask = (change, label) => act(() => writes(item, { mask: change ? { ...read(item, "mask"), ...change } : undefined }), label);
+  // A child takes the place of a shape, and its values with it.
+  const setMask = (change, label) => tryTo(() => { const old = read(item, "mask"), motion = old?.shape ? motionAfter(item, "mask") : null; return [...(motion === null ? [] : writes(item, { motion })), ...writes(item, { mask: change ? { ...(old?.child && old), ...change } : undefined })]; }, label);
   return [part("effects", all.length ? `Effects (${all.length})` : "Effects", [
     all.length > 0 && h("ul", { key: "list", class: "fxlist", "aria-label": `Effects of ${item.id}, the first one runs first` }, all.map((effect, i) => viewEffect(item, effect, i, all))),
     h("button", { key: "add", id: "fx-add", "aria-haspopup": "dialog", disabled: !S.kit, onclick: () => openGallery("effects", item) }, icon("plus"), "Add an effect"),
     h("div", { key: "mix", class: "pair" }, h("div", { class: "f inline" }, h("span", { class: "lab" }, "Blend"), h("button", { id: "fx-blend", class: "colorfield", "aria-haspopup": "dialog", "aria-label": `Blend: ${blend ? kitName(blend) : "Normal"}`, title: "How its colours mix with what lies below", disabled: !S.kit, onclick: () => openGallery("blend", item) }, h("span", { class: "cut" }, blend ? kitName(blend) : "Normal"))),
       viewMotionBlur(own(item, "motion_blur"), film != null ? String(film) : "0", film != null ? `Blurs it while it moves. Empty: as the film, ${film}°.` : "Blurs it while it moves. 0 to 720°: how far the shutter is open."))]),
-  (isMask || canHaveMask(item)) && part("mask", "Mask", [isMask && viewIsMask(item, group), canHaveMask(item) && h("div", { key: "own", class: "f" }, choiceField("Shown inside", mask?.child, [["", "No mask"], ...kids.map(id => [id, id])], child => setMask(child ? { child } : null, child ? "Set the mask" : "Take the mask away")),
-    mask && [h("div", { key: "how", class: "pair" }, choiceField("By its", mask.by ?? "alpha", [["alpha", "Shape"], ["light", "Light"]], by => setMask({ by }, "Change the mask")), check("Invert", mask.invert === true, isOn => setMask({ invert: isOn }, "Turn the mask round"))),
+  part("mask", "Mask", [isMask && viewIsMask(item, group), viewShapeMask(item), canHaveChildMask(item) && h("div", { key: "own", class: "f" }, choiceField("Shown inside", mask?.child, [["", mask?.shape ? "The shape" : "No mask"], ...kids.map(id => [id, id])], child => (child || mask?.child) && setMask(child ? { child } : null, child ? "Set the mask" : "Take the mask away")),
+    mask?.child && [h("div", { key: "how", class: "pair" }, choiceField("By its", mask.by ?? "alpha", [["alpha", "Shape"], ["light", "Light"]], by => setMask({ by }, "Change the mask")), check("Invert", mask.invert === true, isOn => setMask({ invert: isOn }, "Turn the mask round"))),
       kids.includes(mask.child) ? h("p", { key: "about", class: "soft" }, kids.length > 1 ? `${mask.child} is not shown itself: the others are seen only ${seenWhere(mask)}. ` : `${mask.child} is not shown itself, and there is nothing else in here to see. `, h("button", { class: "link", onclick: () => { S.inside = item.id; choose({ ...item, id: mask.child }, { isKept: true }); } }, `Select ${mask.child}`)) : h("p", { key: "about", class: "fault" }, `${mask.child} is not in this group any more. Choose another one.`)])])];
 }
 /** Motion blur for everything in the film, with the styles. */
@@ -237,7 +238,7 @@ function maskPicked() {
 const parentGroupOf = item => { const bar = item?.kind === "element" && barsTo(item).at(-2); return bar && ["group", "rect"].includes(bar.kind) ? { ...item, id: bar.id } : null; };
 function maskGroupWith(item) {
   const group = parentGroupOf(item), id = item.id.split("/").at(-1);
-  act(() => writes(group, { mask: { ...read(group, "mask"), child: id } }), "Use it as the mask", () => choose(group));
+  tryTo(() => { const old = read(group, "mask"), motion = old?.shape ? motionAfter(group, "mask") : null; return [...(motion === null ? [] : writes(group, { motion })), ...writes(group, { mask: { ...(old?.child && old), child: id } })]; }, "Use it as the mask", () => choose(group));
 }
 /** Whether an element says where the others of its group are seen, and is not shown itself. */
 const isMaskOf = (item, parent) => !!parent && read(parent, "mask")?.child === item.id;

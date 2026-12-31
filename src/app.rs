@@ -1248,7 +1248,9 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
         Field::Rows(_) => None,
     });
     let fields: Map<String, Value> = fields.collect();
-    Ok(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "elements": all }))
+    // Leads from the scene to the picture, where its own camera has gone closer.
+    let camera = [camera.scale_x(), camera.skew_y(), camera.skew_x(), camera.scale_y(), camera.translate_x(), camera.translate_y()];
+    Ok(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "camera": camera, "elements": all }))
 }
 
 fn bare() -> Node {

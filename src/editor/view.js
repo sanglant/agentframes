@@ -222,6 +222,7 @@ $("view").onpointermove = e => {
   if (S.isDragging || S.playing || !S.film) return;
   if (S.pen) { S.pen.at = inFilm(e); return paint(); }
   if (S.tool === "note") { const next = noteBoxAt(inFilm(e)); if (next !== S.hover) { S.hover = next; paint(); } return; }
+  if (S.aim) { const next = aimedAt(inFilm(e)) ?? null; if (next !== S.hover) { S.hover = next; paint(); } return; }
   if (S.tool !== "select") return;
   const next = (e.ctrlKey || e.metaKey ? hitAt(inFilm(e)) : pickAt(inFilm(e))) ?? null, isAlt = e.altKey;
   if (next !== S.hover || isAlt !== S.isAlt) { S.hover = next; S.isAlt = isAlt; paint(); }
