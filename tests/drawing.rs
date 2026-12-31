@@ -65,6 +65,28 @@ fn gradient_text() {
     }
 }
 
+/// The letters come from the fonts of the system, which are looked for only where a drawing has text.
+#[test]
+fn text_in_an_svg() {
+    let dark = |inside: &str| {
+        let (film, dir) = film(&movie(
+            json!({}),
+            json!([
+                {"kind": "rect", "w": 320, "h": 180, "fill": "#ffffff"},
+                {"kind": "svg", "w": 320, "h": 180, "src": "word.svg"}
+            ]),
+        ));
+        let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='320' height='180'><rect width='20' height='20'/>{inside}</svg>");
+        std::fs::write(dir.join("word.svg"), svg).unwrap();
+        let png = dir.join("out.png");
+        render::still(&film, dir.path(), 0.0, &png).unwrap();
+        let grey = ffmpeg(&["-i", png.to_str().unwrap(), "-pix_fmt", "gray", "-f", "rawvideo", "-"]);
+        grey.iter().filter(|light| **light < 100).count()
+    };
+    let (without, with) = (dark(""), dark("<text x='30' y='120' font-size='80'>Word</text>"));
+    assert!(without.abs_diff(400) < 30 && with > without + 800, "{without} dark pixels without letters, {with} with them");
+}
+
 #[test]
 fn stroke_inside() {
     let stroke = json!({"width": 4, "color": "#ff0000"});

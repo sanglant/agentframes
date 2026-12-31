@@ -95,10 +95,18 @@ fn elevenlabs_audio_is_cached_once() {
     assert_eq!(spoken.text, "Kliknij żółty przycisk. Potem żółty przycisk znowu.");
     assert_eq!((spoken.starts.len(), spoken.ends.len()), (51, 51));
     let written = std::fs::metadata(&audio).unwrap().modified().unwrap();
-    let again = voice::load(dir.path(), &voice_of(json!({ "src": "polish.json" }))).unwrap();
-    assert_eq!(again.audio.as_ref(), Some(&audio));
-    assert_eq!(std::fs::metadata(&audio).unwrap().modified().unwrap(), written);
-    assert_eq!(std::fs::read_dir(audio.parent().unwrap()).unwrap().count(), 1, "no part file is left");
+    // The first answer is kept in memory, but that of a copy is not.
+    std::fs::copy(dir.join("polish.json"), dir.join("again.json")).unwrap();
+    for name in ["polish.json", "again.json"] {
+        let again = voice::load(dir.path(), &voice_of(json!({ "src": name }))).unwrap();
+        assert_eq!((again.audio.as_ref(), &again.text), (Some(&audio), &spoken.text));
+        assert_eq!(std::fs::metadata(&audio).unwrap().modified().unwrap(), written, "{name}");
+        assert_eq!(std::fs::read_dir(audio.parent().unwrap()).unwrap().count(), 1, "no part file is left");
+    }
+    let sound = std::fs::read(&audio).unwrap();
+    std::fs::remove_file(&audio).unwrap();
+    let back = voice::load(dir.path(), &voice_of(json!({ "src": "polish.json" }))).unwrap();
+    assert_eq!((back.audio.as_ref(), std::fs::read(&audio).unwrap() == sound), (Some(&audio), true), "a removed one comes back");
 }
 
 #[test]
