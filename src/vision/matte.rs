@@ -1314,7 +1314,7 @@ fn with_neighbors(numbers: &[f32], w: usize, join: impl Fn(f32, f32, f32) -> f32
     let h = numbers.len() / w;
     let mut lines = vec![0.0; numbers.len()];
     for (from, to) in numbers.chunks_exact(w).zip(lines.chunks_exact_mut(w)) {
-        for (to, three) in to[1..].iter_mut().zip(from.array_windows::<3>()) {
+        for (to, three) in to[1..].iter_mut().zip(from.windows(3)) {
             *to = join(three[0], three[1], three[2]);
         }
         for x in [0, w - 1] {

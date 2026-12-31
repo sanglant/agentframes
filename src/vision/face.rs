@@ -356,7 +356,9 @@ fn mix_blocks<const FROM: usize, const INPUTS: usize, const TO: usize>(
         }
         let above = if y > 0 { (y - 1) % 3 } else { 3 };
         let below = if y + 1 < h { (y + 1) % 3 } else { 3 };
-        let [above, here, below] = [above, y % 3, below].map(|row| rows[row * long..][..long].array_windows::<3>());
+        // The compiler has to know the length: with `windows(3)` alone finding faces takes a fifth longer.
+        let [above, here, below] =
+            [above, y % 3, below].map(|row| rows[row * long..][..long].windows(3).map(|three| three.first_chunk::<3>().unwrap()));
         for (to, ((above, here), below)) in to.iter_mut().zip(above.zip(here).zip(below)) {
             for (block, (to, numbers)) in to.iter_mut().zip(inside).enumerate() {
                 let mut sum = numbers[0].0;
