@@ -87,7 +87,8 @@ fn main() {
         for (feather, angle) in [(1.0, 0.0), (60.0, 0.0), (1.0, 20.0)] {
             let values = [("feather", feather), ("angle", angle), ("w", 0.4)].map(|(name, n)| (name.to_string(), Amount::Number(n)));
             let d = (spec.name == "path").then(|| "M0 0H100V60H40L10 90V60H0Z".to_string());
-            let own = Stencil { how: Effect { kind: spec.name.into(), values: values.into(), changes: Vec::new() }, d, view: None };
+            let own =
+                Stencil { how: Effect { kind: spec.name.into(), values: values.into(), changes: Vec::new(), during: None }, d, view: None };
             let whole = Rect::from_wh(W, H);
             let path = stencil::Placed::of(&own, whole, 0.0).path(whole, whole);
             tiles.push((

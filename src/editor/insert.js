@@ -140,8 +140,9 @@ function viewThing(thing) {
 function viewInsert() {
   if (!S.film || !total()) return [h("div", { key: "none", class: "none" }, h("p", { class: "soft" }, "Add a scene first. Then shapes, texts and callouts can go into it."))];
   const text = (S.wanted ?? "").trim().toLowerCase(), groups = LIBRARY.map(([group]) => [group, THINGS().filter(thing => thing.group === group && (!text || `${thing.name} ${group}`.toLowerCase().includes(text)))]).filter(([, all]) => all.length), hasJoins = !text || allJoins().some(({ name, about }) => `${name} ${about} transitions`.toLowerCase().includes(text));
+  const hasEffects = !text || kitOf("effects").some(({ name, about }) => `${name} ${about} effects`.toLowerCase().includes(text));
   return [h("div", { key: "search", class: "mediabar" }, h("input", { id: "insert-text", type: "search", value: S.wanted ?? "", placeholder: "Search shapes, texts, callouts…", "aria-label": "Search things to add", oninput: e => { S.wanted = e.target.value; render(); } })),
-    h("div", { key: "all", class: "scroll things" }, groups.map(([group, all]) => part(`insert-${group}`, group, h("div", { class: "thinggrid" }, all.map(viewThing)))), hasJoins && part("insert-joins", "Transitions", viewJoinSide(text)), !groups.length && !hasJoins && h("p", { key: "none", class: "none soft" }, "Nothing has that name."))];
+    h("div", { key: "all", class: "scroll things" }, groups.map(([group, all]) => part(`insert-${group}`, group, h("div", { class: "thinggrid" }, all.map(viewThing)))), hasEffects && part("insert-effects", "Effects", h("div", { class: "f" }, h("button", { disabled: !S.kit, onclick: openLayerGallery }, icon("effect"), "Choose an effect…"), h("p", { class: "soft" }, "It lies over a part of the film and gets a bar on the timeline."))), hasJoins && part("insert-joins", "Transitions", viewJoinSide(text)), !groups.length && !hasJoins && !hasEffects && h("p", { key: "none", class: "none soft" }, "Nothing has that name."))];
 }
 
 // ---------- Tips and ends of lines

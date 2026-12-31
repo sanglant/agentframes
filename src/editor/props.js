@@ -51,7 +51,7 @@ function viewColorPop() {
 // ---------- Copying how something looks
 
 const LOOKING = ["style", "color", "align", "valign", "fill", "radius", "clip", "opacity", "stroke", "shadow", "outline", "look", "effects", "blend", "motion_blur", "w", "h"];
-const CAN_HAVE = { style: ["text", "captions"], color: ["text", "captions"], align: ["text", "captions"], valign: ["text", "captions"], fill: ["rect", "path"], radius: ["rect", "video", "clip"], clip: ["image", "svg", "group"], stroke: ["rect"], outline: ["image"], look: ["video"], effects: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), blend: Object.keys(KIND_ICON).filter(kind => kind !== "cover") };
+const CAN_HAVE = { style: ["text", "captions"], color: ["text", "captions"], align: ["text", "captions"], valign: ["text", "captions"], fill: ["rect", "path"], radius: ["rect", "video", "clip", "adjust"], clip: ["image", "svg", "group"], stroke: ["rect"], outline: ["image"], look: ["video"], effects: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), blend: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), motion_blur: Object.keys(KIND_ICON).filter(kind => kind !== "adjust"), shadow: Object.keys(KIND_ICON).filter(kind => kind !== "adjust") };
 function copyLook(isMove) {
   const item = S.pick;
   if (item?.kind !== "element") return toast("Select the layer whose look you want to copy first.");
@@ -146,13 +146,22 @@ function viewBeats(bar) {
   const pps = zoom(), left = S.view.x / pps - 1, right = (S.view.x + room()) / pps + 1;
   return h("svg", { key: "beats", class: "beats", "aria-hidden": "true" }, h("path", { d: beatsOf(bar).filter(t => t > left && t < right).map(t => `M${((t - bar.from) * pps).toFixed(1)} 0v7`).join("") }));
 }
-/** Beats are close together: they hold a drag only when there is room between them. */
-const beatEdges = () => list(S.line?.audio).filter(bar => { const tempo = bar.role === "music" && heardIn(bar.src)?.tempo; return tempo && 60 / tempo * zoom() > 28; }).flatMap(beatsOf);
+/** Beats are close together, so they hold a drag less far than other edges, and from far away only every second, fourth or eighth. */
+const beatHold = { at: new Set(), reach: 8 };
+function beatEdges() {
+  const found = list(S.line?.audio).flatMap(bar => {
+    const tempo = bar.role === "music" && heardIn(bar.src)?.tempo, every = tempo && [1, 2, 4, 8].find(n => n * 60 / tempo * zoom() >= 14);
+    if (every) beatHold.reach = Math.min(8, every * 60 / tempo * zoom() / 3);
+    return every ? beatsOf(bar).filter((_, i) => i % every === 0) : [];
+  });
+  beatHold.at = new Set(found);
+  return found;
+}
 function viewBeatPart(item, track, bar) {
   const heard = heardIn(track.src), start = track.in ?? 0;
   if (!heard) return h("p", { class: "soft" }, "Listening…");
   if (!heard.tempo) return h("p", { class: "soft" }, "No clear beat was heard.");
-  return h("div", { class: "f" }, h("p", null, h("b", { class: "num" }, `${Math.round(heard.tempo)} beats per minute`), h("span", { class: "soft" }, " Bars stick to them when the timeline is zoomed in.")),
+  return h("div", { class: "f" }, h("p", null, h("b", { class: "num" }, `${Math.round(heard.tempo)} beats per minute`), h("span", { class: "soft" }, " Bars stick to them. Alt turns that off for one drag.")),
     h("div", { class: "acts" }, h("span", { class: "soft" }, "Markers on every"), [[1, "beat"], [2, "2nd"], [4, "4th"], [8, "8th"]].map(([every, name]) => h("button", { key: every, onclick: () => postChange("/api/beats", { track: item.id, every, output: S.out }, "Markers on the beat").then(told => told && toast(`${plural(list(S.film.script.markers).length, "marker")} on the beat now`, undoStep(told.seq), "info")) }, name))),
     heard.main - start > 0.3 && h("button", { onclick: () => setAt(`script/audio/${item.id}/in`, ms(heard.main), "Start at the main part") }, `Start at the main part, ${heard.main.toFixed(1)} s`));
 }

@@ -133,14 +133,14 @@ fn tween(prop: Prop, from: f32, to: f32, at: f64, dur: f64, ease: Ease) -> Tween
     Tween { prop, from, to, at: at - 1e-9, dur, ease, through: Vec::new(), again: None }
 }
 
-/// Everything in these nodes under the camera.
+/// Everything in these nodes under the camera, whose shutter is open for so many seconds.
 pub fn under(moves: &[Move], nodes: Vec<Node>, (w, h): (usize, usize), shutter: Option<f64>) -> Vec<Node> {
     if nodes.is_empty() {
         return nodes;
     }
     moves.iter().rev().fold(nodes, |nodes, own| {
         let group = Node::new(Shape::Group { children: nodes }, [0.0, 0.0, w as f32, h as f32]);
-        let shutter = shutter.filter(|degrees| *degrees > 0.0);
+        let shutter = shutter.filter(|seconds| *seconds > 0.0);
         vec![Node { origin: (w as f32 / 2.0, h as f32 / 2.0), base: own.base, tweens: own.tweens.clone(), shutter, ..group }]
     })
 }

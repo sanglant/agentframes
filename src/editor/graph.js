@@ -133,6 +133,8 @@ const propName = prop => PROP_NAME[prop] ?? rowAt(rowOf(prop))[0];
 const hueOf = prop => HUES[prop] ?? ["var(--g-blur)", "var(--g-turn)", "var(--g-opacity)", "var(--g-scale)"][[...prop].reduce((sum, c) => sum + c.charCodeAt(0), 0) % 4];
 const isDashed = prop => ["w", "h", "radius"].includes(prop) || isOfEffect(prop);
 function toggleGraph() {
+  if (wideRate()) return closeRate();
+  if (!S.graph && ["clip", "audio"].includes(S.pick?.kind)) return openRate(S.pick);
   if (!S.graph && S.pick?.kind !== "element") return toast("Select a layer that moves first. The graph shows its values over time.");
   if (S.graph) { S.zoom = S.graph.zoom; S.graph = null; return render(); }
   S.graph = { kind: "value", off: new Set(), zoom: S.zoom };
@@ -288,17 +290,18 @@ function dragLane(e, item) {
   follow(e, {
     scroller: $("lanes"),
     click: () => e.shiftKey || e.ctrlKey || e.metaKey ? toggleMore(item) : choose(item),
-    cancel: () => { S.live = null; },
+    cancel: () => { S.live = null; endLive(false); },
     move: ({ e }) => {
       spot = spotAt(clamp(e.clientX, $("lanes").getBoundingClientRect().left + 1, innerWidth), e.clientY, S.t);
       if (!["film", "scene"].includes(spot?.section) || barsTo(item).length > 1) spot = null;
       const isAway = spot && (spot.section === "film") !== (item.source === "film");
       S.live = { layer: spot && { y: spot.y }, tip: !spot ? "Drop it above or below another layer" : isAway ? spot.section === "film" ? `${item.id} over the film` : `${item.id} into scene ${spot.scene}` : `${item.id} ${spot.above ? `above ${spot.above}` : "at the bottom"}` };
+      if (spot && !isAway && spot.above !== item.id) tryLive(() => layerOps(item, spot.above ?? null)); else endLive(false);
       paint();
     },
     end: () => {
       S.live = null;
-      if (!spot || spot.above === item.id) return;
+      if (!spot || spot.above === item.id) return endLive(false);
       if (spot.section === "film" && item.source === "scene") return tryTo(() => toFilm(item, { above: spot.above }), "Show it over the film", () => choose(ofFilm(item.id)), base);
       if (spot.section === "scene" && item.source === "film") return tryTo(() => toScene(item, spot.scene, { above: spot.above }), "Put it into a scene", () => choose(ofScene(spot.scene, item.id)), base);
       tryTo(() => layerOps(item, spot.above ?? null), "Change the order", () => choose(item), base);
@@ -314,6 +317,7 @@ function openedRows() {
   for (const [key, state] of S.openLanes) {
     const [scene, , ...rest] = key.split("/"), id = rest.join("/"), bars = scene ? lineScene(scene)?.elements : S.line.elements, item = scene ? ofScene(scene, id) : ofFilm(id);
     if (state === "shut" || !barsTo(item).length || !bars) continue;
+    if (state !== "kids") sum += fxRowCount(item) * LOW;
     if (state === "all") sum += rowsOf(item, true).length * ROW + list(barsTo(item).at(-1).inside).filter(kid => !kid.id.includes("/")).length * LOW;
     else if (state === "keys") sum += rowsOf(item).length * ROW;
   }
@@ -321,6 +325,7 @@ function openedRows() {
 }
 /** The height of the timeline while nobody has set it: what its lanes need, and not more than two fifths of the window. */
 function fitHeight() {
+  if (wideRate()) return Math.round(clamp(Math.max(S.height, innerHeight * 0.44), 270, Math.max(270, innerHeight - 250)));
   if (S.sized || !S.line) return S.height;
   const packs = S.line.scenes.map(scene => packBars(scene.elements)), layers = Math.max(0, ...packs.map(all => all.length)), isTall = bars => bars.some(bar => isTallKind(bar?.kind));
   let sum = RULER + TALL + 2 + 44 + 14 + noteLaneHeight() + cameraLaneHeight();

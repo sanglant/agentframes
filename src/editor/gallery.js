@@ -9,8 +9,9 @@ Object.assign(S, {
 });
 
 const isGallery = pop => pop?.kind === "gallery" || pop?.kind === "join";
-function openGallery(of, item) {
-  S.pop = { kind: "gallery", of, item, text: "", section: "", x: 0, y: 0, back: of === "effects" ? "fx-add" : "fx-blend" };
+/** `to` tells what a new effect changes: `film`, `scene` or this `item`, which may stand for a `clip`; `span` for how long. */
+function openGallery(of, item, given = {}) {
+  S.pop = { kind: "gallery", of, item, to: "item", span: "all", text: "", section: "", x: 0, y: 0, back: of === "effects" ? "fx-add" : "fx-blend", ...given };
   S.tilesSeen.clear();
   render();
   setTimeout(() => (of === "blend" ? $("pop").querySelector(".tile[aria-pressed=true]") ?? $("gallery-text") : $("gallery-text"))?.focus({ preventScroll: true }));
@@ -97,34 +98,37 @@ function viewGalleryBody(pop, groups, { placeholder, about, none }) {
 // ---------- Pictures of an element with an effect or a blend mode
 
 const TILE = [152, 95];
+const boxForTile = item => item && isSame(item, fxItemOf()) && (item.source === "film" || item.scene === S.boxes.scene) ? boxOf(item) : null;
 /** The part of the film around an element that a tile shows: near enough to see its colours, or all of it to see its shape. */
 function tileArea(item, isWhole) {
-  const out = output(), box = boxForPick(), ratio = TILE[0] / TILE[1];
-  if (!box?.seen || !isSame(item, S.pick)) return [0, 0, out.w, out.h];
+  const out = output(), box = boxForTile(item), ratio = TILE[0] / TILE[1];
+  if (!box?.seen) return [0, 0, out.w, out.h];
   const { l, t, r, b } = boundsOf(cornersOf(lookOf(box))), w = r - l, high = b - t, isWide = !isWhole && w > high * ratio * 1.6;
   let wide = Math.max(high * 1.3 * ratio, isWide ? Math.min(w * 1.2, w / 2.6) : w * 1.2, out.w / 7), tall = wide / ratio;
   if (wide > out.w || tall > out.h) { const less = Math.min(out.w / wide, out.h / tall); wide *= less; tall *= less; }
   const align = read(item, "align") ?? "left", isText = read(item, "kind") === "text" || isLoose(box.kind), middle = isWide && wide < w && isText && align !== "center" ? align === "right" ? r - wide * 0.46 : l + wide * 0.46 : (l + r) / 2;
   return [clamp(middle - wide / 2, 0, out.w - wide), clamp((t + b) / 2 - tall / 2, 0, out.h - tall), wide, tall].map(Math.round);
 }
-const tileContext = (pop, item) => [S.film.revision, S.out, Math.round(S.t * fps()), pop.of, barKey(item), S.scope].join("/");
+const tileContext = (pop, item) => [S.film.revision, S.out, Math.round(S.t * fps()), pop.of, pop.to, item ? barKey(item) : "", S.scope].join("/");
 /** Values that show what an effect does if its usual ones change nothing, such as four corners that stay where they are. */
 function demoOf(spec) {
   const numbers = spec.params.filter(param => param.takes === "number"), signs = [1, -0.6, -0.5, 0.8, 0.6, -0.9];
   return Object.fromEntries(numbers.map((param, i) => { const { usual, least, most } = param, reach = slideOf(param, usual), from = reach.value(0), to = reach.value(1), sign = signs[i % signs.length], by = Math.min((sign > 0 ? to - usual : usual - from) * 0.35, param.unit ? Infinity : 0.3) * sign; return [param.name, clamp(+(usual + (by || (to - from) * 0.2 * (usual >= most ? -1 : 1))).toFixed(3), least, most)]; }));
 }
 const triedEffect = (item, spec, values = S.tileDemos.has(spec.name) && demoOf(spec)) => { const value = { id: freeId(spec.name, takenFx(item)), kind: spec.name, ...values }; return fxListOps(item, [...effectsOf(item), value], { op: "insert", path: fxHome(item), value }); };
+/** An effect as it would be added, but without its time, so that the moment at the playhead shows it. */
+const triedIn = (pop, spec, values = S.tileDemos.has(spec.name) && demoOf(spec)) => pop.to === "item" ? triedEffect(pop.item, spec, values) : layerWith(spec.name, { scene: fxPlan(pop).scene }, values);
 /** A picture as few enough pixels to tell whether one would see a difference to another. */
 async function glanceAt(blob) { const image = await createImageBitmap(blob), look = new OffscreenCanvas(76, 48).getContext("2d", { willReadFrequently: true }); look.drawImage(image, 0, 0, 76, 48); image.close(); return look.getImageData(0, 0, 76, 48).data; }
 const looksSame = (a, b) => { let most = 0; for (let i = 0; i < a.length; i++) most = Math.max(most, Math.abs(a[i] - b[i])); return most < 14; };
-/** The element with an effect of no strength: any effect draws it as a picture of its own, a part of a pixel beside its place. */
-function withNothing(item) { const weak = kitOf("effects").find(({ params }) => params.some(({ name, unit, least, most }) => name === "amount" && !unit && least === 0 && most === 1)); return weak ? triedEffect(item, weak, { amount: 0 }) : []; }
-function effectPicture(key, item, spec) {
-  const isWhole = ["transform", "distort", "motion"].includes(spec.section), area = tileArea(item, isWhole).join(","), body = { output: S.out, t: S.t, w: Math.round(TILE[0] * Math.min(2, devicePixelRatio)), area };
+/** The film with an effect of no strength: any effect draws an element as a picture of its own, a part of a pixel beside its place. */
+function withNothing(pop) { const weak = kitOf("effects").find(({ params }) => params.some(({ name, unit, least, most }) => name === "amount" && !unit && least === 0 && most === 1)); return weak ? triedIn(pop, weak, { amount: 0 }) : []; }
+function effectPicture(key, pop, spec) {
+  const isWhole = ["transform", "distort", "motion"].includes(spec.section), { item } = pop, area = tileArea(pop.to === "item" ? item : null, isWhole).join(","), body = { output: S.out, t: S.t, w: Math.round(TILE[0] * Math.min(2, devicePixelRatio)), area };
   return wish(`tile|${key}|${spec.name}`, async () => {
-    const tried = () => key.startsWith(`${S.film.revision}/`) && isThere(item) ? { ...body, ops: triedEffect(item, spec) } : null;
+    const tried = () => key.startsWith(`${S.film.revision}/`) && (pop.to !== "item" || isThere(item)) ? { ...body, ops: triedIn(pop, spec) } : null;
     if (S.tilePlain?.key !== key) S.tilePlain = { key };
-    S.tilePlain[area] ??= draftPicture(() => ({ ...body, ops: withNothing(item) })).then(blob => blob && glanceAt(blob));
+    S.tilePlain[area] ??= draftPicture(() => ({ ...body, ops: withNothing(pop) })).then(blob => blob && glanceAt(blob));
     let blob = await draftPicture(tried);
     const plain = await S.tilePlain[area];
     if (blob && plain && !S.tileDemos.has(spec.name) && looksSame(await glanceAt(blob), plain)) { S.tileDemos.add(spec.name); blob = await draftPicture(tried); }
@@ -136,9 +140,9 @@ const tryOn = make => { if (S.busy) return; S.isTrying = true; tryLive(make); };
 
 const FX_SECTIONS = [["color", "Colour"], ["blur", "Blur"], ["transform", "Transform"], ["distort", "Distort"], ["noise", "Noise"], ["motion", "Motion"], ["style", "Style"]];
 function viewGallery() {
-  const { pop } = S, { item } = pop;
-  if (!isThere(item)) return null;
-  const key = tileContext(pop, item), hasPicture = !!S.line && !errorsIn(S.out).length, picture = (id, get) => hasPicture && S.tilesSeen.has(id) ? get() : hasPicture ? small.get(`tile|${key}|${id}`)?.value : null, box = isSame(item, S.pick) && boxForPick(), isUnseen = hasPicture && S.boxes.key === wantedBoxes().key && !box?.seen;
+  const { pop } = S, { item } = pop, isNew = pop.to !== "item";
+  if (item && !isThere(item) || !item && !isNew || !S.line) return null;
+  const key = tileContext(pop, item), hasPicture = !!S.line && !errorsIn(S.out).length, picture = (id, get) => hasPicture && S.tilesSeen.has(id) ? get() : hasPicture ? small.get(`tile|${key}|${id}`)?.value : null, box = boxForTile(item), isUnseen = !isNew && hasPicture && S.boxes.key === wantedBoxes().key && !box?.seen;
   keepTiles(key);
   const leaveAll = () => { if (S.isTrying && !S.busy) { S.isTrying = false; endLive(false); } }, done = work => { S.isTrying = false; S.pop = null; Promise.resolve(work()).then(seq => { if (!seq) endLive(false); }); };
   let groups;
@@ -146,13 +150,14 @@ function viewGallery() {
     const now = read(item, "blend") ?? "normal";
     groups = [["blends", "Blend modes", [null, ...kitOf("blends").map(({ name }) => name)].map(blend => ({ id: blend ?? "normal", name: blend ? kitName(blend) : "Normal", about: BLEND_ABOUT[blend ?? "normal"] ?? "", isOn: now === (blend ?? "normal"), isEmpty: !hasPicture, picture: () => picture(blend ?? "normal", () => blendPicture(key, item, blend ?? undefined)), enter: () => tryOn(() => writes(item, { blend: blend ?? undefined })), choose: () => done(() => act(() => writes(item, { blend: blend ?? undefined }), "Change how it blends")) }))]];
   } else {
-    const tile = spec => ({ id: spec.name, group: spec.section, name: kitName(spec.name), about: spec.about, isEmpty: !hasPicture, picture: () => picture(spec.name, () => effectPicture(key, item, spec)), enter: () => tryOn(() => triedEffect(item, spec)), choose: () => done(() => addEffect(item, spec.name)) });
+    const tile = spec => ({ id: spec.name, group: spec.section, name: kitName(spec.name), about: spec.about, isEmpty: !hasPicture, picture: () => picture(spec.name, () => effectPicture(key, pop, spec)), enter: () => tryOn(() => triedIn(pop, spec)), choose: () => done(() => { const plan = fxPlan(pop); return isNew ? addLayer(spec.name, plan) : addEffect(item, spec.name, fxValues(item, plan)); }) });
     const known = new Set(FX_SECTIONS.map(([id]) => id)), others = [...new Set(kitOf("effects").map(spec => spec.section))].filter(id => !known.has(id)).map(id => [id, nameOf(id)]);
     groups = [...FX_SECTIONS, ...others].map(([id, title]) => [id, title, kitOf("effects").filter(spec => spec.section === id).map(tile)]).filter(([, , all]) => all.length);
   }
   const isBlend = pop.of === "blend", around = isBlend && parentGroupOf(item);
   return [h("div", { key: "gallery", class: "gallery", role: "dialog", "aria-label": isBlend ? "Blend modes" : "Effects to add", onpointerleave: leaveAll, onfocusin: e => { if (!e.target.closest(".tile")) leaveAll(); }, onkeydown: e => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeGallery(); } } },
-    h("header", { class: "pophead" }, h("b", { class: "cut" }, isBlend ? "Blend modes for " : "Add an effect to ", h("span", { translate: "no" }, item.id)), iconButton("x", "Close (Esc)", { onclick: closeGallery })),
+    h("header", { class: "pophead" }, h("b", { class: "cut" }, isBlend ? "Blend modes for " : isNew ? "Add an effect" : "Add an effect to ", (isBlend || !isNew) && h("span", { translate: "no" }, pop.clip?.id ?? item.id)), iconButton("x", "Close (Esc)", { onclick: closeGallery })),
+    !isBlend && viewFxPlaces(pop),
     !hasPicture ? h("p", { key: "why", class: "note" }, "The film has errors, so there are no pictures to try things on. You can still choose.") : isUnseen && h("p", { key: "why", class: "note" }, `${item.id} does not show at the playhead. `, h("button", { class: "link", onclick: () => { const { begin, stop } = timesOfItem(item); seek((begin + stop) / 2, true); } }, "Go to where it does")),
     around && h("p", { key: "around", class: "note" }, `${item.id} is inside `, h("b", { translate: "no" }, around.id), ", so it mixes only with what lies below it in there."),
     viewGalleryBody(pop, groups, { placeholder: isBlend ? null : "Search effects…", about: isBlend ? "Point at one to see it on the picture." : "Point at one to see it on the picture, click it to add it.", none: "The list of effects is not there yet." }))];

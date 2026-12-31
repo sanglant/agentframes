@@ -9,6 +9,7 @@ function wantedPicture() {
   const width = Math.min(output()?.w || 1920, Math.ceil(($("frame").clientWidth || 960) * devicePixelRatio / 160) * 160);
   return { key: [S.film.revision, S.out, Math.round(S.t * fps()), width].join("|"), url: frameUrl(S.t, width) };
 }
+/** With `&soon=1` the server does not wait for clips to be prepared, and answers 203 when a recorded picture stands in for a new one. */
 const frameUrl = (t, width) => `/api/frame?output=${encodeURIComponent(S.out)}&t=${t.toFixed(4)}&w=${width}`;
 function wantedThumbs() {
   const look = code(JSON.stringify([S.film.template, scenes().map(scene => scene.id)]));
@@ -27,7 +28,7 @@ async function wantPicture() {
   if (sharp && S.sharpKey !== sharp) {
     isDrawing = true;
     try {
-      const answer = await fetch(`/api/frame?output=${encodeURIComponent(S.out)}&t=${S.t.toFixed(4)}&w=${area.px}&area=${areaText(area)}`);
+      const answer = await fetch(`/api/frame?output=${encodeURIComponent(S.out)}&t=${S.t.toFixed(4)}&w=${area.px}&area=${areaText(area)}&soon=1`);
       // What has changed meanwhile is drawn in the next round.
       const isMine = !S.isLive && !S.isDragging && wantedPicture().key === S.picture.key;
       if (isMine || !answer.ok) S.sharpKey = sharp;
@@ -37,13 +38,14 @@ async function wantPicture() {
     render();
     return wantPicture();
   }
-  if (!isMain && !small) return prepare();
+  if (!isMain && !small) { makeReady(); return prepare(); }
   isDrawing = true;
   const slow = isMain && setTimeout(() => { S.picture.slow = true; render(); }, 400);
-  const revision = S.film.revision;
-  let url = null, error = null;
+  const { revision } = S.film, before = triedCount;
+  let url = null, error = null, isRough = false;
   try {
-    const answer = await fetch(isMain ? main.url : frameUrl(middle(small.id), 320));
+    const answer = await fetch(`${isMain ? main.url : frameUrl(middle(small.id), 320)}&soon=1`);
+    isRough = answer.status === 203;
     if (answer.ok) url = URL.createObjectURL(await answer.blob()); else error = (await answer.json()).message;
   } catch {
     error = "The server does not answer.";
@@ -56,20 +58,60 @@ async function wantPicture() {
       if (url && known?.url) setTimeout(URL.revokeObjectURL, 2000, known.url);
     } else if (url) URL.revokeObjectURL(url);
   } else {
-    if (url) {
-      const old = stillUrl;
-      $("still").src = stillUrl = url;
-      await $("still").decode().catch(() => {});
-      if (old) URL.revokeObjectURL(old);
+    if (url && S.isLive && triedCount !== before) {
+      // Something is being tried since this was asked for. It comes back when that ends.
+      if (stillUrl) setTimeout(URL.revokeObjectURL, 1000, stillUrl);
+      stillUrl = url;
+    } else if (url) {
+      await showStill(url);
       closeLive();
       // The sharp part belongs to the picture before.
       if (S.isSharp) hideSharp();
     }
-    Object.assign(S.picture, { key: main.key, error, slow: false });
+    Object.assign(S.picture, { key: main.key, error, slow: false, isRough });
     if (!S.playing && wantedPicture().key === main.key) S.hold = false;
   }
   isDrawing = false;
   render();
+  wantPicture();
+}
+
+async function showStill(url) {
+  const old = stillUrl;
+  $("still").src = stillUrl = url;
+  await $("still").decode().catch(() => {});
+  if (old) URL.revokeObjectURL(old);
+}
+
+// ---------- Clips are prepared while nobody waits for them, one after the other: then the film plays at once, and a slowed clip shows
+// its new pictures.
+
+const prepared = new Set();
+let isReadying = false, readyTimer = 0;
+/** A moment of every clip and video, from the scene at the playhead on. Each belongs to what its scene says. */
+function readyMoments() {
+  const look = code(JSON.stringify([S.film.template, S.out, fps()])), videos = bars => list(bars).flatMap(bar => [...(bar.kind === "video" ? [bar] : []), ...videos(bar.inside)]), now = S.line.scenes.findIndex(scene => scene.id === sceneAt(S.t));
+  const own = S.line.scenes.map(scene => { const key = code(JSON.stringify([sceneOf(scene.id), scene.to - scene.from])); return [...scene.clips, ...videos(scene.elements)].map(bar => ({ key: `${look}|${key}|${scene.id}/${bar.slot ?? ""}/${bar.id}`, t: (bar.from + bar.to) / 2 })); });
+  const over = videos(S.line.elements).map(bar => ({ key: `${look}|${code(JSON.stringify(at(`script/elements/${bar.id}`)))}|/${bar.id}`, t: (bar.from + bar.to) / 2 }));
+  return [...own.slice(Math.max(0, now)), ...own.slice(0, Math.max(0, now)), over].flat();
+}
+function makeReady() {
+  clearTimeout(readyTimer);
+  // Not between two changes that follow each other.
+  if (S.line && !isReadying) readyTimer = setTimeout(getReady, 400);
+}
+async function getReady() {
+  if (isReadying || S.playing || S.wantPlay || S.busy || S.isLive || S.isDragging || S.mode !== "montage" || !S.line || S.broken || errorsIn(S.out).length) return;
+  const main = wantedPicture(), isHere = S.picture.isRough && S.picture.key === main.key, next = isHere ? { key: main.key, t: S.t } : readyMoments().find(({ key }) => !prepared.has(key));
+  if (!next) return;
+  isReadying = true;
+  try {
+    const answer = await fetch(isHere ? main.url : frameUrl(snap(next.t), 160)), blob = await answer.blob();
+    if (isHere && answer.ok && !S.playing && !S.isLive && !S.isDragging && wantedPicture().key === main.key && S.picture.key === main.key) await showStill(URL.createObjectURL(blob));
+  } catch { /* It is asked for again when it has to be shown. */ }
+  if (isHere && S.picture.key === main.key) { S.picture.isRough = false; S.sharpKey = null; }
+  if (!isHere) { if (prepared.size > 2000) prepared.clear(); prepared.add(next.key); }
+  isReadying = false;
   wantPicture();
 }
 

@@ -15,7 +15,7 @@ function paramOf(item, prop) {
   if (id === "mask" && maskOf(item)?.shape) return maskParam(item, value);
   return own && list(S.kit?.effects).find(spec => spec.name === own.kind)?.params.find(param => param.name === value);
 }
-const SIZED = ["rect", "image", "svg", "video", "clip", "ellipse", "path", "cover", "radials"], ROUND = ["rect", "video", "clip", "cover"];
+const SIZED = ["rect", "image", "svg", "video", "clip", "ellipse", "path", "cover", "radials", "adjust"], ROUND = ["rect", "video", "clip", "cover", "adjust"];
 /** Whether an element has what a row changes. A gradient cannot turn into another one, and a text keeps the size of its letters. */
 function hasRow(item, row) {
   const kind = read(item, "kind"), isPaint = value => value === undefined || typeof value === "string";
@@ -26,6 +26,7 @@ function hasRow(item, row) {
   if (row === "color") return ["text", "captions"].includes(kind) && isPaint(read(item, "color"));
   if (row === "stroke") return hasLine(item) && isPaint(read(item, "stroke").color);
   if (row === "d") return kind === "path";
+  if (row === "blur" && kind === "adjust") return false;
   return row !== "drawn" || hasLine(item);
 }
 
@@ -388,6 +389,8 @@ function loopMove() {
   if (item?.kind === "view") { const home = lineScene(item.scene), i = Number(item.id), views = viewsIn(item.scene); return loopRange(Math.max(home.from, home.from + viewOf(views[i]).at - 0.5), Math.min(home.to, home.from + viewStop(views, i) + 0.7)); }
   if (item?.kind !== "element") return toast("Select a layer that moves, or a cut. Then this plays it over and over.");
   const chosen = chosenKeys().map(key => key.at), model = motionModel(item), all = chosen.length > 1 ? chosen : momentsOf(model);
+  const own = pickedFx(), layer = own ? fxTimes(own.item, effectsOf(own.item).find(effect => effect.id === own.id)) : isLayer(item) && layerTimes(item);
+  if (layer) return loopRange(Math.max(0, layer.from - 0.5), Math.min(total(), layer.to + 0.5));
   if (!all.length) return loopRange(Math.max(model.win.from - 0.3, S.t - 1), Math.min(model.win.to + 0.3, S.t + 1.5));
   const last = chosen.length > 1 ? all.at(-1) : Math.max(all.at(-1), ...model.entries.filter(own => own.from != null).map(own => endOf(item, own)));
   loopRange(Math.max(0, all[0] + (chosen.length > 1 ? 0 : Math.min(0, ...model.entries.filter(own => own.from != null).flatMap(own => delaysOf(item, own)))) - 0.3), last + 0.5);
@@ -484,7 +487,8 @@ function rowsOf(item, isAll, model = motionModel(item)) {
 }
 function viewKeyRows(item, isAll, depth = 1) {
   const model = trialModel(item, true), live = S.live, pps = zoom(), t = S.t, isMine = isSame(item, S.pick), chosen = isMine ? S.keys : new Set(), rows = rowsOf(item, isAll || S.anim && isMine, model);
-  const x = at => (at * pps).toFixed(1);
+  // The keyframes go along with a bar that is being moved.
+  const lifted = live?.lift && live.bars?.[barKey(item)], by = lifted ? lifted.from - timesOfItem(item).begin : 0, x = at => ((at + by) * pps).toFixed(1);
   return rows.map((row, n) => {
     const [name, props] = rowAt(row), isPath = row === "d", moments = momentsOf(model, row), here = moments.find(at => Math.abs(at - t) < near()), before = moments.findLast(at => at < t - near()), after = moments.find(at => at > t + near()), kids = [];
     for (const own of model.entries) {
@@ -541,7 +545,7 @@ function endTrials() {
   Object.assign(S, { easeText: "", easeSeen: null, easeTrial: null });
   if (isTried) tryEase(null, null, null, !S.busy);
 }
-addEventListener("pointerdown", e => { if (S.pop && !e.target.closest("#pop")) closePop(); }, true);
+addEventListener("pointerdown", e => { if (S.pop && !e.target.closest(S.stretch ? "#pop, .ratepart" : "#pop")) closePop(); }, true);
 $("pop").onkeydown = e => {
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closePop(); $("lanes")?.focus({ preventScroll: true }); }
   const by = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -5, ArrowDown: 5 }[e.key];
@@ -580,6 +584,7 @@ function viewPop() {
   if (kind === "gallery") return viewGallery();
   if (kind === "color") return viewColorPop();
   if (kind === "pauses") return viewPausePop();
+  if (kind === "stretch") return viewPartPop();
   return null;
 }
 

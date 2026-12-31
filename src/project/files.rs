@@ -35,6 +35,9 @@ pub struct Asset {
     pub seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<(usize, usize)>,
+    /// Pictures a second, of a video.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<f64>,
     pub has_sound: bool,
 }
 
@@ -46,11 +49,12 @@ pub fn kind_of(path: &Path) -> Option<&'static str> {
 fn describe(dir: &Path, src: String) -> Result<Asset> {
     let path = dir.join(&src);
     let kind = kind_of(&path).context("a kind of file that a film cannot use")?;
-    let mut asset = Asset { src, kind, bytes: std::fs::metadata(&path)?.len(), seconds: None, size: None, has_sound: false };
+    let mut asset = Asset { src, kind, bytes: std::fs::metadata(&path)?.len(), seconds: None, size: None, fps: None, has_sound: false };
     if ["video", "image", "sound"].contains(&kind) {
         let media = video::glance(&path)?;
         asset.has_sound = media.channels > 0;
         asset.size = (media.w > 0 && kind != "sound").then_some(((media.w as f64 * media.sar).round() as usize, media.h));
+        asset.fps = (kind == "video" && media.fps > 0.0).then_some((media.fps * 1000.0).round() / 1000.0);
         asset.seconds = (kind != "image").then_some(media.seconds);
     }
     Ok(asset)

@@ -136,8 +136,9 @@ async function copyElements() {
   toast(`Copied ${all.length > 1 ? plural(all.length, "element") : all[0].element.id}. Go to another scene and press Ctrl V.`, null, "info");
 }
 function pasteElements() {
-  const { all, scene } = S.clip, home = lineSceneAt(S.t);
+  const { all, scene, isFilm } = S.clip, home = lineSceneAt(S.t);
   if (!home) return;
+  if (all.every(({ element }) => element.kind === "adjust")) return pasteLayers(all, isFilm ? null : home);
   const taken = takenElements(), isSameScene = home.id === scene, long = home.to - home.from, ids = [];
   const fresh = element => { element.id = freeId(element.id, taken); taken.add(element.id); insides(element).forEach(fresh); };
   tryTo(() => all.map(({ element: given, from, to, motion }) => {
@@ -147,13 +148,15 @@ function pasteElements() {
     // Times that do not fit the other scene are left out, so that nothing is pasted where it cannot be seen.
     if (from != null && from < long - 0.1) element.from = from;
     if (to != null && to < long && (element.from ?? 0) < to) element.to = to;
+    // The times of effects were kept from the start of the element.
+    shiftFx(element, element.from ?? 0);
     if (motion) element.motion = structuredClone(motion);
     if (isSameScene) for (const prop of ["x", "y"]) element[prop] = isChoice(element[prop]) ? Object.fromEntries(Object.entries(element[prop]).map(([key, n]) => [key, (n ?? 0) + 32])) : (element[prop] ?? 0) + 32;
     return { op: "insert", path: `script/scenes/${home.id}/elements`, value: { element } };
   }), "Paste", () => { const items = ids.map(id => ofScene(home.id, id)); choose(items.at(-1)); S.more = items.slice(0, -1); }).then(seq => seq && toast(`Pasted ${all.length > 1 ? plural(all.length, "element") : ids[0]} into ${home.id}`, undoStep(seq), "info"));
 }
-const copyAny = () => pickedKeys().size ? copyKeys() : allPicked().length ? copyElements() : toast("Select a layer to copy first.");
-const pasteAny = () => S.clip.kind === "keys" ? pasteKeys() : pasteElements();
+const copyAny = () => pickedKeys().size ? copyKeys() : pickedFx() ? copyFx(pickedFx()) : allPicked().length ? copyElements() : toast("Select a layer to copy first.");
+const pasteAny = () => S.clip.kind === "keys" ? pasteKeys() : S.clip.kind === "effect" ? pasteFx() : pasteElements();
 
 function viewMany() {
   const all = allPicked(), n = pickedBoxes().length;
@@ -262,7 +265,7 @@ function closeGap(item = S.pick) {
       return [{ op: "remove", path: `script/scenes/${item.scene}/clips/${item.id}` }, ...write(`script/scenes/${item.scene}/length`, seconds)];
     }, "Delete and close the gap", () => { S.pick = null; }).then(seq => seq && toast(`Deleted clip ${item.id}. ${item.scene} is ${(bar.to - bar.from).toFixed(2)} s shorter.`, undoStep(seq), "info"));
   }
-  if (item?.kind !== "element") return deleteItem(item);
+  if (item?.kind !== "element" || isLayer(item)) return deleteItem(item);
   const { begin, stop } = timesOfItem(item), by = stop - begin, all = item.source === "film" ? list(S.line.elements).map(bar => [ofFilm(bar.id), bar]) : lineScene(item.scene).elements.filter(bar => bar.source === "scene").map(bar => [ofScene(item.scene, bar.id), bar]);
   const later = all.filter(([other, bar]) => bar.timed && bar.from >= stop - 1e-3 && !isSame(other, item)).map(([other]) => other);
   if (homeOf(item).over) return deleteItem(item);

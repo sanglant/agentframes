@@ -3,11 +3,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use multiversion::multiversion;
+use skia_safe::canvas::SrcRectConstraint;
 use skia_safe::{
     surfaces, AlphaType, Color, ColorType, FilterMode, IRect, Image, ImageInfo, Matrix, MipmapMode, Paint, Rect, RoundOut, SamplingOptions,
 };
 
-use crate::draw::{bounds, covers, damage, draw, reel_key, Assets, Shared};
+use crate::draw::{adjusts, bounds, covers, damage, draw, reel_key, Assets, Shared};
 use crate::model::{Film, Node, Reel, Scene, VideoLayer};
 use crate::tiles::Tiles;
 use crate::video::{Decoder, Player};
@@ -34,6 +35,7 @@ fn paint(px: &mut [u8], w: usize, h: usize, ctm: &Matrix, area: IRect, clear: bo
         canvas.clear(Color::TRANSPARENT);
     }
     canvas.concat(ctm);
+    assets.screen.set(Some(IRect::from_wh(w as i32, h as i32)));
     for node in nodes {
         if bounds(node, t, ctm).intersects(Rect::from(area)) {
             draw(canvas, assets, node, t);
@@ -59,23 +61,23 @@ impl<'a> Plate<'a> {
             None => dirty.push(screen),
             Some(b) => damage(self.moving, b, t, &self.ctm, &mut dirty),
         }
-        // What is blurred changes with everything that the blur reads.
-        let mut blurred = Vec::new();
-        covers(self.moving, t, &self.ctm, &mut blurred);
-        let mut is_more = !blurred.is_empty();
-        while is_more {
-            is_more = false;
-            blurred.retain(|(area, around)| {
-                let read = area.with_outset((*around, *around));
-                let is_met = dirty.iter().any(|r| Rect::from(*r).intersects(read));
-                if is_met {
-                    dirty.push(read.round_out());
-                    is_more = true;
-                }
+        let mut dirty = merge(dirty, screen);
+        // What is blurred or changed by effects changes with everything that they read.
+        let mut changed = Vec::new();
+        covers(self.moving, t, &self.ctm, &mut changed);
+        let mut read: Vec<IRect> = changed.iter().map(|(area, around)| area.with_outset((*around, *around)).round_out()).collect();
+        loop {
+            let before = read.len();
+            read.retain(|area| {
+                let is_met = dirty.iter().any(|r| IRect::intersects(r, area));
+                dirty.extend(is_met.then_some(*area));
                 !is_met
             });
+            if read.len() == before {
+                break;
+            }
+            dirty = merge(dirty, screen);
         }
-        let dirty = merge(dirty, screen);
         for r in &dirty {
             for y in r.top as usize..r.bottom as usize {
                 let row = (y * self.w + r.left as usize) * 4..(y * self.w + r.right as usize) * 4;
@@ -128,22 +130,45 @@ pub fn quick(
     });
     assets.reels.borrow_mut().extend(shown?);
 
-    let k = width as f32 / area.width();
-    let height = (area.height() * k).round().max(1.0) as i32;
-    let mut surface = surfaces::raster_n32_premul((width as i32, height)).context("the picture is too large")?;
-    let canvas = surface.canvas();
-    canvas.clear(if is_clear { Color::TRANSPARENT } else { Color::BLACK });
-    canvas.scale((k, k));
-    canvas.translate((-area.left, -area.top));
-    scene.under.iter().for_each(|node| draw(canvas, assets, node, t));
-    if let (Some(image), Some(v)) = (below?, &scene.video) {
-        let area = Rect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
-        let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
-        canvas.draw_image_rect_with_sampling_options(image, None, area, smooth, &Paint::default());
+    let below = below?;
+    let smooth = SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear);
+    let painted = |area: Rect, width: usize| {
+        let k = width as f32 / area.width();
+        let height = (area.height() * k).round().max(1.0) as i32;
+        let mut surface = surfaces::raster_n32_premul((width as i32, height)).context("the picture is too large")?;
+        let canvas = surface.canvas();
+        canvas.clear(if is_clear { Color::TRANSPARENT } else { Color::BLACK });
+        canvas.scale((k, k));
+        canvas.translate((-area.left, -area.top));
+        let whole = Rect::from_wh(film.width as f32, film.height as f32);
+        assets.screen.set(Some(canvas.local_to_device_as_3x3().map_rect(whole).0.round()));
+        scene.under.iter().for_each(|node| draw(canvas, assets, node, t));
+        if let (Some(image), Some(v)) = (&below, &scene.video) {
+            let area = Rect::from_xywh(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
+            canvas.draw_image_rect_with_sampling_options(image, None, area, smooth, &Paint::default());
+        }
+        scene.over.iter().for_each(|node| draw(canvas, assets, node, t));
+        anyhow::Ok(surface.image_snapshot())
+    };
+    let whole = Rect::from_wh(film.width as f32, film.height as f32);
+    if area == whole || !(adjusts(&scene.under, t) || adjusts(&scene.over, t)) {
+        return painted(area, width);
     }
-    scene.over.iter().for_each(|node| draw(canvas, assets, node, t));
+    // Effects on what lies below need all of it, so the part is cut out of the whole picture. That is not as sharp from close up.
+    let k = (width as f32 / area.width()).min((WIDEST / whole.width()).max(1.0));
+    let image = painted(whole, (whole.width() * k).round() as usize)?;
+    let k = image.width() as f32 / whole.width();
+    let height = (area.height() * width as f32 / area.width()).round().max(1.0) as i32;
+    let mut surface = surfaces::raster_n32_premul((width as i32, height)).context("the picture is too large")?;
+    let part = Rect::from_xywh(area.left * k, area.top * k, area.width() * k, area.height() * k);
+    let paint = Paint::default();
+    let all = Rect::from_wh(width as f32, height as f32);
+    surface.canvas().draw_image_rect_with_sampling_options(&image, Some((&part, SrcRectConstraint::Fast)), all, smooth, &paint);
     Ok(surface.image_snapshot())
 }
+
+/// How wide a picture is made of which only a part is asked for, in pixels.
+const WIDEST: f32 = 3840.0;
 
 /// Even-aligned boxes inside the screen; overlapping ones are joined.
 fn merge(rects: Vec<IRect>, screen: IRect) -> Vec<IRect> {

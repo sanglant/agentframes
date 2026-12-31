@@ -220,6 +220,7 @@ fn mcp() {
             "beats",
             "velocity",
             "clone",
+            "speed",
             "transcribe",
             "speech_programs",
             "timeline",
@@ -344,6 +345,8 @@ fn the_editor_server() {
     assert_eq!(names, ["assets/Jost.ttf", "assets/a b-2.svg", "assets/a b.svg"]);
     let (status, picture) = http(port, "GET", "/api/frame?output=en-wide&t=1&w=640", "", "");
     assert!(status == 200 && picture.starts_with(&[0xff, 0xd8]));
+    // Nothing has to be prepared for it, so at once it is the same.
+    assert!((status, picture) == http(port, "GET", "/api/frame?output=en-wide&t=1&w=640&soon=1", "", ""));
 
     assert_eq!(http(port, "POST", "/api/render", json_head, r#"{"output": "en-wide"}"#).0, 200);
     let result = loop {

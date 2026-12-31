@@ -74,6 +74,8 @@ pub struct Assets<'s> {
     moment: RefCell<(f64, HashMap<String, Option<Image>>)>,
     /// The time of the frame while something is painted at several times for it.
     frame: Cell<Option<f64>>,
+    /// Where the picture of the film lies on the surface that is painted on, unless only a part of it is painted there.
+    pub screen: Cell<Option<IRect>>,
     /// Frames a second of the film.
     pub fps: f64,
 }
@@ -230,6 +232,7 @@ impl<'s> Assets<'s> {
             done: Default::default(),
             moment: Default::default(),
             frame: Cell::new(None),
+            screen: Cell::new(None),
             fps,
         })
     }
@@ -330,6 +333,19 @@ impl<'s> Assets<'s> {
         })
     }
 
+    /// Paints on another surface, on which the picture of the film lies here.
+    fn on<T>(&self, screen: Option<IRect>, paint: impl FnOnce() -> T) -> T {
+        let before = self.screen.replace(screen);
+        let done = paint();
+        self.screen.set(before);
+        done
+    }
+
+    /// The time of the frame, which counts for what is the same however often something is painted for it.
+    fn clock(&self, t: f64) -> f64 {
+        self.frame.get().unwrap_or(t)
+    }
+
     fn image(&self, src: &str) -> Arc<Image> {
         let load = || load_image(&self.base, src).expect("checked image");
         self.shared.images.get(src.into(), load)
@@ -406,7 +422,8 @@ fn unplaced(node: &Node, s: &State, t: f64, is_exposed: bool) -> Rect {
     if r.is_empty() {
         return r;
     }
-    if !node.effects.is_empty() {
+    // One that changes what lies below stays inside of its box.
+    if node.is_affected(t) && !matches!(node.shape, Shape::Adjust { .. }) {
         r = affected(node, r, t);
     }
     r.outset((s.blur * 3.0, s.blur * 3.0));
@@ -491,7 +508,8 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
             || Exposure::of(node, before).is_some()
             || Exposure::of(node, now).is_some();
         // What is made from all of its content changes as a whole.
-        let is_whole = b.blur > 0.0 || node.drop.is_some() || !node.effects.is_empty() || node.mask.is_some() || node.stencil.is_some();
+        let is_affected = node.is_affected(before) || node.is_affected(now);
+        let is_whole = b.blur > 0.0 || node.drop.is_some() || is_affected || node.mask.is_some() || node.stencil.is_some();
         match &node.shape {
             Shape::Group { children } if !differs && !is_whole => {
                 damage(children, before, now, &Matrix::concat(ctm, &transform(node, &b)), into);
@@ -512,7 +530,7 @@ pub fn damage(nodes: &[Node], before: f64, now: f64, ctm: &Matrix, into: &mut Ve
     }
 }
 
-/// Where something is blurred that lies below, with how far the blur reads around it.
+/// Where something is changed that lies below, with how far a blur or an effect reads around it.
 pub fn covers(nodes: &[Node], t: f64, ctm: &Matrix, into: &mut Vec<(Rect, f32)>) {
     for node in nodes {
         if node.at(t).opacity <= 0.0 {
@@ -526,11 +544,45 @@ pub fn covers(nodes: &[Node], t: f64, ctm: &Matrix, into: &mut Vec<(Rect, f32)>)
                     let scale = ctm.map_radius(1.0).unwrap_or(1.0).max(1.0) * (state.scale * state.scale_x.max(state.scale_y)).max(1.0);
                     into.push((bounds(node, t, ctm), amount * 3.0 * scale + 2.0));
                 }
+                Shape::Adjust { .. } if node.is_affected(t) => {
+                    let stand = Stand::of(node, t, &Matrix::concat(ctm, &transform(node, &state)));
+                    into.push((stand.area, stand.reach + 2.0));
+                }
                 Shape::Group { children } => covers(children, t, &Matrix::concat(ctm, &transform(node, &state)), into),
                 _ => {}
             }
         }
     }
+}
+
+/// Where on the surface effects change what lies below.
+struct Stand {
+    area: Rect,
+    /// Pixels of the surface for one of the film.
+    k: f32,
+    /// How far around the area the effects read, in pixels of the surface.
+    reach: f32,
+}
+
+impl Stand {
+    /// `m` leads from the coordinates of the node to the surface.
+    fn of(node: &Node, t: f64, m: &Matrix) -> Stand {
+        let now = node.now(t);
+        let k = m.scale_x().hypot(m.skew_y()).max(m.scale_y().hypot(m.skew_x()));
+        let reach: f32 = node.effects.iter().map(|effect| effect.reach(t, [now.w, now.h])).sum();
+        Stand { area: m.map_rect(Rect::from_xywh(now.x, now.y, now.w, now.h)).0, k, reach: reach * k }
+    }
+}
+
+/// Whether something in these nodes changes what lies below it at this moment.
+pub fn adjusts(nodes: &[Node], t: f64) -> bool {
+    let is_one = |node: &Node| match &node.shape {
+        Shape::Adjust { .. } => node.is_affected(t),
+        Shape::Group { children } => adjusts(children, t),
+        Shape::Passage { before, after, .. } => adjusts(before, t) || adjusts(after, t),
+        _ => false,
+    };
+    nodes.iter().any(|node| node.at(t).opacity > 0.0 && is_one(node))
 }
 
 /// Length and width of a tip in widths of its line.
@@ -656,8 +708,7 @@ impl Easel {
 
     /// `own` is a box in the coordinates of the node.
     fn field(&self, own: Rect, t: f64) -> Field {
-        // Another number for every frame, also at 240 of them a second.
-        Field { k: self.k, own: self.to.map_rect(own).0, t, frame: (t * 240.0).round().max(0.0) as u32 }
+        field(self.k, self.to.map_rect(own).0, t)
     }
 
     fn put(&self, canvas: &Canvas, image: &Image) {
@@ -682,6 +733,22 @@ impl Easel {
     }
 }
 
+fn field(k: f32, own: Rect, t: f64) -> Field {
+    // Another number for every frame, also at 240 of them a second.
+    Field { k, own, t, frame: (t * 240.0).round().max(0.0) as u32 }
+}
+
+/// Runs the effects of a node one after the other. One that comes or goes is mixed with the picture that it got.
+fn run(own: &[Effect], mut image: Image, field: &Field, clock: f64) -> Image {
+    for effect in own {
+        let weight = effect.weight(clock);
+        let Some(spec) = effects::named(&effect.kind).filter(|_| weight > 0.0) else { continue };
+        let Some(done) = (spec.run)(&image, field, &effect.given(clock)) else { continue };
+        image = if weight < 1.0 { effects::mixed(&image, &done, weight).unwrap_or(done) } else { done };
+    }
+    image
+}
+
 /// The node with its effects.
 fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     let r = content(node, s, t, assets.frame.get().is_some());
@@ -689,33 +756,182 @@ fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
         return;
     }
     // What runs by itself, such as grain, shows one picture for a frame, or it would add up to an even grey.
-    let clock = assets.frame.get().unwrap_or(t);
-    let is_still = !matches!(node.shape, Shape::Video(_))
+    let clock = assets.clock(t);
+    let rests = !matches!(node.shape, Shape::Video(_))
         && node.inside().all(Node::is_static)
-        && node.effects.iter().all(Effect::is_static)
+        && node.effects.iter().all(Effect::rests)
         && node.stencil.as_ref().is_none_or(|stencil| stencil.how.changes.is_empty());
-    let Some(easel) = Easel::new(canvas, affected(node, r, t), is_still) else { return };
+    let Some(easel) = Easel::new(canvas, affected(node, r, t), rests) else { return };
+    // While one comes or goes, every picture is another one.
+    let weights: Vec<f32> = node.effects.iter().map(|effect| effect.weight(clock)).collect();
+    let is_still = rests && weights.iter().all(|weight| weight.fract() == 0.0);
     let cuts = (node.clip, &node.mask, &node.stencil, [s.clip_right, s.clip_bottom, s.drawn]);
-    let look = (&node.shape, &node.effects, [node.x, node.y, node.w, node.h], cuts);
+    let look = (&node.shape, &node.effects, weights, [node.x, node.y, node.w, node.h], cuts);
     let key = format!("{} {}", easel.key(), serde_json::to_string(&look).expect("nodes are plain data"));
     let made = assets.finished(key, Some(t).filter(|_| !is_still), || {
         let field = easel.field(Rect::from_xywh(node.x, node.y, node.w, node.h), clock);
-        let mut image = easel.paint(|canvas| cut(canvas, assets, node, s, t))?;
-        for effect in &node.effects {
-            let Some(spec) = effects::named(&effect.kind) else { continue };
-            image = (spec.run)(&image, &field, &effect.given(clock)).unwrap_or(image);
-        }
-        Some(image)
+        let image = assets.on(None, || easel.paint(|canvas| cut(canvas, assets, node, s, t)))?;
+        Some(run(&node.effects, image, &field, clock))
     });
     if let Some(image) = made {
         easel.put(canvas, &image);
     }
 }
 
+/// Puts what has been painted so far through the effects of `own`, and shows that where `node`, which holds only it, is seen.
+fn adjust(canvas: &Canvas, assets: &Assets, node: &Node, own: &Node, t: f64) {
+    let clock = assets.clock(t);
+    if !own.is_affected(clock) {
+        return;
+    }
+    let ctm = canvas.local_to_device_as_3x3();
+    let (mut m, mut inner) = (ctm, node);
+    loop {
+        let s = inner.at(t);
+        if s.opacity <= 0.0 {
+            return;
+        }
+        m = Matrix::concat(&m, &transform(inner, &s));
+        let Shape::Group { children } = &inner.shape else { break };
+        inner = &children[0];
+    }
+    let Stand { area, k, reach } = Stand::of(own, clock, &m);
+    let Some(clip) = canvas.device_clip_bounds() else { return };
+    let Some(room) = canvas.access_top_layer_pixels().map(|top| IRect::from_pt_size(top.origin, top.info.dimensions())) else { return };
+    // Always the same area, also where only a part of it is painted, or the parts would not fit together.
+    let screen = assets.screen.get();
+    let most = screen.unwrap_or(room);
+    let mut area = area;
+    if !area.intersect(Rect::from(most)) {
+        return;
+    }
+    let whole: IRect = area.round_out();
+    // What an effect takes from further away than a quarter of the picture is not worth the time.
+    let around = (reach.ceil() as i32).min(most.width().max(most.height()) / 4);
+    let read = whole.with_outset((around, around));
+    let Some(seen) = IRect::intersect(&whole, &clip).and_then(|seen| IRect::intersect(&seen, &room)) else { return };
+    let is_ground = matches!(own.shape, Shape::Adjust { ground: true, .. });
+    let Some(below) = below(canvas, read, screen, is_ground) else { return };
+    let field = field(k, area.with_offset((-read.left as f32, -read.top as f32)), clock);
+    let changed = run(&own.effects, below, &field, clock);
+    let window = |size: IRect, work: &dyn Fn(&Canvas)| {
+        let mut surface = surfaces::raster_n32_premul((size.width(), size.height()))?;
+        work(surface.canvas());
+        Some(surface.image_snapshot())
+    };
+    let shape = window(seen, &|c| {
+        c.translate((-seen.left as f32, -seen.top as f32)).concat(&ctm);
+        assets.on(None, || draw(c, assets, &shape_of(node), t));
+    });
+    let Some(shape) = shape else { return };
+    let from = (read.left - seen.left, read.top - seen.top);
+    let (image, mode) = match blend_of(node) {
+        Some(blend) => {
+            let mut keep = Paint::default();
+            keep.set_blend_mode(BlendMode::DstIn);
+            let cut = window(seen, &|c| {
+                c.draw_image(&changed, from, None).draw_image(&shape, (0, 0), Some(&keep));
+            });
+            (cut, mode(blend))
+        }
+        // The new picture may be see-through where the old one is not, so it takes its place and does not lie on it.
+        None => (replaced(canvas, seen, &changed, from, &shape), BlendMode::Src),
+    };
+    let Some(image) = image else { return };
+    canvas.save();
+    canvas.reset_matrix();
+    canvas.draw_image(&image, (seen.left, seen.top), Some(Paint::default().set_blend_mode(mode)));
+    canvas.restore();
+}
+
+/// A node that holds only one that changes what lies below, as the shape in which that is seen.
+fn shape_of(node: &Node) -> Node {
+    let shape = match &node.shape {
+        Shape::Group { children } => Shape::Group { children: children.iter().map(shape_of).collect() },
+        Shape::Adjust { radius, .. } => Shape::Rect { fill: Fill::Solid("#ffffff".into()), radius: *radius, stroke: None, shadow: None },
+        other => other.clone(),
+    };
+    Node { shape, effects: Vec::new(), blend: None, shutter: None, ..node.clone() }
+}
+
+/// What has been painted so far in an area. Beyond the edges of the film it is mirrored, or what an effect spreads would get dark
+/// there. `is_ground`: where nothing is painted the film is black.
+fn below(canvas: &Canvas, area: IRect, screen: Option<IRect>, is_ground: bool) -> Option<Image> {
+    let mut surface = surfaces::raster_n32_premul((area.width(), area.height()))?;
+    {
+        let top = canvas.access_top_layer_pixels()?;
+        let room = IRect::from_pt_size(top.origin, top.info.dimensions());
+        let edges = screen.unwrap_or(area);
+        let mirrored = |n: i32, from: i32, to: i32| {
+            let size = to - from;
+            let n = (n - from).rem_euclid(2 * size);
+            from + if n < size { n } else { 2 * size - 1 - n }
+        };
+        let mut to = surface.peek_pixels()?;
+        let long = to.row_bytes();
+        let bytes = to.bytes_mut()?;
+        // The columns that are as wide as the picture and lie in it are copied at once.
+        let (left, right) = (area.left.max(edges.left).max(room.left), area.right.min(edges.right).min(room.right));
+        for (y, row) in (area.top..area.bottom).zip(bytes.chunks_mut(long)) {
+            let y = mirrored(y, edges.top, edges.bottom);
+            if y < room.top || y >= room.bottom {
+                continue;
+            }
+            let from = &top.pixels[(y - room.top) as usize * top.row_bytes..];
+            let place = |x: i32| (x - room.left) as usize * 4;
+            if left < right {
+                let at = (left - area.left) as usize * 4;
+                let part = &from[place(left)..place(right)];
+                row[at..at + part.len()].copy_from_slice(part);
+            }
+            for x in (area.left..left.min(area.right)).chain(right.max(area.left)..area.right) {
+                let own = mirrored(x, edges.left, edges.right);
+                if own >= room.left && own < room.right {
+                    let at = (x - area.left) as usize * 4;
+                    row[at..at + 4].copy_from_slice(&from[place(own)..place(own) + 4]);
+                }
+            }
+        }
+        if is_ground {
+            bytes.chunks_exact_mut(4).for_each(|point| point[3] = 255);
+        }
+    }
+    Some(surface.image_snapshot())
+}
+
+/// What is painted in an area, with `image` in its place as far as `shape` is there. `from` is where the image begins.
+fn replaced(canvas: &Canvas, area: IRect, image: &Image, from: (i32, i32), shape: &Image) -> Option<Image> {
+    let mut surface = surfaces::raster_n32_premul((area.width(), area.height()))?;
+    surface.canvas().draw_image(image, from, None);
+    {
+        let (top, shape) = (canvas.access_top_layer_pixels()?, shape.peek_pixels()?);
+        let mut to = surface.peek_pixels()?;
+        let (long, wide) = (to.row_bytes(), area.width() as usize * 4);
+        let (bytes, shapes) = (to.bytes_mut()?, shape.bytes()?);
+        for y in 0..area.height() as usize {
+            let at = ((area.top - top.origin.y) as usize + y) * top.row_bytes + (area.left - top.origin.x) as usize * 4;
+            keep(&mut bytes[y * long..][..wide], &top.pixels[at..at + wide], &shapes[y * shape.row_bytes()..][..wide]);
+        }
+    }
+    Some(surface.image_snapshot())
+}
+
+/// The old points come back as far as the shape, which is white, is not there.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn keep(new: &mut [u8], old: &[u8], shape: &[u8]) {
+    for ((new, old), shape) in new.iter_mut().zip(old).zip(shape) {
+        let (share, sum) = (u16::from(*shape), 128);
+        let sum = sum + u16::from(*new) * share + u16::from(*old) * (255 - share);
+        *new = ((sum + (sum >> 8)) >> 8) as u8;
+    }
+}
+
 /// Mixes the two sides of a transition.
 fn pass(canvas: &Canvas, assets: &Assets, how: &Effect, sides: [&[Node]; 2], area: Rect, share: f32, t: f64) {
     let (Some(spec), Some(easel)) = (passage::named(&how.kind), Easel::new(canvas, area, false)) else { return };
-    let [before, after] = sides.map(|nodes| easel.paint(|canvas| nodes.iter().for_each(|node| draw(canvas, assets, node, t))));
+    let screen = assets.screen.get().map(|_| easel.to.map_rect(area).0.round());
+    let paint = |nodes: &[Node]| easel.paint(|canvas| nodes.iter().for_each(|node| draw(canvas, assets, node, t)));
+    let [before, after] = sides.map(|nodes| assets.on(screen, || paint(nodes)));
     let Some((before, after)) = before.zip(after) else { return };
     let field = easel.field(area, t);
     if let Some(image) = (spec.run)(&before, &after, share, &field, &how.values_at(spec.params, t)) {
@@ -778,7 +994,8 @@ fn blend_of(node: &Node) -> Option<Blend> {
 
 /// Whether children mix with each other, and so with nothing outside of the node.
 fn is_mixed(node: &Node) -> bool {
-    matches!(&node.shape, Shape::Group { children } if children.len() > 1 && children.iter().any(|child| blend_of(child).is_some()))
+    let mixes = |child: &Node| blend_of(child).is_some() || child.adjust().is_some();
+    matches!(&node.shape, Shape::Group { children } if children.len() > 1 && children.iter().any(mixes))
 }
 
 fn mode(blend: Blend) -> BlendMode {
@@ -803,6 +1020,9 @@ fn mode(blend: Blend) -> BlendMode {
 }
 
 pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
+    if let Some(own) = node.adjust() {
+        return adjust(canvas, assets, node, own, t);
+    }
     let exposure = Exposure::of(node, t).filter(|_| assets.frame.get().is_none());
     if let Some(exposure) = exposure {
         assets.frame.set(Some(t));
@@ -836,7 +1056,7 @@ fn layer(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
             paint.set_image_filter(image_filters::blur((s.blur, s.blur), TileMode::Decal, None, None));
         }
         // A layer as large as the screen for every letter of a text would take most of the time.
-        let is_bare = node.drop.is_none() && node.effects.is_empty();
+        let is_bare = node.drop.is_none() && !node.is_affected(assets.clock(t));
         let room = if is_apart && s.blur <= 0.0 {
             Some(unplaced(node, s, t, is_exposed))
         } else {
@@ -851,15 +1071,16 @@ fn layer(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     if let (Some(d), Shape::Group { children }) = (&node.drop, &node.shape) {
         let content = all_of(children, t, is_exposed);
         if !content.is_empty() {
-            if let Some((image, area)) = cast(d, content, device_scale(canvas), |c| children.iter().for_each(|n| draw(c, assets, n, t))) {
+            let paint = |c: &Canvas| children.iter().for_each(|n| draw(c, assets, n, t));
+            if let Some((image, area)) = assets.on(None, || cast(d, content, device_scale(canvas), paint)) {
                 put(canvas, &image, area);
             }
         }
     }
-    if node.effects.is_empty() {
-        cut(canvas, assets, node, s, t);
-    } else {
+    if node.is_affected(assets.clock(t)) {
         affect(canvas, assets, node, s, t);
+    } else {
+        cut(canvas, assets, node, s, t);
     }
     canvas.restore_to_count(depth);
 }
@@ -882,7 +1103,7 @@ fn cut(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
         return;
     }
     let Some(easel) = Easel::new(canvas, room, false) else { return };
-    let whole = easel.paint(|canvas| uncovered(canvas, assets, node, s, t));
+    let whole = assets.on(None, || easel.paint(|canvas| uncovered(canvas, assets, node, s, t)));
     let path = path.with_transform(&easel.to);
     if let Some(image) = whole.and_then(|image| stencil::softened_in(&image, &path, shape.feather() * easel.k, shape.is_inverted())) {
         easel.put(canvas, &image);
@@ -930,7 +1151,7 @@ impl Exposure {
     /// `None` for a node that stands still or has no shutter. What it holds has shutters of its own.
     fn of(node: &Node, t: f64) -> Option<Exposure> {
         let half = node.shutter.filter(|seconds| *seconds > 0.0)? / 2.0;
-        if node.tweens.is_empty() && node.turns.is_empty() || matches!(node.shape, Shape::Cover { .. }) {
+        if node.tweens.is_empty() && node.turns.is_empty() || matches!(node.shape, Shape::Cover { .. }) || node.adjust().is_some() {
             return None;
         }
         let (mut from, mut to) = (t - half, t + half);
@@ -1024,6 +1245,8 @@ fn jumps(node: &Node, (from, to): (f64, f64), found: &mut dyn FnMut(f64)) {
     node.turns.iter().for_each(|turn| entry(turn.at, turn.dur, turn.ease, turn.again));
     let of_mask = node.stencil.iter().flat_map(|stencil| &stencil.how.changes);
     of_mask.for_each(|change| entry(change.at, change.dur, change.ease, change.again));
+    let of_effects = node.effects.iter().filter_map(|effect| effect.during);
+    of_effects.flat_map(|during| [during.from, during.to]).flatten().for_each(|at| entry(at, 0.0, Ease::None, None));
     if let Shape::Video(reel) = &node.shape {
         entry(reel.at, 0.0, Ease::None, None);
         entry(reel.at + reel.seconds, 0.0, Ease::None, None);
@@ -1054,7 +1277,8 @@ impl Still {
         let easel = Easel::new(canvas, room, true);
         canvas.restore();
         let easel = easel.filter(|easel| i64::from(easel.size.0) * i64::from(easel.size.1) <= Still::MOST)?;
-        Some(Still { image: easel.paint(|canvas| layer(canvas, assets, node, &s, t))?, back: easel.to.invert()?, room })
+        let image = assets.on(None, || easel.paint(|canvas| layer(canvas, assets, node, &s, t)))?;
+        Some(Still { image, back: easel.to.invert()?, room })
     }
 }
 
@@ -1118,7 +1342,8 @@ fn expose(canvas: &Canvas, assets: &Assets, node: &Node, t: f64, exposure: &Expo
             c.concat(&transform(node, &s)).concat(&still.back);
             c.draw_image_with_sampling_options(&still.image, (0, 0), smooth, Some(Paint::default().set_alpha_f(s.opacity)));
         } else {
-            layer(c, assets, node, &s, t);
+            let screen = assets.screen.get().map(|screen| screen.with_offset((-area.left, -area.top)));
+            assets.on(screen, || layer(c, assets, node, &s, t));
         }
         drop(surface);
         add(&px, &mut sums, w, part);
@@ -1373,6 +1598,8 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
                 canvas.restore();
             }
         }
+        // `adjust` has done its work before anything gets here.
+        Shape::Adjust { .. } => {}
         Shape::Text { font, size, ls, spans, outline, part } => {
             let set = Set { font, size: *size, ls: *ls, part: part.map(|part| (part.from, part.to)) };
             let r = part.map_or(r, |line| Rect::from_xywh(line.x, node.y, line.w, node.h));

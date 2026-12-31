@@ -594,9 +594,12 @@ impl<'a> Compiler<'a> {
         painter.is_moved = !moves.is_empty() || transition.is_some_and(|how| how.kind == TransitionKind::Match);
         painter.has_cover = covers(placed) || covers(over);
         painter.motion_blur = cx.script.motion_blur;
+        painter.look_below(placed, false);
         let mut sides = Sides::default();
         let mut each = Vec::new();
-        let filmed = |nodes: Vec<Node>| camera::under(&moves, nodes, cx.format, cx.script.motion_blur);
+        // The nodes take seconds, and not the angle for which a shutter is open.
+        let shutter = cx.script.motion_blur.map(|degrees| degrees / 360.0 / fps);
+        let filmed = |nodes: Vec<Node>| camera::under(&moves, nodes, cx.format, shutter);
         // What lies next to each other moves as one. What is said is read best where it always is.
         let mut together = Sides::default();
         for element in placed {
@@ -608,7 +611,11 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             for (side, nodes) in nodes.into_iter().enumerate() {
-                if is_still {
+                // One that changes what lies below would change only what is in one group with it.
+                if nodes.iter().any(|node| node.adjust().is_some()) {
+                    sides[side].extend(filmed(std::mem::take(&mut together[side])));
+                    sides[side].extend(filmed(nodes));
+                } else if is_still {
                     sides[side].extend(filmed(std::mem::take(&mut together[side])));
                     sides[side].extend(nodes);
                 } else {
@@ -618,6 +625,7 @@ impl<'a> Compiler<'a> {
         }
         sides.iter_mut().zip(together).for_each(|(side, nodes)| side.extend(filmed(nodes)));
         let (own_found, own_moves, own_wanted) = (painter.found.len(), painter.moves.len(), painter.wanted.len());
+        painter.look_below(over, true);
         let over = painter.paint_over(over, (-begin, film - begin));
         let Painter { shown, mut found, mut moves, mut wanted, heard, .. } = painter;
         let of_the_film = found.split_off(own_found);

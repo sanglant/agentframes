@@ -353,6 +353,8 @@ impl Context<'_> {
         let is_there = match target {
             Target::Prop(Prop::Radius) | Target::Part(_) if is_staggered && !self.parts.is_empty() => self.parts.iter().copied().any(has),
             Target::Prop(Prop::Radius) | Target::Part(_) => has(self.kind),
+            // One that shows nothing itself has nothing to blur or to draw.
+            Target::Prop(Prop::Blur | Prop::Drawn) if self.kind == Kind::Adjust => false,
             Target::Prop(prop) => !(is_staggered && self.kind == Kind::Text && prop.is_of_shape()),
             Target::Effect { id, .. } if is_staggered => {
                 let what = if self.is_mask(id) { "the mask" } else { "an effect" };

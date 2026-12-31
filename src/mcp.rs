@@ -17,6 +17,7 @@ use crate::project::clone::{self, Wish};
 use crate::project::film::Export;
 use crate::project::history::Author;
 use crate::project::notes::{self, By};
+use crate::project::ramp;
 use crate::system::{self, Ends, Group};
 
 /// Newest first. A client that asks for another one gets the first and decides.
@@ -351,6 +352,22 @@ fn tools(has_project: bool) -> Vec<Value> {
             false,
         ),
         tool(
+            "speed",
+            "Gives a clip, a video or a track a ready speed curve, or a part of it another speed with soft edges. Writes points into its `speed` and cuts nothing. `effects` tells the curves.",
+            json!({ "id": { "type": "string", "description": "Id of a clip, a video element or a track" },
+                "scene": { "type": "string", "description": "Needed where several scenes have one of this name" },
+                "curve": { "description": "Name of a ready curve such as hero, or a list of [share of what plays, 0 to 1, rate, ease]" },
+                "from": { "type": "number", "description": "Without `curve`: second of the file at which the part begins" },
+                "to": { "type": "number", "description": "Second of the file at which it ends" },
+                "rate": { "type": "number", "description": "Speed of the part, 0.1 to 10; 0.5 is half as fast" },
+                "soft": { "type": "number", "description": "Seconds of the file before and after the part in which the speed goes there and back; 0.3 without it" },
+                "after": { "type": "string", "enum": ["moves", "stays"], "description": "moves: it takes the time that it needs, and what follows moves, as usual for a part. stays: it is as long as before, as usual for a curve" },
+                "frames": { "type": "string", "enum": ["sharp", "blend", "flow"], "description": "Without it flow, where it is slower than there are pictures for" },
+                "output": output }),
+            &["id"],
+            false,
+        ),
+        tool(
             "transcribe",
             "Writes down what is said in a file, with the time of each word; with `scene`, in the voice of that scene, which then has exact captions and cues. Needs a program that a person installed: `speech_programs` tells which.",
             json!({ "file": { "type": "string" }, "scene": { "type": "string" }, "language": { "type": "string", "description": "Such as pl; the first one of the film without it" },
@@ -503,6 +520,11 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             let given = |key: &str| word(key).with_context(|| format!("`{key}` is missing"));
             let (scene, video, by) = (given("scene")?, given("video")?, clone::By::named(word("by"))?);
             app::clone(&dir, &Wish { scene, video, src: word("src"), from: arguments["in"].as_f64(), by, output }, Author::Agent)?
+        }
+        "speed" => {
+            let frames = word("frames").map(|frames| serde_json::from_value(json!(frames)).context("`frames` is sharp, blend or flow"));
+            let id = word("id").context("`id` is missing")?;
+            app::speed(&dir, id, word("scene"), &ramp::Wish::of(arguments)?, frames.transpose()?, output, Author::Agent)?
         }
         "transcribe" => app::transcribe(&dir, app::spoken(word("file"), word("scene"))?, word("language"), word("with"), Author::Agent)?,
         "speech_programs" => app::programs(Some(&dir))?,

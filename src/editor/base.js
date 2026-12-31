@@ -123,7 +123,9 @@ function follow(e, { move, end, click, cancel, scroller, isFree }) {
     if (!S.isDragging) return;
     const box = scroller.getBoundingClientRect(), before = [scroller.scrollLeft, scroller.scrollTop];
     if (isMoving()) {
-      scroller.scrollLeft += push(last.clientX, box.left + LABEL, box.right);
+      // Only on the way there: what is taken hold of near the edge, as the end of a film that just fits, would run away.
+      const by = push(last.clientX, box.left + LABEL, box.right);
+      if (by * (last.clientX - x) > 8 * Math.abs(by)) scroller.scrollLeft += by;
       if (Math.abs(last.clientY - y) > 12) scroller.scrollTop += push(last.clientY, box.top + 60, box.bottom);
       if (before[0] !== scroller.scrollLeft || before[1] !== scroller.scrollTop) move?.(held());
     }

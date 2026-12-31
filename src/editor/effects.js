@@ -79,11 +79,12 @@ function fxKeys(item, track) {
   const raw = list(read(item, "motion"));
   return motionModel(item).entries.flatMap((own, i) => own.from == null ? [] : list(pick(raw[i]?.tracks)?.[track]).map(([t, v, ease]) => ({ i, at: own.from + t * own.stretch, v, ease }))).sort((a, b) => a.at - b.at);
 }
-/** The motion without the keyframes of an effect, or with them under its new name. `null` if nothing has to change. */
-function motionAfter(item, id, next) {
-  const motion = list(read(item, "motion"));
+/** The motion without the keyframes of an effect, or with them under its new name; a copy gets the same ones. `null` if nothing
+ *  has to change. */
+const motionAfter = (item, id, next, isCopy) => motionWith(list(read(item, "motion")), id, next, isCopy);
+function motionWith(motion, id, next, isCopy) {
   if (!motion.some(entry => Object.keys(pick(entry.tracks) ?? {}).some(track => track.startsWith(`${id}.`)))) return null;
-  const renamed = tracks => Object.fromEntries(Object.entries(tracks).flatMap(([track, keys]) => !track.startsWith(`${id}.`) ? [[track, keys]] : next ? [[`${next}${track.slice(id.length)}`, keys]] : []));
+  const renamed = tracks => Object.fromEntries(Object.entries(tracks).flatMap(([track, keys]) => !track.startsWith(`${id}.`) ? [[track, keys]] : next ? [...(isCopy ? [[track, keys]] : []), [`${next}${track.slice(id.length)}`, keys]] : []));
   const all = structuredClone(motion).map(entry => entry.tracks ? { ...entry, tracks: isChoice(entry.tracks) ? Object.fromEntries(Object.entries(entry.tracks).map(([key, tracks]) => [key, renamed(tracks)])) : renamed(entry.tracks) } : entry).filter(entry => entry.preset || Object.keys(entry.tracks ?? {}).length);
   return all.length ? all : undefined;
 }
@@ -94,9 +95,9 @@ const effectsOf = item => list(read(item, "effects"));
 const canHaveEffects = item => item?.kind === "element" && !item.id.includes("/") && read(item, "kind") !== "cover";
 const canHaveChildMask = item => ["group", "rect"].includes(read(item, "kind")) && list(elementOf(item)?.children).length > 0;
 /** Where the list is written: to the element, or to the changes of this scene. */
-const fxHome = item => { const { base, over } = homeOf(item); return `${over && S.scope === "scene" ? over : base}/effects`; };
-/** One operation on the list, or the whole list where it is not written yet or differs by output. */
-const fxListOps = (item, next, op) => Array.isArray(at(fxHome(item))) && next.length ? [op] : writes(item, { effects: next.length ? next : undefined });
+const fxHome = item => { const { base, over } = homeOf(item); return `${over && isOfScene(item) ? over : base}/effects`; };
+/** One or more operations on the list, or the whole list where it is not written yet or differs by output. */
+const fxListOps = (item, next, ops) => Array.isArray(at(fxHome(item))) && next.length ? [ops].flat() : writes(item, { effects: next.length ? next : undefined });
 function fxValueOps(item, id, name, value) {
   const path = `${fxHome(item)}/${id}`, spec = effectSpec(effectsOf(item).find(own => own.id === id)?.kind)?.params.find(param => param.name === name);
   if (Array.isArray(at(fxHome(item)))) return write(`${path}/${name}`, value, { others: () => name === "on" ? true : spec?.usual });
@@ -119,13 +120,16 @@ const fxKey = (item, id) => `${barKey(item)}/${id}`;
 const isFxOpen = (item, id, all) => S.fxOpen.get(fxKey(item, id)) ?? (all.length === 1 || !!S.kit && !effectSpec(all.find(own => own.id === id)?.kind));
 function openFx(item, id, isOpen = true) { S.fxOpen.set(fxKey(item, id), isOpen); S.fxActive = isOpen ? fxKey(item, id) : null; }
 const takenFx = item => new Set(effectsOf(item).map(own => own.id));
-function addEffect(item, kind) {
-  const id = freeId(kind, takenFx(item)), value = { id, kind };
+/** Adds an effect, for as long as the element shows or with `times` of its own. */
+function addEffect(item, kind, times = {}) {
+  const id = freeId(kind, takenFx(item)), value = { id, kind, ...clean(times) };
   // The values of the new one are what somebody wants to see now.
   for (const own of effectsOf(item)) S.fxOpen.set(fxKey(item, own.id), false);
-  return tryTo(() => fxListOps(item, [...effectsOf(item), value], { op: "insert", path: fxHome(item), value }), `Add ${kitName(kind).toLowerCase()}`, () => openFx(item, id)).then(seq => { if (seq) setTimeout(() => document.querySelector(`[data-fx="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" })); return seq; });
+  return tryTo(() => fxListOps(item, [...effectsOf(item), value], { op: "insert", path: fxHome(item), value }), `Add ${kitName(kind).toLowerCase()}`, () => { openFx(item, id); if (isTimed(value)) S.fxPick = { key: barKey(item), id }; }).then(seq => { if (seq) setTimeout(() => document.querySelector(`[data-fx="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" })); return seq; });
 }
 function removeEffect(item, id) {
+  // A layer without effects would do nothing.
+  if (isLayer(item) && effectsOf(item).length < 2) return deleteItem(item);
   const next = effectsOf(item).filter(own => own.id !== id), focus = effectsOf(item).findIndex(own => own.id === id);
   tryTo(() => { const motion = motionAfter(item, id); return [...(motion === null ? [] : writes(item, { motion })), ...fxListOps(item, next, { op: "remove", path: `${fxHome(item)}/${id}` })]; }, "Remove the effect")
     .then(seq => { if (!seq) return; toast(`Removed ${id} from ${item.id}.`, undoStep(seq), "info"); setTimeout(() => ([...document.querySelectorAll(".fx .fxname")][Math.min(focus, next.length - 1)] ?? $("fx-add"))?.focus()); });
@@ -142,11 +146,13 @@ function renameEffect(item, id, name) {
   if (/[/\s.]/.test(next)) { render(); return toast("A name has no spaces, dots or slashes. Use a dash."); }
   if (takenFx(item).has(next)) { render(); return toast(`${item.id} has an effect called ${next} already.`); }
   const wasOpen = isFxOpen(item, id, effectsOf(item));
-  tryTo(() => { const motion = motionAfter(item, id, next); return [...fxListOps(item, effectsOf(item).map(own => own.id === id ? { ...own, id: next } : own), { op: "rename", path: `${fxHome(item)}/${id}`, id: next }), ...(motion === null ? [] : writes(item, { motion }))]; }, "Rename the effect", () => openFx(item, next, wasOpen));
+  tryTo(() => { const motion = motionAfter(item, id, next); return [...fxListOps(item, effectsOf(item).map(own => own.id === id ? { ...own, id: next } : own), { op: "rename", path: `${fxHome(item)}/${id}`, id: next }), ...(motion === null ? [] : writes(item, { motion }))]; }, "Rename the effect", () => { openFx(item, next, wasOpen); if (S.fxPick?.id === id) S.fxPick.id = next; });
 }
+/** A copy follows the effect in time if both have room, or else lies at the same time. */
 function copyEffect(item, id) {
-  const all = effectsOf(item), own = all.find(one => one.id === id), value = { ...structuredClone(own), id: freeId(id, takenFx(item)) }, before = all[all.indexOf(own) + 1]?.id;
-  tryTo(() => fxListOps(item, all.toSpliced(all.indexOf(own) + 1, 0, value), { op: "insert", path: fxHome(item), value, ...(before && { before }) }), "Duplicate the effect", () => openFx(item, value.id));
+  const all = effectsOf(item), own = all.find(one => one.id === id), { from, to, last } = fxTimes(item, own), by = isTimed(own) && last - to > Math.min(0.5, to - from) - 1e-3 ? to - from : 0, value = { ...structuredClone(own), id: freeId(id, takenFx(item)), ...(by && clean(fxValues(item, { from: from + by, to: Math.min(to + by, last) }))) }, before = all[all.indexOf(own) + 1]?.id;
+  if (by && to + by > last - 1e-3) delete value.to;
+  tryTo(() => { const motion = motionAfter(item, id, value.id, true); return [...fxListOps(item, all.toSpliced(all.indexOf(own) + 1, 0, value), { op: "insert", path: fxHome(item), value, ...(before && { before }) }), ...(motion === null ? [] : writes(item, { motion }))]; }, "Duplicate the effect", () => chooseFx(item, value.id));
 }
 /** All values as they usually are, without keyframes. */
 function resetEffect(item, id) {
@@ -177,7 +183,6 @@ function dragEffect(e, item, id) {
 
 function viewEffect(item, effect, i, all) {
   const { id, kind } = effect, spec = effectSpec(kind), isOpen = isFxOpen(item, id, all), isOn = pick(effect.on) !== false, drag = S.fxDrag, isRenaming = S.fxRenaming === id;
-  const toggle = () => act(() => fxValueOps(item, id, "on", isOn ? false : undefined), isOn ? "Turn the effect off" : "Turn the effect on");
   return h("li", { key: id, class: "fx", "data-fx": id, "data-off": !isOn, "data-lift": drag?.id === id, "data-drop": drag?.line === i ? "before" : drag?.line === all.length && i === all.length - 1 ? "after" : null,
     onfocusin: () => { if (isOpen && S.fxActive !== fxKey(item, id)) { S.fxActive = fxKey(item, id); paint(); } },
     oncontextmenu: e => { if (e.target.closest("input")) return; e.preventDefault(); effectMenu(item, id, i, all.length, e.clientX, e.clientY); },
@@ -187,10 +192,10 @@ function viewEffect(item, effect, i, all) {
     } },
     h("header", null, h("span", { class: "fxgrip", title: "Drag to change the order (Alt+↑ or Alt+↓)", onpointerdown: e => dragEffect(e, item, id) }, icon("grip")),
       isRenaming ? h("input", { id: "fx-rename", raw: true, value: id, "aria-label": "Name of the effect", spellcheck: "false", onblur: e => S.fxRenaming && renameEffect(item, id, e.target.value), onkeydown: e => { e.stopPropagation(); if (e.key === "Enter") e.target.blur(); else if (e.key === "Escape") { S.fxRenaming = null; render(); } } })
-        : h("button", { class: "fxname", "aria-expanded": String(isOpen), title: spec?.about ?? null, ondblclick: () => beginRename(id), onclick: () => { openFx(item, id, !isOpen); render(); } }, icon("next"), h("span", { class: "cut", translate: "no" }, id), !spec && S.kit ? h("span", { class: "mark", "data-kind": "error" }, icon("error")) : kind !== id && h("span", { class: "soft cut" }, kitName(kind))),
-      h("button", { class: "icon bare tiny", "aria-pressed": String(isOn), "aria-label": isOn ? `Turn ${id} off` : `Turn ${id} on`, title: isOn ? "Turn it off" : "Turn it on", onclick: toggle }, icon(isOn ? "eye" : "closed")),
+        : h("button", { class: "fxname", "aria-expanded": String(isOpen), title: spec?.about ?? null, ondblclick: () => beginRename(id), onclick: () => { openFx(item, id, !isOpen); render(); } }, icon("next"), h("span", { class: "cut", translate: "no" }, id), !spec && S.kit ? h("span", { class: "mark", "data-kind": "error" }, icon("error")) : kind !== id && h("span", { class: "soft cut" }, kitName(kind)), !isOpen && isTimed(effect) && h("span", { class: "soft num fxwhen" }, `${short(fxTimes(item, effect).from)} – ${short(fxTimes(item, effect).to)}`)),
+      h("button", { class: "icon bare tiny", "aria-pressed": String(isOn), "aria-label": isOn ? `Turn ${id} off` : `Turn ${id} on`, title: isOn ? "Turn it off" : "Turn it on", onclick: () => toggleEffect(item, id) }, icon(isOn ? "eye" : "closed")),
       h("button", { class: "icon bare tiny", "aria-label": `More for ${id}`, "aria-haspopup": "menu", title: "Rename, duplicate, move, remove", onclick: e => { const box = e.currentTarget.getBoundingClientRect(); effectMenu(item, id, i, all.length, box.right - 220, box.bottom + 2); } }, icon("more"))),
-    isOpen && h("div", { class: "fxvalues" }, spec ? spec.params.length ? paramControls(spec, fxHow(item, id)) : h("p", { class: "soft" }, spec.about)
+    isOpen && h("div", { class: "fxvalues" }, spec ? [spec.params.length ? paramControls(spec, fxHow(item, id)) : h("p", { key: "about", class: "soft" }, spec.about), viewFxTime(item, effect)]
       : S.kit ? [h("p", { class: "fault" }, `There is no effect called “${kind}”.`), h("button", { onclick: () => removeEffect(item, id) }, icon("bin"), "Remove it")] : h("p", { class: "soft", role: "status" }, "Reading…")));
 }
 
@@ -207,16 +212,18 @@ function viewIsMask(item, group) {
   return h("div", { key: "is", class: "f" }, h("p", { class: "soft" }, `${item.id} is the mask of ${group.id}. It is not shown itself: the others in there are seen only ${seenWhere(read(group, "mask"))}. `, h("button", { class: "link", onclick: () => choose(group) }, `Select ${group.id}`)),
     h("button", { onclick: () => act(() => writes(group, { mask: undefined }), "Take the mask away") }, "Show it as a layer again"));
 }
+const viewEffectList = (item, clip) => { const all = effectsOf(item); return [all.length > 0 && h("ul", { key: "list", class: "fxlist", "aria-label": `Effects of ${item.id}, the first one runs first` }, all.map((effect, i) => viewEffect(item, effect, i, all))),
+  h("button", { key: "add", id: "fx-add", "aria-haspopup": "dialog", disabled: !S.kit, onclick: () => openGallery("effects", item, { clip }) }, icon("plus"), all.length && isLayer(item) ? "Add another effect to it" : "Add an effect")]; };
+const viewBlend = item => { const blend = read(item, "blend"); return h("div", { key: "blend", class: "f inline" }, h("span", { class: "lab" }, "Blend"), h("button", { id: "fx-blend", class: "colorfield", "aria-haspopup": "dialog", "aria-label": `Blend: ${blend ? kitName(blend) : "Normal"}`, title: isLayer(item) ? "How the changed picture mixes with the one below" : "How its colours mix with what lies below", disabled: !S.kit, onclick: () => openGallery("blend", item) }, h("span", { class: "cut" }, blend ? kitName(blend) : "Normal"))); };
 /** Effects, blending, motion blur and the mask, for the properties of an element. */
 function viewEffects(item) {
   if (!canHaveEffects(item)) return null;
-  const all = effectsOf(item), blend = read(item, "blend"), mask = read(item, "mask"), kids = list(elementOf(item)?.children).map(child => child.id), film = pick(S.film.script.motion_blur), group = parentGroupOf(item), isMask = isMaskOf(item, group);
+  const all = effectsOf(item), mask = read(item, "mask"), kids = list(elementOf(item)?.children).map(child => child.id), film = pick(S.film.script.motion_blur), group = parentGroupOf(item), isMask = isMaskOf(item, group);
   // A child takes the place of a shape, and its values with it.
   const setMask = (change, label) => tryTo(() => { const old = read(item, "mask"), motion = old?.shape ? motionAfter(item, "mask") : null; return [...(motion === null ? [] : writes(item, { motion })), ...writes(item, { mask: change ? { ...(old?.child && old), ...change } : undefined })]; }, label);
   return [part("effects", all.length ? `Effects (${all.length})` : "Effects", [
-    all.length > 0 && h("ul", { key: "list", class: "fxlist", "aria-label": `Effects of ${item.id}, the first one runs first` }, all.map((effect, i) => viewEffect(item, effect, i, all))),
-    h("button", { key: "add", id: "fx-add", "aria-haspopup": "dialog", disabled: !S.kit, onclick: () => openGallery("effects", item) }, icon("plus"), "Add an effect"),
-    h("div", { key: "mix", class: "pair" }, h("div", { class: "f inline" }, h("span", { class: "lab" }, "Blend"), h("button", { id: "fx-blend", class: "colorfield", "aria-haspopup": "dialog", "aria-label": `Blend: ${blend ? kitName(blend) : "Normal"}`, title: "How its colours mix with what lies below", disabled: !S.kit, onclick: () => openGallery("blend", item) }, h("span", { class: "cut" }, blend ? kitName(blend) : "Normal"))),
+    viewEffectList(item),
+    h("div", { key: "mix", class: "pair" }, viewBlend(item),
       viewMotionBlur(own(item, "motion_blur"), film != null ? String(film) : "0", film != null ? `Blurs it while it moves. Empty: as the film, ${film}°.` : "Blurs it while it moves. 0 to 720°: how far the shutter is open."))]),
   part("mask", "Mask", [isMask && viewIsMask(item, group), viewShapeMask(item), canHaveChildMask(item) && h("div", { key: "own", class: "f" }, choiceField("Shown inside", mask?.child, [["", mask?.shape ? "The shape" : "No mask"], ...kids.map(id => [id, id])], child => (child || mask?.child) && setMask(child ? { child } : null, child ? "Set the mask" : "Take the mask away")),
     mask?.child && [h("div", { key: "how", class: "pair" }, choiceField("By its", mask.by ?? "alpha", [["alpha", "Shape"], ["light", "Light"]], by => setMask({ by }, "Change the mask")), check("Invert", mask.invert === true, isOn => setMask({ invert: isOn }, "Turn the mask round"))),
@@ -249,8 +256,8 @@ function pointsOf(spec) {
   const isShare = param => param?.takes === "number" && !param.unit && param.least <= 0 && param.most >= 1;
   return list(spec?.params).filter(param => /(^|_)x$/.test(param.name) && isShare(param)).map(x => [x, spec.params.find(param => param.name === x.name.replace(/x$/, "y"))]).filter(([, y]) => isShare(y));
 }
-function viewEffectPoints(k, box) {
-  const item = S.pick;
+function viewEffectPoints(k, own) {
+  const item = fxItemOf(), box = own ?? (item?.isHere && item.scene === S.boxes.scene ? boxOf(item) : null);
   if (!box?.seen || !S.fxActive || S.more.length || S.move || S.writing || S.tool !== "select" || !canHaveEffects(item)) return [];
   const effect = effectsOf(item).find(own => fxKey(item, own.id) === S.fxActive);
   if (!effect || pick(effect.on) === false || S.shut.has("effects")) return [];

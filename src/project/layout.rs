@@ -110,6 +110,8 @@ impl Builder<'_> {
             Some(Size::Fill) => Some(room[axis]),
             None if is_text && axis == 1 => None,
             None if holds => (!fit[axis]).then_some(room[axis]),
+            // Most of them are for the whole picture.
+            None if node.element.kind == Kind::Adjust => Some(room[axis]),
             None => Some(0.0),
         });
         let content = if is_text { self.break_lines(node, own, room[0]) } else { self.arrange(node, own, room) };

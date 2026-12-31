@@ -11,7 +11,7 @@ use crate::system;
 
 const FOLDER: &str = ".agentframes/cache/listen";
 /// Goes into every key: raise it when the same file would be heard differently.
-const RECIPE: u32 = 1;
+const RECIPE: u32 = 2;
 pub const RATE: usize = 48000;
 /// Decibels below its loud parts at which a sound counts as silent.
 const QUIET: f32 = 40.0;
@@ -157,6 +157,9 @@ fn speech(levels: &[f32]) -> Vec<(f64, f64)> {
     joined.into_iter().map(|(from, to)| (from as f64 * 0.01, to as f64 * 0.01 + 0.02)).collect()
 }
 
+/// How much it costs that a beat comes too early or too late. With less, some bars that are louder between the beats pull the chain
+/// over by half a beat.
+const TIGHT: f32 = 100.0;
 /// Window of the spectrum in samples, and steps of the onsets per second.
 const WINDOW: usize = 2048;
 const STEPS: usize = 100;
@@ -179,7 +182,7 @@ pub fn beats(sound: &[f32]) -> Vec<f64> {
     let mut best = smooth.clone();
     let mut before: Vec<Option<usize>> = vec![None; smooth.len()];
     for i in short.max(1)..smooth.len() {
-        let cost = |gap: usize| -24.0 * (gap as f32 / period as f32).ln().powi(2) * spread;
+        let cost = |gap: usize| -TIGHT * (gap as f32 / period as f32).ln().powi(2) * spread;
         let last = (short.max(1)..=long.min(i)).map(|gap| (best[i - gap] + cost(gap), i - gap)).max_by(|a, b| a.0.total_cmp(&b.0));
         // Near the start there may be no beat before this one.
         if let Some((value, at)) = last.filter(|(_, at)| i >= long || smooth[*at] > spread) {

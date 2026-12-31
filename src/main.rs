@@ -8,6 +8,7 @@ use agentframes::project::clone::{By, Wish};
 use agentframes::project::film::Export;
 use agentframes::project::history::Author;
 use agentframes::project::notes::By as Writer;
+use agentframes::project::ramp;
 use agentframes::render::{self, RenderOptions};
 use agentframes::{agents, app, mcp, server, system};
 use anyhow::{anyhow, ensure, Context, Result};
@@ -28,8 +29,10 @@ agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow] [--output NAME]
 agentframes clone <project> <scene> <clip or video> [--src FILE] [--in SECOND] [--by auto|mask|cutout] [--output NAME]
+agentframes speed <project> <clip, video or track> --curve NAME [--scene SCENE] [--after stays|moves] [--frames sharp|blend|flow] [--output NAME]
+agentframes speed <project> <clip, video or track> --from SECONDS --to SECONDS --rate N [--soft 0.3] [--after moves|stays] [as above]
 agentframes speech [project]
-agentframes effects [word]                   effects, transitions, masks, eases and blend modes, all or those that fit a word
+agentframes effects [word]                   effects, transitions, masks, eases, blend modes and speed curves, all or those that fit a word
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -65,6 +68,7 @@ const COMMANDS: &[&str] = &[
     "beats",
     "velocity",
     "clone",
+    "speed",
     "speech",
     "effects",
     "transcribe",
@@ -198,6 +202,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "beats" => &["--every", "--output"],
         "velocity" => &["--track", "--slow", "--every", "--frames", "--output"],
         "clone" => &["--src", "--in", "--by", "--output"],
+        "speed" => &["--curve", "--from", "--to", "--rate", "--soft", "--after", "--frames", "--scene", "--output"],
         "transcribe" => &["--scene", "--language", "--with"],
         "new" | "get" | "import" | "assets" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
@@ -248,7 +253,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
     args.only(match command {
-        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" => 2,
+        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "speed" | "transcribe" | "note" => 2,
         "tighten" | "answer" | "velocity" | "clone" => 3,
         _ => 1,
     })?;
@@ -290,6 +295,25 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             let by = By::named(args.get("--by")).or_else(|_| usage("--by is auto, mask or cutout"))?;
             let wish = Wish { scene, video, src: args.get("--src"), from: args.number("--in")?, by, output };
             app::clone(dir, &wish, Author::Agent)?
+        }
+        "speed" => {
+            let mut wish = serde_json::Map::new();
+            for key in ["from", "to", "rate", "soft"] {
+                if let Some(n) = args.number::<f64>(&format!("--{key}"))? {
+                    wish.insert(key.into(), json!(n));
+                }
+            }
+            if let Some(after) = args.get("--after") {
+                wish.insert("after".into(), json!(after));
+            }
+            if let Some(curve) = args.get("--curve") {
+                // One's own curve is a list, as in the other places.
+                wish.insert("curve".into(), serde_json::from_str(curve).ok().filter(Value::is_array).unwrap_or_else(|| json!(curve)));
+            }
+            let wish = ramp::Wish::of(&json!(wish)).or_else(|e| usage(format!("{e:#}")))?;
+            let frames = args.get("--frames").map(|frames| serde_json::from_value(json!(frames)));
+            let frames = frames.transpose().or_else(|_| usage("--frames is sharp, blend or flow"))?;
+            app::speed(dir, args.nth(1, "the clip, video or track")?, args.get("--scene"), &wish, frames, output, Author::Agent)?
         }
         "transcribe" => {
             let Ok(what) = app::spoken(args.plain.get(1).map(String::as_str), args.get("--scene")) else {
@@ -507,6 +531,12 @@ fn effects(told: &Value) {
             println!("EASES");
         }
         println!("  {:<22} {}", word(&ease["name"]), word(&ease["about"]));
+    }
+    for (i, curve) in told["curves"].as_array().into_iter().flatten().enumerate() {
+        if i == 0 {
+            println!("SPEED CURVES");
+        }
+        println!("  {:<22} {}", word(&curve["name"]), word(&curve["about"]));
     }
     let blends: Vec<String> = told["blends"].as_array().into_iter().flatten().map(|blend| word(&blend["name"])).collect();
     if !blends.is_empty() {

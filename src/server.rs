@@ -26,7 +26,7 @@ macro_rules! parts {
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
     "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
-    "speed.js" "focus.js" "cutout.js" "clone.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
+    "speed.js" "rates.js" "ramps.js" "focus.js" "cutout.js" "clone.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "fxbars.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
@@ -231,7 +231,14 @@ impl Editor {
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;
-                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, false, json!([]))?;
+                let area = word("area").map(area).transpose()?;
+                if word("soon").is_some() {
+                    let (body, is_rough) = app::soon(dir, word("output"), time, width, area, false, json!([]))?;
+                    // This status tells the page that the exact picture still has to be made.
+                    let status = if is_rough { "203 Non-Authoritative Information" } else { "200 OK" };
+                    return Ok(Answer { status, kind: "image/jpeg", body });
+                }
+                let body = app::draft(dir, word("output"), time, width, area, false, json!([]))?;
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/edit") => {
@@ -280,6 +287,7 @@ impl Editor {
                 let wish = Wish { scene, video, src: body["src"].as_str(), from: body["in"].as_f64(), by, output: body["output"].as_str() };
                 app::clone(dir, &wish, Author::Editor)?
             }
+            ("POST", "/api/ramp") => app::ramp(&body()?)?,
             ("POST", "/api/transcribe") => {
                 let body = body()?;
                 let what = app::spoken(body["file"].as_str(), body["scene"].as_str())?;
@@ -332,7 +340,7 @@ impl Editor {
         }
         let width = asked["w"].as_u64().unwrap_or(1280) as usize;
         let is_clear = asked["clear"] == true;
-        let body = app::draft(dir, output, time, width, asked["area"].as_str().map(area).transpose()?, is_clear, ops)?;
+        let (body, _) = app::soon(dir, output, time, width, asked["area"].as_str().map(area).transpose()?, is_clear, ops)?;
         Ok(Answer { status: "200 OK", kind: if is_clear { "image/png" } else { "image/jpeg" }, body })
     }
 

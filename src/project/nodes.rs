@@ -10,7 +10,9 @@ use super::check::Finding;
 use super::compile::{Paced, Part, ROUNDED};
 use super::cutout::{Cutout, Subject};
 use super::focus::Steer;
-use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
+use super::format::{
+    self, By, Element, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind,
+};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
 use super::media;
@@ -20,8 +22,8 @@ use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg, Assets, Letter};
 use crate::model::{
-    Amount, Change, Ease, Effect, Fill, Mask, MaskBy, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stencil,
-    Stroke, Turn, Tween,
+    Amount, Change, During, Ease, Effect, Fill, Mask, MaskBy, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State,
+    Stencil, Stroke, Turn, Tween,
 };
 use crate::validate;
 use crate::video::Matrix;
@@ -46,9 +48,15 @@ pub struct Shown {
 /// How strongly a cover blurs unless it says so: letters of usual size cannot be read any more.
 const COVER: f32 = 24.0;
 
-/// Whether one of the elements, however deep, shows what lies below it changed: blurred, or mixed with its own colours.
+/// Whether one of the elements, however deep, shows what lies below it changed: blurred, by its effects, or mixed with its own
+/// colours.
 pub fn covers(placed: &[Placed]) -> bool {
-    placed.iter().any(|placed| placed.element.kind == Kind::Cover || placed.element.blend.is_some() || covers(&placed.children))
+    let changes = |own: &Element| own.kind == Kind::Cover || own.blend.is_some() || own.kind == Kind::Adjust && has_effect(own);
+    placed.iter().any(|placed| changes(&placed.element) || covers(&placed.children))
+}
+
+fn has_effect(own: &Element) -> bool {
+    own.effects.iter().any(|effect| effect.on)
 }
 
 /// A video that has to be prepared for a `Shape::Video`.
@@ -220,6 +228,8 @@ pub struct Moves {
     pub turns: Vec<Turn>,
     /// Values of effects that change, by the id of the effect.
     pub changes: Vec<(String, Change)>,
+    /// When each effect that is on is there, by its id. One without a time is not listed.
+    pub during: Vec<(String, During)>,
     /// The shape in which it is seen, with what changes about it.
     pub stencil: Option<Stencil>,
     /// What only parts of it do. The box of the element does not move with them.
@@ -375,11 +385,17 @@ impl<'a> Painter<'a> {
         let own = &placed.element;
         let start = around.0 + own.from.unwrap_or_default();
         let window = (start, own.to.map_or(around.1, |to| (around.0 + to).min(around.1)));
+        let seen = item.map_or(window, |(from, to)| (window.0.max(from), window.1.min(to)));
+        let during: Vec<Option<During>> = own.effects.iter().map(|effect| self.during(effect, around.0, seen)).collect();
         if let (Some(from), Some(to)) = (own.from, own.to) {
             if to <= from {
                 let message = format!("it shows until {to} s, which is not after its start at {from} s");
                 self.note(placed, "out-of-range", message, "set `to` to a later time, or remove it");
             }
+        }
+        // Captions show one after the other, so a time of the scene fits only some of them.
+        if item.is_none() {
+            self.look_at_times(placed, around.0, seen);
         }
         let own_state = State {
             opacity: own.opacity.unwrap_or(1.0),
@@ -401,6 +417,7 @@ impl<'a> Painter<'a> {
             window,
             turns: turns.iter().flat_map(|(_, _, turns)| turns.clone()).collect(),
             changes: changes.iter().flat_map(|(id, _, _, all)| all.iter().map(|change| (id.clone(), change.clone()))).collect(),
+            during: own.effects.iter().zip(&during).filter_map(|(effect, during)| Some((effect.id.clone(), (*during)?))).collect(),
             stencil: stencil.clone(),
             staggered,
         });
@@ -435,7 +452,7 @@ impl<'a> Painter<'a> {
         let form = State { drawn, w, h, radius, ..State::default() };
         let State { drawn, w, h, radius, .. } = State::default();
         let state = State { drawn, w, h, radius, ..state };
-        let effects = self.effects(placed, &changes);
+        let effects = self.effects(placed, &changes, &during);
         let shutter = self.shutter(placed, &tweens);
         let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false, effects, shutter, mask: None, stencil, is_split };
         look.is_cut = (state.clip_right, state.clip_bottom) != (0.0, 0.0) || look.tweens.iter().any(|t| is_cut(t.prop));
@@ -526,10 +543,16 @@ impl<'a> Painter<'a> {
             through: Vec::new(),
             again: None,
         };
+        // Under the next scene everything goes on, and without its effects it would look different there at once.
+        let is_last = placed.element.kind == Kind::Adjust && end >= self.moments.end - 1e-6;
+        let mut tweens = vec![jump(0.0, 1.0, start)];
+        if !(is_last && self.pass.span.1 > self.moments.end) {
+            tweens.push(jump(1.0, 0.0, end));
+        }
         let base = State { opacity: 0.0, ..State::default() };
         // The box of the node inside: that of a text may be larger than the engine takes, and its lines fine.
         let rect = Rect { x: node.x, y: node.y, w: node.w, h: node.h };
-        Node { base, tweens: vec![jump(0.0, 1.0, start), jump(1.0, 0.0, end)], ..group(vec![node], rect) }
+        Node { base, tweens, ..group(vec![node], rect) }
     }
 
     /// What the element shows itself, without its children.
@@ -563,6 +586,14 @@ impl<'a> Painter<'a> {
             },
             Kind::Ellipse if own.fill.is_none() && own.stroke.is_none() => return Vec::new(),
             Kind::Ellipse => Shape::Ellipse { fill: own.fill.clone().unwrap_or_else(clear), stroke: own.stroke.clone() },
+            Kind::Adjust if !has_effect(own) => return Vec::new(),
+            Kind::Adjust => {
+                // In a group with others it changes only them, and where nothing is painted there is nothing. `Node::adjust` tells
+                // which groups it goes through.
+                let is_bare = |parent: &Element| parent.kind == Kind::Group && !has_effect(parent) && parent.shadow.is_none();
+                let ground = self.parents.iter().all(|parent| parent.children.len() == 1 && is_bare(&parent.element));
+                Shape::Adjust { radius: own.radius.unwrap_or_default(), ground }
+            }
             Kind::Cover => Shape::Cover { amount: own.amount.unwrap_or(COVER), radius: own.radius.unwrap_or_default() },
             Kind::Text => return self.lines(placed),
             Kind::Image | Kind::Svg => {
@@ -645,16 +676,71 @@ impl<'a> Painter<'a> {
         faults.is_empty().then_some(node)
     }
 
-    /// The effects that are on, with their values and how these change.
-    fn effects(&self, placed: &Placed, changes: &[(String, String, Amount, Vec<Change>)]) -> Vec<Effect> {
-        let made = placed.element.effects.iter().filter(|effect| effect.on).map(|own| {
-            let mut effect = Effect { kind: own.kind.clone(), values: own.values.clone(), changes: Vec::new() };
-            for (_, name, first, all) in changes.iter().filter(|(id, ..)| *id == own.id) {
-                effect.values.insert(name.clone(), first.clone());
-                effect.changes.extend(all.clone());
+    /// Finds effects whose time lies outside of `seen`, in which the element shows.
+    fn look_at_times(&mut self, placed: &Placed, start: f64, seen: Window) {
+        for own in placed.element.effects.iter().filter(|effect| effect.on) {
+            let late = own.from.filter(|from| start + from >= seen.1 - 1e-6).map(|from| ("starts", from, "is gone by then"));
+            let early = own.to.filter(|to| start + to <= seen.0 + 1e-6).map(|to| ("ends", to, "comes later"));
+            if let Some((does, at, why)) = late.or(early) {
+                let message = format!("the effect \"{}\" {does} at {at} s, but the element {why}", own.id);
+                self.unseen(placed, message, "give the effect a time within that of its element; both count from the same moment");
             }
-            effect
-        });
+        }
+    }
+
+    /// Finds elements of the kind `adjust` that change nothing. Below those of the film lie the scenes.
+    pub fn look_below(&mut self, placed: &[Placed], is_film: bool) {
+        for (i, own) in placed.iter().enumerate() {
+            if own.element.kind == Kind::Adjust && !has_effect(&own.element) {
+                self.unseen(own, "it has no effect that is on, so it changes nothing".into(), "give it `effects`, or remove it");
+            } else if own.element.kind == Kind::Adjust && i == 0 && !is_film {
+                self.unseen(own, "nothing lies below it that it could change".into(), "`move` it above what it should change");
+            }
+            // One that is alone in a group changes what lies below that.
+            self.look_below(if own.children.len() > 1 { &own.children } else { &[] }, false);
+        }
+    }
+
+    fn unseen(&mut self, placed: &Placed, message: String, fix: &str) {
+        let place = format!("elements/{}", placed.id);
+        let finding = self.moments.site.error("effect-unseen", &place, Some(&placed.id), message, fix.into());
+        self.add(placed, super::review::warning(finding));
+    }
+
+    /// When an effect is there, if it has a time. That counts from `start`; a fade without `from` or `to` begins or ends with the
+    /// element, which shows in the window `seen`.
+    fn during(&self, own: &format::Effect, start: f64, seen: Window) -> Option<During> {
+        let (mut fade_in, mut fade_out) = (own.fade_in.max(0.0), own.fade_out.max(0.0));
+        let from = own.from.map(|from| start + from).or((fade_in > 0.0).then_some(seen.0));
+        let to = own.to.map(|to| (start + to).min(seen.1)).or((fade_out > 0.0).then_some(seen.1));
+        // What lasts to the end stays as long as the element does, which may go on below the next scene.
+        let to = to.filter(|to| fade_out > 0.0 || *to < seen.1 - 1e-6);
+        if from.is_none() && to.is_none() {
+            return None;
+        }
+        // Fades that do not fit into the time share it.
+        let room = to.unwrap_or(seen.1) - from.unwrap_or(seen.0);
+        if room > 0.0 && fade_in + fade_out > room {
+            let share = room / (fade_in + fade_out);
+            (fade_in, fade_out) = (fade_in * share, fade_out * share);
+        }
+        let on_frame = |at: Option<f64>| at.map(|at| self.moments.on_frame(at));
+        Some(During { from: on_frame(from), to: on_frame(to), fade_in, fade_out })
+    }
+
+    /// The effects that are on, with their values and how these change, each with its time.
+    fn effects(&self, placed: &Placed, changes: &[(String, String, Amount, Vec<Change>)], during: &[Option<During>]) -> Vec<Effect> {
+        // One whose time comes only after the end of its element is never seen. `look_at_times` tells that.
+        let is_seen = |during: &Option<During>| during.and_then(|own| own.from.zip(own.to)).is_none_or(|(from, to)| from < to);
+        let made =
+            placed.element.effects.iter().zip(during).filter(|(effect, during)| effect.on && is_seen(during)).map(|(own, during)| {
+                let mut effect = Effect { kind: own.kind.clone(), values: own.values.clone(), changes: Vec::new(), during: *during };
+                for (_, name, first, all) in changes.iter().filter(|(id, ..)| *id == own.id) {
+                    effect.values.insert(name.clone(), first.clone());
+                    effect.changes.extend(all.clone());
+                }
+                effect
+            });
         // One that does not exist is told where the format is checked.
         made.filter(|effect| crate::effects::named(&effect.kind).is_some()).collect()
     }

@@ -32,8 +32,10 @@ agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pause
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
 agentframes clone <project> <scene> <clip or video> [--src FILE] [--in SECOND] [--by auto|mask|cutout] [--output NAME]  the same person twice
+agentframes speed <project> <clip, video or track> --curve NAME [--scene SCENE] [--after stays|moves] [--frames sharp|blend|flow]  a ready speed curve
+agentframes speed <project> <clip, video or track> --from SECONDS --to SECONDS --rate N [--soft 0.3] [--after moves|stays]       a part slower or faster
 agentframes speech [project]                 programs that write down speech
-agentframes effects [word]                   effects, transitions, eases and blend modes with their values
+agentframes effects [word]                   effects, transitions, eases, blend modes and speed curves with their values
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -175,9 +177,20 @@ All seconds are those of the file, as `in` and `out`, and all places are shares 
 - `"speed": [{"at": 2, "rate": 1}, {"at": 3, "rate": 0.3, "ease": "power2InOut"}, {"at": 3.6, "rate": 1.5}]` is a ramp. `at` is a second of the file, as `in` and `out`; between two points the speed goes from one `rate` to the next with the `ease` of the later one. Before the first and after the last it stays.
 - In full: `{"rate": 0.5, "pitch": "keep", "frames": "flow"}`, where `rate` is a number or such a list. `pitch` is `keep`, or `follow` for a sound that goes deeper and higher with the speed, as on tape. `frames` says what stands between the recorded pictures of a slow part: `sharp` repeats them, `blend` mixes two, `flow` makes new ones from the movement, which looks best and takes longest to prepare.
 
-A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so.
+An ease of a speed must stay between both rates: `none` for a straight way, the `power`, `sine`, `circ` and `expo` eases, or `bezier(a,b,c,d)` with all four from 0 to 1, whose handles a person drags in the editor. One that goes beyond them, such as `backOut` or `elasticOut`, is refused (`out-of-range`), because the recording would stand still or run back. Two points on the same second are a jump. Where the way is level at a point on both sides, as with `bezier(0.5,0,0.5,1)`, nobody notices that the speed turns there.
 
-For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts.
+A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so (`clip-too-short`).
+
+For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts. A clip without `out` that plays faster shows more of its file; when that is over before the scene is, make `length` shorter too, or the check says `clip-too-short`.
+
+`speed` writes the points for what a person would do with a ready curve or a part of a clip. It cuts nothing, and the picture stays one clip:
+
+- `"curve"`: {curves}. A list of `[share of what plays, rate, ease]` is a curve of your own, such as `[[0.2, 3], [0.5, 0.4], [0.8, 3]]`. It plays for as long as before, because all rates are brought to that; `"after": "moves"` takes them as they are.
+- `"from"`, `"to"`, `"rate"`: this part of the file, in its own seconds, gets another speed, whatever the rest has. `"soft"` is how many seconds of the file before and after it the speed takes to get there and back; 0 makes a jump.
+- `"after"` says what a new length does to the rest. `moves`, as usual for a part: it takes the time that it needs, later clips follow, and the scene gets longer or shorter by as much, unless its voice gives its length. Elements, cues and effects of the scene stay at their times, so check them. `stays`, as usual for a curve: it is as long as before, and with a part ends at another second of its file.
+- `"frames"`: without it, new pictures are made (`flow`) where it is slower than the recording has pictures for, and something chosen before stays.
+
+It refuses what makes no sense: a part outside of what plays, a rate that is not from 0.1 to 10, a video that belongs to the layout, or an id that several scenes have, which then needs `scene`.
 
 ### A cutout
 
@@ -236,6 +249,7 @@ Any element can have a time, and the film can have elements of its own over all 
 - `from` and `to` are seconds from the start of what is around the element: the scene, a group with a time of its own, or the film for `script/elements`. Without them it shows all the time. Its motion counts from there too, and `{"end": ...}` from its end.
 - The order in the list is the order of the layers: later ones lie above. Use `move` to change it.
 - In one scene put such an element into the scene's `elements`; over several scenes into the film's: `{"op": "insert", "path": "script/elements", "value": {...}}`.
+- An element of the kind `adjust` is a layer of effects, for a part of a scene or of the film: see "Effects over a part of the film".
 - A `video` element covers its box as a clip does, with `in`, `focus`, `stabilize`, `sound` and `radius`. Several may show at once, and one with transparency (WebM with alpha, ProRes 4444, QuickTime Animation) keeps it. Without `to` it ends with its file.
 
 ### Planning
@@ -329,6 +343,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `ellipse` | `fill`, `stroke` |
 | `path` | `d` (SVG path data) with `fill`, `stroke` or both. `d` counts in pixels of its box, or in the size `view` `[w, h]`, and is then stretched to the box. The stroke lies on the path, half on each side; `line` `{"dash": [12, 8], "start": "dot", "end": "arrow"}` gives it gaps and ends (`none`, `arrow`, `dot`, `bar`) |
 | `cover` | Blurs what lies below its box, such as private data in a recording: `amount` (24), `radius` |
+| `adjust` | Shows nothing itself: its `effects` change what lies below its box; `radius`. Without `x`, `y`, `w` and `h` that is the whole picture. See "Effects over a part of the film" |
 | `radials` | `fill` and `layers`: `{"cx", "cy", "rx", "ry", "stops": [[0, colour], [1, colour]]}` |
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
@@ -377,6 +392,14 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 
 `"effects": [{"id": "grain", "kind": "grain", "amount": 0.2}, {"id": "wave", "kind": "wave", "amplitude": 12, "on": false}]` on any element but a `cover`; on a group they change all of it as one picture. They run in the order of the list on the finished picture of the element, before its place, size, angle and opacity. Lengths are pixels of the film.
 
+An effect can have a time: `{"id": "soft", "kind": "blur", "amount": 20, "from": 1.5, "to": 4, "fade_in": 0.3, "fade_out": 0.5}`.
+
+- `from` and `to` are seconds that count from the same moment as `from` and `to` of the element itself: the start of the scene, of the film for `script/elements`, or of a group around it that has a `from`. They do not count from the element's own `from`, on which its motion does count. Without them the effect is there as long as the element.
+- `fade_in` and `fade_out` are seconds after `from` and before `to`, or after the element comes and before it goes, in which the picture without the effect turns evenly into the one with it, and back. If both are longer than the effect they are shortened. To let a blur grow from 0 instead of fading in, give `<id>.amount` keyframes; both work together.
+- While it is off it is not calculated.
+- An element that gets another `from` leaves the times of its effects where they were, so change these with it.
+- Clips have no effects of their own; those of the layout's `clip` element change all clips in it. To change one clip in one scene, write them into `overrides/<slot>/effects` of the scene, with the `from` and `to` of that clip in seconds of the scene.
+
 {effects}
 
 Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
@@ -384,6 +407,25 @@ Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge":
 Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake` or `rgb-shake` with a track that takes `strength` or `amount` down to 0.
 
 `effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
+
+### Effects over a part of the film
+
+An element of the kind `adjust` is an effect track: its `effects` change everything that lies below it, as one picture, from its `from` to its `to`.
+
+```json
+{ "id": "dream", "kind": "adjust", "from": 2, "to": 6, "effects": [
+  { "id": "soft", "kind": "blur", "amount": 12, "fade_in": 0.5, "fade_out": 0.5 },
+  { "id": "warm", "kind": "white-balance", "temperature": 0.4, "from": 3 }
+] }
+```
+
+- Among the `elements` of a scene it changes what lies below it in that scene. In `script/elements` it lies over all scenes, so it goes on over cuts and also changes the pictures of a transition. In a group with others, or in a rectangle, it changes only what is below it in there.
+- What lies above it stays as it is, so put titles that should stay clear above it. This is true of captions too: those above an `adjust` are not touched, those below are. An `adjust` of the film lies above all captions of the scenes; to keep these clear, put the `captions` into `script/elements`, above the `adjust`.
+- Without `x`, `y`, `w` and `h` it is the whole picture. With a box, a `radius` or a `mask` with a `shape` only what lies in there changes; a soft edge comes from the `feather` of the mask.
+- `opacity` is how strong it is, also in `motion`. Its box can move, turn and grow; it has no motion blur and casts no shadow. With `blend` the changed picture is mixed with the one below: `blur` with `"blend": "screen"` gives a soft light.
+- For colours use the effects of the section `color`, such as `brightness`, `contrast`, `saturation`, `white-balance` or `lut`. It has no `look`, which belongs to recordings.
+- Effects that draw around a shape, such as `outline` and `drop-shadow`, find no shape in a whole picture. A blur or a glow needs no `edge` here: it knows what lies around the box, and at the edge of the film the picture goes on mirrored.
+- While a scene has one, its clips are drawn and not copied, and its box is painted anew in every frame in which something in it moves, so the scene renders slower. A small box costs less.
 
 ### Blending, masks and motion blur
 
@@ -452,4 +494,5 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `sound-over-cut` | Warning: an effect is still heard in the next scene; set `carry` |
 | `shot-too-long`, `shot-too-short`, `too-many-effects` | Warning: outside the template's `rules` |
 | `chapters-unusable` | Warning: give the first scene a `chapter`, and have at least 3 of 10 s or more |
+| `effect-unseen` | Warning: an effect has its time outside of that of its element, or an `adjust` has no effects or nothing below it. Correct `from` and `to`, or move the element up |
 | `field-unused`, `override-unused` | Warning: remove it, or correct the name |

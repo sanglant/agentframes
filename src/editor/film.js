@@ -178,7 +178,7 @@ function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   if (S.only && S.film.outputs.length > 1) {
     const key = ownKey(out);
     if (isChoice(whole)) return [{ op: "set", path: `${way.path}/${key}`, value }];
-    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null, focus: [0.5, 0.5], stabilize: false, speed: 1, cutout: null, camera: [] }[way.path.split("/").pop()]);
+    const rest = whole ?? others(out) ?? (way.path.includes("/overrides/") ? null : { x: 0, y: 0, rotation: 0, opacity: 1, scale: 1, from: 0, blend: null, mask: null, motion_blur: null, focus: [0.5, 0.5], stabilize: false, speed: 1, cutout: null, camera: [], fade_in: 0, fade_out: 0 }[way.path.split("/").pop()]);
     if (rest === undefined) throw new Error("Give it a value in all outputs first. Then this output can have its own.");
     return [{ op: "set", path: way.path, value: { "*": rest, [key]: value } }];
   }
@@ -194,10 +194,12 @@ function write(path, value, { isPerFormat, others = () => undefined } = {}) {
   return [{ op: "set", path: `${way.path}/${[...names, out.format].join("+")}`, value }];
 }
 
+/** Whether changes to an element of the layout stay in its scene. What `isHere` always does, because it follows a clip there. */
+const isOfScene = item => S.scope === "scene" || !!item.isHere;
 /** Writes properties of an element: to itself, or for one of a layout to this scene's changes or to the whole template.
  *  `placed` names more properties that differ by format. */
 function writes(item, values, placed = []) {
-  const { base, over } = homeOf(item), isScene = over && S.scope === "scene", ops = [], rest = { ...(over && at(over)) };
+  const { base, over } = homeOf(item), isScene = over && isOfScene(item), ops = [], rest = { ...(over && at(over)) };
   for (const [prop, given] of Object.entries(values)) {
     const isPerFormat = PER_FORMAT.has(prop) || placed.includes(prop), isUnset = given === undefined;
     if (isScene) {

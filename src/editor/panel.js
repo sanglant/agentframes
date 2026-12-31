@@ -143,7 +143,7 @@ function lengthField(scene, base) {
 
 // ---------- Properties of one layer, clip or sound
 
-const KIND_NAME = { rect: "Rectangle", text: "Text", image: "Picture", svg: "Drawing", video: "Video", clip: "Place for clips", group: "Group", repeat: "List", captions: "Captions", path: "Shape", radials: "Glow", ellipse: "Ellipse", cover: "Blurred cover" };
+const KIND_NAME = { rect: "Rectangle", text: "Text", image: "Picture", svg: "Drawing", video: "Video", clip: "Place for clips", group: "Group", repeat: "List", captions: "Captions", path: "Shape", radials: "Glow", ellipse: "Ellipse", cover: "Blurred cover", adjust: "Layer of effects" };
 
 function viewTitle(sign, id, about, path) {
   const renamed = e => { const next = e.target.value.trim(); if (!next || next === id) { e.target.value = id; return; } tryTo(() => [{ op: "rename", path, id: next }], "Rename"); };
@@ -184,7 +184,7 @@ function numberField(label, { path, value, ops, look, unit, step = 1, hint, isOp
 /** Where a property of an element is kept, for a field. */
 function own(item, prop) {
   const { base, over } = homeOf(item);
-  return { path: `${over && S.scope === "scene" ? over : base}/${prop}`, value: read(item, prop), look: () => read(item, prop), ops: value => writes(item, { [prop]: value }) };
+  return { path: `${over && isOfScene(item) ? over : base}/${prop}`, value: read(item, prop), look: () => read(item, prop), ops: value => writes(item, { [prop]: value }) };
 }
 const elementNumber = (item, prop, label, rest = {}) => numberField(label, ["w", "h", "radius"].includes(prop) && isKeyed(item, prop) ? { path: `keys/${barKey(item)}/${prop}/${Math.round(S.t * fps())}/own`, value: tidy(prop, valueAt(motionModel(item), prop, S.t)), look: () => tidy(prop, valueAt(motionModel(item), prop, S.t)), ops: value => keyOps(item, { [prop]: value }), unit: "px", least: 0 } : { ...own(item, prop), ...rest });
 
@@ -200,6 +200,7 @@ function check(label, isOn, set, about) {
 const colorField = (item, prop, label, usual) => colorButton(label, colorHow(item, prop, { get: () => read(item, prop), make: value => writes(item, { [prop]: value }), style: usual, usual: usual ? "As the style" : undefined }));
 
 function viewElement(item) {
+  if (isLayer(item)) return viewLayer(item);
   const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), isFree = box?.free !== false;
   const about = `${KIND_NAME[kind] ?? kind}, ${item.source === "film" ? "over the whole film" : over ? `from the layout “${layout}”` : `only in scene ${item.scene}`}`, src = read(item, "src"), set = (values, label = "Change") => act(() => writes(item, values), label);
   const words = kind === "text" && wordsOf(item), stack = stackOf(item), i = stack.indexOf(item.id), isText = kind === "text" || kind === "captions", sizes = ["fill", "hug"], unitOf = item.source === "film" ? "Seconds of the film" : "Seconds of the scene";
@@ -284,6 +285,7 @@ function viewClip(item) {
     part("time", "Time", [h("div", { key: "numbers", class: "pair" }, plainNumber(`${path}/in`, "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { unit: "s", hint: bar ? String(+fileAfter(speedAt(item), bar.in, bar.to - bar.from).toFixed(2)) : "", least: 0, isOptional: true, step: 0.1, title: "Empty: until the scene ends. Only the last clip can be left empty." })),
       asset?.has_sound && h("div", { key: "pauses", class: "acts" }, h("button", { title: "Finds where nobody speaks and takes it out", onclick: e => askPauses(item, e.currentTarget.getBoundingClientRect()) }, icon("split"), "Cut pauses…"))]),
     viewSpeed(item),
+    viewClipEffects(item),
     part("sound", "Sound", viewSound(`${path}/sound`, () => resolve(`${path}/sound`).value, value => write(`${path}/sound`, value), clip.src)),
     part("look", "Look", viewLook(() => resolve(`${path}/look`).value, value => write(`${path}/look`, value))),
     viewSteer(steerOfClip(item, path, clip)),

@@ -8,7 +8,7 @@ async function askDraft(body) {
   const answer = await fetch("/api/draft", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ base: S.film.revision, ...body }) });
   return answer.status === 200 ? answer : null;
 }
-let isAsking_ = false, wantedOps = null, liveRound = 0, liveUrl = null;
+let isAsking_ = false, wantedOps = null, liveRound = 0, liveUrl = null, triedCount = 0;
 /** Shows the film with these operations. One request at a time, always with the newest values. */
 function tryLive(make) {
   if (S.mode !== "montage" || S.playing || !S.film || !total() || S.broken) return;
@@ -18,6 +18,7 @@ function tryLive(make) {
   if (!ops) return;
   S.isLive = true;
   S.hold = false;
+  triedCount++;
   wantedOps = { ops, base: S.film.revision };
   askLive();
 }

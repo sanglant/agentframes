@@ -136,3 +136,71 @@ fn a_part_of_the_picture_is_sharp() {
     assert_eq!(agentframes::video::probe(&part).unwrap().w, 1920);
     assert!(app::draft(dir.path(), None, 1.0, 320, Some([900.0, 0.0, 10.0, 10.0]), false, json!([])).is_err());
 }
+
+/// How many pictures each prepared file holds.
+fn prepared(dir: &TempDir) -> Vec<usize> {
+    let files = std::fs::read_dir(dir.join(".agentframes/cache/clips")).into_iter().flatten().map(|file| file.unwrap().path());
+    let mut counts: Vec<usize> = files
+        .filter(|file| file.extension().is_some_and(|e| e == "mp4"))
+        .map(|file| agentframes::video::probe(&file).unwrap().frames)
+        .collect();
+    counts.sort_unstable();
+    counts
+}
+
+/// While somebody drags the end or the speed of a clip, the picture must not wait until all of the clip is prepared once more.
+#[test]
+fn a_picture_comes_before_its_clips_are_prepared() {
+    let dir = TempDir::new();
+    film(&dir);
+    let args = [
+        "-vf",
+        "scale=out_color_matrix=bt709",
+        "-pix_fmt",
+        "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+    ];
+    ffmpeg(&[&["-f", "lavfi", "-i", "testsrc2=s=500x300:r=24:d=4"][..], &args, &[dir.join("c.mp4").to_str().unwrap()]].concat());
+    let clip = |name: &str, value: Value| json!({ "op": "set", "path": format!("script/scenes/one/clips/c/{name}"), "value": value });
+    let small =
+        |name: &str, value: Value| json!({ "op": "set", "path": format!("template/layouts/main/elements/small/{name}"), "value": value });
+    let ramp = json!([{ "at": 0.5, "rate": 2 }, { "at": 1.5, "rate": 0.3, "ease": "bezier(0.5,0,0.5,1)" }, { "at": 3, "rate": 1 }]);
+    let cases = [
+        vec![clip("in", json!(0.7))],
+        vec![clip("src", json!("c.mp4")), small("src", json!("c.mp4")), small("in", json!(0.2))],
+        vec![clip("speed", ramp.clone()), small("speed", json!(1.3))],
+        // This one is over before the scene is.
+        vec![clip("in", json!(0.9)), small("src", json!("c.mp4")), small("in", json!(3))],
+        vec![clip("src", json!("c.mp4")), clip("speed", json!(0.5)), small("src", json!("c.mp4")), small("speed", ramp)],
+    ];
+    let save = |name: String, bytes: &[u8]| {
+        std::fs::write(dir.join(&name), bytes).unwrap();
+        dir.join(&name)
+    };
+    for (i, ops) in cases.iter().enumerate() {
+        let times = [0.0, 0.4, 1.3, 2.9];
+        let soon = |time: f64| app::soon(dir.path(), None, time, 640, None, false, json!(ops)).unwrap();
+        let _ = std::fs::remove_dir_all(dir.join(".agentframes/cache/clips"));
+        let early: Vec<_> = times.iter().map(|time| soon(*time)).collect();
+        assert!(early.iter().all(|(_, is_rough)| *is_rough), "case {i}: nothing is prepared yet");
+        assert!(prepared(&dir).iter().all(|frames| *frames == 1), "case {i}: {:?}", prepared(&dir));
+        for (time, (picture, _)) in times.iter().zip(&early) {
+            let exact = save(format!("{i}-exact.jpg"), &app::draft(dir.path(), None, *time, 640, None, false, json!(ops)).unwrap());
+            let near = likeness(&exact, &save(format!("{i}-early.jpg"), picture));
+            assert!(near > 32.0, "case {i} at {time} s: {near} dB");
+            // Now everything is there, and is used.
+            let (picture, is_rough) = soon(*time);
+            assert!(!is_rough && std::fs::read(&exact).unwrap() == picture, "case {i} at {time} s");
+        }
+    }
+    // New pictures between the recorded ones come later; until then the nearest one shows.
+    let flow = json!([clip("src", json!("c.mp4")), clip("speed", json!({ "rate": 0.25, "frames": "flow" }))]);
+    let (picture, is_rough) = app::soon(dir.path(), None, 1.0, 640, None, false, flow.clone()).unwrap();
+    let exact = save("exact.jpg".into(), &app::draft(dir.path(), None, 1.0, 640, None, false, flow).unwrap());
+    assert!(is_rough && likeness(&exact, &save("early.jpg".into(), &picture)) > 20.0);
+}

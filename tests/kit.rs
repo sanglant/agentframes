@@ -166,6 +166,18 @@ fn outlines_lie_around_letters_and_pictures() {
     assert!(first([255, 0, 0]).unwrap() < first([0, 255, 0]).unwrap(), "{row:?}");
 }
 
+/// Music whose first bars are louder between the beats than on them, as with a kick that comes early. The beats must not jump by half.
+#[test]
+fn beats_keep_their_place_through_loud_offbeats() {
+    let dir = TempDir::new();
+    let knock = |later: &str| format!("exp(-30*mod(t{later},0.5))");
+    let sound = format!("0.8*sin(2*PI*180*t)*(if(lt(t,9),0.4,1)*{}+if(lt(t,9),0.8,0)*{})", knock(""), knock("+0.25"));
+    tone(&dir, "early.wav", &format!("aevalsrc='{sound}':d=24:s=48000"));
+    let heard = listen::heard(dir.path(), &dir.path().join("early.wav")).unwrap();
+    assert!(heard.beats.len() >= 44 && heard.beats.windows(2).all(|pair| (pair[1] - pair[0] - 0.5).abs() < 0.05), "{:?}", heard.beats);
+    assert!(heard.beats.iter().all(|t| (t * 2.0 - (t * 2.0).round()).abs() < 0.12), "{:?}", heard.beats);
+}
+
 #[test]
 fn what_can_be_heard() {
     let dir = TempDir::new();

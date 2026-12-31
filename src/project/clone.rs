@@ -768,7 +768,8 @@ fn first_of(
             .filter(|effect| effect.on && ["exposure", "white-balance"].contains(&effect.kind.as_str()))
             .map(|effect| {
                 let changes = moves.changes.iter().filter(|(id, _)| *id == effect.id).map(|(_, change)| change.clone()).collect();
-                model::Effect { kind: effect.kind.clone(), values: effect.values.clone(), changes }
+                let during = moves.during.iter().find(|(id, _)| *id == effect.id).map(|(_, during)| *during);
+                model::Effect { kind: effect.kind.clone(), values: effect.values.clone(), changes, during }
             })
             .collect(),
         stencil: moves.stencil.clone(),
@@ -1134,7 +1135,8 @@ impl Layer {
                 "exposure" => [given.n("stops").exp2(); 3],
                 _ => effects::daylight_gains(given.n("temperature"), given.n("tint")),
             };
-            (0..3).for_each(|c| all[c] *= own[c]);
+            let weight = effect.weight(second);
+            (0..3).for_each(|c| all[c] *= 1.0 + (own[c] - 1.0) * weight);
         }
         all
     }

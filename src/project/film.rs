@@ -73,12 +73,13 @@ pub fn compiled(p: &Project, output: &Output) -> (Option<Compiled>, Vec<Finding>
 
 /// Writes the picture at this time. It also shows a film with errors, as far as it can.
 pub fn frame(p: &Project, output: &Output, seconds: f64, png: &Path) -> Result<()> {
-    let (film, at) = scene_at(p, output, seconds)?;
+    let (film, at, _) = scene_at(p, output, seconds, false)?;
     render::still(&film, &p.dir, at, png)
 }
 
-/// The film with only the scene of this time, ready to be drawn, and the time in it.
-fn scene_at(p: &Project, output: &Output, seconds: f64) -> Result<(Film, f64)> {
+/// The film with only the scene of this time, ready to be drawn, and the time in it. One that is wanted `soon` waits for no clip to be
+/// prepared; the last answer tells whether pictures stand in for some.
+fn scene_at(p: &Project, output: &Output, seconds: f64, soon: bool) -> Result<(Film, f64, bool)> {
     let (compiled, found) = compiled(p, output);
     let Some(mut compiled) = compiled else { return Err(refused(found)) };
     let fps = compiled.film.fps;
@@ -105,13 +106,19 @@ fn scene_at(p: &Project, output: &Output, seconds: f64) -> Result<(Film, f64)> {
     });
     compiled.clips.retain(|job| job.node.as_ref().map_or(job.index == i, |node| keys.contains(node)));
     compiled.clips.iter_mut().for_each(|job| job.index = 0);
+    if soon {
+        // The scene begins with this picture, so that its clips can be one picture long.
+        (compiled.film.scenes[0].phase, compiled.film.scenes[0].frames) = (t, 1);
+        let is_rough = media::glimpse(&p.dir, &mut compiled, fps, (at * fps).round() as usize);
+        return Ok((compiled.film, 0.0, is_rough));
+    }
     media::fill(&p.dir, &mut compiled, fps);
-    Ok((compiled.film, at))
+    Ok((compiled.film, at, false))
 }
 
 /// The picture at this time as a JPEG, at most this wide: small enough to send.
 pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
-    let (film, at) = scene_at(p, output, seconds)?;
+    let (film, at, _) = scene_at(p, output, seconds, false)?;
     let (w, h) = (film.width, film.height);
     let yuv = render::shot(&film, &p.dir, at)?;
     let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Opaque, None);
@@ -122,13 +129,27 @@ pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Resu
 /// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it. Of an `area` (x, y, w, h in
 /// pixels of the film) it can be sharper than the film.
 pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>, is_clear: bool) -> Result<Vec<u8>> {
-    let (film, at) = scene_at(p, output, seconds)?;
+    Ok(drawn(p, scene_at(p, output, seconds, false)?, width, area, is_clear)?.0)
+}
+
+/// Like `quick`, but it does not wait for clips to be prepared. Tells whether other pictures stand in for new ones, or could.
+pub fn soon(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>, is_clear: bool) -> Result<(Vec<u8>, bool)> {
+    drawn(p, scene_at(p, output, seconds, true)?, width, area, is_clear)
+}
+
+fn drawn(
+    p: &Project,
+    (film, at, is_rough): (Film, f64, bool),
+    width: usize,
+    area: Option<[f32; 4]>,
+    is_clear: bool,
+) -> Result<(Vec<u8>, bool)> {
     let most = if area.is_some() { SCREEN } else { film.width };
     let area = area.map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h));
     let image = render::quick(&film, &p.dir, at, width.clamp(16, most), area, is_clear)?;
     let data = if is_clear { png(&image) } else { image.encode(None, EncodedImageFormat::JPEG, 90) };
     let data = data.context("the picture cannot be written")?;
-    Ok(data.as_bytes().to_vec())
+    Ok((data.as_bytes().to_vec(), is_rough))
 }
 
 /// As a PNG that is made fast rather than small.

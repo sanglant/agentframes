@@ -325,6 +325,7 @@ function nextRedo(all) {
 
 /** Takes back a step, or the one that a function finds once all changes before have been read: two quick undos are two steps. */
 async function takeBack(given) {
+  const began = gesture;
   await flush();
   await serial(async () => {
     const step = typeof given === "function" ? given(steps()) : given;
@@ -346,7 +347,8 @@ async function takeBack(given) {
     await load();
     S.busy--;
     const scene = /^script\/scenes\/([^/]+)/.exec(step.root.touched[0])?.[1];
-    if (scene && scene !== S.sel && sceneOf(scene) && S.pick?.scene !== scene) select(scene);
+    // Not under somebody who has taken hold of something else meanwhile.
+    if (scene && scene !== S.sel && sceneOf(scene) && S.pick?.scene !== scene && gesture === began) select(scene);
     render();
     wantPicture();
   });

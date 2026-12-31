@@ -100,16 +100,30 @@ struct Made {
     trouble: Option<String>,
     /// Its background was taken away, and nothing was left.
     is_bare: bool,
+    /// It holds one picture, for the only moment that was asked for.
+    is_single: bool,
 }
+
+/// What a video would have to be prepared for that nobody waits for now.
+#[derive(Debug)]
+struct NotMade;
+
+impl std::fmt::Display for NotMade {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "it is not prepared yet")
+    }
+}
+
+impl std::error::Error for NotMade {}
 
 /// A layer the engine accepts that shows the job's part of the clip. Paths start at the project folder `dir`.
 pub fn prepare(dir: &Path, job: &ClipJob, fps: f64) -> Result<VideoLayer> {
-    Ok(one(dir, job, fps)?.layer)
+    Ok(one(dir, job, fps, true)?.layer)
 }
 
 /// The layers in the order of the jobs, or the first error.
 pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLayer>> {
-    each(jobs, |job| one(dir, job, fps)).into_iter().map(|made| Ok(made?.layer)).collect()
+    each(jobs, |job| one(dir, job, fps, true)).into_iter().map(|made| Ok(made?.layer)).collect()
 }
 
 /// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output. Whether what a video
@@ -136,7 +150,45 @@ pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64, looks_into: bool) -> V
 
 /// Puts every clip into its engine scene. A clip that cannot be shown gives a finding, which names no output.
 pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
-    let made = each(&compiled.clips, |job| one(dir, job, fps));
+    let made = each(&compiled.clips, |job| one(dir, job, fps, true));
+    put(dir, compiled, fps, made)
+}
+
+/// As `fill`, for one picture and somebody who waits for it: the only scene there is begins with it, so many frames after its clips
+/// did. Preparing a clip takes as long as all of it plays, and every change of its ends or its speed prepares it again. So one that is
+/// not prepared gives only this picture. Tells whether there is such a one: new pictures between two recorded ones are missing in it.
+pub fn glimpse(dir: &Path, compiled: &mut Compiled, fps: f64, skipped: usize) -> bool {
+    let scene = &compiled.film.scenes[0];
+    let mut begins: HashMap<&str, f64> = HashMap::new();
+    for node in scene.under.iter().chain(&scene.over) {
+        node.reels(&mut |reel| {
+            if reel.shows(scene.phase) {
+                begins.entry(&reel.src).or_insert(reel.at);
+            }
+        });
+    }
+    let mut made = each(&compiled.clips, |job| {
+        let later = job.node.as_ref().map_or(Some(skipped as f64 / fps), |node| Some(scene.phase - begins.get(node.as_str())?));
+        // What is followed, zoomed or cut out is found out for all of the clip together.
+        let is_plain = job.steer.is_none() && job.scale.is_empty() && job.cutout.is_none() && !job.is_matte;
+        let Some(later) = later.filter(|_| is_plain && job.entry.punch.is_none() && job.entry.matched.is_none()) else {
+            return one(dir, job, fps, true);
+        };
+        one(dir, job, fps, false).or_else(|e| if e.is::<NotMade>() { single(dir, job, later, fps) } else { Err(e) })
+    });
+    for (made, job) in made.iter_mut().zip(&compiled.clips) {
+        match made {
+            Ok(made) if job.node.is_none() && !made.is_single => made.layer.first += skipped,
+            _ => {}
+        }
+    }
+    let is_rough = made.iter().flatten().any(|made| made.is_single);
+    put(dir, compiled, fps, made);
+    is_rough
+}
+
+/// Puts what was made of the clips into the film.
+fn put(dir: &Path, compiled: &mut Compiled, fps: f64, made: Vec<Result<Made>>) -> Vec<Finding> {
     let mut found = Vec::new();
     let mut reels: HashMap<&str, (Made, &ClipJob)> = HashMap::new();
     for (job, made) in compiled.clips.iter().zip(made) {
@@ -153,12 +205,13 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
     }
     let mut unseen = Vec::new();
     let mut show = |reel: &mut Reel, area: (f32, f32)| {
-        let Some((Made { layer, frames, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
+        let Some((Made { layer, frames, is_single, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
             return false;
         };
         let size = (layer.w, layer.h);
-        let (seconds, crop) = (if job.is_held { reel.seconds } else { *frames as f64 / fps }, Some(window(size, area, job.focus)));
-        let plays = job.is_held.then_some(*frames);
+        let stays = job.is_held || *is_single;
+        let (seconds, crop) = (if stays { reel.seconds } else { *frames as f64 / fps }, Some(window(size, area, job.focus)));
+        let plays = stays.then_some(*frames);
         let steered = job.steer.as_ref().map(|steer| {
             let path = dir.join(&job.src);
             let media = video::probe(&path)?;
@@ -522,10 +575,11 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
     Ok(Examined { path, media, scales: zoomed.then_some(scales), frames: job.frames })
 }
 
-fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
+/// Unless it `waits`, one that is not there yet is `NotMade`.
+fn one(dir: &Path, job: &ClipJob, fps: f64, waits: bool) -> Result<Made> {
     let Examined { path, media, scales, frames } = examine(dir, job, fps)?;
     if job.node.is_some() {
-        let made = reel(dir, &path, &media, job, frames, fps)?;
+        let made = reel(dir, &path, &media, job, frames, fps, waits)?;
         let Some(cutout) = job.cutout.as_ref().filter(|_| made.frames > 0) else { return Ok(made) };
         let [colour, matte, first] = cut_out(dir, &path, &media, job, cutout, &made, fps)?;
         let is_bare = nothing_left(&dir.join(&matte)).is_file();
@@ -536,32 +590,36 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
     if scales.is_none() && is_ready(&media, job, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false, is_single: false });
     }
-    let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref())?;
-    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
+    let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref(), waits)?;
+    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false, is_single: false })
 }
 
 /// A video for `Shape::Video`. It is converted in long pieces and in its own shape, so that cutting, moving and resizing it
 /// costs nothing. The layer tells the file, its size and its first frame.
-fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fps: f64) -> Result<Made> {
+fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fps: f64, waits: bool) -> Result<Made> {
     // The file may be over where it should go on: then its last frame stands in.
     let last = ClipJob { from: (end_of(media) - 1.0 / fps).max(0.0), paced: None, ..job.clone() };
     let (job, frames) = if job.is_held && frames == 0 { (&last, 1) } else { (job, frames) };
-    let shown = (media.w as f64 * media.sar, media.h as f64);
-    let share = (WIDEST / shown.0.max(shown.1)).min(1.0);
-    let even = |side: f64| ((side * share / 2.0).round() as usize).max(1) * 2;
-    let size = (even(shown.0), even(shown.1));
+    let size = reel_size(media);
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix };
     let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), ..job.clone() };
     if let Some(paced) = job.paced.as_ref().filter(|_| frames > 0) {
         let first = frame_at(paced.played, fps);
-        let (made, trouble) = retimed(dir, path, media, &whole, paced, first + frames, fps)?;
-        return Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false });
+        let (made, trouble) = retimed(dir, path, media, &whole, paced, first + frames, fps, waits)?;
+        return Ok(Made {
+            layer: layer(made, first, Matrix::Bt709),
+            frames,
+            channels: media.channels,
+            trouble,
+            is_bare: false,
+            is_single: false,
+        });
     }
     if frames == 0 || !media.alpha && is_ready(media, &whole, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false, is_single: false });
     }
     // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
     let begin = ((job.from / PIECE).floor() * PIECE * fps).round() / fps;
@@ -569,8 +627,45 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let first = ((job.from - begin) * fps).round() as usize;
     let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
     let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
-    let (made, trouble) = convert(dir, path, media, &whole, fps, None)?;
-    Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
+    let (made, trouble) = convert(dir, path, media, &whole, fps, None, waits)?;
+    Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false, is_single: false })
+}
+
+/// The size in which a video for `Shape::Video` is prepared.
+fn reel_size(media: &Media) -> (usize, usize) {
+    let shown = (media.w as f64 * media.sar, media.h as f64);
+    let share = (WIDEST / shown.0.max(shown.1)).min(1.0);
+    let even = |side: f64| ((side * share / 2.0).round() as usize).max(1) * 2;
+    (even(shown.0), even(shown.1))
+}
+
+/// Only the picture that a job shows so many seconds after its start: the recorded one, also where new ones are asked for.
+fn single(dir: &Path, job: &ClipJob, later: f64, fps: f64) -> Result<Made> {
+    let Examined { path, media, frames, .. } = examine(dir, job, fps)?;
+    // A file that is over by then shows nothing any more.
+    let is_over = !job.is_held && (later * fps).round() as usize >= frames;
+    let rate = if media.fps > 0.0 { media.fps.clamp(1.0, 240.0) } else { fps };
+    let second = match &job.paced {
+        // On a frame of the source, as in `retimed`, or on the nearest one where that makes others between them.
+        Some(paced) if paced.speed.frames == Frames::Sharp => (paced.file_at(later) * rate + 1e-3).floor() / rate,
+        Some(paced) => (paced.file_at(later) * rate).round() / rate,
+        // On a frame that counts from the start of the file, as in `reel`.
+        None if job.node.is_some() => ((job.from * fps).round() + (later * fps).round()) / fps,
+        None => job.from + later,
+    };
+    let from = second.min(end_of(&media) - 1.0 / rate.min(fps)).max(0.0);
+    let plain = ClipJob { from, frames: 1, paced: None, scale: Vec::new(), ..job.clone() };
+    let (w, h) = if job.node.is_some() { reel_size(&media) } else { (job.w, job.h) };
+    let focus = if job.node.is_some() { (0.5, 0.5) } else { job.focus };
+    let plain = ClipJob { w, h, focus, ..plain };
+    let (x, y) = if job.node.is_some() { (0, 0) } else { (job.x, job.y) };
+    let (src, first, matrix) = if !media.alpha && is_ready(&media, &plain, fps) {
+        (job.src.clone(), (from * fps).round() as usize, media.matrix)
+    } else {
+        (convert(dir, &path, &media, &plain, fps, None, true)?.0, 0, Matrix::Bt709)
+    };
+    let layer = VideoLayer { src, first, x, y, w, h, matrix };
+    Ok(Made { layer, frames: if is_over { 0 } else { 1 }, channels: media.channels, trouble: None, is_bare: false, is_single: true })
 }
 
 /// The frames that a job shows, without their background: the file with the picture, that with what stays, and the frame of the
@@ -707,6 +802,7 @@ fn retimed(
     paced: &Paced,
     least: usize,
     fps: f64,
+    waits: bool,
 ) -> Result<(String, Option<String>)> {
     let Paced { speed, pace, .. } = paced;
     let (w, h) = (whole.w, whole.h);
@@ -733,10 +829,14 @@ fn retimed(
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
     static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let is_there = || video::probe(&file).is_ok_and(|made| (made.w, made.h, made.frames) == (w, h, count));
+    if !waits && !is_there() {
+        return Err(NotMade.into());
+    }
     let turn = MAKING.lock().unwrap().entry(file.clone()).or_default().clone();
     // Several parts of one clip ask for it at the same time.
     let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
-    if video::probe(&file).is_ok_and(|made| (made.w, made.h, made.frames) == (w, h, count)) {
+    if is_there() {
         system::touch(&file);
         system::touch(&log);
         return Ok((format!("{CLIPS}/{name}"), trouble(&std::fs::read_to_string(&log).unwrap_or_default())));
@@ -1021,7 +1121,15 @@ pub(super) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
 }
 
 /// The path of the prepared file, made now unless it is there, and what ffmpeg complained about.
-fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scales: Option<&Vec<f32>>) -> Result<(String, Option<String>)> {
+fn convert(
+    dir: &Path,
+    path: &Path,
+    media: &Media,
+    job: &ClipJob,
+    fps: f64,
+    scales: Option<&Vec<f32>>,
+    waits: bool,
+) -> Result<(String, Option<String>)> {
     let clips = dir.join(CLIPS);
     let close = scales.is_some_and(|scales| scales.iter().any(|&scale| scale >= CLOSE));
     // A whole number, so that a zoom at rest puts every pixel where the clip without a zoom has it.
@@ -1044,6 +1152,9 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
     };
     let log = file.with_extension("log");
     if frames_in(&file) != job.frames {
+        if !waits {
+            return Err(NotMade.into());
+        }
         std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
         let part = part_of(&file, kind);
         let mut input = video::ffmpeg();
