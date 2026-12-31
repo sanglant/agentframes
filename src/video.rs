@@ -75,6 +75,8 @@ pub struct Media {
     pub channels: u32,
     pub alpha: bool,
     pub rotation: i32,
+    /// The file also asks to be shown as in a mirror.
+    pub mirrored: bool,
 }
 
 pub fn probe(path: &Path) -> Result<Media> {
@@ -152,11 +154,16 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
         channels: of("audio").next().and_then(|s| s["channels"].as_u64()).unwrap_or(0) as u32,
         alpha: false,
         rotation: 0,
+        mirrored: false,
     };
     // Cover art in a sound file is listed as a video stream.
     if let Some(s) = of("video").find(|s| s["disposition"]["attached_pic"] != 1) {
         let turned = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["rotation"].as_i64());
         media.rotation = turned.unwrap_or_else(|| number(&s["tags"]["rotate"]) as i64) as i32;
+        // Its lines begin with their number and a colon.
+        let matrix = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["displaymatrix"].as_str()).unwrap_or("");
+        let matrix: Vec<f64> = matrix.split_whitespace().filter_map(|word| word.parse().ok()).collect();
+        media.mirrored = matrix.len() == 9 && matrix[0] * matrix[4] < matrix[1] * matrix[3];
         media.w = s["width"].as_u64().unwrap_or(0) as usize;
         media.h = s["height"].as_u64().unwrap_or(0) as usize;
         if media.rotation.rem_euclid(180) == 90 {
@@ -189,23 +196,28 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
     Ok(media)
 }
 
+/// How many pixels beside and below each other share a colour.
+pub fn shared(pix_fmt: &str) -> (usize, usize) {
+    let is = |names: &[&str]| names.iter().any(|name| pix_fmt.contains(name));
+    match () {
+        _ if is(&["420", "nv12", "nv21", "p01"]) => (2, 2),
+        _ if is(&["422", "nv16", "nv20", "p21", "y21"]) => (2, 1),
+        _ if is(&["440"]) => (1, 2),
+        _ if is(&["yuv411", "yuvj411", "yyvyy411"]) => (4, 1),
+        _ if is(&["yuv410"]) => (4, 4),
+        _ => (1, 1),
+    }
+}
+
 /// Options for ffmpeg's `scale`: where it finds (`in`) or puts (`out`) the colours of a picture that has fewer of them than pixels.
 /// They lie in the middle of the pixels they are for, as `frame::to_yuv` puts them. Every conversion between fewer colours and all
 /// of them has to say so, because ffmpeg 9 goes by what a file says, for H.264 the left pixel, and may have lost that on the way
 /// back: each time the colours would move by half a pixel. Older versions take the middle by themselves.
-/// A picture with a colour for every pixel gets none, or version 6 would move its colours. Small previews can do without.
+/// A picture with a colour for every pixel gets none, or version 6 would move its colours.
 pub fn middle(side: &str, pix_fmt: &str) -> String {
-    let is = |names: &[&str]| names.iter().any(|name| pix_fmt.contains(name));
-    // In 256ths of a pixel, for two and for four pixels beside or below each other.
-    let (across, down) = match () {
-        _ if is(&["420", "nv12", "nv21", "p01"]) => (128, 128),
-        _ if is(&["422", "nv16", "nv20", "p21", "y21"]) => (128, 0),
-        _ if is(&["440"]) => (0, 128),
-        _ if is(&["yuv411", "yuvj411", "yyvyy411"]) => (384, 0),
-        _ if is(&["yuv410"]) => (384, 384),
-        _ => (0, 0),
-    };
-    let option = |axis: char, at: i32| if at > 0 { format!(":{side}_{axis}_chr_pos={at}") } else { String::new() };
+    let (across, down) = shared(pix_fmt);
+    // In 256ths of a pixel.
+    let option = |axis: char, n: usize| if n > 1 { format!(":{side}_{axis}_chr_pos={}", (n - 1) * 128) } else { String::new() };
     option('h', across) + &option('v', down)
 }
 

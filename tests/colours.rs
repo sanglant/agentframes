@@ -5,6 +5,7 @@ mod common;
 
 use std::path::Path;
 
+use agentframes::app;
 use agentframes::project::film::{self, Export};
 use agentframes::project::{review, variant, Project};
 use agentframes::video;
@@ -18,6 +19,21 @@ const H: usize = 360;
 fn source(file: &Path, to: &[&str]) {
     let graph = "color=0xb0b0b0:s=640x360:r=30:d=1,format=rgb24,drawbox=x=200:y=120:w=160:h=100:color=0xc02020:t=fill";
     ffmpeg(&[&["-f", "lavfi", "-i", graph][..], to, &[file.to_str().unwrap()]].concat());
+}
+
+/// A second of a box low on the right, with every colour put where it belongs by hand, because ffmpeg misplaces them in odd sizes.
+fn by_hand(file: &Path, (w, h): (usize, usize), to: &[&str]) {
+    let plane = |w: usize, h: usize, n: usize, back: u8, own: u8| {
+        let is_in = |i: usize| (440 / n..600 / n).contains(&(i % w)) && (200 / n..320 / n).contains(&(i / w));
+        (0..w * h).map(|i| if is_in(i) { own } else { back }).collect::<Vec<u8>>()
+    };
+    let (few, low) = (w.div_ceil(2), h.div_ceil(2));
+    let frame = [plane(w, h, 1, 167, 98), plane(few, low, 2, 128, 106), plane(few, low, 2, 128, 200)].concat();
+    let raw = file.with_extension("raw");
+    std::fs::write(&raw, frame.repeat(30)).unwrap();
+    let size = format!("{w}x{h}");
+    let from = ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-r", "30", "-s", &size, "-i", raw.to_str().unwrap()];
+    ffmpeg(&[&from[..], &["-c:v", "ffv1"], to, &[file.to_str().unwrap()]].concat());
 }
 
 /// The middle of what differs from the first value, in pixels of the picture.
@@ -37,7 +53,12 @@ fn middle(plane: &[u8], w: usize, pixels: f64) -> (f64, f64) {
 /// Renders a film that shows this, a clip with its file and its look or elements over the film, and takes a frame as it is stored,
 /// without any conversion.
 #[track_caller]
-fn colours_lie_on_their_light(dir: &TempDir, what: &str, clip: Option<(&str, Value)>, elements: Value) {
+fn colours_lie_on_their_light(dir: &TempDir, what: &str, clip: Option<(&str, Value)>, elements: Value) -> (f64, f64) {
+    colours_lie_within(0.1, dir, what, clip, elements)
+}
+
+#[track_caller]
+fn colours_lie_within(most: f64, dir: &TempDir, what: &str, clip: Option<(&str, Value)>, elements: Value) -> (f64, f64) {
     let back = json!({"id": "back", "kind": "rect", "w": "fill", "h": "fill", "fill": "#b0b0b0"});
     let mut scene = json!({"id": "a", "layout": "main", "length": 1});
     let mut shown = vec![back];
@@ -63,7 +84,9 @@ fn colours_lie_on_their_light(dir: &TempDir, what: &str, clip: Option<(&str, Val
     assert_eq!(raw.len(), W * H * 3 / 2);
     let light = middle(&raw[..W * H], W, 1.0);
     let red = middle(&raw[W * H * 5 / 4..], W / 2, 2.0);
-    assert!((light.0 - red.0).abs() < 0.1 && (light.1 - red.1).abs() < 0.1, "{what}: the light is at {light:?}, the colour at {red:?}");
+    let far = (light.0 - red.0).abs().max((light.1 - red.1).abs());
+    assert!(far < most, "{what}: the light is at {light:?}, the colour at {red:?}");
+    light
 }
 
 #[test]
@@ -99,5 +122,67 @@ fn the_colours_of_a_video_stay_on_its_light() {
                 colours_lie_on_their_light(&dir, &format!("{src} {how}"), Some((src, look)), json!([]));
             }
         }
+    }
+}
+
+fn all_of(src: &str, place: [i32; 4]) -> Value {
+    let [x, y, w, h] = place;
+    json!([{"id": "v", "kind": "video", "src": src, "x": x, "y": y, "w": w, "h": h}])
+}
+
+#[test]
+fn the_last_colour_of_an_odd_size_is_for_fewer_pixels() {
+    let dir = TempDir::new();
+    by_hand(&dir.join("odd.mkv"), (641, 361), &["-colorspace", "bt709"]);
+    // Its edges fall between the pixels, which is harder to measure. The colours were more than 0.6 off.
+    colours_lie_within(0.3, &dir, "an odd video", None, all_of("odd.mkv", [0, 0, 642, 362]));
+    colours_lie_within(0.3, &dir, "an odd clip", Some(("odd.mkv", json!({"w": "fill", "h": "fill"}))), json!([]));
+}
+
+#[test]
+fn a_video_that_was_filmed_upright_keeps_them_too() {
+    let dir = TempDir::new();
+    let half = ["-vf", "scale=out_color_matrix=bt709", "-pix_fmt", "yuv422p", "-colorspace", "bt709"];
+    source(&dir.join("flat.mp4"), &[&["-c:v", "libx264", "-preset", "ultrafast", "-qp", "4"][..], &half].concat());
+    let [flat, turned] = ["flat.mp4", "turned.mp4"].map(|name| dir.join(name));
+    ffmpeg(&["-display_rotation", "90", "-i", flat.to_str().unwrap(), "-c", "copy", turned.to_str().unwrap()]);
+    colours_lie_on_their_light(&dir, "a turned video", None, all_of("turned.mp4", [100, -200, 360, 640]));
+}
+
+#[test]
+fn hdr_keeps_them_too() {
+    let filters = std::process::Command::new("ffmpeg").args(["-hide_banner", "-filters"]).output().unwrap().stdout;
+    // `tests/media.rs` sees that it is refused without.
+    if !String::from_utf8(filters).unwrap().contains(" zscale ") {
+        return;
+    }
+    let dir = TempDir::new();
+    let tags = "setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=smpte2084";
+    let more = ["-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "smpte2084"];
+    // H.264 names a place, which zscale would take.
+    by_hand(&dir.join("hdr.mp4"), (W, H), &[&["-c:v", "libx264", "-qp", "4", "-vf", tags][..], &more].concat());
+    assert_eq!(video::probe(&dir.join("hdr.mp4")).unwrap().transfer, "smpte2084");
+    let light = colours_lie_on_their_light(&dir, "HDR", None, all_of("hdr.mp4", [0, 0, 640, 360]));
+    // The light of HDR is made darker by its strongest colour, so it goes along with colours that lie wrong.
+    assert!((light.0 - 520.0).abs() < 0.1 && (light.1 - 260.0).abs() < 0.1, "{light:?}");
+}
+
+#[test]
+fn a_small_picture_of_a_video_has_them_in_place() {
+    let dir = TempDir::new();
+    let h264 = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "4", "-pix_fmt", "yuv420p"];
+    source(&dir.join("even.mp4"), &h264);
+    by_hand(&dir.join("odd.mkv"), (641, 361), &["-colorspace", "bt709"]);
+    std::fs::write(dir.join("script.json"), "{}").unwrap();
+    std::fs::write(dir.join("template.json"), "{}").unwrap();
+    for (src, width, high) in [("even.mp4", 320, 180), ("odd.mkv", 320, 180), ("odd.mkv", 640, 360)] {
+        let file = dir.join("small.jpg");
+        std::fs::write(&file, app::thumb(dir.path(), src, 0.5, width).unwrap()).unwrap();
+        // Every pixel has its colour, so nothing is converted here.
+        let raw = ffmpeg(&["-i", file.to_str().unwrap(), "-f", "rawvideo", "-"]);
+        assert_eq!(raw.len(), width * high * 3);
+        let [light, red] = [0, 2].map(|n| middle(&raw[width * high * n..width * high * (n + 1)], width, 1.0));
+        let far = (light.0 - red.0).abs().max((light.1 - red.1).abs());
+        assert!(far < 0.2, "{src}, {width} wide: the light is at {light:?}, the colour at {red:?}");
     }
 }

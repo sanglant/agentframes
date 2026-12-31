@@ -8,7 +8,7 @@ use std::sync::Arc;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
-use super::media::{clear_decoder, each, part_of};
+use super::media::{colours_of, each, part_of, reading};
 use crate::live::Kept;
 use crate::system;
 use crate::video::{self, literal};
@@ -171,14 +171,17 @@ pub fn thumb(path: &Path, seconds: f64, width: usize) -> Result<Vec<u8>> {
 fn shrink(path: &Path, seconds: f64, width: usize) -> Result<Vec<u8>> {
     let mut c = video::ffmpeg();
     let media = video::glance(path)?;
-    c.args(clear_decoder(&media));
+    c.args(reading(&media));
     if kind_of(path) == Some("video") {
         c.args(["-ss", &format!("{:.3}", seconds.max(0.0))]);
     }
-    let mut size = format!("scale='min({},iw)':-2", width.clamp(16, 1920) / 2 * 2);
+    let (before, place) = colours_of(&media);
+    let mut size = format!("{before}scale='min({},iw)':-2{place}", width.clamp(16, 1920) / 2 * 2);
     if media.alpha {
-        size += ",format=rgba,split[a][b];[a]drawbox=color=0x808080:t=fill:replace=1[grey];[grey][b]overlay";
+        size += ",format=rgba,split[a][b];[a]drawbox=color=0x808080:t=fill:replace=1[grey];[grey][b]overlay=format=rgb";
     }
+    // Every pixel keeps its colour, so there is no place for ffmpeg to take differently.
+    size += ",format=yuvj444p";
     c.arg("-i").arg(literal(path)).args(["-frames:v", "1", "-vf", &size, "-q:v", "4", "-f", "mjpeg", "-"]);
     let picture = output(c)?;
     ensure!(!picture.is_empty(), "there is no picture at {seconds} s");

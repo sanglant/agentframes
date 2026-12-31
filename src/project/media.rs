@@ -754,7 +754,7 @@ fn retimed(
     // On a frame of the source.
     let first = (start * rate + 1e-3).floor().max(0.0) / rate;
     let mut input = video::ffmpeg();
-    input.args(clear_decoder(media));
+    input.args(reading(media));
     input.args(["-noaccurate_seek", "-ss", &format!("{first:.6}"), "-i"]).arg(video::literal(path));
     let raw = if media.alpha { "yuva420p" } else { "yuv420p" };
     input.args(["-map", "0:V:0", "-vf", &filters, "-pix_fmt", raw, "-f", "rawvideo", "-"]);
@@ -953,7 +953,7 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
         std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
         let part = part_of(&file, kind);
         let mut input = video::ffmpeg();
-        input.args(clear_decoder(media));
+        input.args(reading(media));
         input.args(["-noaccurate_seek", "-ss", &format!("{:.6}", job.from), "-i"]).arg(video::literal(path));
         input.args(["-map", "0:V:0", "-frames:v", &job.frames.to_string(), "-vf"]);
         let made = match scales {
@@ -1017,11 +1017,68 @@ pub(crate) fn rate(fps: f64) -> String {
     format!("settb=AVTB,setpts=PTS-1000,fps=fps={fps}:start_time=0:round=up,tpad=stop=1:stop_mode=clone")
 }
 
-/// ffmpeg's own decoders for these leave the transparency out.
-pub(crate) fn clear_decoder(media: &Media) -> impl Iterator<Item = &'static str> {
+/// What ffmpeg has to be told before it opens the file.
+pub(crate) fn reading(media: &Media) -> Vec<&'static str> {
+    let mut told = Vec::new();
+    // Its own decoders for these leave the transparency out.
     let known = [("vp9", "libvpx-vp9"), ("vp8", "libvpx")].into_iter();
-    let decoder = known.filter(|(codec, _)| media.alpha && media.codec == *codec).map(|(_, decoder)| decoder).next();
-    decoder.into_iter().flat_map(|decoder| ["-c:v", decoder])
+    told.extend(known.filter(|(codec, _)| media.alpha && media.codec == *codec).flat_map(|(_, decoder)| ["-c:v", decoder]));
+    if turn(media).is_some() {
+        told.extend(["-display_rotation", "0"]);
+    }
+    told
+}
+
+/// The filter that turns the picture as its file asks, where ffmpeg would misplace the colours if it did that by itself. It cannot
+/// turn a picture with fewer colours beside each other than below, so it converts it first, and new versions go by the place that the
+/// file names for them. Those that do not are left alone; they also know no `-display_rotation`.
+fn turn(media: &Media) -> Option<&'static str> {
+    static GOES_BY_FILE: LazyLock<bool> = LazyLock::new(|| {
+        let told =
+            system::command("ffmpeg").args(["-hide_banner", "-h", "filter=scale"]).output().map(|out| out.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&told).contains("in_chroma_loc")
+    });
+    let (across, down) = video::shared(&media.pix_fmt);
+    let turn = match (media.rotation.rem_euclid(360), media.mirrored) {
+        (90, false) => "transpose=cclock",
+        (270, false) => "transpose=clock",
+        (90, true) => "transpose=clock_flip",
+        (270, true) => "transpose=cclock_flip",
+        _ => return None,
+    };
+    (across != down && media.pix_fmt.starts_with("yuv") && *GOES_BY_FILE).then_some(turn)
+}
+
+/// Filters to begin with, each with its comma, and where the next `scale` finds the colours. A source of which `scale` would misplace
+/// them, wherever it is told that they lie, first gets a colour for every pixel.
+pub(crate) fn colours_of(media: &Media) -> (String, String) {
+    let (across, down) = video::shared(&media.pix_fmt);
+    let turn = turn(media);
+    let is_turned = media.rotation.rem_euclid(180) == 90;
+    // As they come out of the decoder, or turned by ffmpeg.
+    let (w, h) = if turn.is_some() { (media.h, media.w) } else { (media.w, media.h) };
+    // One that ffmpeg converts to turn it has all colours by then.
+    let is_whole = is_turned && turn.is_none() && across != down;
+    let (over, under) = (w % across, h % down);
+    if is_whole || !media.pix_fmt.starts_with("yuv") || turn.is_none() && (over, under) == (0, 0) {
+        return (String::new(), if is_whole { String::new() } else { video::middle("in", &media.pix_fmt) });
+    }
+    let mut chain = String::new();
+    if (over, under) != (0, 0) {
+        // The last colour is for fewer pixels than the others, but `scale` spreads them all alike, so that they come to lie up to a
+        // pixel beside the light. `pad` gives it its pixels, and takes those that are there: they get what is beside them.
+        let missing = |side: usize, n: usize| side.next_multiple_of(n);
+        let share = |over: usize, n: usize| if over > 0 { n } else { 0 };
+        chain += &format!("pad={}:{}:0:0,", missing(w, across), missing(h, down));
+        chain += &format!("fillborders=right={}:bottom={}:mode=smear,", share(over, across), share(under, down));
+    }
+    let all = ["420", "422", "440", "411", "410"].iter().fold(media.pix_fmt.clone(), |name, few| name.replacen(few, "444", 1));
+    chain += &format!("scale=flags=bicubic{},format={all},", video::middle("in", &media.pix_fmt));
+    if (over, under) != (0, 0) {
+        chain += &format!("crop={w}:{h}:0:0,");
+    }
+    chain.extend(turn.map(|turn| format!("{turn},")));
+    (chain, String::new())
 }
 
 /// The filters for a source with transparency, which is graphics and so not HDR.
@@ -1029,13 +1086,16 @@ fn clear(media: &Media, (w, h): (usize, usize), fps: f64) -> String {
     let from = if media.color_space == "bt709" { "bt709" } else { "bt601" };
     let is_rgb = media.pix_fmt.contains("rgb") || media.pix_fmt.contains("bgr") || media.pix_fmt.starts_with("gbr");
     let matrix = if is_rgb { String::new() } else { format!(":in_color_matrix={from}") };
-    let places = video::middle("in", &media.pix_fmt) + &video::middle("out", "yuva420p");
-    format!("{},scale={w}:{h}:{SCALER}{matrix}:out_color_matrix=bt709:out_range=tv{places},format=yuva420p", rate(fps))
+    let (before, place) = colours_of(media);
+    let places = place + &video::middle("out", "yuva420p");
+    format!("{},{before}scale={w}:{h}:{SCALER}{matrix}:out_color_matrix=bt709:out_range=tv{places},format=yuva420p", rate(fps))
 }
 
 /// The ffmpeg filters from the source to a `w` x `h` box, both sides `times` as large, of limited-range BT.709 in the film's rate.
 fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32), fps: f64) -> Result<String> {
+    let (before, place) = colours_of(media);
     let mut chain = vec![rate(fps)];
+    chain.extend(before.strip_suffix(',').map(String::from));
     let range = if media.full_range { "pc" } else { "tv" };
     let rgb = ["rgb", "bgr", "gbr", "argb", "abgr", "0rgb", "0bgr", "pal8", "x2rgb"].iter().any(|p| media.pix_fmt.starts_with(p));
     let hdr = is_hdr(media);
@@ -1053,14 +1113,13 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
     };
     let (x, y) = (at(focus.0, scaled.0, w), at(focus.1, scaled.1, h));
     let convert = match () {
-        _ if rgb => ":out_color_matrix=bt709:out_range=tv".into(),
-        _ if hdr => String::new(),
+        _ if rgb || hdr => ":out_color_matrix=bt709:out_range=tv".into(),
         _ => format!(":in_range={range}:out_range=tv"),
     };
     let depth = if wide && !hdr { "yuv444p10le" } else { "yuv444p" };
     let [wide_to, high_to, w, h, x, y] = [scaled.0, scaled.1, w, h, x, y].map(|n| n * times);
-    // `tone_map` leaves a colour for every pixel.
-    let place = video::middle("in", if hdr { "yuv444p" } else { &media.pix_fmt });
+    // `tone_map` leaves pixels.
+    let place = if hdr { String::new() } else { place };
     chain.push(format!("scale={wide_to}:{high_to}:{SCALER}{convert}{place},format={depth},crop={w}:{h}:{x}:{y}:exact=1"));
 
     // A matrix of `None` is BT.709 already.
@@ -1102,7 +1161,8 @@ fn has_filter(name: &str) -> bool {
     listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
-/// HDR to BT.709 in limited range, if this ffmpeg can.
+/// HDR to pixels of BT.709, if this ffmpeg can. As pixels, because colours that BT.709 cannot hold are cut off there: straight to YUV
+/// only new versions of zscale do that, and with others they came out darker. The place of the colours is named as in `video::middle`.
 fn tone_map(transfer: &str, full_range: bool, possible: bool) -> Result<String> {
     if !possible {
         let message = format!("the clip is HDR ({transfer}), and this ffmpeg cannot tone-map it: it lacks zscale or tonemap");
@@ -1110,8 +1170,8 @@ fn tone_map(transfer: &str, full_range: bool, possible: bool) -> Result<String> 
     }
     let range = if full_range { "full" } else { "limited" };
     Ok(format!(
-        "zscale=tin={transfer}:min=2020_ncl:pin=2020:rin={range}:t=linear:npl=100,format=gbrpf32le,zscale=p=709,\
-         tonemap=tonemap=hable:desat=0,zscale=t=709:m=709:r=limited,format=yuv444p"
+        "zscale=tin={transfer}:min=2020_ncl:pin=2020:rin={range}:cin=center:t=linear:npl=100,format=gbrpf32le,zscale=p=709,\
+         tonemap=tonemap=hable:desat=0,zscale=t=709:m=gbr:r=full,format=gbrp10le"
     ))
 }
 
