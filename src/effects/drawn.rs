@@ -38,7 +38,7 @@ pub const EFFECTS: &[Spec] = &[
         params: &[
             color("color", "#38f0ff", "of the lines, as far as `tint` says"),
             number("tint", [0.85, 0.0, 1.0], "", "0 leaves the lines the colours of the picture"),
-            number("width", [2.5, 1.0, 40.0], "px", "of a line"),
+            number("width", [2.0, 1.0, 40.0], "px", "of a line"),
             number("strength", [2.4, 0.0, 10.0], "×", "more shows weaker edges too"),
             number("glow", [18.0, 0.0, 200.0], "px", "how far the lines shine"),
             number("picture", [0.12, 0.0, 1.0], "", "how much of the picture is left between the lines"),
