@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use agentframes::project::check::{Finding, Severity};
 use agentframes::project::film::{self, Export};
 use agentframes::project::{review, variant, Project};
+use agentframes::video;
 use common::{ffmpeg, TempDir};
 use serde_json::{json, Value};
 
@@ -211,8 +212,9 @@ fn export(p: &Project) -> (Vec<Picture>, Vec<Finding>) {
     let out = p.dir.join("out.mp4");
     let how = Export { encoder: "lossless".into(), ..Default::default() };
     let (_, found) = film::export(p, &output, &out, &how, &|_| ()).unwrap();
-    let filter = "scale=flags=neighbor+accurate_rnd+full_chroma_int,format=rgb24";
-    let raw = ffmpeg(&["-i", out.to_str().unwrap(), "-vf", filter, "-f", "rawvideo", "-"]);
+    // The colours lie where the engine puts them, whatever this ffmpeg takes a file for.
+    let filter = format!("scale=flags=neighbor+accurate_rnd+full_chroma_int{},format=rgb24", video::middle("in", "yuv420p"));
+    let raw = ffmpeg(&["-i", out.to_str().unwrap(), "-vf", &filter, "-f", "rawvideo", "-"]);
     (raw.chunks_exact(w * h * 3).map(|rgb| Picture { w, rgb: rgb.to_vec() }).collect(), found)
 }
 

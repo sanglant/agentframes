@@ -1342,15 +1342,21 @@ pub fn velocity(dir: &Path, scene: &str, video: &str, track: &str, how: Velocity
     let second = |value: &Value| value.as_f64().unwrap_or_default();
     let (begin, end, from) = (second(&bar["from"]), second(&bar["to"]).min(second(&own["to"])), second(&bar["in"]));
     let p = open(dir)?;
-    let track = p.script["audio"].as_array().into_iter().flatten().find(|item| item["id"] == track).cloned().unwrap_or_default();
-    let (speed, first) = (Speed::of(&track), second(&music["in"]));
-    let beats: Vec<f64> =
-        heard.beats.iter().filter(|beat| **beat >= first).map(|beat| starts + pace::takes(speed.as_ref(), first, *beat)).collect();
-    let beats: Vec<f64> = beats.into_iter().step_by(how.every).collect();
+    let (script, _) = p.typed(&film::output(&p, output)?).map_err(Refused)?;
+    let track = script.audio.iter().find(|item| item.id == track).context("the track is gone")?;
+    // Beats after the end of the track are not heard, but the film may go on.
+    let (speed, first, last) = (Speed::used(&track.speed), second(&music["in"]), track.out.unwrap_or(f64::INFINITY));
+    let beats = heard.beats.iter().filter(|beat| (first..=last).contains(*beat)).map(|beat| starts + pace::takes(speed, first, *beat));
+    let beats: Vec<f64> = beats.step_by(how.every).collect();
     let file = video::glance(&source(dir, bar["src"].as_str().context("the video has no file")?)?)?.seconds;
-    // As much of the file as it shows now without its points, but no more than there is.
-    let whole = bar["out"].as_f64().map_or(end - begin, |out| out - from).min(file - from);
-    let points = cutting::velocity(from, (begin, end), whole, &beats, how.slow)?;
+    let home = script.scenes.iter().find(|item| item.id == scene).context("the scene is gone")?;
+    let clip = home.clips.iter().find(|clip| kind == "clips" && clip.id == video).map(|clip| &clip.speed);
+    let element = || home.elements.iter().find(|extra| extra.element.id == video).map(|extra| &extra.element.speed);
+    // As much of the file as it shows now, at the speed it has now, and only as long as there is something of it to show.
+    let speed = clip.or_else(element).and_then(Speed::used);
+    let end = end.min(begin + pace::takes(speed, from, file).max(0.0));
+    let whole = pace::reaches(speed, from, end - begin).min(file) - from;
+    let points = cutting::velocity(from, (begin, end), whole, bar["out"].is_null(), &beats, how.slow)?;
     let speed = json!({ "rate": points, "frames": how.frames });
     let op = json!([{ "op": "set", "path": format!("script/scenes/{scene}/{kind}/{video}/speed"), "value": speed }]);
     let ops: Vec<Op> = serde_json::from_value(op)?;

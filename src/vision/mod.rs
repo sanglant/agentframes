@@ -171,11 +171,18 @@ fn small(media: &Media) -> (usize, usize) {
 
 impl Frames {
     fn open(at: &Stretch, first: usize, count: usize) -> Result<Frames> {
-        let size = small(at.media);
+        Frames::read(at.file, at.media, first as f64 / at.fps, at.fps, count)
+    }
+
+    /// Small, from this second of a recording on, so many for every second.
+    fn read(file: &Path, media: &Media, from: f64, fps: f64, count: usize) -> Result<Frames> {
+        let size = small(media);
         let mut c = video::ffmpeg();
-        c.args(crate::project::media::clear_decoder(at.media));
-        c.args(["-noaccurate_seek", "-ss", &format!("{:.6}", first as f64 / at.fps), "-i"]).arg(video::literal(at.file));
-        let filters = format!("{},scale={}:{}:flags=area,format=bgr24", crate::project::media::rate(at.fps), size.0, size.1);
+        c.args(crate::project::media::reading(media));
+        c.args(["-noaccurate_seek", "-ss", &format!("{from:.6}"), "-i"]).arg(video::literal(file));
+        let rate = crate::project::media::rate(fps);
+        let (before, place) = crate::project::media::colours_of(media);
+        let filters = format!("{rate},{before}scale={}:{}:flags=area{place},format=bgr24", size.0, size.1);
         c.args(["-map", "0:V:0", "-frames:v", &count.to_string(), "-vf", &filters, "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
@@ -190,8 +197,7 @@ impl Frames {
             // A quarter frame early, so rounding never skips the wanted frame.
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
-        let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
-        let filter = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgr24");
+        let filter = video::to_rgb(matrix, &video::glance(file)?.pix_fmt, "bgr24");
         c.arg("-i").arg(file).args(["-frames:v", &count.to_string(), "-vf", &filter, "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;

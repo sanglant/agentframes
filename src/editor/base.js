@@ -61,8 +61,8 @@ const S = {
   /** What is selected besides the scene `sel`: `{kind, id, scene, source}`; `kind` is element, clip, voice or audio. */
   pick: null, inside: null, scope: "scene",
   boxes: { key: null, scene: null, all: [] },
-  /** What a pointer is changing right now, or has just changed until the film with it has been read. */
-  live: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
+  /** What a pointer is changing right now, or has just changed until the film with it has been read; what arrow keys are changing. */
+  live: null, rest: null, move: null, trial: null, trialBend: null, trialEase: null, curve: null, ghost: null, spot: null, guides: [], writing: null, hover: null,
   /** Keyframes that are selected on the lanes; `anim` is there while changes on the picture become keyframes. */
   keys: new Set(), anim: null, pop: null, clip: null,
   /** The tool in the hand, what is being drawn with it, and the points of the pen. */
@@ -153,6 +153,8 @@ function follow(e, { move, end, click, cancel, scroller, isFree }) {
   const key = e => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
     else if (["Shift", "Alt", "Control"].includes(e.key) && isMoving) { e.preventDefault(); last = { clientX: last.clientX, clientY: last.clientY, shiftKey: e.shiftKey, altKey: e.altKey, target: last.target }; move?.(held()); }
+    // An undo or a delete under a pointer that is dragging would change what it holds, and its end would write the old state again.
+    else if (e.type === "keydown" && isMoving) { e.preventDefault(); e.stopPropagation(); }
   };
   S.isDragging = true;
   gesture++;

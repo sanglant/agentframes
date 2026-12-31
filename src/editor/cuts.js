@@ -117,7 +117,7 @@ function viewJoin(item, wide) {
     onkeydown: e => {
       const by = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
       if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); openJoin(e.currentTarget, item); }
-      else if (by && isOn && !S.busy) { e.preventDefault(); e.stopPropagation(); setJoin(item, { length: join.length + by / fps() }); }
+      else if (by && isOn && !S.busy) { e.preventDefault(); e.stopPropagation(); setJoin(item, { length: join.length + by * (join.kind === "j-cut" ? -1 : 1) / fps() }); }
     } }, icon("join"), isOn && length * pps > 84 && h("span", { class: "cut" }, nameOf(join.kind)), isOn && h("b", { class: `edge ${join.kind === "j-cut" ? "from" : "to"}`, "data-edge": "to" }));
 }
 function openJoin(node, item) {
@@ -224,7 +224,7 @@ function viewCut(item) {
   const change = e => openPop({ kind: "join" }, (document.querySelector('.join[aria-pressed="true"]') ?? e.currentTarget).getBoundingClientRect());
   return h("div", { key: `cut-${item.id}`, class: "body tight" }, viewTitle("join", `${join.before} to ${item.id}`, what),
     h("section", { key: "kind" }, h("div", { class: "joinnow" }, viewTileOf({ ...now, url: now.picture(), picture: null, isOn: null, name: isOn ? nameOf(join.kind) : "Cut", id: "now", "aria-haspopup": "dialog", choose: change }), h("div", { class: "f" }, h("p", { class: "soft" }, spec?.about ?? (S.kit ? `There is no transition called “${join.kind}”.` : "")), h("button", { "aria-haspopup": "dialog", class: isOn ? null : "main", onclick: change }, isOn ? "Change…" : "Choose…"))),
-      isOn && h("div", { key: "values", class: "fxvalues" }, viewJoinValues(item, join)), viewJoinFaults(item), viewJoinMarks(item, join),
+      isOn && h("div", { key: "values", class: "fxvalues" }, viewJoinValues(item, join)), viewJoinFaults(item, join), viewJoinSound(item, join), viewJoinMarks(item, join),
       isOn && h("div", { class: "pair" }, numberField("Length", { path: `join/${item.of}/${item.scene ?? ""}/${item.id}`, value: ms(join.length), look: () => ms(joinOf(item)?.length ?? 0), ops: value => joinOps(item, { length: value }), unit: "s", least: ms(1 / fps()), step: 0.1 })),
       isOn && h("p", { class: "soft" }, item.of === "layer" ? `${join.before} goes on below for that time.` : join.kind === "j-cut" ? "The picture cuts here, and the new sound begins that much earlier. The new video needs a sound, and something before its start in the file." : join.kind === "l-cut" ? "The picture cuts here, and the old sound goes on for that long. The old video needs a sound." : join.kind === "punch-in" ? "It stays closer until the next cut." : "It starts at the cut and moves nothing in time: the scene, voice and music after it stay where they are."),
       spot && spot.shared.length > 0 && isOn && h("p", { class: "soft" }, `Also in ${spot.shared.map(out => out.name).join(", ")}.`),

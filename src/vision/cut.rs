@@ -39,9 +39,8 @@ pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Syn
     let open = |out: &Path, format: &str| -> Result<std::process::Child> {
         let mut c = video::ffmpeg();
         c.args(["-f", "rawvideo", "-pix_fmt", format, "-s", &format!("{w}x{h}"), "-r", &part.fps.to_string(), "-i", "-"]);
-        c.args(["-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"]);
-        c.args(["-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-g", "30", "-color_range", "tv", "-colorspace", "bt709"]);
-        c.args(["-color_primaries", "bt709", "-color_trc", "bt709"]).arg(video::literal(out));
+        c.args(["-vf", &video::from_rgb(), "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-g", "30"]);
+        c.args(video::TAGS).arg(video::literal(out));
         c.stdin(Stdio::piped()).spawn().context("ffmpeg")
     };
     let mut encoders = [open(to[0], "bgr24")?, open(to[1], "gray")?];

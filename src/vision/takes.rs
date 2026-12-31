@@ -2,15 +2,13 @@
 //! stands to that of another.
 
 use std::path::Path;
-use std::process::Stdio;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 
 use super::cut::CUTTER;
 use super::motion::{self, Grey, Pyramid, Shift};
-use super::{at_once, found, small, Colour, Frames, FINDER, TRUST};
-use crate::system;
-use crate::video::{self, Media};
+use super::{at_once, found, Colour, Frames, FINDER, TRUST};
+use crate::video::Media;
 
 /// The most moments at which people are looked for, which takes most of the time. In a short take it is every one of a few.
 const LOOKS: std::ops::RangeInclusive<usize> = 6..=16;
@@ -39,7 +37,7 @@ pub struct Apart {
 impl Take {
     /// `count` moments, `step` seconds apart, from this second of the file on.
     pub fn watch(file: &Path, media: &Media, from: f64, step: f64, count: usize) -> Result<Take> {
-        let mut frames = Frames::sparse(file, media, from, step, count)?.some(count);
+        let mut frames = Frames::read(file, media, from.max(0.0), 1.0 / step, count)?.some(count);
         ensure!(!frames.is_empty(), "the file has no picture at {from:.2} s");
         // At the end of a file the last frame stays.
         while frames.len() < count {
@@ -248,22 +246,6 @@ fn filled(grey: Grey, mask: &[u8]) -> Grey {
         (wide, below) = (w, own);
     }
     Grey { w, h, px: below.iter().map(|px| px.round().clamp(0.0, 255.0) as u8).collect() }
-}
-
-impl Frames {
-    /// Frames that are `step` seconds apart, in one pass through the file.
-    fn sparse(file: &Path, media: &Media, from: f64, step: f64, count: usize) -> Result<Frames> {
-        let size = small(media);
-        let mut c = video::ffmpeg();
-        c.args(crate::project::media::clear_decoder(media));
-        c.args(["-noaccurate_seek", "-ss", &format!("{:.6}", from.max(0.0)), "-i"]).arg(video::literal(file));
-        let filters = format!("{},scale={}:{}:flags=area,format=bgr24", crate::project::media::rate(1.0 / step), size.0, size.1);
-        c.args(["-map", "0:V:0", "-frames:v", &count.to_string(), "-vf", &filters, "-f", "rawvideo", "-"]);
-        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
-        let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
-        system::widen(&pipe);
-        Ok(Frames { child, pipe, size })
-    }
 }
 
 #[cfg(test)]

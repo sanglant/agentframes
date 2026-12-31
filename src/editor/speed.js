@@ -91,7 +91,7 @@ function trySpeed(how, next) {
   tryLive(() => how.speed.ops(value));
   render();
 }
-const setSpeed = (how, next, label = "Change the speed") => { const value = speedFrom(next); return sendSteer({ ...how.speed, ops: () => how.speed.ops(value) }, () => value, label); };
+const setSpeed = (how, next, label = "Change the speed", base) => { const value = speedFrom(next); return sendSteer({ ...how.speed, ops: () => how.speed.ops(value) }, () => value, label, base); };
 
 // ---------- Ready ramps
 
@@ -134,7 +134,7 @@ function viewRateCurve(how, now) {
   const placed = (all, i, at, rate) => all.with(i, { ...all[i], at: ms(clamp(at, Math.max(all[i - 1] ? all[i - 1].at + 0.01 : 0, from), Math.min(all[i + 1] ? all[i + 1].at - 0.01 : Infinity, end))), rate: +clamp(rate, LEAST_RATE, MOST_RATE).toFixed(2) });
   const drag = (e, all, i, isNew) => {
     e.preventDefault(); e.stopPropagation();
-    const svg = e.currentTarget.closest("svg"), area = svg.getBoundingClientRect(), k = area.width / (RATE_W + 16), base = all[i];
+    const svg = e.currentTarget.closest("svg"), area = svg.getBoundingClientRect(), k = area.width / (RATE_W + 16), base = all[i], { revision } = S.film;
     let next = null;
     choose(i);
     render();
@@ -150,7 +150,7 @@ function viewRateCurve(how, now) {
         next = placed(all, i, second, rate);
         trySpeed(how, { ...now, points: next, isRamp: true });
       },
-      end: () => { S.rateSpan = null; setSpeed(how, { ...now, points: next, isRamp: true }).then(take); },
+      end: () => { S.rateSpan = null; setSpeed(how, { ...now, points: next, isRamp: true }, undefined, revision).then(take); },
       click: () => { S.rateSpan = null; if (isNew) setSpeed(how, { ...now, points: all, isRamp: true }, "Add a point").then(take); },
       cancel: () => { S.rateSpan = S.live = null; if (isNew) S.ratePoint = null; endLive(false); },
     });
@@ -164,9 +164,14 @@ function viewRateCurve(how, now) {
   const keys = (e, i) => {
     const by = ARROWS[e.key];
     if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); e.stopPropagation(); return S.busy || removeRate(how, now, i); }
-    if (!by || S.busy || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (!by || e.ctrlKey || e.metaKey || e.altKey) return;
     e.preventDefault(); e.stopPropagation(); choose(i);
-    setSpeed(how, { ...now, points: placed(points, i, points[i].at + by[0] * (end - from) * (e.shiftKey ? 0.1 : 0.01), points[i].rate * 1.05 ** (-by[1] * (e.shiftKey ? 5 : 1))) });
+    const next = { ...now, points: placed(points, i, points[i].at + by[0] * (end - from) * (e.shiftKey ? 0.1 : 0.01), points[i].rate * 1.05 ** (-by[1] * (e.shiftKey ? 5 : 1))) }, { revision } = S.rest?.key === key ? S.rest : S.film, span = [from, end];
+    // The part that shows stays while the keys are used, or a video without an end would slide away under them.
+    S.rateSpan = { key, span };
+    trySpeed(how, next);
+    restKeys(key, () => { S.rateSpan = null; return setSpeed(how, next, undefined, revision); }, S.live);
+    S.rest.revision = revision;
   };
   const beyond = points.filter(point => !isIn(point.at)).length;
   return [h("div", { key: "curve", class: "ratecurve" }, h("svg", { viewBox: `-8 -8 ${RATE_W + 16} ${RATE_H + 16}`, role: "group", "aria-label": "Speed over the part of the file that plays" },

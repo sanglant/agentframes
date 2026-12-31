@@ -8,12 +8,14 @@
 //!   the move of the nearest place that is sure, and a step over an edge of the picture counts as a long way.
 //! - `between` carries the moves of both frames to the moment that is wanted, fills what stays empty from around it, and looks up each
 //!   pixel in both frames. What is seen in only one of them is taken from that one.
+//! - Bars around the picture are left out of all this.
 //! - Between two frames that do not belong together (a cut) nothing is made: the nearer one is shown.
 //! - A picture of half the size has the mean of 2 x 2 pixels, so a move there is just half the move.
 //! - Every processor adds up in the same order and nothing is multiplied and added in one go (`mul_add`), so all of them get the same
 //!   bits. Only functions with `#[multiversion(…)]`, and what is inlined into them, are compiled for wide registers.
 
 use std::array::from_fn;
+use std::borrow::Cow;
 
 use multiversion::multiversion;
 
@@ -48,7 +50,10 @@ const PARTS: f32 = 32.0;
 const SEEN: usize = 256;
 
 /// Two frames of which less than this part fits together are from different shots.
-const TOGETHER: f32 = 0.12;
+const TOGETHER: f32 = 0.28;
+
+/// Grain that makes less than so many levels of difference between two frames is not missed.
+const GRAIN: f32 = 0.7;
 
 type Vector = [f32; 2];
 type Patch = [[f32; PATCH]; PATCH];
@@ -58,11 +63,24 @@ type Sum = [f32; 4];
 /// How everything moves between two frames, both ways.
 pub struct Way {
     size: (usize, usize),
+    /// What is meant by the rest: the picture without the bars around it.
+    part: Part,
     /// For each 2 x 2 pixels of the first frame: x, y, and how much of it is seen in the second one too.
     there: Vec<[i16; 4]>,
     back: Vec<[i16; 4]>,
     /// The part of the picture that fits together.
     fits: f32,
+    /// The grain of Y, U and V.
+    grain: [Grain; 3],
+}
+
+/// The fine noise of a camera or a film, which is another one in every frame.
+#[derive(Clone, Copy, Default)]
+struct Grain {
+    /// How far a pixel usually differs from itself in the other frame.
+    size: f32,
+    /// How alike pixels beside each other are in it, from 0 to 1.
+    alike: f32,
 }
 
 impl Way {
@@ -71,7 +89,7 @@ impl Way {
         self.fits >= TOGETHER
     }
 
-    /// The part of the picture that fits together: 0.4 and more in one shot, 0.05 at most over a cut.
+    /// The part of the picture that fits together: 0.6 and more in one shot, 0.1 at most over most cuts.
     pub fn fits(&self) -> f32 {
         self.fits
     }
@@ -86,18 +104,28 @@ fn length((w, h): (usize, usize)) -> Option<usize> {
 /// Finds the way from frame `a` to frame `b`. Frames hold w * h bytes of Y, then U and V with a quarter of that each; w and h are even.
 pub fn way(a: &[u8], b: &[u8], size: (usize, usize)) -> Way {
     if length(size).is_none_or(|n| a.len() != n || b.len() != n) {
-        return Way { size: (0, 0), there: Vec::new(), back: Vec::new(), fits: 0.0 };
+        return Way { size: (0, 0), part: Part::default(), there: Vec::new(), back: Vec::new(), fits: 0.0, grain: Default::default() };
     }
+    let part = without_bars(a, b, size);
+    let (a, b) = (part.cut_from(a, size), part.cut_from(b, size));
+    let way = way_inside(&a, &b, (part.w, part.h));
+    Way { size, part, ..way }
+}
+
+fn way_inside(a: &[u8], b: &[u8], size: (usize, usize)) -> Way {
     let (one, two) = (copies(a, size), copies(b, size));
     let (mut there, mut back) = (moves(&one, &two), moves(&two, &one));
     let (sure, sure_back) = (meeting(&there, &back), meeting(&back, &there));
-    let fits = fitting(&there, &sure).min(fitting(&back, &sure_back));
+    let fits = fitting(&there, &sure, &one).min(fitting(&back, &sure_back, &two));
     let small = 2.min(one.len() - 1);
     settle(&one[small], &mut there, &sure);
     settle(&two[small], &mut back, &sure_back);
     let (there, back) = (spread(&one[0], &two[0], &there), spread(&two[0], &one[0], &back));
     let half = (size.0 / 2, size.1 / 2);
-    Way { size, there: seen(&there, &back, half), back: seen(&back, &there, half), fits }
+    let (there, back) = (seen(&there, &back, half), seen(&back, &there, half));
+    let (one, two) = (planes(a, half), planes(b, half));
+    let grain = from_fn(|i| grain(one[i], two[i], &there, half.0));
+    Way { size, part: Part::default(), there, back, fits, grain }
 }
 
 /// Writes the frame at `share` between `a` (0) and `b` (1) to `out`.
@@ -110,18 +138,115 @@ pub fn between(way: &Way, a: &[u8], b: &[u8], size: (usize, usize), share: f32, 
         out[..n].copy_from_slice(&near[..n]);
         return;
     }
-    let (w, h) = (size.0 / 2, size.1 / 2);
+    let part = way.part;
+    if (part.w, part.h) == size {
+        return between_inside(way, a, b, share, out);
+    }
+    for ((out, a), b) in out.iter_mut().zip(a).zip(b) {
+        let (a, b) = (*a as f32, *b as f32);
+        *out = whole(a + (b - a) * share) as u8;
+    }
+    let mut inner = vec![0; part.w * part.h * 3 / 2];
+    between_inside(way, &part.cut_from(a, size), &part.cut_from(b, size), share, &mut inner);
+    for (from, to, long) in part.rows(size) {
+        out[to..][..long].copy_from_slice(&inner[from..][..long]);
+    }
+}
+
+fn between_inside(way: &Way, a: &[u8], b: &[u8], share: f32, out: &mut [u8]) {
+    let (w, h) = (way.part.w / 2, way.part.h / 2);
     let sums = carried(way, (w, h), share);
-    let planes = |frame| {
-        let (y, rest) = <[u8]>::split_at(frame, 4 * w * h);
-        let (u, v) = rest.split_at(w * h);
-        [Plane { px: y, w: 2 * w, h: 2 * h }, Plane { px: u, w, h }, Plane { px: v, w, h }]
-    };
-    let ([y, u, v], [next_y, next_u, next_v]) = (planes(a), planes(b));
+    let ([y, u, v], [next_y, next_u, next_v]) = (planes(a, (w, h)), planes(b, (w, h)));
     let (out_y, rest) = out.split_at_mut(4 * w * h);
     let (out_u, out_v) = rest.split_at_mut(w * h);
-    large(&sums, [y, next_y], share, out_y);
-    little(&sums, [[u, next_u], [v, next_v]], share, out_u, out_v);
+    large(&sums, [y, next_y], share, Missing::new(way.grain[0]), out_y);
+    little(&sums, [[u, next_u], [v, next_v]], share, [1, 2].map(|i| Missing::new(way.grain[i])), [out_u, out_v]);
+}
+
+// Bars around the picture
+
+/// A part of a frame, all even.
+#[derive(Clone, Copy, Default)]
+struct Part {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+impl Part {
+    /// The rows of all planes: where each one begins in the part and in the frame, and how long it is.
+    fn rows(self, (w, h): (usize, usize)) -> impl Iterator<Item = (usize, usize, usize)> {
+        let Part { x, y, w: own_w, h: own_h } = self;
+        let large = (0..own_h).map(move |row| (row * own_w, (y + row) * w + x, own_w));
+        let little = (0..own_h).map(move |row| {
+            // The rows of U, then those of V.
+            let (plane, row) = (row / (own_h / 2), row % (own_h / 2));
+            let (from, to) = (own_w * own_h + plane * own_w * own_h / 4, w * h + plane * w * h / 4);
+            (from + row * own_w / 2, to + (y / 2 + row) * (w / 2) + x / 2, own_w / 2)
+        });
+        large.chain(little)
+    }
+
+    fn cut_from(self, frame: &[u8], size: (usize, usize)) -> Cow<'_, [u8]> {
+        if (self.w, self.h) == size {
+            return Cow::Borrowed(frame);
+        }
+        let mut out = Vec::with_capacity(self.w * self.h * 3 / 2);
+        for (_, from, long) in self.rows(size) {
+            out.extend_from_slice(&frame[from..][..long]);
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// Finds the picture between black bars, or bars of any other colour. The bars stand still, and would hold on to what moves beside
+/// them. Without them, a move from under a bar is one from outside the picture.
+fn without_bars(a: &[u8], b: &[u8], (w, h): (usize, usize)) -> Part {
+    let all = Part { x: 0, y: 0, w, h };
+    let (first, last) = (a[0], a[w * h - 1]);
+    let is_bar = |px: u8, color: u8| px.abs_diff(color) <= 3;
+    let is_flat = |y: usize, color: u8| [a, b].iter().all(|frame| frame[y * w..][..w].iter().all(|&px| is_bar(px, color)));
+    let top = (0..h).take_while(|&y| is_flat(y, first)).count();
+    if top == h {
+        return all;
+    }
+    let bottom = (0..h).rev().take_while(|&y| is_flat(y, last)).count();
+    let (mut left, mut right) = (w, w);
+    for y in top..h - bottom {
+        for frame in [a, b] {
+            let row = &frame[y * w..][..w];
+            left = row[..left].iter().take_while(|&&px| is_bar(px, first)).count();
+            right = row[w - right..].iter().rev().take_while(|&&px| is_bar(px, last)).count();
+        }
+    }
+    // How many pixels of a line are not of the colour of the bar, and how far they are from it.
+    let beside = |at: &dyn Fn(usize) -> usize, long: usize, color: u8| {
+        let count = |frame: &[u8]| (0..long).filter(|&i| !is_bar(frame[at(i)], color)).count();
+        let sum = |frame: &[u8]| (0..long).map(|i| frame[at(i)].abs_diff(color) as usize).sum::<usize>();
+        (count(a).max(count(b)), sum(a) + sum(b))
+    };
+    let checked = |bar: usize, side: usize, long: usize, line: &dyn Fn(usize) -> (usize, usize)| {
+        if bar == 0 || bar + 8 >= side {
+            return 0;
+        }
+        let (edge, inner, more) = (line(bar), line(bar + 2), line(bar + 8));
+        // The picture begins all along a bar. Letters or a thing on a plain ground touch such a line in a few places only.
+        if inner.0.min(more.0) * 3 < long {
+            return 0;
+        }
+        // The first lines of the picture are often half bar, and are left out as well.
+        let is_soft = edge.1 * 5 < inner.1 * 4;
+        (bar + if is_soft { 2 } else { 0 }).next_multiple_of(2)
+    };
+    let top = checked(top, h, w, &|y| beside(&|x| y * w + x, w, first));
+    let bottom = checked(bottom, h, w, &|y| beside(&|x| (h - 1 - y) * w + x, w, last));
+    let left = checked(left, w, h, &|x| beside(&|y| y * w + x, h, first));
+    let right = checked(right, w, h, &|x| beside(&|y| y * w + w - 1 - x, h, last));
+    if left + right + 16 > w || top + bottom + 16 > h {
+        return all;
+    }
+    Part { x: left, y: top, w: w - left - right, h: h - top - bottom }
 }
 
 // Small copies of the frames
@@ -423,10 +548,28 @@ fn meeting(there: &Field, back: &Field) -> Vec<f32> {
     there.moves.iter().enumerate().map(one).collect()
 }
 
-/// The part of the cells that are sure and also look the same.
-fn fitting(field: &Field, sure: &[f32]) -> f32 {
-    let good = |(sure, error): (&f32, &f32)| sure / (1.0 + (error / 12.0).powi(4));
-    sure.iter().zip(&field.error).map(good).sum::<f32>() / sure.len() as f32
+/// The part of the cells that are sure and also look the same. Those with nothing in them hardly count, because black bars and white
+/// paper fit over every cut.
+fn fitting(field: &Field, sure: &[f32], copies: &[Copy]) -> f32 {
+    let (mut good, mut all) = (0.0, 0.0);
+    for (n, (sure, error)) in sure.iter().zip(&field.error).enumerate() {
+        let steps = contrast(&copies[0], n % field.cols, n / field.cols).powi(2);
+        let weight = 0.01 + steps / (steps + 64.0);
+        all += weight;
+        good += weight * sure / (1.0 + (error / 12.0).powi(4));
+    }
+    good / all
+}
+
+/// How far the lightest and the darkest pixel of a cell are apart.
+fn contrast(copy: &Copy, col: usize, row: usize) -> f32 {
+    let (mut least, mut most) = (f32::INFINITY, 0.0f32);
+    for y in 0..CELL {
+        for &px in &copy.px[copy.at(col * CELL, row * CELL + y)..][..CELL] {
+            (least, most) = (least.min(px), most.max(px));
+        }
+    }
+    most - least
 }
 
 /// Gives cells that are not sure the move of the nearest sure one, and evens out what comes from different sides.
@@ -552,6 +695,54 @@ fn seen(there: &[Vector], back: &[Vector], (w, h): (usize, usize)) -> Vec<[i16; 
     out
 }
 
+/// Measures the grain in small pieces all over the picture. A quarter of them is taken to be calm enough to have nothing else in it.
+fn grain(one: Plane, two: Plane, there: &[[i16; 4]], cols: usize) -> Grain {
+    const WIDE: usize = 8;
+    const HIGH: usize = 4;
+    let Plane { w, h, .. } = one;
+    // Y has two pixels for each move, U and V have one.
+    let scale = w / cols;
+    let part = scale as f32 * 0.5 / PARTS;
+    let mut found = Vec::new();
+    for y in (0..h.saturating_sub(HIGH - 1)).step_by(16 * scale) {
+        for x in (0..w.saturating_sub(WIDE - 1)).step_by(16 * scale) {
+            let [to_x, to_y, seen, _] = there[y / scale * cols + x / scale].map(|part| part as f32);
+            let (to_x, to_y) = ((x as f32 + to_x * part + 0.5).floor(), (y as f32 + to_y * part + 0.5).floor());
+            let is_inside = to_x >= 0.0 && to_y >= 0.0 && to_x <= (w - WIDE) as f32 && to_y <= (h - HIGH) as f32;
+            if !is_inside || seen < SEEN as f32 {
+                continue;
+            }
+            let (from, to) = (y * w + x, to_y as usize * w + to_x as usize);
+            let mut off = [[0; WIDE]; HIGH];
+            let mut is_flat = true;
+            for (row, off) in off.iter_mut().enumerate() {
+                for ((off, a), b) in off.iter_mut().zip(&one.px[from + row * w..]).zip(&two.px[to + row * w..]) {
+                    *off = *b as i32 - *a as i32;
+                    is_flat &= *a == one.px[from];
+                }
+            }
+            // Black bars and what is drawn have no grain, and say nothing about the rest.
+            if is_flat {
+                continue;
+            }
+            let mean = off.iter().flatten().sum::<i32>() as f32 / (WIDE * HIGH) as f32;
+            let off = off.map(|row| row.map(|off| off as f32 - mean));
+            let square = off.iter().flatten().map(|off| off * off).sum::<f32>();
+            let pairs = off.iter().flat_map(|row| row.windows(2)).map(|pair| pair[0] * pair[1]).sum::<f32>();
+            found.push((square, pairs));
+        }
+    }
+    if found.len() < 16 {
+        return Grain::default();
+    }
+    found.sort_unstable_by(|one, other| one.0.total_cmp(&other.0));
+    let calm = found.len() / 4;
+    let (squares, pairs) = found[..=calm].iter().fold((0.0, 0.0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+    let part = WIDE as f32 / (WIDE - 1) as f32;
+    let alike = if squares > 0.0 { (pairs / squares * part).clamp(0.0, 1.0) } else { 0.0 };
+    Grain { size: (found[calm].0 / (WIDE * HIGH) as f32).sqrt(), alike }
+}
+
 // The picture in between
 
 /// The moves at the moment `share`, with one more pixel on each side: x, y and the part of the second frame in the mix.
@@ -561,7 +752,29 @@ fn carried(way: &Way, (w, h): (usize, usize), share: f32) -> Vec<Sum> {
     carry(&way.there, w, share, 1.0, &mut sums);
     carry(&way.back, w, 1.0 - share, -1.0, &mut sums);
     fill(&mut sums, cols, rows, share);
+    hold_inside(&mut sums, cols, share);
     sums
+}
+
+/// Takes what lies outside one of the frames from the other one. Its edge would go on there in stripes.
+#[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
+fn hold_inside(sums: &mut [Sum], cols: usize, share: f32) {
+    let (right, bottom) = ((cols - 2) as f32, (sums.len() / cols - 2) as f32);
+    let (to_first, to_second) = (-share * 0.5, (1.0 - share) * 0.5);
+    for (row, sums) in sums.chunks_exact_mut(cols).enumerate() {
+        for (col, sum) in sums.iter_mut().enumerate() {
+            let [x, y, second, _] = *sum;
+            // The first and the last cell are beyond the edges, and count as the ones beside them.
+            let (col, row) = ((col as i32 as f32).clamp(1.0, right), (row as i32 as f32).clamp(1.0, bottom));
+            let inside = |part: f32| {
+                let (x, y) = (col + x * part, row + y * part);
+                (x.min(right + 1.0 - x).min(y).min(bottom + 1.0 - y)).clamp(0.0, 1.0)
+            };
+            let (first, second) = ((1.0 - second) * inside(to_first), second * inside(to_second));
+            // Where both are outside, nothing is better than the other.
+            sum[2] = (second + sum[2] * 0.001) / (first + second + 0.001);
+        }
+    }
 }
 
 /// Lays the moves of one frame where they are after `part` of their way, each on the four pixels around its place.
@@ -668,6 +881,13 @@ struct Plane<'a> {
     h: usize,
 }
 
+/// Y, U and V of a frame. The last two are `w` pixels wide and `h` high.
+fn planes(frame: &[u8], (w, h): (usize, usize)) -> [Plane<'_>; 3] {
+    let (y, rest) = frame.split_at(4 * w * h);
+    let (u, v) = rest.split_at(w * h);
+    [Plane { px: y, w: 2 * w, h: 2 * h }, Plane { px: u, w, h }, Plane { px: v, w, h }]
+}
+
 /// The columns that are read for a run, one before it and the rest behind it. Three would do, but eight are read in one go.
 const COLUMNS: usize = RUN + 8;
 
@@ -765,6 +985,17 @@ impl Places {
     }
 }
 
+impl Places {
+    /// The part of the grain (its square) that is left in the pixel `i` of the run.
+    #[inline(always)]
+    fn kept(&self, i: usize) -> f32 {
+        let ([a, b, c, d], [e, f, g, h]) = (&self.across, &self.down);
+        let across = (a[i] * a[i] + b[i] * b[i]) + (c[i] * c[i] + d[i] * d[i]);
+        let i = i + 1;
+        across * ((e[i] * e[i] + f[i] * f[i]) + (g[i] * g[i] + h[i] * h[i]))
+    }
+}
+
 impl Plane<'_> {
     #[inline(always)]
     fn look(&self, places: &Places) -> Run {
@@ -845,6 +1076,58 @@ impl Plane<'_> {
     }
 }
 
+/// The mean of two frames, and pixels looked up between others, have less grain than a frame. Without it a slow film would get rough
+/// and smooth again with every frame that was recorded. What the two frames differ by is grain too, so some of it is added: just as
+/// much as is missing, and from the run before, because beside its own pixels it would only take one of the frames back out of the mix.
+#[derive(Clone, Copy)]
+struct Missing {
+    strength: f32,
+    /// One divided by the square of the usual difference.
+    limit: f32,
+    alike: f32,
+}
+
+impl Missing {
+    /// `None` if there is too little grain to be missed.
+    fn new(grain: Grain) -> Option<Missing> {
+        // By the limit a seventh of it gets lost.
+        let strength = (grain.size / GRAIN - 1.0).clamp(0.0, 1.0) * 1.13;
+        (strength > 0.0).then(|| Missing { strength, limit: 1.0 / (grain.size * grain.size), alike: grain.alike })
+    }
+
+    /// The grain in what two runs differ by, without what is lighter in one of them as a whole.
+    #[inline(always)]
+    fn grain(self, one: &Run, two: &Run) -> Run {
+        let mut off: Run = from_fn(|i| two[i] - one[i]);
+        let (left, right) = (off.first_chunk().map_or(0.0, |half| total(*half)), off.last_chunk().map_or(0.0, |half| total(*half)));
+        let mean = (left + right) / RUN as f32;
+        let mut squares = [0.0f32; PATCH];
+        for i in 0..RUN {
+            off[i] -= mean;
+            squares[i % PATCH] += off[i] * off[i];
+        }
+        // A run that differs much more than by its grain does not fit, and one pixel of it that does is no grain either.
+        let strength = (3.0 - total(squares) / RUN as f32 * self.limit).clamp(0.0, 1.0) * self.strength;
+        for off in &mut off {
+            *off *= (1.0 - *off * *off * self.limit * (1.0 / 25.0)).max(0.0) * strength;
+        }
+        off
+    }
+
+    /// The part of it that is added to a run.
+    #[inline(always)]
+    fn part(self, places: [&Places; 2], second: &Run) -> Run {
+        from_fn(|i| {
+            let [left, right] = places.map(|places| {
+                let kept = places.kept(i);
+                kept + (1.0 - kept) * self.alike
+            });
+            let first = 1.0 - second[i];
+            ((1.0 - first * first * left - second[i] * second[i] * right).max(0.0) / (left + right)).sqrt()
+        })
+    }
+}
+
 /// The moves of a row of pixels, each part in a line of its own. Its length is a multiple of `RUN`.
 struct Line([Vec<f32>; 3]);
 
@@ -864,18 +1147,36 @@ impl Line {
 
 /// Makes the row `y` of some planes that have the same moves.
 #[inline(always)]
-fn row<const N: usize>(planes: &[[Plane; 2]; N], y: usize, line: &Line, parts: [f32; 2], out: [&mut [u8]; N]) {
+fn row<const N: usize>(
+    planes: &[[Plane; 2]; N],
+    y: usize,
+    line: &Line,
+    parts: [f32; 2],
+    missing: [Option<Missing>; N],
+    out: [&mut [u8]; N],
+) {
     let mut out = out;
     let w = planes[0][0].w;
+    let mut before = [None; N];
     for (n, x) in (0..w).step_by(RUN).enumerate() {
         let [to_x, to_y, second] = line.run(n);
         let (moves, ends) = ([to_x, to_y], [ends(to_x), ends(to_y)]);
         let (first_places, second_places) = (Places::new((x, y), moves, ends, parts[0]), Places::new((x, y), moves, ends, parts[1]));
-        for ([a, b], out) in planes.iter().zip(&mut out) {
+        for ((([a, b], out), before), missing) in planes.iter().zip(&mut out).zip(&mut before).zip(&missing) {
             let (one, two) = (a.look(&first_places), b.look(&second_places));
+            let mut more = [0.0; RUN];
+            if let Some(missing) = missing {
+                let part = missing.part([&first_places, &second_places], second);
+                let grain = missing.grain(&one, &two);
+                // The first run has none before it, and takes its own from the other end.
+                let other = before.replace(grain).unwrap_or_else(|| from_fn(|i| grain[RUN - 1 - i]));
+                for i in 0..RUN {
+                    more[i] = other[i] * part[i];
+                }
+            }
             let mut mixed = [0u8; RUN];
             for i in 0..RUN {
-                mixed[i] = whole((one[i] + (two[i] - one[i]) * second[i]).clamp(0.0, 255.0)) as u8;
+                mixed[i] = whole((one[i] + (two[i] - one[i]) * second[i] + more[i]).clamp(0.0, 255.0)) as u8;
             }
             let long = RUN.min(w - x);
             out[x..x + long].copy_from_slice(&mixed[..long]);
@@ -885,7 +1186,7 @@ fn row<const N: usize>(planes: &[[Plane; 2]; N], y: usize, line: &Line, parts: [
 
 /// Makes the plane of Y, which has two rows and two columns for each one of `sums`: the moves of its pixels lie in between.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn large(sums: &[Sum], planes: [Plane; 2], share: f32, out: &mut [u8]) {
+fn large(sums: &[Sum], planes: [Plane; 2], share: f32, missing: Option<Missing>, out: &mut [u8]) {
     let w = planes[0].w;
     let cols = w / 2 + 2;
     let mut cells: [Vec<f32>; 3] = from_fn(|_| vec![0.0; cols]);
@@ -902,13 +1203,13 @@ fn large(sums: &[Sum], planes: [Plane; 2], share: f32, out: &mut [u8]) {
                 *out = [own * 0.75 + left * 0.25, own * 0.75 + right * 0.25];
             }
         }
-        row(&[planes], y, &line, [-share, 1.0 - share], [out]);
+        row(&[planes], y, &line, [-share, 1.0 - share], [missing], [out]);
     }
 }
 
 /// Makes the planes of U and V, which have the size of `sums`.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn little(sums: &[Sum], planes: [[Plane; 2]; 2], share: f32, u: &mut [u8], v: &mut [u8]) {
+fn little(sums: &[Sum], planes: [[Plane; 2]; 2], share: f32, missing: [Option<Missing>; 2], [u, v]: [&mut [u8]; 2]) {
     let w = planes[0][0].w;
     let mut line = Line::new(w);
     for (y, (u, v)) in u.chunks_exact_mut(w).zip(v.chunks_exact_mut(w)).enumerate() {
@@ -917,7 +1218,7 @@ fn little(sums: &[Sum], planes: [[Plane; 2]; 2], share: f32, u: &mut [u8], v: &m
                 *out = sum[i];
             }
         }
-        row(&planes, y, &line, [-share * 0.5, (1.0 - share) * 0.5], [u, v]);
+        row(&planes, y, &line, [-share * 0.5, (1.0 - share) * 0.5], missing, [u, v]);
     }
 }
 
@@ -1032,6 +1333,101 @@ mod tests {
         assert!(made(&a, &b, SIZE, 0.6) == b);
     }
 
+    /// The root of the mean square of the differences in a part of the picture.
+    fn error_in(a: &[u8], b: &[u8], cols: std::ops::Range<usize>, rows: std::ops::Range<usize>) -> f32 {
+        let all = (cols.len() * rows.len()) as f32;
+        let squares = rows.flat_map(|y| cols.clone().map(move |x| y * SIZE.0 + x)).map(|n| (a[n] as f32 - b[n] as f32).powi(2));
+        (squares.sum::<f32>() / all).sqrt()
+    }
+
+    #[test]
+    fn a_cut_between_bars_is_a_cut() {
+        // An upright film in a wide picture, and letters on paper: most of it is the same in both shots.
+        let upright = |seed| frame(SIZE, move |x, y| if (110.0..210.0).contains(&x) { texture(x, y, seed) } else { 0.0 });
+        let letters = |seed| frame(SIZE, move |x, y| if y as i32 % 32 < 8 && texture(x, y, seed) > 130.0 { 30.0 } else { 250.0 });
+        for (a, b) in [(upright(6), upright(7)), (letters(6), letters(7))] {
+            let way = way(&a, &b, SIZE);
+            assert!(!way.is_together(), "{}", way.fits());
+            assert!(made(&a, &b, SIZE, 0.4) == a);
+            assert!(made(&a, &b, SIZE, 0.6) == b);
+        }
+    }
+
+    #[test]
+    fn what_leaves_the_picture_leaves_no_stripes() {
+        let at = |t: f32| frame(SIZE, |x, y| texture(x - 40.0 * t, y, 2));
+        let made = made(&at(0.0), &at(1.0), SIZE, 0.5);
+        for cols in [0..20, SIZE.0 - 20..SIZE.0] {
+            let error = error_in(&made, &at(0.5), cols, 24..SIZE.1 - 24);
+            assert!(error < 3.0, "{error}");
+        }
+    }
+
+    #[test]
+    fn bars_do_not_hold_the_picture() {
+        // The bars end in the middle of a pixel, as when a film was made smaller.
+        let at = |t: f32| {
+            frame(SIZE, |x, y| {
+                let part = (y - 29.5).clamp(0.0, 1.0) * (162.5 - y).clamp(0.0, 1.0);
+                16.0 + (texture(x, y - 14.0 * t, 2) * 0.8 + 30.0) * part
+            })
+        };
+        let (a, b) = (at(0.0), at(1.0));
+        let made = made(&a, &b, SIZE, 0.5);
+        for rows in [32..48, 144..160] {
+            let error = error_in(&made, &at(0.5), 24..SIZE.0 - 24, rows);
+            assert!(error < 4.0, "{error}");
+        }
+        assert!(made[..30 * SIZE.0] == a[..30 * SIZE.0], "the bar itself stays as it is");
+    }
+
+    #[test]
+    fn letters_on_paper_are_no_bar() {
+        let at = |t: f32| frame(SIZE, |x, y| if y as i32 % 40 > 25 && texture(x - 9.0 * t, y, 5) > 150.0 { 20.0 } else { 250.0 });
+        let part = without_bars(&at(0.0), &at(1.0), SIZE);
+        assert_eq!((part.x, part.y, part.w, part.h), (0, 0, SIZE.0, SIZE.1));
+    }
+
+    /// Adds noise of the same size everywhere, a bit alike from pixel to pixel.
+    fn grainy(frame: &[u8], seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        let mut chance = || {
+            state = (state ^ state >> 15).wrapping_mul(0x2C1B_3C6D).wrapping_add(0x9E37_79B1);
+            ((state ^ state >> 16) & 31) as i32 - 16
+        };
+        let mut last = 0;
+        let mut one = |px: &u8| {
+            let next = chance();
+            let sum = next + std::mem::replace(&mut last, next) / 2;
+            (*px as i32 + sum / 2).clamp(0, 255) as u8
+        };
+        frame.iter().map(&mut one).collect()
+    }
+
+    /// How rough a picture is from pixel to pixel.
+    fn roughness(frame: &[u8]) -> f32 {
+        let (w, h) = SIZE;
+        let squares = (1..h - 1).flat_map(|y| (1..w - 1).map(move |x| y * w + x)).map(|n| {
+            let [own, left, right, above, below] = [n, n - 1, n + 1, n - w, n + w].map(|n| frame[n] as f32);
+            (own * 4.0 - left - right - above - below).powi(2)
+        });
+        (squares.sum::<f32>() / (w * h) as f32).sqrt()
+    }
+
+    #[test]
+    fn grain_does_not_come_and_go() {
+        let at = |t: f32| frame(SIZE, |x, y| 60.0 + texture(x * 0.3 - 3.4 * t, y * 0.3, 2) * 0.5);
+        let (a, b) = (grainy(&at(0.0), 1), grainy(&at(1.0), 2));
+        for share in [0.25, 0.5, 0.75] {
+            let made = made(&a, &b, SIZE, share);
+            let part = roughness(&made) / roughness(&a);
+            assert!((0.8..1.2).contains(&part), "{share}: {part}");
+            let light = |frame: &[u8]| frame[..SIZE.0 * SIZE.1].iter().map(|&px| px as f32).sum::<f32>() / (SIZE.0 * SIZE.1) as f32;
+            assert!((light(&made) - light(&at(share))).abs() < 0.5, "it makes nothing lighter");
+        }
+        assert!(way(&at(0.0), &at(1.0), SIZE).grain[0].size < GRAIN, "there is none where there was none");
+    }
+
     #[test]
     fn odd_and_tiny_sizes_and_wrong_lengths_do_no_harm() {
         for size in [(2, 2), (2, 34), (16, 2), (6, 4), (18, 10), (34, 50), (130, 6)] {
@@ -1058,7 +1454,29 @@ mod tests {
         between(&right, &[], &[], (6, 6), 0.4, &mut []);
     }
 
-    /// The number was made with AVX-512, AVX2, SSE4.1 and without any of them.
+    #[test]
+    fn grain_brings_nothing_from_beside_a_thing() {
+        // Only the light has grain. A coloured thing hides the calm ground so fast that nothing fits at its edge.
+        let at = |t: f32| {
+            let is_thing = |x: f32, y: f32| (x - 100.0 - 50.0 * t).abs() < 30.0 && (y - 96.0).abs() < 40.0;
+            let mut frame = frame(SIZE, |x, y| if is_thing(x, y) { 235.0 } else { 60.0 + texture(x, y, 3) * 0.2 });
+            let light = SIZE.0 * SIZE.1;
+            let grainy = grainy(&frame[..light], 1 + t as u32);
+            frame[..light].copy_from_slice(&grainy);
+            frame
+        };
+        let (a, b) = (at(0.0), at(1.0));
+        let way = way(&a, &b, SIZE);
+        assert!(way.grain[0].size > 3.0 && way.grain[1].size < GRAIN, "{} {}", way.grain[0].size, way.grain[1].size);
+        let clean = Way { grain: Default::default(), ..self::way(&a, &b, SIZE) };
+        let (mut one, mut other) = (vec![0; a.len()], vec![0; a.len()]);
+        between(&way, &a, &b, SIZE, 0.5, &mut one);
+        between(&clean, &a, &b, SIZE, 0.5, &mut other);
+        assert!(one[SIZE.0 * SIZE.1..] == other[SIZE.0 * SIZE.1..], "the colours are as without grain");
+        assert!(error_in(&one, &other, 24..SIZE.0 - 24, 24..SIZE.1 - 24) < 5.0);
+    }
+
+    /// The numbers were made with AVX-512, AVX2, SSE4.1 and without any of them.
     #[test]
     fn all_processors_make_the_same_picture() {
         let at = |t: f32| {
@@ -1070,8 +1488,8 @@ mod tests {
                 }
             })
         };
-        let made = made(&at(0.0), &at(1.0), SIZE, 0.37);
-        let sum = made.iter().fold(0xCBF2_9CE4_8422_2325u64, |sum, &px| (sum ^ px as u64).wrapping_mul(0x100_0000_01B3));
-        assert_eq!(sum, 0x9C44_872F_DA4D_13E7);
+        let sum = |frame: Vec<u8>| frame.iter().fold(0xCBF2_9CE4_8422_2325u64, |sum, &px| (sum ^ px as u64).wrapping_mul(0x100_0000_01B3));
+        let sums = [sum(made(&at(0.0), &at(1.0), SIZE, 0.37)), sum(made(&grainy(&at(0.0), 1), &grainy(&at(1.0), 2), SIZE, 0.37))];
+        assert_eq!(sums, [0x91F1_4AA7_59AC_B173, 0xA589_BB73_A334_C493], "{sums:x?}");
     }
 }
