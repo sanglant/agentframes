@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::camera::Punch;
 use super::check::Finding;
-use super::compile::{Paced, Part};
+use super::compile::{Paced, Part, ROUNDED};
 use super::cutout::{Cutout, Subject};
 use super::focus::Steer;
 use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
@@ -1052,7 +1052,7 @@ impl<'a> Painter<'a> {
     /// A node for the part of a video that shows in this window and in the scene, starting on a frame.
     fn reel(&mut self, placed: &Placed, wanted: Wanted, window: Window) -> Option<Node> {
         let fps = self.moments.fps;
-        let frame = |seconds: f64| (seconds * fps - 1e-6).ceil().max(0.0) as usize;
+        let frame = |seconds: f64| (seconds * fps - ROUNDED).ceil().max(0.0) as usize;
         let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
         let from_at = |at: f64| {
             let from = wanted.paced.as_ref().map_or(wanted.from + (at - wanted.at), |paced| paced.file_at(at - wanted.at));
