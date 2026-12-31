@@ -110,11 +110,16 @@ pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLa
     each(jobs, |job| one(dir, job, fps)).into_iter().map(|made| Ok(made?.layer)).collect()
 }
 
-/// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output.
-pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
+/// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output. Whether what a video
+/// should follow can be found in it is only known after looking into it.
+pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64, looks_into: bool) -> Vec<Finding> {
     let seen = each(&compiled.clips, |job| {
         let Examined { path, media, .. } = examine(dir, job, fps)?;
-        let steered = job.steer.as_ref().map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
+        let steered = job
+            .steer
+            .as_ref()
+            .filter(|_| looks_into)
+            .map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
         Ok((media.channels, steered.transpose()?.unwrap_or_default()))
     });
     let mut found = Vec::new();
