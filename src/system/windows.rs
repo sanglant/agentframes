@@ -180,6 +180,9 @@ pub fn most_memory(child: &Child) -> Option<f64> {
     }
 }
 
+/// Windows gives large blocks back by itself.
+pub fn give_back_memory() {}
+
 pub fn own_file() -> io::Result<Vec<u8>> {
     std::fs::read(std::env::current_exe()?)
 }

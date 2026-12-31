@@ -76,6 +76,16 @@ pub fn most_memory(child: &Child) -> Option<f64> {
     Some(most / 1024.0)
 }
 
+/// Frames of videos go back to the system as soon as they are not needed. By itself glibc begins to keep blocks of that size after
+/// the first ones, and an editor that is open for long would hold twice the memory.
+pub fn give_back_memory() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: this only sets a number of the allocator.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20);
+    }
+}
+
 /// The program that runs, also after its file was replaced.
 pub fn own_file() -> io::Result<Vec<u8>> {
     std::fs::read("/proc/self/exe")

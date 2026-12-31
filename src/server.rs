@@ -75,6 +75,7 @@ fn json_answer(status: &'static str, told: &Value) -> Answer {
 /// Serves the editor until the program is stopped, and opens it in the browser.
 pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     Store::open(dir)?;
+    system::give_back_memory();
     let listener = match port {
         Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| format!("port {port}"))?,
         None => (PORT..PORT + 20)

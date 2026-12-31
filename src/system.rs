@@ -13,8 +13,8 @@ mod own;
 mod own;
 
 pub use own::{
-    born, can_replace, data_folder, drives, end_quietly, identity, is_hidden, is_wsl, most_memory, own_file, show, start, touch, widen,
-    Group,
+    born, can_replace, data_folder, drives, end_quietly, give_back_memory, identity, is_hidden, is_wsl, most_memory, own_file, show, start,
+    touch, widen, Group,
 };
 
 /// A program to start. On Windows a console program would open a window of its own if this one has none it could share.
