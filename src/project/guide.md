@@ -407,7 +407,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
-| `cutout-lost` | Warning: a `cutout` transition found no video or picture to cut something out of, and is a plain fade |
+| `cutout-lost` | Warning: nobody or nothing stands out where a `cutout` looks, so it is empty; or a `cutout` transition has no video or picture to cut something out of, and is a plain fade. Draw a `box` tightly around the thing at a moment where it is clear |
 | `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
 | `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let it begin later in its file with `in` |
 | `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |

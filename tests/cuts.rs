@@ -641,7 +641,7 @@ fn a_cutout_comes_before_the_rest_of_its_picture() {
     let likeness = |n: usize| pictures[9 + n].likeness(&alone[n]);
     assert!(likeness(30) > 60.0 && likeness(29) > 28.0, "{} and {}", likeness(30), likeness(29));
 
-    // Nothing to cut out: told, and a plain fade.
+    // Nothing to cut out, or nobody in the picture: told, and a plain fade.
     let scenes = json!([
         scene("a", 0.3, json!({ "elements": image("old.png") })),
         scene(
@@ -654,4 +654,10 @@ fn a_cutout_comes_before_the_rest_of_its_picture() {
     assert_eq!(told(&found), [("cutout-lost", "script/scenes/b/transition".to_string(), true)]);
     let [red, green, blue] = pictures[9 + 6].pixel(20, 200);
     assert!((60..95).contains(&red) && (90..110).contains(&green) && (75..100).contains(&blue), "half of both: {red} {green} {blue}");
+    let scenes = json!([
+        scene("a", 0.3, json!({ "elements": image("old.png") })),
+        scene("b", 0.5, json!({ "elements": image("old.png"), "transition": { "kind": "cutout", "length": 0.4 } }))
+    ]);
+    let found = check(&project(&dir, (W, H), json!([back()]), json!({ "scenes": scenes })));
+    assert_eq!(told(&found), [("cutout-lost", "script/scenes/b/transition".to_string(), true)], "nobody in the picture");
 }

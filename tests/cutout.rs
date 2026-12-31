@@ -79,6 +79,30 @@ fn a_thing_in_a_video_stays_alone() {
     }
 }
 
+/// The same between two clips of a scene, where the ball comes before the wall behind it.
+#[test]
+fn a_thing_in_a_clip_comes_first() {
+    let dir = TempDir::new();
+    record(&dir.join("ball.mp4"), 30, None, |n| ball(way(n as f64 / 30.0), 40.0));
+    record(&dir.join("blue.mp4"), 30, None, |_| Picture::plain(W, H, BLUE));
+    let on = json!({ "box": around(way(0.5), 40.0), "at": 0.5 });
+    let clips = json!([
+        { "id": "a", "slot": "screen", "src": "blue.mp4", "out": 0.2 },
+        { "id": "b", "slot": "screen", "src": "ball.mp4", "transition": { "kind": "cutout", "length": 0.8, "on": on, "outline": 0 } }
+    ]);
+    let scenes = json!([{ "id": "a", "layout": "main", "length": 1.1, "clips": clips }]);
+    let p = project(&dir, (W, H), json!([whole("screen", "clip", json!({}))]), json!({ "fps": 10, "scenes": scenes }));
+    let (pictures, found) = export(&p);
+    assert_eq!((pictures.len(), found), (11, vec![]));
+    let is_wall = |n: usize| pictures[n].pixel(300, 20).iter().zip(WALL).all(|(a, b)| a.abs_diff(b) < 8);
+    let is_blue = |n: usize| pictures[n].pixel(300, 20).iter().zip(BLUE).all(|(a, b)| a.abs_diff(b) < 12);
+    assert!((0..6).all(is_blue) && (9..11).all(is_wall), "the wall comes last");
+    assert!(pictures[2].found(YELLOW).is_none(), "at first it is the picture before");
+    for (n, picture) in pictures.iter().enumerate().skip(5) {
+        near(picture.mark(YELLOW), way(((n - 2) as f64 * 3.0).floor() / 30.0), 1.5, &format!("the ball, frame {n}"));
+    }
+}
+
 /// 112 x 112 points of a portrait before a wall, twice as large.
 fn portrait() -> Picture {
     let bgr = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/face.bgr")).unwrap();
@@ -128,6 +152,25 @@ fn a_picture_without_its_background() {
     let is_green = |(x, y): (usize, usize)| face.pixel(x, y)[1] > 150 && face.pixel(x, y)[0] < 80;
     assert!([(160, 60), (160, 90), (150, 120), (175, 110)].iter().all(|point| !is_green(*point)), "the face stays");
     assert!([(5, 5), (20, 90), (310, 90), (300, 10)].iter().all(|point| is_green(*point)), "the wall goes");
+}
+
+#[test]
+fn a_cutout_of_nobody_is_told() {
+    let dir = TempDir::new();
+    Picture::plain(W, H, WALL).save(&dir.join("wall.png"));
+    record(&dir.join("wall.mp4"), 6, None, |_| Picture::plain(W, H, WALL));
+    let elements = json!([
+        whole("back", "rect", json!({ "fill": "#1ec81e" })),
+        whole("picture", "image", json!({ "src": "wall.png", "cutout": "person" })),
+        whole("v", "video", json!({ "src": "wall.mp4", "to": 0.2, "cutout": "person" }))
+    ]);
+    let p = project(&dir, (W, H), elements, json!({ "fps": 10, "scenes": [{ "id": "a", "layout": "main", "length": 0.2 }] }));
+    let (pictures, found) = export(&p);
+    let mut told = told(&found);
+    told.sort();
+    let lost = |id: &str| ("cutout-lost", format!("script/scenes/a/elements/{id}"), true);
+    assert_eq!(told, [lost("picture"), lost("v")]);
+    assert_eq!(pictures[1].mark([30, 200, 30]).0.round() as usize, W / 2, "only what is below shows");
 }
 
 #[test]

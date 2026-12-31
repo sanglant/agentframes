@@ -168,7 +168,9 @@ pub fn subject(dir: &Path, nodes: &[Node], wanted: &[&Wanted], on: &Subject) -> 
     }
     let mut cut = |node: &Node| match &node.shape {
         Shape::Image { src, outline } => {
-            let shape = Shape::Image { src: media::cut_picture(dir, src, &cutout)?, outline: outline.clone() };
+            let cut = media::cut_picture(dir, src, &cutout)?;
+            anyhow::ensure!(!media::nothing_left(&dir.join(&cut)).is_file(), "nobody or nothing stands out in \"{src}\"");
+            let shape = Shape::Image { src: cut, outline: outline.clone() };
             Ok(Node { shape, ..node.clone() })
         }
         Shape::Video(reel) => {
@@ -577,7 +579,16 @@ impl<'a> Painter<'a> {
                     Shape::Svg { src }
                 } else {
                     let src = match Cutout::used(&own.cutout).map(|cutout| media::cut_picture(self.dir, &src, cutout)) {
-                        Some(Ok(cut)) => cut,
+                        Some(Ok(cut)) => {
+                            if media::nothing_left(&self.dir.join(&cut)).is_file() {
+                                let message = format!("nothing in \"{src}\" stands out from its background, so the cutout is empty");
+                                let place = format!("elements/{}", placed.id);
+                                let finding =
+                                    self.moments.site.error("cutout-lost", &place, Some(&placed.id), message, media::EMPTY.into());
+                                self.add(placed, super::review::warning(finding));
+                            }
+                            cut
+                        }
                         Some(Err(e)) => {
                             return self.lacks(
                                 placed,
