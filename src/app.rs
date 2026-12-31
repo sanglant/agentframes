@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
-use skia_safe::Matrix;
+use skia_safe::{Matrix, Rect};
 
 use crate::draw::turned;
 use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
@@ -25,6 +25,7 @@ use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
+use crate::stencil;
 use crate::system;
 use crate::video;
 use crate::vision;
@@ -549,10 +550,11 @@ pub fn guide() -> String {
         .replace("{effects}", &effects.join("\n"))
         .replace("{transitions}", &listed(&crate::passage::told()))
         .replace("{eases}", &eases.join(", "))
+        .replace("{masks}", &listed(&crate::stencil::told()))
         .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
 }
 
-/// Every effect, transition, ease and way to blend, or those whose names contain a word: what each does and takes.
+/// Every effect, transition, mask, ease and way to blend, or those whose names contain a word: what each does and takes.
 pub fn effects(word: Option<&str>) -> Value {
     let (word, mut told) = (word.unwrap_or_default().to_lowercase(), Map::new());
     let has = |value: &Value| {
@@ -561,6 +563,7 @@ pub fn effects(word: Option<&str>) -> Value {
     let kept = |all: Value| Value::Array(all.as_array().into_iter().flatten().filter(|value| has(value)).cloned().collect());
     told.insert("effects".into(), kept(crate::effects::told()));
     told.insert("transitions".into(), kept(transitions()));
+    told.insert("masks".into(), kept(crate::stencil::told()));
     let mut eases = crate::ease::told();
     for family in eases.as_array_mut().into_iter().flatten() {
         if !family["family"].as_str().is_some_and(|name| name.to_lowercase().contains(&word)) {
@@ -1218,12 +1221,16 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
             let is_seen = is_seen && shows && state.opacity > 0.0;
             around.push((m, is_seen));
             let id = placed.id.as_str();
+            // A shape that changes its size takes its mask along.
+            let [w, h, _] = if element.children.is_empty() { state.sizes() } else { [None; 3] };
+            let own_box = Rect::from_xywh(r.x, r.y, w.unwrap_or(r.w), h.unwrap_or(r.h));
+            let mask = moves.stencil.as_ref().map(|stencil| stencil::Placed::of(stencil, own_box, t).told(own_box));
             all.push(json!({
                 "id": id, "kind": element.kind.name(), "source": if is_film { "film" } else if own.contains(id) { "scene" } else { "layout" },
                 "parent": parent.map(|parent| parent + before), "x": r.x, "y": r.y, "w": r.w, "h": r.h, "seen": is_seen, "opacity": state.opacity, "state": state,
                 "matrix": [m.scale_x(), m.skew_y(), m.skew_x(), m.scale_y(), m.translate_x(), m.translate_y()],
                 "free": parent.is_none_or(|parent| !arranges(&laid[parent].placed.element)), "rotation": element.rotation.unwrap_or(0.0),
-                "field": element.field, "style": element.style, "src": element.src, "text": words(placed),
+                "field": element.field, "style": element.style, "src": element.src, "text": words(placed), "mask": mask,
             }));
         }
     }

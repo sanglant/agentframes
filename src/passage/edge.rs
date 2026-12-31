@@ -11,13 +11,16 @@ use super::bend::spotted;
 use super::{coarse, corner, end, noises, seen, size, Spec, X, Y};
 use crate::effects::rows::{self, each_pair, exp, Points};
 use crate::effects::{choice, color, number, paint, switch, Given};
+use crate::outline;
+
+const SHAPES: &[&str] = &["circle", "rectangle", "diamond", "hexagon", "star", "heart"];
 
 pub const IRIS: Spec = Spec {
     name: "iris",
     about: "A circle or another shape opens on the new picture.",
     length: 0.7,
     params: &[
-        choice("shape", &["circle", "rectangle", "diamond", "hexagon", "star", "heart"], "of the opening"),
+        choice("shape", SHAPES, "of the opening"),
         X,
         Y,
         number("angle", [0.0, -360.0, 360.0], "°", "how far the shape is turned"),
@@ -56,24 +59,9 @@ pub const IRIS: Spec = Spec {
 
 /// The shape around 0, with a size of about 1.
 fn outline(given: &Given, aspect: f32) -> Path {
-    let corners = |count: u32, inner: f32| {
-        let point = |i: u32| {
-            let (sin, cos) = (i as f32 * std::f32::consts::PI / count as f32).sin_cos();
-            let far = if i.is_multiple_of(2) { 1.0 } else { inner };
-            Point::new(sin * far, -cos * far)
-        };
-        Path::polygon(&(0..count * 2).map(point).collect::<Vec<_>>(), true, None, None)
-    };
-    match () {
-        _ if given.is("shape", "rectangle") => Path::rect(Rect::new(-aspect, -1.0, aspect, 1.0), None),
-        _ if given.is("shape", "diamond") => corners(4, std::f32::consts::FRAC_1_SQRT_2),
-        _ if given.is("shape", "hexagon") => corners(6, 0.75_f32.sqrt()),
-        _ if given.is("shape", "star") => corners(5, 0.46),
-        _ if given.is("shape", "heart") => {
-            const HEART: &str = "M0 -.55 C.2 -.98 1 -.98 1 -.3 C1 .25 .4 .6 0 1 C-.4 .6 -1 .25 -1 -.3 C-1 -.98 -.2 -.98 0 -.55Z";
-            Path::from_svg(HEART).expect("a path")
-        }
-        _ => Path::circle((0.0, 0.0), 1.0, None),
+    match SHAPES.iter().find(|shape| given.is("shape", shape)) {
+        Some(&"rectangle") => Path::rect(Rect::new(-aspect, -1.0, aspect, 1.0), None),
+        shape => outline::named(shape.unwrap_or(&"circle")),
     }
 }
 

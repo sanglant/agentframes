@@ -200,8 +200,10 @@ fn is_same(a: &Placed, b: &Placed) -> bool {
 /// Whether nothing but its place, size and angle differs.
 fn looks_alike(a: &Placed, b: &Placed) -> bool {
     let plain = |placed: &Placed| {
-        let Element { style, color, fill, stroke, radius, shadow, opacity, src, d, layers, effects, blend, .. } = &placed.element;
-        let look = format!("{style:?}{color:?}{fill:?}{stroke:?}{radius:?}{shadow:?}{opacity:?}{src:?}{d:?}{layers:?}{effects:?}{blend:?}");
+        let Element { style, color, fill, stroke, radius, shadow, opacity, src, d, layers, effects, blend, mask, .. } = &placed.element;
+        let look = format!(
+            "{style:?}{color:?}{fill:?}{stroke:?}{radius:?}{shadow:?}{opacity:?}{src:?}{d:?}{layers:?}{effects:?}{blend:?}{mask:?}"
+        );
         format!("{look}{:?}", placed.words())
     };
     // Two moments of a video are two pictures.
@@ -293,7 +295,8 @@ pub fn shift(nodes: &mut [Node], seconds: f64) {
             turn.at += seconds;
             move_loop(&mut turn.again);
         }
-        for change in node.effects.iter_mut().flat_map(|effect| &mut effect.changes) {
+        let of_mask = node.stencil.iter_mut().map(|stencil| &mut stencil.how);
+        for change in node.effects.iter_mut().chain(of_mask).flat_map(|effect| &mut effect.changes) {
             change.at += seconds;
             move_loop(&mut change.again);
         }

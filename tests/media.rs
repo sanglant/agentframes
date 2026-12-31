@@ -48,6 +48,8 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
         paced: None,
         rect: Default::default(),
         entry: Default::default(),
+        cutout: None,
+        is_matte: false,
         scale: Vec::new(),
         sound: None,
         look: None,

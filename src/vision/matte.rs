@@ -1437,8 +1437,8 @@ mod tests {
         }
         assert_eq!(cutter.cut(&Picture { w: 1, h: 1, bgr: FACE }, Some([0.0, 0.0, 1.0, 1.0])).len(), 1);
         for (w, h) in [(0, 0), (0, 5), (5, 0), (SIDE, SIDE + 1), (usize::MAX, usize::MAX), (usize::MAX, 1), (usize::MAX / 2 + 1, 2)] {
-            assert_eq!(cutter.cut(&Picture { w, h, bgr: FACE }, None), []);
-            assert_eq!(cutter.cut(&Picture { w, h, bgr: FACE }, Some([0.0, 0.0, 9.0, 9.0])), []);
+            assert_eq!(cutter.cut(&Picture { w, h, bgr: FACE }, None), [0u8; 0]);
+            assert_eq!(cutter.cut(&Picture { w, h, bgr: FACE }, Some([0.0, 0.0, 9.0, 9.0])), [0u8; 0]);
         }
     }
 
@@ -1576,10 +1576,10 @@ mod tests {
         }
         let picture = Picture { w: SIDE, h: SIDE, bgr: FACE };
         let broken = Picture { w: SIDE, h: SIDE + 1, bgr: FACE };
-        assert_eq!(refined(&[1; 6], (2, 3), &broken), []);
-        assert_eq!(refined(&[1; 6], (2, 2), &picture), []);
-        assert_eq!(refined(&[], (0, 0), &picture), []);
-        assert_eq!(refined(&[1; 4], (usize::MAX / 2 + 3, 2), &picture), []);
+        assert_eq!(refined(&[1; 6], (2, 3), &broken), [0u8; 0]);
+        assert_eq!(refined(&[1; 6], (2, 2), &picture), [0u8; 0]);
+        assert_eq!(refined(&[], (0, 0), &picture), [0u8; 0]);
+        assert_eq!(refined(&[1; 4], (usize::MAX / 2 + 3, 2), &picture), [0u8; 0]);
         assert!(cleaned(&picture, &[7; 5]) == FACE && cleaned(&broken, &[7; SIDE * (SIDE + 1)]) == FACE);
         let mut now = [5; 4];
         calmed(&mut now, &[9; 4], &picture, &picture);

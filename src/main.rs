@@ -27,7 +27,7 @@ agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow] [--output NAME]
 agentframes speech [project]
-agentframes effects [word]                   effects, transitions, eases and blend modes, all or those that fit a word
+agentframes effects [word]                   effects, transitions, masks, eases and blend modes, all or those that fit a word
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -463,10 +463,12 @@ fn effects(told: &Value) {
                 Some("choice") => param["words"].as_array().into_iter().flatten().map(word).collect::<Vec<_>>().join(" | "),
                 _ => word(&param["usual"]),
             };
+            // One without a usual value follows from the others.
+            let limits = limits.trim_start_matches("null, ");
             println!("      {:<12} {limits:<28} {}", word(&param["name"]), word(&param["about"]));
         }
     };
-    for (title, all) in [("EFFECTS", &told["effects"]), ("TRANSITIONS", &told["transitions"])] {
+    for (title, all) in [("EFFECTS", &told["effects"]), ("TRANSITIONS", &told["transitions"]), ("MASKS", &told["masks"])] {
         for (i, one) in all.as_array().into_iter().flatten().enumerate() {
             if i == 0 {
                 println!("{title}");
