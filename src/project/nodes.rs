@@ -6,7 +6,7 @@ use std::path::Path;
 use super::check::Finding;
 use super::compile::{Paced, Part};
 use super::focus::Steer;
-use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
+use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
 use super::motion::{self, Moments, Moved};
@@ -15,7 +15,8 @@ use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg, Assets, Letter};
 use crate::model::{
-    Amount, Change, Ease, Effect, Fill, Mask, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stroke, Turn, Tween,
+    Amount, Change, Ease, Effect, Fill, Mask, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stencil, Stroke,
+    Turn, Tween,
 };
 use crate::validate;
 use crate::video::Matrix;
@@ -99,6 +100,8 @@ pub struct Moves {
     pub turns: Vec<Turn>,
     /// Values of effects that change, by the id of the effect.
     pub changes: Vec<(String, Change)>,
+    /// The shape in which it is seen, with what changes about it.
+    pub stencil: Option<Stencil>,
     /// What only parts of it do. The box of the element does not move with them.
     pub staggered: Vec<Staggered>,
 }
@@ -268,12 +271,14 @@ impl<'a> Painter<'a> {
         let Moved { mut state, mut tweens, mut turns, changes, .. } = self.motion(around, &whole, own_state, &|_| true);
         self.stay(placed, own_state, (&mut state, &mut tweens), window);
         let staggered = if is_split { self.staggered(around) } else { Vec::new() };
+        let stencil = stencil(placed, &changes);
         self.moves.push(Moves {
             state,
             tweens: tweens.clone(),
             window,
             turns: turns.iter().flat_map(|(_, _, turns)| turns.clone()).collect(),
             changes: changes.iter().flat_map(|(id, _, _, all)| all.iter().map(|change| (id.clone(), change.clone()))).collect(),
+            stencil: stencil.clone(),
             staggered,
         });
         // What the element says about its shape itself counts more than what is given.
@@ -309,10 +314,10 @@ impl<'a> Painter<'a> {
         let state = State { drawn, w, h, radius, ..state };
         let effects = self.effects(placed, &changes);
         let shutter = self.shutter(placed, &tweens);
-        let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false, effects, shutter, mask: None, is_split };
+        let mut look = Look { state, tweens, shadow: own.shadow.clone(), is_cut: false, effects, shutter, mask: None, stencil, is_split };
         look.is_cut = (state.clip_right, state.clip_bottom) != (0.0, 0.0) || look.tweens.iter().any(|t| is_cut(t.prop));
         // The engine draws the shadow of a box itself, but it would cut that too.
-        let of_box = if own.kind == Kind::Rect && !look.is_cut { look.shadow.take() } else { None };
+        let of_box = if own.kind == Kind::Rect && !look.is_cut && look.stencil.is_none() { look.shadow.take() } else { None };
 
         let first = self.side();
         let mut content = Sides::default();
@@ -351,13 +356,13 @@ impl<'a> Painter<'a> {
             return None;
         }
         let Placed { element: own, rect, children, .. } = placed;
-        let Look { state, tweens, shadow, is_cut: cuts, effects, shutter, mask, is_split } = look;
+        let Look { state, tweens, shadow, is_cut: cuts, effects, shutter, mask, stencil, is_split } = look;
         let is_group = matches!(own.kind, Kind::Group | Kind::Repeat | Kind::Captions);
         // A line of text is smaller than the box that a cut is measured from.
         let is_alone = !is_group
             && children.is_empty()
             && content.len() == 1
-            && !(own.kind == Kind::Text && (cuts || is_split || !effects.is_empty()));
+            && !(own.kind == Kind::Text && (cuts || is_split || !effects.is_empty() || stencil.is_some()));
         let mut whole = if is_alone { content.remove(0) } else { group(content, *rect) };
         let (x, y) = own.origin.unwrap_or((rect.w / 2.0, rect.h / 2.0));
         whole.origin = (rect.x + x, rect.y + y);
@@ -365,8 +370,8 @@ impl<'a> Painter<'a> {
             Kind::Clip | Kind::Video => own.radius.filter(|radius| *radius > 0.0),
             kind => own.clip.filter(|_| kind != Kind::Rect && kind.uses("clip")),
         };
-        let is_changed = !effects.is_empty() || mask.is_some();
-        (whole.effects, whole.mask) = (effects, mask.map(Box::new));
+        let is_changed = !effects.is_empty() || mask.is_some() || stencil.is_some();
+        (whole.effects, whole.mask, whole.stencil) = (effects, mask.map(Box::new), stencil.map(Box::new));
         // A node that is the shape itself keeps what changes the shape.
         let State { drawn, w, h, radius, .. } = whole.base;
         let of_shape = std::mem::take(&mut whole.tweens);
@@ -520,7 +525,7 @@ impl<'a> Painter<'a> {
 
     /// The children, without the one that says where the others are seen.
     fn children(&mut self, (placed, item, window): Around<'a>, is_split: bool) -> (Sides, Option<Mask>) {
-        let own = &placed.element.mask;
+        let own = placed.element.mask.as_ref();
         let count = parts(placed).len();
         let mut entries = Vec::new();
         if is_split {
@@ -528,10 +533,10 @@ impl<'a> Painter<'a> {
         }
         let (mut sides, mut mask, mut i) = (Sides::default(), None, 0);
         for child in &placed.children {
-            if let Some(own) = own.as_ref().filter(|own| child.element.id == own.child) {
+            if let Some(format::Mask::Child { by, invert, .. }) = own.filter(|own| own.child() == Some(child.element.id.as_str())) {
                 let made = self.element(child, item, window, Moved::default());
                 let node = group(made.into_iter().flatten().collect(), placed.rect);
-                mask = Some(Mask { node, by: own.by, invert: own.invert });
+                mask = Some(Mask { node, by: *by, invert: *invert });
                 continue;
             }
             let mut made;
@@ -555,11 +560,14 @@ impl<'a> Painter<'a> {
             }
             sides.iter_mut().zip(made).for_each(|(side, nodes)| side.extend(nodes));
         }
-        let Some(own) = own else { return (sides, None) };
-        if mask.is_none() {
+        let Some(own) = own.and_then(format::Mask::child) else { return (sides, None) };
+        if mask.is_none() && !placed.element.kind.uses("children") {
+            let message = format!("an element of the kind \"{}\" has no children to be its mask", placed.element.kind.name());
+            self.note(placed, "kind-mismatch", message, format::NO_CHILD);
+        } else if mask.is_none() {
             let known = placed.children.iter().map(|child| child.element.id.as_str()).collect();
             let place = format!("elements/{}/mask", placed.id);
-            self.add(placed, self.moments.site.unknown(&place, Some(&placed.id), "child", &own.child, known));
+            self.add(placed, self.moments.site.unknown(&place, Some(&placed.id), "child", own, known));
         }
         (sides, mask)
     }
@@ -579,6 +587,7 @@ impl<'a> Painter<'a> {
             kind: placed.element.kind,
             parts: &parts,
             effects: &placed.element.effects,
+            mask: placed.element.mask.as_ref(),
             colors: &self.template.tokens.colors,
         };
         let mut moved = motion::moved(entries, &cx, takes);
@@ -755,6 +764,7 @@ impl<'a> Painter<'a> {
             || own.shadow.is_some()
             || own.origin.is_some() && is_moved(Prop::Scale)
             || own.blend.is_some()
+            || own.mask.is_some()
             || own.effects.iter().any(|effect| effect.on);
         let Rect { x, y, w, h } = placed.rect;
         let (wide, high) = self.format;
@@ -1037,8 +1047,18 @@ fn is_of_place(target: &Target) -> bool {
 
 /// The children that a `stagger` moves one after the other: not the one that only says where the others are seen.
 fn parts(placed: &Placed) -> Vec<&Placed> {
-    let mask = placed.element.mask.as_ref().map(|mask| mask.child.as_str());
+    let mask = placed.element.mask.as_ref().and_then(format::Mask::child);
     placed.children.iter().filter(|child| Some(child.element.id.as_str()) != mask).collect()
+}
+
+/// The shape in which the element is seen, with what changes about it.
+fn stencil(placed: &Placed, changes: &[(String, String, Amount, Vec<Change>)]) -> Option<Stencil> {
+    let mut own = placed.element.mask.as_ref()?.stencil()?.clone();
+    for (_, name, first, all) in changes.iter().filter(|(id, ..)| id == format::Mask::ID) {
+        own.how.values.insert(name.clone(), first.clone());
+        own.how.changes.extend(all.clone());
+    }
+    Some(own)
 }
 
 /// Puts the first colour or path into a shape, and lets it change.
@@ -1058,6 +1078,7 @@ struct Look {
     effects: Vec<Effect>,
     shutter: Option<f64>,
     mask: Option<Mask>,
+    stencil: Option<Stencil>,
     state: State,
     tweens: Vec<Tween>,
     /// Cast by everything the element shows.

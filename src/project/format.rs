@@ -11,8 +11,8 @@ use super::pace::{Point, Speed, SpeedParts};
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::variant::{check_only, Names};
-use crate::model::{self, Amount, Blend, Ease, Fill, Font, Line, Linear, MaskBy, Prop, Radial, Shadow, Stroke};
-use crate::{color, effects, passage};
+use crate::model::{self, Amount, Blend, Ease, Fill, Font, Line, Linear, MaskBy, Prop, Radial, Shadow, Stencil, Stroke};
+use crate::{color, effects, passage, stencil};
 
 /// Changes to elements, by element id and property. The values stay JSON; `typed` has checked that each could be read.
 pub type Overrides = BTreeMap<String, Map<String, Value>>;
@@ -812,8 +812,8 @@ impl Kind {
     /// Whether elements of this kind may have the property.
     pub fn uses(self, property: &str) -> bool {
         let own: &[&str] = match self {
-            Kind::Group => &["clip", "children", "row", "column", "mask"],
-            Kind::Rect => &["clip", "fill", "stroke", "radius", "children", "row", "column", "mask"],
+            Kind::Group => &["clip", "children", "row", "column"],
+            Kind::Rect => &["clip", "fill", "stroke", "radius", "children", "row", "column"],
             Kind::Radials => &["fill", "layers"],
             Kind::Path => &["d", "view", "fill", "stroke", "line"],
             Kind::Ellipse => &["fill", "stroke"],
@@ -844,9 +844,10 @@ impl Kind {
             "motion",
             "effects",
             "blend",
+            "mask",
             "motion_blur",
         ];
-        shared.contains(&property) && !(self == Kind::Cover && ["effects", "blend"].contains(&property)) || own.contains(&property)
+        shared.contains(&property) && !(self == Kind::Cover && ["effects", "blend", "mask"].contains(&property)) || own.contains(&property)
     }
 }
 
@@ -981,15 +982,89 @@ pub struct Element {
     pub motion_blur: Option<f64>,
 }
 
-/// One of the children is not shown: it says where the others are seen.
-#[derive(Deserialize, Clone, Debug)]
+/// Where an element is seen.
+#[derive(Clone, Debug)]
+pub enum Mask {
+    /// One of the children is not shown: it says where the others are seen.
+    Child { child: String, by: MaskBy, invert: bool },
+    /// Only what lies in a shape is seen.
+    Shape(Stencil),
+}
+
+impl Mask {
+    /// Name of the mask in a track, which changes one of its values as `mask.x`.
+    pub const ID: &'static str = "mask";
+
+    pub fn child(&self) -> Option<&str> {
+        match self {
+            Mask::Child { child, .. } => Some(child),
+            Mask::Shape(_) => None,
+        }
+    }
+
+    pub fn stencil(&self) -> Option<&Stencil> {
+        match self {
+            Mask::Child { .. } => None,
+            Mask::Shape(stencil) => Some(stencil),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Mask {
-    pub child: String,
+struct MaskParts {
     #[serde(default)]
-    pub by: MaskBy,
+    child: Option<String>,
     #[serde(default)]
-    pub invert: bool,
+    by: Option<MaskBy>,
+    #[serde(default)]
+    invert: Option<bool>,
+    #[serde(default)]
+    shape: Option<String>,
+    #[serde(default)]
+    x: Option<f32>,
+    #[serde(default)]
+    y: Option<f32>,
+    #[serde(default)]
+    w: Option<f32>,
+    #[serde(default)]
+    h: Option<f32>,
+    #[serde(default)]
+    angle: Option<f32>,
+    #[serde(default)]
+    feather: Option<f32>,
+    #[serde(default)]
+    radius: Option<f32>,
+    #[serde(default)]
+    d: Option<String>,
+    #[serde(default)]
+    view: Option<(f32, f32)>,
+}
+
+impl<'de> Deserialize<'de> for Mask {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let MaskParts { child, by, invert, shape, x, y, w, h, angle, feather, radius, d, view } = MaskParts::deserialize(d)?;
+        let wrong = |message: String| Err(serde::de::Error::custom(message));
+        let numbers = [("x", x), ("y", y), ("w", w), ("h", h), ("angle", angle), ("feather", feather), ("radius", radius)];
+        let mut values: BTreeMap<String, Amount> =
+            numbers.into_iter().filter_map(|(name, n)| Some((name.to_string(), Amount::Number(n?)))).collect();
+        match (child, shape) {
+            (Some(_), Some(_)) => wrong("a mask has either a `child` or a `shape`, not both".into()),
+            (None, None) => wrong("a mask needs a `child` or a `shape`".into()),
+            (Some(child), None) => {
+                let other = values.keys().map(String::as_str).chain(d.as_ref().map(|_| "d")).chain(view.map(|_| "view")).next();
+                if let Some(name) = other {
+                    return wrong(format!("`{name}` belongs to a mask with a `shape`, not to one with a `child`"));
+                }
+                Ok(Mask::Child { child, by: by.unwrap_or_default(), invert: invert.unwrap_or_default() })
+            }
+            (None, Some(_)) if by.is_some() => wrong("`by` belongs to a mask with a `child`, not to one with a `shape`".into()),
+            (None, Some(kind)) => {
+                values.extend(invert.map(|is_on| ("invert".to_string(), Amount::Switch(is_on))));
+                Ok(Mask::Shape(Stencil { how: model::Effect { kind, values, changes: Vec::new() }, d, view }))
+            }
+        }
+    }
 }
 
 /// An effect with its values, which the table of effects describes.
@@ -1599,7 +1674,7 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         States,
         Motion,
         StaggerParts,
-        Mask,
+        MaskParts,
         AnchorNames,
         Prop,
         Shadow,
@@ -1673,9 +1748,16 @@ fn check_element<'a>(element: &'a Element, list: &Spot, ids: &mut Vec<&'a str>, 
         if element.row.is_some() && element.column.is_some() {
             found.push(row_and_column(&at));
         }
+        if element.mask.as_ref().is_some_and(|mask| mask.child().is_some()) && !element.kind.uses("children") {
+            let message = format!("element \"{}\" is of kind {}, which has no children to be its mask", element.id, element.kind.name());
+            found.push(at.key("mask").error("kind-mismatch", message, Some(NO_CHILD.into())));
+        }
         check_properties(element, &at, found);
     });
 }
+
+/// How to mask an element that has no children.
+pub(super) const NO_CHILD: &str = "give the mask a `shape`, or put the element and its mask into a group";
 
 fn row_and_column(at: &Spot) -> Finding {
     at.error("invalid-value", "an element is either a row or a column, not both".into(), Some("remove `row` or `column`".into()))
@@ -1712,12 +1794,34 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
             found.push(effects.key(&effect.id).error("invalid-value", format!("the id \"{}\" has a dot", effect.id), Some(fix.into())));
         }
     }
+    if let Some(Mask::Shape(own)) = &element.mask {
+        check_stencil(own, &at.key("mask"), found);
+        if element.effects.iter().any(|effect| effect.id == Mask::ID) {
+            let message = format!("the id \"{0}\" is that of the element's mask: a track names a value of it as `{0}.x`", Mask::ID);
+            found.push(effects.key(Mask::ID).error("invalid-value", message, Some("choose another id".into())));
+        }
+    }
     check_shutter(element.motion_blur, at, found);
     if let Some(states) = &element.states {
         let at = at.key("states");
         for (name, state) in [("before", &states.before), ("current", &states.current), ("after", &states.after)] {
             check_overrides(state, &at.key(name), found);
         }
+    }
+}
+
+/// Its numbers are checked where the film is made, together with those that they change to.
+fn check_stencil(own: &Stencil, at: &Spot, found: &mut Vec<Finding>) {
+    let kind = own.how.kind.as_str();
+    if stencil::named(kind).is_none() {
+        let (hint, fix) = read::suggestion(kind, stencil::SHAPES.iter().map(|spec| spec.name));
+        found.push(at.key("shape").error("unknown-reference", format!("there is no mask \"{kind}\"{hint}"), Some(fix)));
+    } else if kind == "path" && own.d.is_none() {
+        let fix = "add SVG path data as `d`, or use another `shape`";
+        found.push(at.error("invalid-value", "a mask in the shape of a \"path\" needs `d`".into(), Some(fix.into())));
+    } else if kind != "path" && (own.d.is_some() || own.view.is_some()) {
+        let message = format!("`d` and `view` belong to the shape \"path\", not to \"{kind}\"");
+        found.push(at.error("invalid-value", message, Some("remove them, or use the shape \"path\"".into())));
     }
 }
 

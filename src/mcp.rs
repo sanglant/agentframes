@@ -385,7 +385,7 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "effects",
-            "Every effect, transition, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
+            "Every effect, transition, mask, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
             json!({ "word": { "type": "string" } }),
             &[],
             true,
