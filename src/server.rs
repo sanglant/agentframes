@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use crate::agents::{self, Program, Runs};
 use crate::app;
 use crate::project::film::Export;
-use crate::project::history::{Author, EditError, Store};
+use crate::project::history::{self, Author, EditError, Store};
 use crate::project::notes::{self, By, Desk};
 use crate::system;
 
@@ -78,6 +78,8 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     let listener = match port {
         Some(port) => TcpListener::bind((Ipv4Addr::LOCALHOST, port)).with_context(|| format!("port {port}"))?,
         None => (PORT..PORT + 20)
+            // Windows can keep whole ranges for itself; then any other will do.
+            .chain([0])
             .find_map(|port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok())
             .with_context(|| format!("no free port from {PORT} on"))?,
     };
@@ -91,9 +93,11 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     let mut output = std::io::stdout();
     let _ = writeln!(output, "The editor is at {url} - stop it with Ctrl+C.");
     if let Some(name) = &opener {
+        // Every shell of Windows takes `/`, and some read `\` as a sign of their own.
+        let place = if cfg!(windows) { format!("\"{}\"", system::as_written(&dir).unwrap_or_default()) } else { format!("{dir:?}") };
         let _ = writeln!(
             output,
-            "{name}: there the person can write notes to you. Wait for them with `agentframes notes {dir:?} --wait`, in the background: \
+            "{name}: there the person can write notes to you. Wait for them with `agentframes notes {place} --wait`, in the background: \
              it ends when they send some. Do them, answer each, and wait again."
         );
     }
@@ -147,6 +151,9 @@ impl Editor {
         let host = request.head.get("host").map(String::as_str).unwrap_or_default();
         ensure!(names.iter().any(|name| name == host), "this server is not \"{host}\"");
         if request.method == "GET" {
+            // They cannot read the answer, but on Windows even a look at `//host/folder` sends the login of the person there.
+            let is_foreign = request.path != "/" && request.head.get("sec-fetch-site").is_some_and(|site| site == "cross-site");
+            ensure!(!is_foreign, "this page may not ask for the film");
             return Ok(());
         }
         let origin = request.head.get("origin");
@@ -185,15 +192,10 @@ impl Editor {
                 return Ok(Answer { status: "200 OK", kind, body: (*text).into() });
             }
             ("GET", "/api/revision") => {
-                let revision = Store::open(dir)?.project()?.revision();
+                let revision = history::read(dir)?.1;
                 json!({ "notes": self.trace(&revision), "revision": revision })
             }
-            ("GET", "/api/film") => {
-                let mut told = app::get(dir, None)?;
-                told["template"] = app::get(dir, Some("template"))?["value"].take();
-                told["script"] = app::get(dir, Some("script"))?["value"].take();
-                told
-            }
+            ("GET", "/api/film") => app::film(dir)?,
             ("GET", "/api/check") => app::check(dir, word("output"))?,
             ("GET", "/api/boxes") => app::boxes(dir, word("output"), number("t").context("`t` is missing: seconds of the film")?)?,
             ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
@@ -237,7 +239,7 @@ impl Editor {
                 let body = body()?;
                 return self.draft(&body).or_else(|e| match body["base"].as_str() {
                     // Tried on a film that has changed meanwhile, it is late and not wrong.
-                    Some(base) if Store::open(dir)?.project()?.revision() != base => {
+                    Some(base) if history::read(dir)?.1 != base => {
                         Ok(Answer { status: "204 No Content", kind: "text/plain", body: Vec::new() })
                     }
                     _ => Err(e),
@@ -338,7 +340,7 @@ impl Editor {
     /// Differs whenever `notes` would answer something else. A change of the film can take a note its scene.
     fn trace(&self, revision: &str) -> String {
         let run = json!(*self.runs.lock().unwrap()).to_string();
-        let programs: Vec<&str> = Program::installed().into_iter().map(Program::key).collect();
+        let programs: Vec<&str> = Program::known().into_iter().map(Program::key).collect();
         let whole = format!("{revision} {} {} {run}", notes::trace(&self.dir), programs.join(" "));
         blake3::hash(whole.as_bytes()).to_hex()[..12].into()
     }
@@ -427,8 +429,8 @@ impl Editor {
             "sound" => ".agentframes/cache/sound",
             _ => return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))),
         };
-        let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']);
-        let opened = std::fs::File::open(self.dir.join(folder).join(file)).ok().filter(|_| is_plain);
+        let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']) && system::is_file_name(file);
+        let opened = is_plain.then(|| std::fs::File::open(self.dir.join(folder).join(file)).ok()).flatten();
         let Some(mut file) = opened else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
         let length = file.metadata()?.len();
         let asked = range.and_then(|range| range.strip_prefix("bytes=")?.split_once('-'));
@@ -448,12 +450,12 @@ impl Editor {
         let kind = if name.ends_with(".wav") { "audio/wav" } else { "video/mp4" };
         let status = if asked.is_some() { "206 Partial Content" } else { "200 OK" };
         let size = last - first + 1;
-        write!(
-            stream,
+        let head = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{length}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        )?;
+        );
+        stream.write_all(head.as_bytes())?;
         file.seek(SeekFrom::Start(first))?;
-        std::io::copy(&mut file.take(size), stream)?;
+        std::io::copy(&mut BufReader::with_capacity(256 << 10, file.take(size)), stream)?;
         Ok(())
     }
 }
@@ -530,8 +532,8 @@ fn send(stream: &mut &TcpStream, answer: Answer) -> Result<()> {
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes())?;
-    Ok(stream.write_all(&body)?)
+    // At once: a second small piece could wait until the first one is confirmed.
+    Ok(stream.write_all(&[head.as_bytes(), &body].concat())?)
 }
 
 #[cfg(test)]

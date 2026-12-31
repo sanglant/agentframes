@@ -5,7 +5,7 @@ use std::process::Command;
 
 use agentframes::render::{self, RenderOptions};
 use agentframes::{color, video};
-use common::{ffmpeg, film, pixel, TempDir};
+use common::{ffmpeg, film, link, pixel, TempDir, AWKWARD};
 use serde_json::{json, Value};
 
 fn options(encoder: &str) -> RenderOptions {
@@ -229,7 +229,7 @@ fn every_fault_is_named() {
 #[test]
 fn awkward_path() {
     let (film, fonts) = film(&movie(320, 180, scene(30, red_box()), json!([])));
-    let dir = fonts.join("Film \"Zażółć\" d'Arc");
+    let dir = fonts.join(AWKWARD);
     std::fs::create_dir(&dir).unwrap();
     std::fs::rename(fonts.join("Jost.ttf"), dir.join("Jost.ttf")).unwrap();
     let out = dir.join("out.mp4");
@@ -245,7 +245,8 @@ fn awkward_path() {
 }
 
 fn cli(args: &[&str], tmp: &Path) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_agentframes")).args(args).env("TMPDIR", tmp).output().unwrap();
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_agentframes")).args(args).env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp).output().unwrap();
     (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
 
@@ -429,18 +430,19 @@ fn output_over_a_source_refused() {
     let (film, dir) = film(&movie(320, 180, scene(30, layers), json!([])));
     make_clip(&dir.join("clip.mp4"), 320, 180, 30);
     picture_of("0x00ff00", &dir.join("pic.png"));
-    std::os::unix::fs::symlink(dir.join("clip.mp4"), dir.join("soft.mp4")).unwrap();
+    let has_link = link(&dir.join("clip.mp4"), &dir.join("soft.mp4"));
+    let is_there = |name: &&str| has_link || *name != "soft.mp4";
     std::fs::hard_link(dir.join("clip.mp4"), dir.join("hard.mp4")).unwrap();
     std::fs::create_dir(dir.join("sub")).unwrap();
     let before = |name: &str| std::fs::read(dir.join(name)).unwrap();
     let (clip, picture, font) = (before("clip.mp4"), before("pic.png"), before("Jost.ttf"));
     let mut o = options("x264");
     o.cache = Some(dir.join("cache"));
-    for name in ["clip.mp4", "sub/../clip.mp4", "soft.mp4", "hard.mp4", "pic.png", "Jost.ttf"] {
+    for name in ["clip.mp4", "sub/../clip.mp4", "soft.mp4", "hard.mp4", "pic.png", "Jost.ttf"].into_iter().filter(is_there) {
         let error = render::render(&film, dir.path(), &dir.join(name), &o).err().unwrap_or_else(|| panic!("{name} was overwritten"));
         assert!(error.to_string().contains("overwrite"), "{name}: {error}");
     }
-    for name in ["pic.png", "soft.mp4"] {
+    for name in ["pic.png", "soft.mp4"].into_iter().filter(is_there) {
         let error = render::still(&film, dir.path(), 0.0, &dir.join(name)).err().unwrap_or_else(|| panic!("{name} was overwritten"));
         assert!(error.to_string().contains("overwrite"), "{name}: {error}");
     }

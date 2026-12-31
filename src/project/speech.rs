@@ -100,7 +100,9 @@ impl Program {
     fn program(self) -> Result<PathBuf> {
         let file = self.about().file;
         let places = std::iter::once(self.folder()).chain(system::paths());
-        system::program_in(places, file).with_context(|| format!("there is no program `{file}`"))
+        let file = system::program_in(places, file).with_context(|| format!("there is no program `{file}`"))?;
+        // It may work in another folder than this one.
+        std::path::absolute(file).context("the path of the program")
     }
 
     fn models(self) -> Vec<PathBuf> {
@@ -139,7 +141,7 @@ impl Program {
         let found: Vec<String> = self.models().iter().filter_map(|path| Some(path.file_name()?.to_str()?.into())).collect();
         let missing = self.program().err().or_else(|| found.is_empty().then(|| anyhow::anyhow!("there is no model")));
         json!({ "id": self.key(), "name": name, "installed": missing.is_none(), "missing": missing.map(|e| e.to_string()), "models": found,
-            "folder": self.folder(), "program": file, "needs": models, "source": source, "download": download, "license": license,
+            "folder": self.folder(), "program": format!("{file}{}", std::env::consts::EXE_SUFFIX), "needs": models, "source": source, "download": download, "license": license,
             "word_times": has_times })
     }
 }
@@ -199,7 +201,7 @@ pub fn said(dir: &Path, path: &Path, language: &str, with: Program) -> Result<Sa
         Said { program: with, model: model_name, language, words: ordered(words, seconds), seconds, took: took.as_secs_f64(), memory };
     let part = part_of(&known, "");
     std::fs::write(&part, serde_json::to_string(&said)?)
-        .and_then(|()| system::rename(&part, &known))
+        .and_then(|()| system::settle(&part, &known))
         .with_context(|| known.display().to_string())?;
     Ok(said)
 }
@@ -246,7 +248,9 @@ impl Work<'_> {
         }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
         let mut c = system::command(self.program);
-        c.arg(self.model).arg(voices).args([self.language, &threads.to_string()]);
+        // Programs in C get their arguments in an old encoding on Windows, but any folder to work in.
+        let (model, voices) = (near(&mut c, self.model), near(&mut c, voices));
+        c.arg(model).arg(voices).args([self.language, &threads.to_string()]);
         let input: Vec<u8> = self.sound.iter().flat_map(|s| (f32::from(*s) / 32768.0).to_le_bytes()).collect();
         let (told, took, memory) = run(c, &input)?;
         let mut words = Vec::new();
@@ -277,7 +281,8 @@ impl Work<'_> {
         let mut c = system::command(self.program);
         // One word per piece, which gives every word a time.
         c.args(["-l", self.language, "-ml", "1", "-sow", "-np", "-oj", "-of"]).arg(files.0[0].with_extension(""));
-        c.arg("-m").arg(self.model).arg("-f").arg(&files.0[0]);
+        let model = near(&mut c, self.model);
+        c.arg("-m").arg(model).arg("-f").arg(&files.0[0]);
         let (_, took, memory) = run(c, &[])?;
         let text = std::fs::read(&answer).context("it wrote no answer")?;
         let answer: Answer = serde_json::from_str(&String::from_utf8_lossy(&text)).context("its answer cannot be read")?;
@@ -320,6 +325,13 @@ impl Work<'_> {
         let words = answers.iter().zip(&stretches).flat_map(|(answer, stretch)| spread(&answer.text, *stretch));
         Ok((words.collect(), took, memory))
     }
+}
+
+/// A file as a program is told it: on Windows by its name alone, from the folder where it lies.
+fn near(c: &mut Command, file: &Path) -> PathBuf {
+    let (Some(folder), Some(name)) = (file.parent().filter(|_| cfg!(windows)), file.file_name()) else { return file.into() };
+    c.current_dir(folder);
+    name.into()
 }
 
 /// Words over a time, each for as long as its letters are many.

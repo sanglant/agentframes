@@ -62,13 +62,14 @@ pub fn heard(dir: &Path, path: &Path) -> Result<Heard> {
     let hash = content_hash(&dir.join(CLIPS), path).with_context(|| path.display().to_string())?;
     let file = dir.join(FOLDER).join(format!("{hash}-{RECIPE}.json"));
     if let Some(known) = std::fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok()) {
+        system::touch(&file);
         return Ok(known);
     }
     let heard = hear(&decode_mono(path)?);
     std::fs::create_dir_all(dir.join(FOLDER)).with_context(|| FOLDER.to_string())?;
     let part = part_of(&file, "");
     let text = serde_json::to_string(&heard)?;
-    std::fs::write(&part, text).and_then(|()| system::rename(&part, &file)).with_context(|| file.display().to_string())?;
+    std::fs::write(&part, text).and_then(|()| system::settle(&part, &file)).with_context(|| file.display().to_string())?;
     Ok(heard)
 }
 

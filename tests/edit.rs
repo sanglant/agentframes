@@ -7,7 +7,7 @@ use std::process::Command;
 use agentframes::project::history::{Author, EditError, Entry, Store};
 use agentframes::project::ops::{apply, diff, Applied, Op, OpError};
 use agentframes::project::Project;
-use common::{small, write, TempDir};
+use common::{link, small, write, TempDir};
 use serde_json::{json, Value};
 
 const LOGO: &str = "template/layouts/card/elements/label";
@@ -997,12 +997,61 @@ fn standard_files_stay_standard() {
     }
 }
 
+/// The film is kept in memory for the next picture, but never longer than its files stay as they were.
+#[test]
+fn a_film_in_memory_follows_its_files() {
+    let dir = film(|_| {});
+    let read = || agentframes::project::history::read(dir.path()).unwrap();
+    let file = dir.join("script.json");
+    let since = |seconds: u64| {
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        ["script.json", "template.json"].iter().for_each(|name| {
+            std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(time).unwrap();
+        });
+    };
+    since(100);
+    let (first, own) = read();
+    assert_eq!((&read().1, &own), (&own, &revision(&dir)));
+    let entry = Store::open(dir.path()).unwrap().edit(&own, Author::Agent, vec![set("script/fps", json!(25))]).unwrap();
+    assert_eq!((read().1, &read().0.script["fps"]), (entry.revision, &json!(25)));
+    // As long as before, and written by hand at once after it.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("25", "24")).unwrap();
+    assert_eq!(read().0.script["fps"], 24);
+    std::fs::write(&file, text.replace("25", "50")).unwrap();
+    assert_eq!(read().0.script["fps"], 50);
+    since(50);
+    assert_eq!(read().0.script["fps"], 50);
+    std::fs::write(&file, "{").unwrap();
+    assert!(agentframes::project::history::read(dir.path()).is_err(), "a broken file is told and not hidden");
+    write(&first, dir.path());
+    assert_eq!(read().1, own);
+
+    let store = Store::open(dir.path()).unwrap();
+    let seen = |count| store.briefs(count).unwrap().iter().map(|brief| (brief.seq, brief.revision.clone())).collect::<Vec<_>>();
+    let whole: Vec<_> = store.recent(100).unwrap().into_iter().map(|entry| (entry.seq, entry.revision)).collect();
+    assert_eq!((seen(100), seen(100), seen(2)), (whole.clone(), whole.clone(), whole[whole.len() - 2..].to_vec()));
+}
+
+/// Programs on Windows begin a text with a mark that is no part of it.
+#[test]
+fn a_mark_before_the_text_is_no_part_of_it() {
+    let dir = film(|_| {});
+    let file = dir.join("script.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("\u{feff}{text}")).unwrap();
+    let entry = Store::open(dir.path()).unwrap().edit(&revision(&dir), Author::Agent, vec![set("script/fps", json!(25))]).unwrap();
+    assert_eq!(revision(&dir), entry.revision);
+}
+
 #[test]
 fn links_stay_links() {
     let dir = film(|_| {});
     let elsewhere = TempDir::new();
     std::fs::rename(dir.join("template.json"), elsewhere.join("shared.json")).unwrap();
-    std::os::unix::fs::symlink(elsewhere.join("shared.json"), dir.join("template.json")).unwrap();
+    if !link(&elsewhere.join("shared.json"), &dir.join("template.json")) {
+        return;
+    }
     let store = Store::open(dir.path()).unwrap();
     store
         .edit(&revision(&dir), Author::Agent, vec![set("template/tokens/colors/ink", json!("#000")), set("script/fps", json!(25))])

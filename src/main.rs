@@ -375,7 +375,7 @@ fn operations(file: &str) -> Result<Value> {
     } else {
         text = std::fs::read_to_string(file).with_context(|| file.to_string())?;
     }
-    serde_json::from_str(&text).context("the operations are not JSON")
+    serde_json::from_str(system::unmarked(&text)).context("the operations are not JSON")
 }
 
 /// The answer in words.

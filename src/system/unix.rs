@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::Ends;
@@ -77,6 +78,24 @@ pub fn own_file() -> io::Result<Vec<u8>> {
     std::fs::read("/proc/self/exe")
 }
 
+/// Whether a file that is there could be replaced now. Here an open one can.
+pub fn can_replace(_: &Path) -> bool {
+    true
+}
+
+/// Notes that a file was used, where the system does not do it.
+pub fn touch(_: &Path) {}
+
+/// Where the folders begin, if in several places.
+pub fn drives() -> Vec<String> {
+    Vec::new()
+}
+
+/// Whether a file is hidden although its name does not say so.
+pub fn is_hidden(_: &std::fs::DirEntry) -> bool {
+    false
+}
+
 /// The same for two names of one file.
 pub fn identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path).map(|data| (data.dev(), data.ino())).ok()
@@ -107,7 +126,9 @@ pub fn show(target: &OsStr) -> io::Result<()> {
 
 /// Whether this is a Linux inside of Windows, whose programs and logins are not those of Windows.
 pub fn is_wsl() -> bool {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|name| name.to_lowercase().contains("microsoft"))
+    static IS: LazyLock<bool> =
+        LazyLock::new(|| std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|name| name.to_lowercase().contains("microsoft")));
+    *IS
 }
 
 pub fn sync_folder(folder: &Path) -> io::Result<()> {

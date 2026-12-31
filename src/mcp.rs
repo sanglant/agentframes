@@ -155,7 +155,7 @@ impl Session {
 
 /// The film that a call is about.
 fn folder(project: Option<&Path>, arguments: &Value) -> Result<PathBuf> {
-    let given = arguments["project"].as_str().map(|given| project.map_or_else(|| PathBuf::from(given), |project| project.join(given)));
+    let given = arguments["project"].as_str().map(system::given).map(|given| project.map_or(given.clone(), |project| project.join(&given)));
     given.or_else(|| project.map(Path::to_path_buf)).context("`project` is missing: the folder of the film")
 }
 
@@ -356,7 +356,7 @@ fn tools(has_project: bool) -> Vec<Value> {
                 "name": { "type": "string", "description": "Name of the file; the name of the output without it" },
                 "fps": { "type": "number", "description": "Frames per second, such as 60; those of the film without it" },
                 "scale": { "type": "integer", "minimum": 1, "description": "2 turns 1920x1080 into 4K" },
-                "encoder": { "type": "string", "enum": ["x264-quick", "x264", "vaapi", "lossless"] },
+                "encoder": { "type": "string", "enum": if cfg!(windows) { json!(["x264-quick", "x264", "lossless"]) } else { json!(["x264-quick", "x264", "vaapi", "lossless"]) } },
             }),
             &[],
             false,
@@ -439,7 +439,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "get" => app::get(&dir, word("path"))?,
         "edit" => app::edit(&dir, word("base").context("`base` is missing")?, arguments["ops"].clone(), Author::Agent)?,
         "check" => app::check(&dir, output)?,
-        "import" => app::import(&dir, Path::new(word("file").context("`file` is missing")?))?,
+        "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?))?,
         "assets" => app::assets(&dir)?,
         "add_language" => app::add_language(&dir, word("name").context("`name` is missing")?, word("from"), Author::Agent)?,
         "add_format" => {

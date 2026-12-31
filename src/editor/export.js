@@ -21,7 +21,7 @@ function choose_(change) {
 async function lookInto(path) {
   const asked = S.askedPlace = path || "out";
   try { const told = await api(`/api/folders?path=${encodeURIComponent(asked)}`); if (S.askedPlace === asked) S.places = told; }
-  catch (e) { if (S.askedPlace === asked) S.places = { error: reason(e), folders: [], films: [] }; }
+  catch (e) { if (S.askedPlace === asked) S.places = { ...S.places, error: reason(e), folders: [], films: [] }; }
   render();
 }
 function openExport() {
@@ -46,14 +46,14 @@ function viewFolders() {
   const { places } = S;
   if (!places) return h("p", { class: "soft", role: "status" }, "Looking…");
   const go = path => choose_({ folder: path });
-  return h("div", { class: "folders" }, h("div", { class: "folderbar" }, h("button", { disabled: !places.parent, title: "One folder up", "aria-label": "One folder up", class: "icon", onclick: () => go(places.parent) }, icon("up")), h("span", { class: "mono cut grow", title: places.path }, places.path ?? S.askedPlace), places.home && h("button", { class: "link", onclick: () => go(places.home) }, "Home"), h("button", { class: "link", onclick: () => go("") }, "The film's folder")),
-    places.error ? h("p", { class: "fault" }, places.error) : h("ul", null, places.folders.map(name => h("li", { key: name }, h("button", { ondblclick: () => go(`${places.path.replace(/\/$/, "")}/${name}`), onclick: () => go(`${places.path.replace(/\/$/, "")}/${name}`) }, icon("folder"), h("span", { class: "cut" }, name)))), !places.folders.length && h("li", { key: "none", class: "soft" }, "No folders in here.")));
+  return h("div", { class: "folders" }, h("div", { class: "folderbar" }, h("button", { disabled: !places.parent, title: "One folder up", "aria-label": "One folder up", class: "icon", onclick: () => go(places.parent) }, icon("up")), h("span", { class: "mono cut grow", title: places.path }, places.path ?? S.askedPlace), places.home && h("button", { class: "link", onclick: () => go(places.home) }, "Home"), list(places.drives).map(drive => h("button", { key: drive, class: "link", onclick: () => go(drive) }, drive.slice(0, 2))), h("button", { class: "link", onclick: () => go("") }, "The film's folder")),
+    places.error ? h("p", { class: "fault" }, places.error) : h("ul", null, places.folders.map(name => h("li", { key: name }, h("button", { ondblclick: () => go(`${slashed(places.path).replace(/\/$/, "")}/${name}`), onclick: () => go(`${slashed(places.path).replace(/\/$/, "")}/${name}`) }, icon("folder"), h("span", { class: "cut" }, name)))), !places.folders.length && h("li", { key: "none", class: "soft" }, "No folders in here.")));
 }
 
 function viewExport() {
   const choice = exportChoice(), outs = S.film.outputs, wanted = outs.filter(out => choice.of === "all" || out.name === choice.of), errors = errorsIn(choice.of === "all" ? null : choice.of);
   const big = wanted.find(out => out.w), unsaved = [...S.drafts.values()].filter(draft => draft.state === "clash" || draft.problem).length;
-  const close = () => $("export").close(), size = scale => big ? `${big.w * scale} × ${big.h * scale}` : `${scale} ×`, names = exportNames(), there = names.filter(name => S.places?.films?.includes(name)), fault = nameFault(choice.name), rate = isRate(choice.fps) ? choice.fps : null;
+  const close = () => $("export").close(), size = scale => big ? `${big.w * scale} × ${big.h * scale}` : `${scale} ×`, names = exportNames(), alike = name => S.places?.drives ? name.toLowerCase() : name, there = names.filter(name => S.places?.films?.some(film => alike(film) === alike(name))), fault = nameFault(choice.name), rate = isRate(choice.fps) ? choice.fps : null;
   const head = h("div", { key: "top", class: "top" }, h("h2", null, "Export"), iconButton("x", "Close", { onclick: close }));
   if (isExporting()) {
     const share = shareOf(S.job), isWaiting = S.job && !S.job.export;
@@ -68,7 +68,7 @@ function viewExport() {
       S.exported.films.map(film => h("div", { key: film.file, class: "f" }, h("p", { class: "path mono" }, film.file), [film.subtitles, film.chapters].some(Boolean) && h("p", { class: "soft" }, `Beside it: ${[film.subtitles && "subtitles", film.chapters && "chapters"].filter(Boolean).join(" and ")}`))),
       h("div", { class: "acts" }, h("button", { onclick: () => api("/api/reveal", {}).catch(e => toast(`The folder could not be opened: ${reason(e)}`)) }, icon("folder"), "Open the folder"),
         h("button", { onclick: () => navigator.clipboard.writeText(S.exported.films.map(film => film.file).join("\n")).then(() => { S.copied = true; render(); }, () => toast("The browser did not allow copying")) }, S.copied ? [icon("ok"), "Copied"] : "Copy path"),
-        S.exported.films.length === 1 && S.exported.films[0].file.startsWith(`${S.film.dir}/out/`) && h("button", { onclick: () => open(`/films/out/${encodeURIComponent(fileName(S.exported.films[0].file))}`, "_blank") }, icon("play"), "Watch")),
+        S.exported.films.length === 1 && slashed(S.exported.films[0].file).startsWith(`${slashed(S.film.dir)}/out/`) && h("button", { onclick: () => open(`/films/out/${encodeURIComponent(fileName(slashed(S.exported.films[0].file)))}`, "_blank") }, icon("play"), "Watch")),
       S.exported.revision !== S.film.revision && h("p", { style: "color:var(--warn)" }, "The film has changed since this export.")),
     S.exportError && h("div", { key: "failed", class: "f", role: "alert" }, h("b", { class: "fault" }, "The export did not work"),
       h("p", null, S.exportError.error === "invalid_film" ? plural(list(S.exportError.details).filter(finding => finding.severity === "error").length, "error") + " in the film." : S.exportError.message)),

@@ -63,8 +63,9 @@ impl<T: Clone> Kept<T> {
 /// Bytes that the frames of all videos may take together, and one run of frames read ahead.
 const FRAMES: usize = 512 << 20;
 const AHEAD: usize = 120 << 20;
-/// How long a program that is far enough ahead waits for more to be wanted, before it is stopped.
-const REST: Duration = Duration::from_secs(5);
+/// How long a program that is far enough ahead waits for more to be wanted, before it is stopped. On Windows nobody can move or
+/// replace the video as long.
+const REST: Duration = Duration::from_millis(if cfg!(windows) { 1000 } else { 5000 });
 /// Frames read before the wanted one when somebody goes backwards.
 const BACK: usize = 20;
 
@@ -100,7 +101,7 @@ static LIVE: LazyLock<(Mutex<Frames>, Condvar)> = LazyLock::new(Default::default
 /// it are read ahead, so that the next ones are there when they are asked for.
 pub fn frame<O>(path: &Path, how: &str, n: usize, size: usize, open: O) -> Result<Arc<Vec<u8>>>
 where
-    O: Fn(usize) -> Result<(Child, ChildStdout)> + Send + 'static,
+    O: Fn(usize) -> Result<(Child, ChildStdout)> + Send + Clone + 'static,
 {
     let reel = Reel { path: path.to_path_buf(), stamp: stamp(path), how: how.into() };
     let ahead = (AHEAD / size.max(1)).clamp(2, 45);
@@ -132,15 +133,19 @@ where
             let from = (from..n).find(|at| !all.kept.contains_key(&(reel.clone(), *at))).unwrap_or(n);
             let reader = Reader { number: clock, next: from, end: n + ahead };
             all.readers.insert(reel.clone(), reader);
-            let (child, pipe) = match open(from) {
-                Ok(opened) => opened,
+            // Starting a program takes long on Windows, and others want frames meanwhile that are there already.
+            let (reel, open) = (reel.clone(), open.clone());
+            std::thread::spawn(move || match open(from) {
+                Ok((child, pipe)) => read(&reel, clock, child, pipe, size),
                 Err(e) => {
-                    all.readers.remove(&reel);
-                    return Err(e);
+                    let mut all = LIVE.0.lock().unwrap();
+                    if all.readers.get(&reel).is_some_and(|reader| reader.number == clock) {
+                        all.readers.remove(&reel);
+                        all.failed.insert(reel, (from, format!("{e:#}")));
+                    }
+                    LIVE.1.notify_all();
                 }
-            };
-            let reel = reel.clone();
-            std::thread::spawn(move || read(&reel, clock, child, pipe, size));
+            });
         }
         all = told.wait(all).unwrap();
     }

@@ -17,7 +17,7 @@ use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
 use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt};
 use crate::project::grow;
-use crate::project::history::{Author, EditError, Entry, Store};
+use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
 use crate::project::ops::{apply, Op};
@@ -34,7 +34,7 @@ const STARTER: [(&str, &str); 2] =
     [("script.json", include_str!("project/starter/script.json")), ("template.json", include_str!("project/starter/template.json"))];
 
 fn open(dir: &Path) -> Result<Project> {
-    Store::open(dir)?.project()
+    Ok(history::read(dir)?.0)
 }
 
 /// The outputs of this name, or all of them.
@@ -87,7 +87,7 @@ pub fn create(dir: &Path) -> Result<Value> {
 
 /// Whether nothing lies in a folder, apart from what git and other tools keep there.
 pub fn is_empty(dir: &Path) -> bool {
-    let is_hidden = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with('.');
+    let is_hidden = |entry: &std::fs::DirEntry| entry.file_name().to_string_lossy().starts_with('.') || system::is_hidden(entry);
     std::fs::read_dir(dir).map_or(true, |mut entries| entries.all(|entry| entry.is_ok_and(|entry| is_hidden(&entry))))
 }
 
@@ -121,6 +121,14 @@ pub fn get(dir: &Path, path: Option<&str>) -> Result<Value> {
         Some(path) => Ok(json!({ "revision": p.revision(), "path": path, "value": p.value(path)? })),
         None => outline(&p),
     }
+}
+
+/// All of the film that the editor shows, of one revision.
+pub fn film(dir: &Path) -> Result<Value> {
+    let p = open(dir)?;
+    let mut told = outline(&p)?;
+    (told["template"], told["script"]) = (p.template, p.script);
+    Ok(told)
 }
 
 fn outline(p: &Project) -> Result<Value> {
@@ -348,6 +356,10 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
     }
     let into: PathBuf = into.map_or_else(|| p.dir.join("out"), Path::to_path_buf);
     let files = outputs.iter().map(|output| target(&p, &into, output, how, outputs.len() > 1, other_fps)).collect::<Result<Vec<_>>>()?;
+    // Before the work: at its end the old film could not give way to the new one.
+    if let Some(held) = files.iter().find(|file| file.is_file() && !system::can_replace(file)) {
+        bail!("another program has {} open; close it there first, or choose another name", held.display());
+    }
     let mut films = Vec::new();
     let mut later: Vec<Finding> = Vec::new();
     let frames =
@@ -378,7 +390,7 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
     let name = match how.name.as_deref().map(|name| name.trim().trim_end_matches(".mp4").trim()) {
         Some(name) => {
             let is_plain = !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', '\0']) && name.len() <= 200;
-            ensure!(is_plain, "\"{name}\" cannot be the name of a file");
+            ensure!(is_plain && system::is_file_name(&format!("{name}.mp4")), "\"{name}\" cannot be the name of a file");
             if is_one_of_many {
                 format!("{name}-{}", output.name)
             } else {
@@ -388,7 +400,10 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
         None => fps.map_or_else(|| output.name.clone(), |fps| format!("{}-{fps}fps", output.name)),
     };
     let file = into.join(format!("{name}.mp4"));
-    let is_same = |src: &str| matches!((system::full(&p.dir.join(src)), system::full(&file)), (Ok(a), Ok(b)) if a == b);
+    let own = system::full(&file).ok();
+    // Any text can stand there, and Windows looks for some of them in the network.
+    let is_near = |src: &str| !cfg!(windows) || src.to_lowercase().ends_with(".mp4");
+    let is_same = |src: &str| own.is_some() && is_near(src) && system::full(&p.dir.join(src)).ok() == own;
     let mut sources = Vec::new();
     texts(&p.script, &mut sources);
     texts(&p.template, &mut sources);
@@ -415,7 +430,7 @@ pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
     let mut names: Vec<String> = std::fs::read_dir(&folder)
         .with_context(|| folder.display().to_string())?
         .flatten()
-        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| entry.path().is_dir() && !system::is_hidden(entry))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| !name.starts_with('.'))
         .collect();
@@ -423,10 +438,15 @@ pub fn folders(dir: &Path, path: Option<&str>) -> Result<Value> {
     let films: Vec<String> = std::fs::read_dir(&folder)?
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".mp4") && !name.starts_with('.'))
+        .filter(|name| (name.ends_with(".mp4") || cfg!(windows) && name.to_lowercase().ends_with(".mp4")) && !name.starts_with('.'))
         .collect();
     let home = system::home();
-    Ok(json!({ "path": folder, "parent": folder.parent(), "home": home, "folders": names, "films": films }))
+    let mut told = json!({ "path": folder, "parent": folder.parent(), "home": home, "folders": names, "films": films });
+    let drives = system::drives();
+    if !drives.is_empty() {
+        told["drives"] = json!(drives);
+    }
+    Ok(told)
 }
 
 /// A folder as a person writes it: `~` is home, and a path without a start begins at the film's folder.
@@ -436,8 +456,8 @@ pub fn place(dir: &Path, path: &str) -> PathBuf {
     match (path.strip_prefix('~'), home) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(std::path::is_separator) => {
             home.join(rest.trim_start_matches(std::path::is_separator))
-        },
-        _ => dir.join(path),
+        }
+        _ => dir.join(system::given(path)),
     }
 }
 
@@ -494,14 +514,14 @@ pub fn change(dir: &Path, seq: u64) -> Result<Value> {
 pub fn history(dir: &Path, since: Option<&str>, count: usize) -> Result<Value> {
     let store = Store::open(dir)?;
     let entries = match since {
-        Some(revision) => store.since(revision)?,
-        None => store.recent(count.min(1000))?,
+        Some(revision) => store.since(revision)?.into_iter().map(Brief::from).collect(),
+        None => store.briefs(count.min(1000))?,
     };
-    let told = |entry: &Entry| {
-        let Entry { seq, revision, author, at, ops, touched, undoes, .. } = entry;
+    let told = |entry: &Brief| {
+        let Brief { seq, revision, author, at, ops, touched, undoes } = entry;
         json!({ "seq": seq, "revision": revision, "author": author, "at": at, "ops": ops, "touched": touched, "undoes": undoes })
     };
-    Ok(json!({ "revision": store.project()?.revision(), "changes": entries.iter().map(told).collect::<Vec<_>>() }))
+    Ok(json!({ "revision": history::read(dir)?.1, "changes": entries.iter().map(told).collect::<Vec<_>>() }))
 }
 
 // ---------- What a film can use
@@ -870,7 +890,10 @@ pub fn wait_for_notes(dir: &Path, name: &str, until: Option<Instant>, is_over: &
         if is_over() {
             return Ok(None);
         }
-        let taken = {
+        // A letter comes whole, so there is no need to keep others from the desk to see that there is none.
+        let taken = if !notes::has_letter(dir) {
+            None
+        } else {
             let desk = Desk::open(dir)?;
             let letter = desk.letter();
             if letter.is_some() {

@@ -79,20 +79,24 @@ impl Program {
     fn file(self) -> Option<PathBuf> {
         // The installer of Claude Code for Windows leaves its folder out of the `PATH` and says so in a line that is easy to miss.
         let own = system::home().filter(|_| cfg!(windows)).map(|home| home.join(".local").join("bin"));
-        system::program_in(system::paths().into_iter().chain(own), self.key())
+        // The `PATH` of a Linux inside of Windows goes on with the one of Windows. A program from there does not see this one or the
+        // film under their names, and to look into these folders takes long.
+        let is_near = |folder: &PathBuf| !(system::is_wsl() && is_drive_of_windows(folder));
+        system::program_in(system::paths().into_iter().filter(is_near).chain(own), self.key())
     }
 
     pub fn installed() -> Vec<Program> {
+        PROGRAMS.into_iter().filter(|program| program.file().is_some()).collect()
+    }
+
+    /// The same as it was at most `FRESH` ago.
+    pub fn known() -> Vec<Program> {
         static KNOWN: Mutex<Option<(Instant, Vec<Program>)>> = Mutex::new(None);
         let mut known = KNOWN.lock().unwrap();
-        match known.as_ref().filter(|(at, _)| at.elapsed() < FRESH) {
-            Some((_, programs)) => programs.clone(),
-            None => {
-                let programs: Vec<Program> = PROGRAMS.into_iter().filter(|program| program.file().is_some()).collect();
-                *known = Some((Instant::now(), programs.clone()));
-                programs
-            }
+        if known.as_ref().is_none_or(|(at, _)| at.elapsed() >= FRESH) {
+            *known = Some((Instant::now(), Program::installed()));
         }
+        known.as_ref().map(|(_, programs)| programs.clone()).unwrap_or_default()
     }
 
     pub fn named(key: &str) -> Result<Program> {
@@ -218,6 +222,12 @@ impl Program {
             },
         }
     }
+}
+
+/// `/mnt/c/...`
+fn is_drive_of_windows(folder: &Path) -> bool {
+    let rest = folder.to_str().and_then(|folder| folder.strip_prefix("/mnt/")).unwrap_or_default();
+    rest.split('/').next().is_some_and(|drive| drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic())
 }
 
 /// A step of the work in words, `None` for what only the program itself needs.
@@ -604,6 +614,22 @@ mod tests {
                 failed("no quota")
             ]
         );
+    }
+
+    #[test]
+    fn a_step_names_a_file_of_windows() {
+        assert_eq!(step("Read", &json!({ "file_path": r"C:\Users\Ann\film\plan.md" })).unwrap(), "Reads plan.md");
+        assert_eq!(
+            ["/mnt/c/Users/me/npm", "/mnt/c", "/mnt/data/bin", "/usr/bin"].map(|folder| is_drive_of_windows(Path::new(folder))),
+            [true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn who_is_not_logged_in_learns_where_to_do_it() {
+        let told = advised(Program::Claude, "Not logged in · Please run /login".into());
+        assert!(told.contains("run `claude`") && told.contains("terminal") && told.contains("Not logged in"), "{told}");
+        assert_eq!(advised(Program::Claude, "usage limit".into()), "usage limit");
     }
 
     #[test]

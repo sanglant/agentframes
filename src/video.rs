@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -14,6 +14,7 @@ use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
 use crate::live;
 use crate::model::{Film, Reel, VideoLayer};
+use crate::project::media::part_of;
 use crate::system::{self, widen};
 use crate::tiles::Tiles;
 
@@ -87,19 +88,19 @@ pub fn glance(path: &Path) -> Result<Media> {
 
 /// The editor asks for the same files again with every picture, so what ffprobe said is kept until a file changes.
 fn look(path: &Path, counts: bool) -> Result<Media> {
-    type Known = HashMap<(PathBuf, bool), ((u64, SystemTime), Media)>;
-    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+    type Told = Option<((u64, SystemTime), bool, Media)>;
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<Told>>>>> = LazyLock::new(Mutex::default);
     let stamp = std::fs::metadata(path).and_then(|metadata| Ok((metadata.len(), metadata.modified()?)));
-    let key = (path.to_path_buf(), counts);
-    if let (Ok(stamp), Some((known, media))) = (&stamp, KNOWN.lock().unwrap().get(&key)) {
-        if known == stamp {
-            return Ok(media.clone());
-        }
+    let Ok(stamp) = stamp else { return ask(path, counts) };
+    let known = KNOWN.lock().unwrap().entry(path.to_path_buf()).or_default().clone();
+    // Others that ask for the same file meanwhile wait for this answer, and need no program of their own.
+    let mut known = known.lock().unwrap();
+    // An answer with the frames counted is one for a glance, too.
+    if let Some((_, _, media)) = known.as_ref().filter(|(at, counted, _)| *at == stamp && (*counted || !counts)) {
+        return Ok(media.clone());
     }
     let media = ask(path, counts)?;
-    if let Ok(stamp) = stamp {
-        KNOWN.lock().unwrap().insert(key, (stamp, media.clone()));
-    }
+    *known = Some((stamp, counts, media.clone()));
     Ok(media)
 }
 
@@ -262,12 +263,13 @@ pub struct Player {
     child: Child,
     pipe: ChildStdout,
     size: (usize, usize),
+    pixels: Vec<u8>,
 }
 
 impl Player {
     pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
         let (child, pipe) = Self::start(src, reel.matrix, first, fps, false)?;
-        Ok(Player { child, pipe, size: reel.size })
+        Ok(Player { child, pipe, size: reel.size, pixels: vec![0; reel.size.0 * reel.size.1 * 4] })
     }
 
     /// One frame, which may still be in memory.
@@ -296,10 +298,8 @@ impl Player {
     }
 
     pub fn frame(&mut self) -> Result<Image> {
-        let (w, h) = self.size;
-        let mut pixels = vec![0; w * h * 4];
-        self.pipe.read_exact(&mut pixels).context("a video ended before the scene")?;
-        picture(&pixels, self.size)
+        self.pipe.read_exact(&mut self.pixels).context("a video ended before the scene")?;
+        picture(&self.pixels, self.size)
     }
 }
 
@@ -372,6 +372,7 @@ impl Encoder {
         Ok(match name {
             "x264" => Encoder::X264("medium".into()),
             "x264-quick" => Encoder::Quick,
+            "vaapi" if cfg!(windows) => bail!("vaapi exists only on Linux; use x264-quick"),
             "vaapi" => Encoder::Vaapi,
             "lossless" => Encoder::Lossless,
             "null" => Encoder::Null,
@@ -475,15 +476,16 @@ pub fn mix_audio(film: &Film, base: &Path, out: &Path) -> Result<()> {
         let inputs: String = (0..film.audio.len()).map(|i| format!("[a{i}]")).collect();
         graph += &format!("{inputs}amix=inputs={}:normalize=0,apad,atrim=end={seconds}", film.audio.len());
     }
-    let part = out.with_extension("part.m4a");
+    let part = part_of(out, ".m4a");
     c.args(["-filter_complex", &graph, "-c:a", "aac", "-b:a", "192k"]).arg(&part);
     run(c, "audio mix").inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    system::rename(&part, out)?;
+    system::settle(&part, out)?;
     Ok(())
 }
 
 pub fn concat(segments: &[PathBuf], audio: &Path, out: &Path) -> Result<()> {
-    let list = segments.first().context("no segments to join")?.with_extension(format!("{}.txt", std::process::id()));
+    let list = segments.first().context("no segments to join")?;
+    let list = part_of(list, ".txt");
     let mut lines = String::new();
     for segment in segments {
         // Inside the list's quotes, an apostrophe has to close them, stand escaped and open them again.
@@ -494,7 +496,8 @@ pub fn concat(segments: &[PathBuf], audio: &Path, out: &Path) -> Result<()> {
     c.args(["-f", "concat", "-safe", "0", "-i"]).arg(&list).arg("-i").arg(audio);
     c.args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart"]).arg(literal(out));
     let joined = run(c, "concat");
-    std::fs::remove_file(list)?;
+    // One that stays is cleared away later and is no reason to lose the film.
+    let _ = system::remove(&list);
     joined
 }
 

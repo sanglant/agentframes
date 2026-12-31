@@ -238,22 +238,24 @@ fn bad_voice_files_are_errors() {
         std::fs::write(dir.join(name), text).unwrap();
     }
     let error = |voice: Value| format!("{:#}", voice::load(dir.path(), &voice_of(voice)).unwrap_err());
+    // In the words of the system, and in its language.
+    let gone = std::fs::metadata(dir.join("absent.json")).unwrap_err().to_string();
     let alone = [
-        ("absent.json", "No such file"),
+        ("absent.json", gone.as_str()),
         ("broken.json", "EOF"),
         ("lengths.json", "differ in length"),
         ("base64.json", "not base64"),
-        ("noise.json", "Failed to read"),
+        ("noise.json", "Failed to "),
         ("empty.json", "no audio"),
         ("backwards.json", "backwards"),
-        ("absent.wav", "No such file"),
+        ("absent.wav", &gone),
         ("picture.mp4", "no audio"),
     ];
     for (name, wrong) in alone {
         let message = error(json!({ "src": name }));
         assert!(message.contains(name) && message.contains(wrong), "{name}: {message}");
     }
-    let timed = [("absent.json", "No such file"), ("overlap.json", "backwards"), ("inverted.json", "backwards"), ("shape.json", "invalid")];
+    let timed = [("absent.json", gone.as_str()), ("overlap.json", "backwards"), ("inverted.json", "backwards"), ("shape.json", "invalid")];
     for (name, wrong) in timed {
         let message = error(json!({ "src": "vo.wav", "timings": name }));
         assert!(message.contains(name) && message.contains(wrong), "{name}: {message}");

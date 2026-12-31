@@ -1,21 +1,25 @@
 //! Windows.
 
 use std::ffi::OsStr;
+use std::fs::FileTimes;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, GetLogicalDrives, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+};
 use windows_sys::Win32::System::Console::GetConsoleCP;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -90,9 +94,7 @@ pub fn start(command: &mut Command, ends: Ends) -> io::Result<(Child, Group)> {
     limits.BasicLimitInformation.LimitFlags =
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | if ends == Ends::Alone { JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK } else { 0 };
     let size = size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-    told(unsafe {
-        SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size)
-    })?;
+    told(unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size) })?;
     // It stands still until it belongs to the job, or what it starts at once would not.
     let mut child = command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn()?;
     let begun = told(unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) }).and_then(|()| resume(child.id()));
@@ -170,10 +172,39 @@ pub fn own_file() -> io::Result<Vec<u8>> {
     std::fs::read(std::env::current_exe()?)
 }
 
+/// Whether a file that is there could be replaced now, or a player or another program holds it.
+pub fn can_replace(file: &Path) -> bool {
+    let held = [ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION].map(|code| Some(code as i32));
+    patiently(|| std::fs::OpenOptions::new().access_mode(DELETE).open(file)).map_or_else(|e| !held.contains(&e.raw_os_error()), |_| true)
+}
+
+/// Notes that a file was used. Windows does not on most computers, and what was not used for long is cleared away.
+pub fn touch(file: &Path) {
+    let now = SystemTime::now();
+    let is_known = |used: SystemTime| now.duration_since(used).is_ok_and(|age| age < Duration::from_secs(600));
+    if !std::fs::metadata(file).and_then(|data| data.accessed()).is_ok_and(is_known) {
+        let opened = std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(file);
+        // It only keeps a file longer.
+        let _ = opened.and_then(|file| file.set_times(FileTimes::new().set_accessed(now)));
+    }
+}
+
+/// `C:\` and the like.
+pub fn drives() -> Vec<String> {
+    // SAFETY: only asks.
+    let there = unsafe { GetLogicalDrives() };
+    (b'A'..=b'Z').filter(|letter| there >> (letter - b'A') & 1 == 1).map(|letter| format!("{}:\\", letter as char)).collect()
+}
+
+/// Whether a file is hidden although its name does not say so.
+pub fn is_hidden(entry: &std::fs::DirEntry) -> bool {
+    entry.metadata().is_ok_and(|data| data.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0)
+}
+
 /// The same for two names of one file.
 pub fn identity(path: &Path) -> Option<(u64, u64)> {
-    // No access is needed to ask, so a file that another program writes can be asked about, too.
-    let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
+    // No access is needed to ask, so a file that another program writes can be asked about, too. The flag also opens folders.
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
     // SAFETY: the structure is plain numbers that the call fills.
     unsafe {
         let mut found: BY_HANDLE_FILE_INFORMATION = zeroed();

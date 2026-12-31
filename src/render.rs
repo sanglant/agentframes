@@ -13,6 +13,7 @@ use skia_safe::{Image, Rect};
 use crate::draw::{Assets, Shared, LARGEST};
 use crate::frame::{self, SceneRenderer};
 use crate::model::{self, Film, Font, Scene};
+use crate::project::media::part_of;
 use crate::system;
 use crate::video::{self, Encoder};
 
@@ -192,10 +193,11 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
         let hit = chunk.file.exists();
         let mut painted = 0;
         if !hit {
-            let part = chunk.file.with_extension("part.mp4");
+            let part = part_of(&chunk.file, ".mp4");
             painted = draw(chunk, &part).inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-            system::rename(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
+            system::settle(&part, &chunk.file).with_context(|| format!("saving {}", chunk.file.display()))?;
         } else {
+            system::touch(&chunk.file);
             done(chunk.frames.len());
         }
         log.lock().unwrap().push((chunk.scene, hit, painted, started.elapsed().as_secs_f64()));
@@ -205,6 +207,8 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
         scope.spawn(|| {
             if !audio.exists() {
                 failure.watch(|| video::mix_audio(film, base, &audio));
+            } else {
+                system::touch(&audio);
             }
         });
         for _ in 0..jobs.min(order.len()) {

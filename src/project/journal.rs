@@ -63,10 +63,14 @@ impl Target<'_> {
     /// a program that saves in that instant is the one thing that could still be overwritten.
     fn swap(&self, expected: &str) -> Result<(), Failure> {
         step()?;
-        if self.text().as_deref() != Some(expected) {
+        // Looked at anew with each try, where another program can hold the file for a moment.
+        let is_done = system::patiently(|| match self.text().as_deref() == Some(expected) {
+            true => fs::rename(&self.part, &self.path).map(|()| true),
+            false => Ok(false),
+        })?;
+        if !is_done {
             return Err(Failure::Changed);
         }
-        system::rename(&self.part, &self.path)?;
         step()?;
         Ok(sync_folder(&self.path)?)
     }

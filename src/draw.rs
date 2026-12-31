@@ -120,7 +120,11 @@ pub fn load_image(base: &Path, src: &str) -> Result<Image> {
 
 /// An SVG and its own size.
 pub fn load_svg(base: &Path, src: &str) -> Result<(svg::Dom, skia_safe::Size)> {
-    let dom = svg::Dom::from_bytes(&read(base, src)?, FontMgr::default()).ok().with_context(|| format!("{src}: not an SVG"))?;
+    let text = read(base, src)?;
+    // To look through the fonts of the system takes longer than all the rest, and most drawings hold no text.
+    let has_text = text.as_bytes().windows(5).any(|five| five == b"<text" || five.starts_with(b":text"));
+    let fonts = if has_text { FontMgr::default() } else { FontMgr::empty() };
+    let dom = svg::Dom::from_bytes(&text, fonts).ok().with_context(|| format!("{src}: not an SVG"))?;
     let own = dom.root().intrinsic_size();
     anyhow::ensure!(own.width > 0.0 && own.height > 0.0, "{src}: the SVG has no size of its own; give it width and height");
     Ok((dom, own))

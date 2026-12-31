@@ -105,6 +105,8 @@ const clamp = (value, least, most) => Math.min(Math.max(value, least), Math.max(
 const ms = seconds => Math.round(seconds * 1000) / 1000;
 const px = value => Math.round(value * 10) / 10;
 const fileName = src => String(src ?? "").split("/").pop();
+/** A path of this computer, which has `\\` on Windows and is otherwise compared and cut as text. */
+const slashed = path => /^([A-Za-z]:|\\\\)/.test(path ?? "") ? path.replaceAll("\\", "/") : path;
 const nameOf = name => name[0].toUpperCase() + name.slice(1).replace(/[_-]/g, " ");
 const cutText = (text, longest) => text.length > longest ? text.slice(0, longest - 1) + "…" : text;
 

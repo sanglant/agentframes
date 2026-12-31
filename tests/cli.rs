@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 use agentframes::project::Project;
 use agentframes::video;
-use common::{ffmpeg, small, write, TempDir};
+use common::{ffmpeg, small, write, TempDir, AWKWARD};
 use serde_json::{json, Value};
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_agentframes");
@@ -28,7 +28,7 @@ fn told(args: &[&str], input: &str, code: i32) -> Value {
 
 /// A new film in a folder whose name needs care.
 fn film(dir: &TempDir) -> String {
-    let folder = dir.join("Film \"Zażółć\" d'Arc");
+    let folder = dir.join(AWKWARD);
     told(&["new", folder.to_str().unwrap(), "--json"], "", 0);
     folder.to_str().unwrap().into()
 }

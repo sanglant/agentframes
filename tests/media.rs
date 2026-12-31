@@ -1,7 +1,6 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentframes::model::{Ease, Film, Prop, Scene, Tween, VideoLayer};
@@ -334,7 +333,7 @@ fn cached() {
     let job = job("in.mp4", 0.0, 15, (160, 90));
     let first = prepared(&dir, &job, 30.0);
     let file = dir.join(&first.src);
-    let stamp = |p: &Path| std::fs::metadata(p).map(|m| (m.ino(), m.mtime(), m.mtime_nsec())).unwrap();
+    let stamp = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
     let before = stamp(&file);
     assert_eq!(prepared(&dir, &job, 30.0).src, first.src);
     assert_eq!(stamp(&file), before);

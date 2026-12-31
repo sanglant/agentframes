@@ -285,6 +285,8 @@ document.onkeydown = e => {
   if (mod && key === "i" && !e.shiftKey) return done(() => { S.side = "media"; $("files").click(); render(); });
   if (mod && !isTyping && (key === "z" || key === "y")) return done(() => key === "y" || e.shiftKey ? redo() : undo());
   if (isTyping) return;
+  // On a keyboard with AltGr, Windows makes a letter such as "ć" of Ctrl+Alt+C.
+  if (navigator.platform.startsWith("Win") && e.getModifierState("AltGraph") && ["KeyC", "KeyV"].includes(e.code) && S.mode !== "script" && total()) return done(() => e.code === "KeyC" ? copyLook() : pasteLook());
   if (e.key === "?") return done(openHelp);
   if (!mod && !e.altKey && (key === "1" || key === "2")) return done(() => setMode(key === "1" ? "script" : "montage"));
   if (S.mode === "script" && key === "c" && !mod && !e.altKey) return done(() => $(`new-${S.sel ?? ""}`)?.focus());

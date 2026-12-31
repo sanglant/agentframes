@@ -3,9 +3,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 
 use agentframes::model::Film;
 use agentframes::project::Project;
+use agentframes::system;
 
 pub struct TempDir(PathBuf);
 
@@ -15,7 +17,8 @@ impl TempDir {
         let name = format!("af-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
         let dir = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
+        // As the program tells it, which on Windows can be longer than what the system calls the folder for such files.
+        TempDir(system::full(&dir).unwrap())
     }
 
     pub fn path(&self) -> &Path {
@@ -29,7 +32,44 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // On Windows a program that was just ended can hold its files a moment longer.
+        let _ = system::patiently(|| std::fs::remove_dir_all(&self.0));
+    }
+}
+
+/// The name of a folder that needs care everywhere it is written.
+pub const AWKWARD: &str = if cfg!(windows) { "Film 'Zażółć' & Co d'Arc" } else { "Film \"Zażółć\" d'Arc" };
+
+/// Makes a link, unless this person may not make one, as usual on Windows.
+pub fn link(to: &Path, from: &Path) -> bool {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, from).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(to, from) {
+        eprintln!("without a link: {e}");
+        return false;
+    }
+    true
+}
+
+/// Puts a stand-in for a program into a folder; `stand_in.rs` tells as what. On Windows npm starts programs from a `.cmd` file.
+pub fn stand_in(folder: &Path, name: &str, what: &str, is_from_npm: bool) {
+    static MADE: LazyLock<(TempDir, PathBuf)> = LazyLock::new(|| {
+        let dir = TempDir::new();
+        let (source, file) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/stand_in.rs"), dir.join("made.exe"));
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let made = Command::new(compiler).args(["--edition", "2021", "-o"]).arg(&file).arg(source).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        (dir, file)
+    });
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join(format!("{name}.do")), format!("{what}\n{}", env!("CARGO_BIN_EXE_agentframes"))).unwrap();
+    if cfg!(windows) && is_from_npm {
+        std::fs::copy(&MADE.1, folder.join(format!("{name}-own.exe"))).unwrap();
+        std::fs::write(folder.join(name), "#!/bin/sh\nexit 9\n").unwrap();
+        std::fs::write(folder.join(format!("{name}.cmd")), format!("@ECHO off\r\n\"%~dp0\\{name}-own.exe\" %*\r\n")).unwrap();
+    } else {
+        std::fs::copy(&MADE.1, folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).unwrap();
     }
 }
 

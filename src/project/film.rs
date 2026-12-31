@@ -17,6 +17,7 @@ use crate::draw::load_image;
 use crate::model::{AudioClip, Film};
 use crate::render::{self, RenderOptions, RenderReport};
 use crate::system;
+use crate::video::Encoder;
 
 /// Seconds. The sound of a film is mixed in memory, and a longer one is most likely a slip.
 const LONGEST: f64 = 3600.0;
@@ -244,6 +245,8 @@ pub fn export(
     how: &Export,
     done: &(dyn Fn(usize) + Sync),
 ) -> Result<(RenderReport, Vec<Finding>)> {
+    // Before clips and sounds are prepared for nothing.
+    Encoder::parse(&how.encoder)?;
     let mut found = super::review::check(p, std::slice::from_ref(output));
     if has_errors(&found) {
         return Err(refused(found));

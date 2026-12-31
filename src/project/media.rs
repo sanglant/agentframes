@@ -21,7 +21,7 @@ use crate::video::{self, Matrix, Media};
 pub(super) const CLIPS: &str = ".agentframes/cache/clips";
 /// Goes into every key: raise it when the same job would give other pixels.
 const RECIPE: u32 = 2;
-const AT_ONCE: usize = 4;
+pub(super) const AT_ONCE: usize = 4;
 /// From this zoom on, a source finer than its box is worth a working copy of twice the size.
 const CLOSE: f32 = 1.25;
 /// Formats that name no place for a time: ffmpeg's seek can land frames after the wanted one.
@@ -183,7 +183,7 @@ fn findings(job: &ClipJob, made: Result<(u32, Option<String>)>) -> Vec<Finding> 
 }
 
 /// Does the work for every job, a few at a time.
-fn each<T: Send + Sync>(jobs: &[ClipJob], work: impl Fn(&ClipJob) -> Result<T> + Sync) -> Vec<Result<T>> {
+pub(super) fn each<J: Sync, T: Send + Sync>(jobs: &[J], work: impl Fn(&J) -> Result<T> + Sync) -> Vec<Result<T>> {
     let next = AtomicUsize::new(0);
     let made: Vec<OnceLock<Result<T>>> = jobs.iter().map(|_| OnceLock::new()).collect();
     std::thread::scope(|scope| {
@@ -327,7 +327,7 @@ fn scale_at(tweens: &[Tween], t: f64) -> f32 {
 }
 
 /// A part file of its own for every writer, so several processes can make the same result.
-pub(super) fn part_of(file: &Path, extension: &str) -> PathBuf {
+pub(crate) fn part_of(file: &Path, extension: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     file.with_extension(format!("{}.{}.part{extension}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
@@ -353,7 +353,8 @@ pub(super) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
     hasher.update_reader(std::fs::File::open(path)?)?;
     let hash = hasher.finalize().to_hex().to_string();
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
-    save(&memo, &format!("{stamp}{hash}"))?;
+    // Without it the file is read again next time.
+    let _ = save(&memo, &format!("{stamp}{hash}"));
     Ok(hash)
 }
 
@@ -409,9 +410,12 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
                 true => drop(std::fs::remove_file(&log)),
                 false => save(&log, &said)?,
             }
-            system::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
+            system::settle(&part, &file).with_context(|| format!("saving {}", file.display()))
         });
         kept.inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    } else {
+        system::touch(&file);
+        system::touch(&log);
     }
     Ok((format!("{CLIPS}/{name}"), trouble(&std::fs::read_to_string(&log).unwrap_or_default())))
 }

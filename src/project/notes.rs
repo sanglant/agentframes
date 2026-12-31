@@ -225,6 +225,10 @@ impl Desk {
     }
 }
 
+pub fn has_letter(dir: &Path) -> bool {
+    dir.join(FOLDER).join("letter.json").exists()
+}
+
 pub fn letter(dir: &Path) -> Result<Option<Letter>> {
     Ok(Desk::open(dir)?.letter())
 }
