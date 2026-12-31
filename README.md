@@ -144,6 +144,7 @@ The 1080p numbers are medians of three rounds on a busy machine. HyperFrames in 
 ## Work of others in here
 
 - YuNet, the network that finds faces, by Shiqi Yu and others: its numbers (`src/vision/yunet.bin`) are part of the program, under the MIT license (`src/vision/LICENSE-YuNet`). They were taken from `face_detection_yunet_2023mar.onnx` of the OpenCV Zoo, SHA-256 `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`, by `src/vision/pack-yunet.py`. `tests/fixtures/face.bgr` is cut out of a portrait of Eileen Collins by NASA, which is in the public domain.
+- Two networks of Google MediaPipe that cut people and things out of a picture: `selfie_segmenter` (`src/vision/selfie.bin`, from the file with SHA-256 `191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b`) and `magic_touch` (`src/vision/touch.bin`, SHA-256 `e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25`), under the Apache License 2.0 (`src/vision/LICENSE-MediaPipe`). Their numbers are unchanged but stand in another order, made by `src/vision/pack-mediapipe.py`. Google does not say with which pictures of things other than people `magic_touch` was trained.
 - Jost, the font of the first film, under the Open Font License (`tests/fixtures/fonts/OFL.txt`).
 
 ## Limits

@@ -15,7 +15,14 @@ Scope: How faces and things are followed and a camera is stabilized, and what ke
 - YuNet is part of the program as plain numbers (`yunet.bin`), and its steps are written in `face.rs`. No file with a structure of its own is read, and there is no library for networks. `pack-yunet.py` makes the file again and checks where it comes from.
 - The window of a clip is planned for the whole clip (`Steer::span`), not for the part that an engine scene shows, or the camera would jump where a transition begins.
 
+- Cutouts come from two networks of MediaPipe (`matte.rs`), again as plain numbers. The small one finds people in the whole picture but takes cups and animals for them in a busy one; so `media::cut_out` gives the large one a box around the person whose face is seen, from the hair to the hips. Larger networks (SAM, matting for hair) were too large or had licenses that do not fit.
+- A cutout is made once, as two files: the picture with clean edges and a second video that is light where something stays. The engine needs nothing new for that but a mask by light.
+- A sound at another speed is made by `project/stretch.rs`, which pins strikes to their place, because the filters of ffmpeg move them by 8 to 60 ms and take no ramps.
+
 ## Gotchas
+
+- `vision::camera` counts a frame without a known move as a cut only if the pictures differ. A black picture that goes on, or somebody before an empty wall, says nothing about the camera.
+- Several places may want different frames of one video at once (`live::frame`). A reader that somebody waits for must not make room for another one: on a slow computer they replaced each other until the memory was full.
 
 - What is found belongs to frames that count from the start of the file in the film's rate, taken by the same filter as the prepared clip (`media::rate`). The pieces of a reel begin on such a frame. One frame off makes a lock shake.
 - A lock whose thing comes near the edge of the recording has to go closer, or it would show nothing there; its size is constant only as far as every frame has room. `edges: "mirror"` keeps the size.

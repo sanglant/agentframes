@@ -19,7 +19,7 @@ use crate::video::{self, literal};
 
 const SOUND: &str = ".agentframes/cache/sound";
 /// Goes into every key: raise it when the same film would sound different.
-const RECIPE: u32 = 2;
+const RECIPE: u32 = 3;
 const RATE: f64 = 48000.0;
 /// Loudness of speech and of music on its own before the master level is set, in LUFS.
 const SPEECH: f64 = -15.0;

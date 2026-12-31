@@ -1,7 +1,7 @@
 //! Takes the background out of a picture. Two small networks of Google's MediaPipe (Apache 2.0) say how much each pixel belongs to a
 //! person or to the thing in a box, and give the same as Google's own files; what follows makes a clean edge of it.
 //!
-//! - `selfie.bin` (people, 256 x 256 points) and `touch.bin` (any thing, 512 x 512 points) hold nothing but the numbers, as `pack.py`
+//! - `selfie.bin` (people, 256 x 256 points) and `touch.bin` (any thing, 512 x 512 points) hold nothing but the numbers, as `pack-mediapipe.py`
 //!   wrote them. What is done with them stands in `PEOPLE` and `THINGS`.
 //! - The channels of a point lie beside each other in blocks of 16, so that a loop over one block becomes one or two instructions.
 //!   Only functions with `#[multiversion(…)]`, and what is inlined into them, are compiled for wide registers.
@@ -120,8 +120,9 @@ const PEOPLE: [Step; 17] = {
     ]
 };
 
-/// The result has one channel.
-const THINGS: [Step; 34] = {
+/// The result has one channel. In Google's file every point becomes four before the last step; after it that gives the same and is one
+/// channel instead of 16.
+const THINGS: [Step; 35] = {
     use Bend::*;
     use Step::*;
     [
@@ -159,14 +160,12 @@ const THINGS: [Step; 34] = {
         Join(0, 16, 24, 16),
         Point(16, 16, Up),
         Point(16, 16, Up),
+        Point(16, 1, Not),
     ]
 };
 
-/// The last step of `THINGS`. It comes before the points become four, because the result is the same and that is one channel.
-const LAST: Step = Step::Point(16, 1, Bend::Not);
-
 impl Block {
-    /// A thing is made wide only by the first step of the first block of `THINGS`, which has its channels already.
+    /// Only the first block of `THINGS` is not, because its input has the channels already.
     const fn is_widened(&self) -> bool {
         !(self.from == 24 && self.wide == 24)
     }
@@ -181,7 +180,7 @@ impl Step {
             Step::Block(b) => [
                 if b.is_widened() { (b.wide, b.from) } else { NONE },
                 (b.wide, b.reach * b.reach),
-                (b.weighed, if b.weighed > 0 { b.wide } else { 0 }),
+                (b.weighed, b.wide),
                 (if b.weighed > 0 { b.wide } else { 0 }, b.weighed),
                 (b.to, b.wide),
             ],
@@ -212,7 +211,7 @@ const THINGS_BYTES: &[u8] = include_bytes!("touch.bin");
 
 const _: () = {
     assert!(PEOPLE_BYTES.len() == 2 * numbers_of(&PEOPLE), "selfie.bin does not fit the steps");
-    assert!(THINGS_BYTES.len() == 2 * (numbers_of(&THINGS) + numbers_of(&[LAST])), "touch.bin does not fit the steps");
+    assert!(THINGS_BYTES.len() == 2 * numbers_of(&THINGS), "touch.bin does not fit the steps");
 };
 
 /// A float of 16 bits. The files have no infinities.
@@ -374,14 +373,14 @@ impl Cutter {
     fn thing(&mut self, picture: &Picture, area: [f32; 4]) -> Vec<u8> {
         let Some((crop, marks)) = around_thing(area, picture) else { return vec![0; picture.w * picture.h] };
         if self.things.is_empty() {
-            self.things = unpacked(&[&THINGS[..], &[LAST]].concat(), THINGS_BYTES);
+            self.things = unpacked(&THINGS, THINGS_BYTES);
         }
         read(picture, crop, 512, 4, &mut self.room.colors);
         for (x, y) in marks {
             self.room.colors[(y * 513 + x) * 4 + 3] = 1.0;
         }
         let room = &mut self.room;
-        run(&[&THINGS[..], &[LAST]].concat(), &self.things, 512, room);
+        run(&THINGS, &self.things, 512, room);
         grow(&room.now, &mut room.next, &mut room.line);
         let mut mask: Vec<f32> = room.next.all().iter().map(|point| point.0[0]).collect();
         shares(&mut mask);
@@ -883,7 +882,7 @@ fn grow(from: &Map, to: &mut Map, line: &mut Vec<Lanes>) {
     to.shape(2 * from.w, 2 * from.h, deep * LANES);
     longer(line, from.w * deep);
     let line = &mut line[..from.w * deep];
-    let other = |i: usize, all: usize| if i % 2 == 0 { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(all - 1) };
+    let other = |i: usize, all: usize| if i.is_multiple_of(2) { (i / 2).saturating_sub(1) } else { (i / 2 + 1).min(all - 1) };
     for y in 0..to.h {
         for (line, (near, far)) in line.iter_mut().zip(from.row(y / 2).iter().zip(from.row(other(y, from.h)))) {
             for i in 0..LANES {
@@ -983,7 +982,7 @@ pub fn calmed(now: &mut [u8], before: &[u8], picture: &Picture, last: &Picture) 
     let (least, most) = (2.0 * noise + 6.0, 5.0 * noise + 24.0);
     moved.iter_mut().for_each(|x| *x = ((*x - least) / (most - least)).clamp(0.0, 1.0));
     // What moves in a square also moves the matte beside it.
-    let moved = highest_around(&moved, across);
+    let moved = with_neighbors(&moved, across, |a, b, c| higher(higher(a, b), c));
     let parts: Vec<f32> = moved.iter().map(|x| DRIFT + (1.0 - DRIFT) * x).collect();
     blend(now, before, w, &parts, across);
 }
@@ -1015,20 +1014,25 @@ fn differences(a: &Picture, b: &Picture, across: usize) -> Vec<f32> {
     result
 }
 
-/// The highest of each number and the eight around it.
-fn highest_around(numbers: &[f32], w: usize) -> Vec<f32> {
+/// Joins every number with the eight around it, first those beside each other and then those above and below. At an edge the number
+/// itself stands for the one that is missing.
+#[inline(always)]
+fn with_neighbors(numbers: &[f32], w: usize, join: impl Fn(f32, f32, f32) -> f32) -> Vec<f32> {
     let h = numbers.len() / w;
     let mut lines = vec![0.0; numbers.len()];
     for (from, to) in numbers.chunks_exact(w).zip(lines.chunks_exact_mut(w)) {
-        for (x, to) in to.iter_mut().enumerate() {
-            *to = higher(higher(from[x.saturating_sub(1)], from[x]), from[(x + 1).min(w - 1)]);
+        for (to, three) in to[1..].iter_mut().zip(from.array_windows::<3>()) {
+            *to = join(three[0], three[1], three[2]);
+        }
+        for x in [0, w - 1] {
+            to[x] = join(from[x.saturating_sub(1)], from[x], from[(x + 1).min(w - 1)]);
         }
     }
     let mut result = vec![0.0; numbers.len()];
     for (y, to) in result.chunks_exact_mut(w).enumerate() {
         let [above, here, below] = [y.saturating_sub(1), y, (y + 1).min(h - 1)].map(|y| &lines[y * w..][..w]);
         for (to, (a, (b, c))) in to.iter_mut().zip(above.iter().zip(here.iter().zip(below))) {
-            *to = higher(higher(*a, *b), *c);
+            *to = join(*a, *b, *c);
         }
     }
     result
@@ -1205,7 +1209,7 @@ fn rules(colors: &[[f32; 3]], shares: &[f32], w: usize) -> [Vec<f32>; 4] {
         // Multiples of 1 / 65536. The sum of 121 of them is exact.
         Lanes(block.map(|x| (x + 128.0) - 128.0))
     };
-    let mut planes = vec![Lanes::default(); shares.len()];
+    let mut maps = [(); 4].map(|()| vec![0.0; shares.len()]);
     sums_around(w, h, REACH, point, |at, sums| {
         let [n, b, g, r, m, bb, bg, br, gg, gr, rr, bm, gm, rm, all, count] = sums.0;
         let part = 1.0 / n;
@@ -1229,22 +1233,11 @@ fn rules(colors: &[[f32; 3]], shares: &[f32], w: usize) -> [Vec<f32>; 4] {
         // A little steeper than the plane, so that noise in the colours leaves no veil on either side.
         let [across, down, deep] = [across, down, deep].map(|x| x * STEEPER);
         let start = (0.5 + (m - 0.5) * STEEPER - across * b - down * g - deep * r) * near + shares[at] * (1.0 - near);
-        planes[at].0[..5].copy_from_slice(&[across * near, down * near, deep * near, start, 1.0]);
+        for (map, x) in maps.iter_mut().zip([across * near, down * near, deep * near, start]) {
+            map[at] = x;
+        }
     });
-    let mut maps = [(); 4].map(|()| vec![0.0; shares.len()]);
-    sums_around(
-        w,
-        h,
-        1,
-        |at| planes[at],
-        |at, sums| {
-            let part = 1.0 / sums.0[4];
-            for (map, sum) in maps.iter_mut().zip(sums.0) {
-                map[at] = sum * part;
-            }
-        },
-    );
-    maps
+    maps.map(|map| with_neighbors(&map, w, |a, b, c| (a + b + c) / 3.0))
 }
 
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
@@ -1371,7 +1364,7 @@ mod tests {
     /// A grey picture of 300 x 200 with the portrait in it, 150 from the left and 60 from the top.
     fn portrait() -> Vec<u8> {
         let mut bgr = vec![90; 300 * 200 * 3];
-        for (row, face) in bgr.chunks_exact_mut(900).skip(60).zip(FACE.chunks_exact(SIDE * 3)) {
+        for (row, face) in bgr.as_chunks_mut::<900>().0.iter_mut().skip(60).zip(FACE.as_chunks::<{ SIDE * 3 }>().0) {
             row[450..][..SIDE * 3].copy_from_slice(face);
         }
         bgr
@@ -1476,7 +1469,7 @@ mod tests {
 
     /// A bright thing in front of something dark with a slanted edge and thin hairs: its picture and its true matte.
     fn hairy(w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
-        let is_hair = |x: usize, y: usize| x > w / 3 && x < w * 3 / 5 && (y + x / 4).is_multiple_of(12);
+        let is_hair = |x: usize, y: usize| x < w / 3 + y / 9 + 9 && (y + x / 4).is_multiple_of(12);
         let matte: Vec<u8> =
             (0..w * h).map(|i| (i % w, i / w)).map(|(x, y)| if x < w / 3 + y / 9 || is_hair(x, y) { 255 } else { 0 }).collect();
         let noise = chance();
@@ -1501,9 +1494,8 @@ mod tests {
         let picture = Picture { w, h, bgr: &bgr };
         let rough = refined(&coarse((100, 56)), (100, 56), &Picture { w, h, bgr: &vec![9; w * h * 3] });
         let fine = refined(&coarse((100, 56)), (100, 56), &picture);
-        assert!(apart(&rough, &truth) > 8.0, "{}", apart(&rough, &truth));
-        println!("fine {}", apart(&fine, &truth));
-        assert!(apart(&fine, &truth) < 2.5, "{}", apart(&fine, &truth));
+        assert!(apart(&rough, &truth) > 1.5, "{}", apart(&rough, &truth));
+        assert!(apart(&fine, &truth) < 0.4, "{}", apart(&fine, &truth));
     }
 
     #[test]
@@ -1526,10 +1518,9 @@ mod tests {
         let clean = cleaned(&Picture { w, h, bgr: &bgr }, &matte);
         for (i, m) in matte.iter().enumerate() {
             for (color, (is, was)) in thing.iter().zip(clean[i * 3..].iter().zip(&bgr[i * 3..])).take(3) {
-                assert!(
-                    if *m == 0 { is == was } else { (f32::from(*is) - color).abs() <= 3.0 + (f32::from(*was) - color).abs() / 4.0 },
-                    "{is} instead of {color} at {m}"
-                );
+                // As it is seen, because the pixel covers only a part of what is behind it.
+                let [left, before] = [is, was].map(|x| (f32::from(*x) - color).abs() * f32::from(*m) / 255.0);
+                assert!(if *m == 0 { is == was } else { left <= 3.0 + before / 4.0 }, "{is} after {was} instead of {color} at {m}");
             }
         }
     }

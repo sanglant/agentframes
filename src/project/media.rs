@@ -574,7 +574,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
     };
     let source = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
     let prepared = if layer.src == job.src { source.clone() } else { layer.src.clone() };
-    let what = format!("cut 2 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
+    let what = format!("cut 3 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
     let hash = blake3::hash(what.as_bytes()).to_hex()[..32].to_string();
     let files = ["cut", "matte"].map(|kind| clips.join(format!("{hash}-{kind}.mp4")));
     let names = ["cut", "matte"].map(|kind| format!("{CLIPS}/{hash}-{kind}.mp4"));
@@ -629,7 +629,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
 /// The path of a picture without its background, made now unless it is there.
 pub(super) fn cut_picture(dir: &Path, src: &str, cutout: &Cutout) -> Result<String> {
     let hash = content_hash(&dir.join(CLIPS), &dir.join(src)).with_context(|| format!("\"{src}\" cannot be read"))?;
-    let what = format!("cut 1 {hash} {}", serde_json::to_string(cutout)?);
+    let what = format!("cut 2 {hash} {}", serde_json::to_string(cutout)?);
     let name = format!("{CLIPS}/{}.png", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let file = dir.join(&name);
     if file.is_file() {

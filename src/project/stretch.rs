@@ -1,6 +1,6 @@
 //! Plays a sound faster and slower along a map of time: `follow` like a record, `keep` without changing the pitch.
 //!
-//! `keep` is a phase vocoder in three bands of frequency, with a long window for the bass and a short one for the cymbals. Two
+//! `keep` is a phase vocoder in three bands of frequency, with a long window for the bass and a short one for the cymbals. Three
 //! things keep it from sounding like one:
 //!
 //! - **Strikes are not stretched.** They are found first and pinned to the place that the map gives them. The windows around a
@@ -8,6 +8,15 @@
 //!   up the difference.
 //! - **Every part of the spectrum is turned as a whole** (a peak with what is around it, both channels together) by the angle at
 //!   which it goes on best from the window before. So a partial keeps its shape, and left and right keep their phase.
+//! - **A single voice goes on in whole periods.** Every window looks up to 5 ms around for the place that is most like what was
+//!   heard last. There the phases of the input still fit, and a voice does not get hollow.
+//!
+//! Where the speed becomes 1 the phases come back to those of the input within half a second, and from there on it is copied.
+
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::f64::consts::{PI, TAU};
+use std::ops::{Range, RangeInclusive};
 
 use multiversion::multiversion;
 
@@ -57,7 +66,7 @@ impl Map {
 }
 
 /// Whole pairs, and nothing in them that would spread through a sum.
-fn clean(sound: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+fn clean(sound: &[f32]) -> Cow<'_, [f32]> {
     let is_fine = |s: &f32| s.abs() < 1e6;
     let sound = &sound[..sound.len() / 2 * 2];
     match sound.iter().all(is_fine) {
@@ -107,7 +116,7 @@ impl Kernel {
             if edge <= 0.0 {
                 return 0.0;
             }
-            let angle = std::f64::consts::PI * x * CUTOFF;
+            let angle = PI * x * CUTOFF;
             let sinc = if x == 0.0 { 1.0 } else { angle.sin() / angle };
             CUTOFF * sinc * bessel(KAISER * edge.sqrt()) / bessel(KAISER)
         };
@@ -134,7 +143,8 @@ impl Kernel {
                 }
                 continue;
             }
-            let (whole, wide) = (place.floor() as i64, speed.max(1.0));
+            // Rounding makes 1 a little more, which must not count as fast.
+            let (whole, wide) = (place.floor() as i64, if speed < 1.0 + 1e-6 { 1.0 } else { speed });
             let reach = (REACH as f64 * wide).ceil() as i64;
             if whole + reach < 0 || whole - reach >= length {
                 continue;
@@ -149,9 +159,9 @@ impl Kernel {
                 &around
             };
             let share = place - whole as f64;
-            let heard = if wide < 1.0 + 1e-6 {
-                let row = (share * FINE as f64).min(FINE as f64 - 1.0);
-                let rows = &self.rows[row as usize * REACH * 2..][..REACH * 4];
+            let heard = if wide == 1.0 {
+                let row = share * FINE as f64;
+                let rows = &self.rows[(row as usize).min(FINE - 1) * REACH * 2..][..REACH * 4];
                 between(part, rows, row.fract() as f32)
             } else {
                 squeezed(part, &self.curve, ((reach - 1) as f64 + share) as f32, FINE as f32 / wide as f32)
@@ -223,7 +233,8 @@ const BANDS: [Band; 3] = [
     Band { top: RATE, size: 1024, hop: 256, thin: 1 },
 ];
 
-/// The sound at the speed of the map with the pitch that it has.
+/// The sound at the speed of the map with the pitch that it has, for speeds from 0.1 to 10. `places` is the same as for `follow`.
+/// Where the map stands still the sound goes on like a held note.
 pub fn keep(sound: &[f32], places: &[f64], count: usize) -> Vec<f32> {
     let (sound, map) = (clean(sound), Map::new(places));
     let mut out = vec![0.0; count * 2];
@@ -260,11 +271,11 @@ enum Plain {
 }
 
 /// The sudden start of a sound.
-pub struct Strike {
+struct Strike {
     /// Frame of the input.
-    pub at: f64,
+    at: f64,
     /// How much louder it gets in every band, in nepers of power.
-    pub rise: [f32; BANDS.len()],
+    rise: [f32; BANDS.len()],
 }
 
 /// A strike with its place in the output.
@@ -272,7 +283,7 @@ pub struct Strike {
 struct Pin {
     input: i64,
     output: i64,
-    pub rise: [f32; BANDS.len()],
+    rise: [f32; BANDS.len()],
 }
 
 impl Pin {
@@ -292,16 +303,16 @@ const LOOK: usize = 512;
 const LOOK_HOP: usize = 128;
 /// Borders of the parts in which it gets louder, in bins of 94 Hz, and how many of the parts belong to each band.
 const PARTS: [usize; 15] = [1, 2, 3, 5, 8, 12, 18, 27, 40, 54, 80, 110, 150, 190, 230];
-const PARTS_OF: [std::ops::Range<usize>; BANDS.len()] = [0..3, 3..9, 9..14];
+const PARTS_OF: [Range<usize>; BANDS.len()] = [0..3, 3..9, 9..14];
 /// It is compared with the loudest of these windows before: long enough for two beats of a low voice, or every one would count.
-const BEFORE: std::ops::RangeInclusive<usize> = 4..=12;
+const BEFORE: RangeInclusive<usize> = 4..=12;
 /// A strike makes a band this much louder on the mean of its parts, 1 being 4.3 dB. More than `MOST` in one part counts no more.
-const RISE: f32 = 0.9;
+const RISE: f32 = 1.1;
 const MOST: f32 = 3.0;
 /// So much of a strike in one band can be heard in the others.
 const HEARD: f32 = 0.3;
 
-pub fn strikes(sound: &[f32]) -> Vec<Strike> {
+fn strikes(sound: &[f32]) -> Vec<Strike> {
     let frames = sound.len() / 2;
     let fft = Fft::new(LOOK);
     let window = hann(LOOK);
@@ -354,31 +365,42 @@ pub fn strikes(sound: &[f32]) -> Vec<Strike> {
 
 /// The frame near `n` at which it gets loud.
 fn attack(sound: &[f32], n: i64, is_low: bool) -> f64 {
-    const BEFORE: usize = 640;
-    const AFTER: usize = 320;
-    let mut around = vec![0.0; (BEFORE + AFTER) * 2];
-    let from = n - BEFORE as i64;
-    cut(sound, from, &mut around);
-    // The steps from frame to frame show a stroke over a loud bass.
-    let mut power = Vec::with_capacity(BEFORE + AFTER);
+    /// It is compared with what was before for so long, a beat of a low voice, and looked for from here to there.
+    const PAST: usize = 576;
+    const FROM: usize = 384;
+    const TO: usize = 320;
+    let mut around = vec![0.0; (PAST + FROM + TO) * 2];
+    let start = n - (PAST + FROM) as i64;
+    cut(sound, start, &mut around);
     let mut last = [around[0], around[1]];
-    for s in around.chunks_exact(2) {
-        let by = if is_low { [s[0], s[1]] } else { [s[0] - last[0], s[1] - last[1]] };
-        power.push(by[0] * by[0] + by[1] * by[1]);
-        last = [s[0], s[1]];
-    }
     let width = if is_low { 96 } else { 16 };
-    let mut sum = 0.0;
-    let loud: Vec<f32> = (0..power.len())
-        .map(|i| {
-            sum += power[i] as f64 - if i >= width { power[i - width] as f64 } else { 0.0 };
-            sum.max(0.0) as f32
-        })
-        .collect();
-    let before = loud[width..BEFORE / 3].iter().fold(0f32, |a, b| a.max(*b));
-    let most = loud.iter().fold(0f32, |a, b| a.max(*b));
-    let first = loud.iter().skip(width).position(|l| *l > before + (most - before) * 0.15).map_or(BEFORE, |i| i + width);
-    (from + first as i64) as f64
+    let (mut sum, mut powers) = (0f64, VecDeque::from(vec![0f64; width]));
+    // The steps from frame to frame show a stroke over a loud bass.
+    let loud = around.chunks_exact(2).map(|s| {
+        let by = if is_low { [s[0], s[1]] } else { [s[0] - last[0], s[1] - last[1]] };
+        last = [s[0], s[1]];
+        let power = (by[0] * by[0] + by[1] * by[1]) as f64;
+        sum += power - powers.pop_front().unwrap_or(0.0);
+        powers.push_back(power);
+        sum.max(0.0) as f32
+    });
+    let loud: Vec<f32> = loud.collect();
+    let most = |part: &[f32]| part.iter().fold(0f32, |a, b| a.max(*b));
+    let floor = most(&loud) * 0.02 + 1e-12;
+    // A block at a time, because the way back below finds the frame.
+    let better = |a: (f32, usize), i: usize| {
+        let by = loud[i] / (most(&loud[i - PAST..i - width * 2]) + floor);
+        if by > a.0 {
+            (by, i)
+        } else {
+            a
+        }
+    };
+    let (_, best) = (PAST..loud.len()).step_by(4).fold((0.0, PAST + FROM), better);
+    let before = most(&loud[best - PAST..best - width * 2]);
+    let edge = before + (loud[best] - before) * 0.15;
+    let first = (best - width * 2..best).find(|i| loud[*i] > edge).unwrap_or(best);
+    (start + first as i64) as f64
 }
 
 /// Of two strikes closer than this in the input or the output only the stronger one is held: some window has to hear what lies
@@ -420,9 +442,9 @@ fn split(sound: &mut [f32], top: f64) -> Vec<f32> {
     let mut sum = 0.0;
     for n in 0..=half * 2 {
         let x = n as f64 - half as f64;
-        let angle = std::f64::consts::TAU * top / RATE * x;
+        let angle = TAU * top / RATE * x;
         let sinc = if x == 0.0 { 1.0 } else { angle.sin() / angle };
-        let w = sinc * (0.5 + 0.5 * (std::f64::consts::PI * x / (half + 1) as f64).cos());
+        let w = sinc * (0.5 + 0.5 * (PI * x / (half + 1) as f64).cos());
         weights[(n + size - half) % size * 2] = w as f32;
         sum += w;
     }
@@ -480,6 +502,9 @@ const ONE_VOICE: f32 = 0.85;
 const PULL: f32 = 0.25;
 /// By no more than this share of the frequency, which is 6 cents.
 const DETUNED: f32 = 0.0035;
+/// The same where the speed becomes 1 again and the input itself can take over soon: a share of the frequency, and at least so
+/// many Hz.
+const HOME: [f32; 2] = [0.006, 1.5];
 
 /// Every so many frames of the output a place is chosen.
 const PACE: usize = 256;
@@ -622,8 +647,8 @@ impl Path<'_> {
     }
 }
 
-/// Where strikes leave the windows less than this, of 1.5, the sound may get quieter, but no rest is blown up.
-const LEAST: f32 = 1.2;
+/// Where strikes leave less than this share of the windows the sound gets quieter, instead of their rests being blown up.
+const LEAST: f32 = 0.4;
 
 struct Stretch<'a> {
     sound: &'a [f32],
@@ -632,7 +657,7 @@ struct Stretch<'a> {
     hop: i64,
     half: i64,
     /// The bins that the band has anything in.
-    bins: std::ops::Range<usize>,
+    bins: Range<usize>,
     window: Vec<f32>,
     thin: usize,
     /// For the way in, with the thin frames, and for the way out with all.
@@ -683,7 +708,8 @@ impl<'a> Stretch<'a> {
         let count = (out.len() / 2) as i64;
         let [mut now, mut before, mut last] = [(); 3].map(|_| Spectrum::new(size / self.thin));
         let mut sum = vec![0f32; size * 2];
-        let mut weight = vec![0f32; size];
+        // How much of the windows is heard at every frame, and how much it would be without strikes.
+        let mut weight = vec![[0f32; 2]; size];
         let mut energy = vec![0f32; size / self.thin / 2 + 1];
         // The change that a strike makes in every bin, for the strike whose number it is.
         let mut change: (usize, Vec<bool>) = (usize::MAX, Vec::new());
@@ -691,13 +717,15 @@ impl<'a> Stretch<'a> {
         let mut copied: Option<Window> = None;
         for t in (0..count + half).step_by(hop as usize) {
             let next = self.pins.partition_point(|pin| pin.output <= t);
-            let Place { at: middle, trust, is_at_speed_one } = self.path[t as usize / PACE];
-            let is_wrong = |pin: &&Pin| {
-                let at = pin.input - middle;
-                at.abs() < half && (t + at - pin.output).abs() > OFF
-            };
-            let after = next.checked_sub(1).map(|n| &self.pins[n]).filter(is_wrong).map(|pin| pin.input);
-            let window = Window { middle, after, until: self.pins.get(next).filter(is_wrong).map(|pin| pin.input) };
+            let place = self.path[t as usize / PACE];
+            let middle = place.at;
+            // The nearest strikes on both sides that would come at the wrong time.
+            let is_near = |pin: &&Pin| (pin.input - middle).abs() < half;
+            let is_wrong = |pin: &&Pin| (t + pin.input - middle - pin.output).abs() > OFF;
+            let (past, coming) = self.pins.split_at(next);
+            let after = past.iter().rev().take_while(is_near).find(is_wrong).map(|pin| pin.input);
+            let until = coming.iter().take_while(is_near).find(is_wrong).map(|pin| pin.input);
+            let window = Window { middle, after, until };
             let is_whole = window.after.is_none() && window.until.is_none();
             let is_same = copied.is_some_and(|last| last.middle + hop == window.middle);
             if is_whole && (is_same || t == 0) {
@@ -707,8 +735,6 @@ impl<'a> Stretch<'a> {
                 if let Some(copied) = copied.take() {
                     self.hear(copied, &mut last);
                 }
-                self.hear(window, &mut now);
-                self.hear(Window { middle: window.middle - hop, ..window }, &mut before);
                 let fresh = [next.wrapping_sub(1), next].into_iter().find(|n| {
                     let near = self.pins.get(*n).map(|pin| t - pin.output);
                     near.is_some_and(|by| by >= -(half as f64 * FRESH) as i64 && by < half && window.middle - self.pins[*n].input == by)
@@ -716,7 +742,10 @@ impl<'a> Stretch<'a> {
                 if let Some(n) = fresh.filter(|n| change.0 != *n) {
                     change = (n, self.change(n));
                 }
-                let is_still = self.turn(&mut now, &before, &last, &mut energy, fresh.map(|_| change.1.as_slice()), is_at_speed_one, trust);
+                self.hear(Window { middle: window.middle - hop, ..window }, &mut before);
+                // The last one, because its gate is needed below.
+                self.hear(window, &mut now);
+                let is_still = self.turn(&mut now, &before, &last, &mut energy, fresh.map(|_| change.1.as_slice()), place);
                 if is_still && is_whole {
                     copied = Some(window);
                     self.copy(window, &mut sum, &mut weight);
@@ -735,7 +764,7 @@ impl<'a> Stretch<'a> {
             for i in 0..hop {
                 let (at, i) = (t - half + i, i as usize);
                 if (0..count).contains(&at) {
-                    let share = 1.0 / weight[i].max(LEAST);
+                    let share = 1.0 / weight[i][0].max(weight[i][1] * LEAST).max(1e-3);
                     out[at as usize * 2] += sum[i * 2] * share;
                     out[at as usize * 2 + 1] += sum[i * 2 + 1] * share;
                 }
@@ -743,7 +772,7 @@ impl<'a> Stretch<'a> {
             sum.copy_within(hop as usize * 2.., 0);
             weight.copy_within((hop as usize).., 0);
             sum[(size - hop as usize) * 2..].fill(0.0);
-            weight[size - hop as usize..].fill(0.0);
+            weight[size - hop as usize..].fill([0.0; 2]);
         }
     }
 
@@ -802,11 +831,12 @@ impl<'a> Stretch<'a> {
         last: &Spectrum,
         energy: &mut [f32],
         change: Option<&[bool]>,
-        steer: bool,
-        trust: f32,
+        place: Place,
     ) -> bool {
         let bins = self.bins.clone();
         now.powers(energy);
+        // 50 dB under the rest nobody hears a phase that jumps.
+        let hushed = energy[bins.clone()].iter().sum::<f32>() * 1e-5;
         let mut is_still = true;
         let mut from = bins.start;
         while from < bins.end {
@@ -826,23 +856,24 @@ impl<'a> Stretch<'a> {
             let (mut re, mut im, both) = if is_new { (1.0, 0.0, 1.0) } else { last.against(before, from..to) };
             let length = (re * re + im * im).sqrt();
             (re, im) = if length > 1e-30 { (re / length, im / length) } else { (1.0, 0.0) };
-            if steer {
+            if place.is_at_speed_one {
                 // At speed 1 the phases of the input are the right ones. They come back slowly enough not to be heard as a change of
                 // pitch.
                 let hz = peak as f32 * RATE as f32 / self.window.len() as f32;
-                let most = std::f32::consts::TAU * (hz * 0.006).max(1.5) * self.hop as f32 / RATE as f32;
+                let most = std::f32::consts::TAU * (hz * HOME[0]).max(HOME[1]) * self.hop as f32 / RATE as f32;
                 let angle = im.atan2(re);
                 let left = angle - angle.clamp(-most, most);
                 (im, re) = left.sin_cos();
-            } else if trust > 0.0 {
+            } else if place.trust > 0.0 {
                 let angle = im.atan2(re);
+                // The turn in one frame: places are whole frames, so that much is always left.
                 let free = std::f32::consts::TAU * peak as f32 / self.window.len() as f32;
-                let most = std::f32::consts::TAU * peak as f32 / self.window.len() as f32 * self.hop as f32 * DETUNED;
-                let left = angle - ((angle - angle.clamp(-free, free)) * PULL).clamp(-most, most) * trust;
+                let most = free * self.hop as f32 * DETUNED;
+                let left = angle - ((angle - angle.clamp(-free, free)) * PULL).clamp(-most, most) * place.trust;
                 (im, re) = left.sin_cos();
             }
-            is_still &= im == 0.0 && re > 0.0;
-            // Windows that do not go on from each other add up to less than one sound.
+            is_still &= im == 0.0 && re > 0.0 || energy[from..to].iter().sum::<f32>() < hushed;
+            // Windows that do not go on from each other add up to less than one sound. The numbers are for a hop of a quarter.
             let alike = (length / both.max(1e-30)).min(1.0);
             let gain = (2.25 / (1.094 + 1.062 * alike + 0.094 * alike * alike)).sqrt();
             now.turn(from..to, re * gain, im * gain);
@@ -852,13 +883,13 @@ impl<'a> Stretch<'a> {
     }
 
     /// Adds a window as it is.
-    fn copy(&mut self, window: Window, sum: &mut [f32], weight: &mut [f32]) {
+    fn copy(&mut self, window: Window, sum: &mut [f32], weight: &mut [[f32; 2]]) {
         cut(self.sound, window.middle - self.half, &mut self.around);
         for (((sum, weight), s), w) in sum.chunks_exact_mut(2).zip(weight).zip(self.around.chunks_exact(2)).zip(&self.window) {
             let w = w * w;
             sum[0] += s[0] * w;
             sum[1] += s[1] * w;
-            *weight += w;
+            (weight[0], weight[1]) = (weight[0] + w, weight[1] + w);
         }
     }
 }
@@ -874,17 +905,17 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     sums.iter().sum()
 }
 
-fn add(z: &Spectrum, scale: f32, window: &[f32], gate: &[f32], sum: &mut [f32], weight: &mut [f32]) {
+fn add(z: &Spectrum, scale: f32, window: &[f32], gate: &[f32], sum: &mut [f32], weight: &mut [[f32; 2]]) {
     for (i, sum) in sum.chunks_exact_mut(2).enumerate() {
         let w = window[i];
         sum[0] += z.re[i] * w * scale;
         sum[1] += z.im[i] * w * scale;
-        weight[i] += w * w * gate[i];
+        weight[i] = [weight[i][0] + w * w * gate[i], weight[i][1] + w * w];
     }
 }
 
 fn hann(size: usize) -> Vec<f32> {
-    (0..size).map(|n| (0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / size as f64).cos()) as f32).collect()
+    (0..size).map(|n| (0.5 - 0.5 * (TAU * n as f64 / size as f64).cos()) as f32).collect()
 }
 
 /// A spectrum of both channels: left is the real part of the sound and right the imaginary one. Turning a frequency by an angle in
@@ -914,7 +945,7 @@ impl Spectrum {
     }
 
     /// The sum of this times the other turned back, over some bins and both channels: its angle is the one between them.
-    fn against(&self, other: &Spectrum, bins: std::ops::Range<usize>) -> (f32, f32, f32) {
+    fn against(&self, other: &Spectrum, bins: Range<usize>) -> (f32, f32, f32) {
         let n = self.re.len();
         let (mut re, mut im, mut this, mut that) = (0.0, 0.0, 0.0, 0.0);
         for k in bins {
@@ -927,7 +958,7 @@ impl Spectrum {
         (re, im, (this * that).sqrt())
     }
 
-    fn turn(&mut self, bins: std::ops::Range<usize>, re: f32, im: f32) {
+    fn turn(&mut self, bins: Range<usize>, re: f32, im: f32) {
         let n = self.re.len();
         for k in bins {
             let m = n - k;
@@ -961,7 +992,7 @@ impl Fft {
         let mut stride = 1;
         while stride * 4 <= size {
             let n = size / stride;
-            let angles = |k: usize| (0..n / 4).map(move |p| (-std::f64::consts::TAU * (p * k) as f64 / n as f64).sin_cos());
+            let angles = |k: usize| (0..n / 4).map(move |p| (-TAU * (p * k) as f64 / n as f64).sin_cos());
             let factors = (1..4).flat_map(|k| angles(k).map(|a| a.1 as f32).chain(angles(k).map(|a| a.0 as f32)));
             let times = if stride <= SHORT { stride } else { 1 };
             passes.push(factors.flat_map(|f| std::iter::repeat_n(f, times)).collect());
@@ -1066,4 +1097,210 @@ fn four(r: [f32; 4], j: [f32; 4], w: [f32; 6]) -> ([f32; 4], [f32; 4]) {
     let (xr, xj, yr, yj, zr, zj) = (br + dr, bj + dj, ar - cr, aj - cj, br - dr, bj - dj);
     let re = [ar + cr, xr * w[0] - xj * w[1], yr * w[2] - yj * w[3], zr * w[4] - zj * w[5]];
     (re, [aj + cj, xr * w[1] + xj * w[0], yr * w[3] + yj * w[2], zr * w[5] + zj * w[4]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECOND: usize = RATE as usize;
+
+    fn steady(speed: f64, count: usize) -> Vec<f64> {
+        (0..count / STEP + 2).map(|k| (k * STEP) as f64 * speed / RATE).collect()
+    }
+
+    fn sine(hz: f64, frames: usize) -> Vec<f32> {
+        (0..frames).flat_map(|n| [(TAU * hz * n as f64 / RATE).sin() as f32 * 0.5; 2]).collect()
+    }
+
+    /// Noise that is the same every time.
+    fn noise(frames: usize) -> impl Iterator<Item = f32> {
+        let mut state = 1u32;
+        (0..frames).map(move |_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state as f32 / u32::MAX as f32 * 2.0 - 1.0
+        })
+    }
+
+    /// The level of a frequency in the left channel, 1 being that of `sine`, and what is left without it in dB.
+    fn level(sound: &[f32], hz: f64) -> (f64, f64) {
+        let frames = sound.len() / 2;
+        let window = |n: usize| 1.0 - (TAU * n as f64 / frames as f64).cos();
+        let left = |n: usize| sound[n * 2] as f64;
+        let (mut re, mut im) = (0.0, 0.0);
+        for n in 0..frames {
+            let (sin, cos) = (TAU * hz * n as f64 / RATE).sin_cos();
+            (re, im) = (re + left(n) * window(n) * cos, im + left(n) * window(n) * sin);
+        }
+        (re, im) = (re * 2.0 / frames as f64, im * 2.0 / frames as f64);
+        let (mut rest, mut all) = (0.0, 1e-20);
+        for n in 0..frames {
+            let (sin, cos) = (TAU * hz * n as f64 / RATE).sin_cos();
+            rest += ((left(n) - re * cos - im * sin) * window(n)).powi(2);
+            all += (left(n) * window(n)).powi(2);
+        }
+        (re.hypot(im) * 2.0, 10.0 * (rest / all + 1e-20).log10())
+    }
+
+    /// The map of a film with ramps: 1, slow, 1, fast, 1.
+    fn ramps(count: usize) -> Vec<f64> {
+        let corners = [(0.0, 1.0), (1.0, 1.0), (1.3, 0.25), (2.5, 0.25), (2.8, 1.0), (3.5, 1.0), (3.8, 3.0), (4.6, 3.0), (5.0, 1.0)];
+        let speed = |t: f64| {
+            let next = corners.iter().position(|(at, _)| *at > t);
+            next.map_or(1.0, |n| {
+                let ((a, from), (b, to)) = (corners[n - 1], corners[n]);
+                from + (to - from) * (t - a) / (b - a)
+            })
+        };
+        let step = STEP as f64 / RATE;
+        let mut place = 0.0;
+        (0..count / STEP + 2)
+            .map(|k| {
+                let now = place;
+                place += speed((k as f64 + 0.5) * step) * step;
+                now
+            })
+            .collect()
+    }
+
+    #[test]
+    fn speed_one_changes_nothing() {
+        let sound: Vec<f32> = noise(SECOND * 2).collect();
+        let count = SECOND;
+        for play in [follow, keep] {
+            assert_eq!(play(&sound, &steady(1.0, count), count), sound);
+            let later: Vec<f64> = steady(1.0, count).iter().map(|place| place + 0.25).collect();
+            let moved = play(&sound, &later, count);
+            assert_eq!(moved[..SECOND], sound[SECOND / 2..][..SECOND]);
+            assert_eq!(moved[SECOND * 3 / 2..], vec![0.0; SECOND / 2], "nothing is heard after the end");
+        }
+    }
+
+    #[test]
+    fn nothing_breaks_it() {
+        let wild: Vec<f32> = noise(3000).map(|s| if s > 0.9 { f32::NAN } else { s * 1e30 }).collect();
+        let sounds = [vec![], vec![0.5], vec![0.5, 0.5], vec![f32::NAN; 600], vec![f32::INFINITY; 601], wild, noise(20_000).collect()];
+        let still = vec![0.1; 40];
+        let back: Vec<f64> = (0..40).map(|k| 0.2 - k as f64 * 0.005).collect();
+        let jumps: Vec<f64> = (0..40).map(|k| if k % 3 == 0 { 1e300 } else { k as f64 * 0.01 }).collect();
+        let broken = vec![f64::NAN, 0.0, f64::INFINITY, 0.1, f64::NEG_INFINITY, -5.0];
+        let maps = [vec![], vec![0.1], vec![f64::NAN; 3], still, back, jumps, broken, steady(0.1, 9000), steady(10.0, 9000)];
+        for (sound, map) in sounds.iter().flat_map(|sound| maps.iter().map(move |map| (sound, map))) {
+            for (play, count) in [follow, keep].into_iter().flat_map(|play| [(play, 0), (play, 1), (play, 9000)]) {
+                let out = play(sound, map, count);
+                assert_eq!(out.len(), count * 2);
+                assert!(out.iter().all(|s| s.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_changes_its_pitch() {
+        for speed in [0.25, 0.8, 1.25, 2.0, 4.0] {
+            let count = SECOND / 2;
+            let sound = follow(&sine(1000.0, SECOND * 2 + 4000), &steady(speed, count), count);
+            let (loud, rest) = level(&sound[2000..SECOND - 2000], 1000.0 * speed);
+            assert!((loud - 1.0).abs() < 0.001 && rest < -90.0, "{speed}: {loud} {rest}");
+        }
+        // What would come out above half of the rate is gone, and not mirrored.
+        let count = SECOND / 4;
+        let sound = follow(&sine(15_000.0, SECOND), &steady(2.0, count), count);
+        assert!(sound[2000..count * 2 - 2000].iter().all(|s| s.abs() < 1e-4));
+    }
+
+    #[test]
+    fn a_record_follows_ramps() {
+        let count = SECOND * 3;
+        let places = ramps(count);
+        let sound = follow(&sine(500.0, SECOND * 4), &places, count);
+        let map = Map::new(&places);
+        for (n, s) in sound.chunks_exact(2).enumerate().skip(200) {
+            let exact = (TAU * 500.0 * map.at(n as f64).0 / RATE).sin() * 0.5;
+            assert!((s[0] as f64 - exact).abs() < 1e-4, "{n}: {} {exact}", s[0]);
+        }
+    }
+
+    #[test]
+    fn the_pitch_stays() {
+        for (speed, hz) in [(0.25, 440.0), (0.5, 50.0), (0.8, 440.0), (1.25, 3000.0), (2.0, 440.0), (4.0, 440.0)] {
+            let count = SECOND;
+            let sound = keep(&sine(hz, (SECOND as f64 * speed) as usize + 8000), &steady(speed, count), count);
+            let (loud, rest) = level(&sound[SECOND / 2..SECOND * 3 / 2], hz);
+            assert!((loud - 1.0).abs() < 0.01 && rest < -30.0, "{speed} {hz}: {loud} {rest}");
+        }
+    }
+
+    #[test]
+    fn strikes_come_once_and_in_time() {
+        let mut sound = sine(110.0, SECOND * 7);
+        sound.iter_mut().for_each(|s| *s *= 0.4);
+        let strikes: Vec<usize> = (0..22).map(|n| 9000 + n * 14_111).collect();
+        for at in &strikes {
+            for (n, s) in noise(3000).enumerate() {
+                let s = s * 0.6 * (-(n as f32) / 500.0).exp();
+                sound[(at + n) * 2] += s;
+                sound[(at + n) * 2 + 1] += s;
+            }
+        }
+        let count = SECOND * 6;
+        let places = ramps(count);
+        let out = keep(&sound, &places, count);
+        // The steps from frame to frame, in which the bass is quiet.
+        let edge = |n: usize| (out[n * 2] - out[n * 2 - 2]).abs();
+        let mut heard: Vec<usize> = Vec::new();
+        for n in 1..count {
+            if edge(n) <= 0.3 || heard.last().is_some_and(|last| n - last <= 100) {
+                continue;
+            }
+            let before = (n.saturating_sub(1200).max(1)..n.saturating_sub(24)).map(edge).fold(0.0, f32::max);
+            if edge(n) > before * 3.0 {
+                heard.push(n);
+            }
+        }
+        let wanted: Vec<f64> = strikes
+            .iter()
+            .filter_map(|at| {
+                let second = *at as f64 / RATE;
+                let k = places.partition_point(|place| *place <= second) - 1;
+                let next = places.get(k + 1)?;
+                Some((k as f64 + (second - places[k]) / (next - places[k])) * STEP as f64)
+            })
+            .filter(|at| *at < count as f64 - 100.0)
+            .collect();
+        assert_eq!(heard.len(), wanted.len(), "{heard:?} {wanted:?}");
+        for (heard, wanted) in heard.iter().zip(&wanted) {
+            assert!((*heard as f64 - wanted).abs() < 0.002 * RATE, "{heard} {wanted}");
+        }
+    }
+
+    #[test]
+    fn the_channels_stay_together() {
+        let one: Vec<f32> = noise(SECOND).zip(sine(220.0, SECOND).chunks(2)).map(|(a, b)| a * 0.2 + b[0]).collect();
+        let sound: Vec<f32> = one.iter().flat_map(|s| [*s, s * -0.5]).collect();
+        let count = SECOND;
+        let out = keep(&sound, &steady(0.7, count), count);
+        assert!(out.chunks_exact(2).all(|s| (s[1] + s[0] * 0.5).abs() < 1e-5));
+    }
+
+    #[test]
+    fn the_transform_is_exact() {
+        for size in [64, 128, 512, 1024] {
+            let sound: Vec<f32> = noise(size * 2).collect();
+            let (mut z, mut spare) = (Spectrum::new(size), Spectrum::new(size));
+            load(&sound, &vec![1.0; size], 1, &mut z);
+            let fft = Fft::new(size);
+            fft.run(&mut z, &mut spare);
+            for k in [0, 1, 7, size / 2, size - 3] {
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, s) in sound.chunks_exact(2).enumerate() {
+                    let (sin, cos) = (-TAU * ((n * k) % size) as f64 / size as f64).sin_cos();
+                    re += s[0] as f64 * cos - s[1] as f64 * sin;
+                    im += s[0] as f64 * sin + s[1] as f64 * cos;
+                }
+                assert!((z.re[k] as f64 - re).abs() < 1e-3 && (z.im[k] as f64 - im).abs() < 1e-3);
+            }
+            fft.back(&mut z, &mut spare);
+            assert!(sound.chunks_exact(2).enumerate().all(|(n, s)| (z.re[n] / size as f32 - s[0]).abs() < 1e-5));
+        }
+    }
 }
