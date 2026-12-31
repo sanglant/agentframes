@@ -304,8 +304,9 @@ function deleteItem(item = S.pick) {
   if (item.kind === "audio") return act(() => [{ op: "remove", path: `script/audio/${item.id}` }], "Delete the sound", clear).then(undoable(`Deleted ${item.id}`));
   if (item.kind === "clip") {
     // The last clip of a place runs on to the end of the scene, so it can show what was cut away before.
-    const queue = lineScene(item.scene)?.clips.filter(clip => clip.slot === clipBar(item)?.slot) ?? [], last = queue.filter(clip => clip.id !== item.id).at(-1), before = last && last.to - last.from;
-    return act(() => [{ op: "remove", path: `script/scenes/${item.scene}/clips/${item.id}` }], "Delete the clip", clear).then(seq => {
+    const queue = lineScene(item.scene)?.clips.filter(clip => clip.slot === clipBar(item)?.slot) ?? [], last = queue.filter(clip => clip.id !== item.id).at(-1), before = last && last.to - last.from, whole = lineScene(item.scene).to - lineScene(item.scene).from, length = lengthWithout(item);
+    return act(() => [{ op: "remove", path: `script/scenes/${item.scene}/clips/${item.id}` }, ...(length ? write(`script/scenes/${item.scene}/length`, length) : [])], "Delete the clip", clear).then(seq => {
+      if (seq && length) return toast(`Deleted clip ${item.id}. ${item.scene} is ${(whole - length).toFixed(2)} s shorter.`, undoStep(seq), "info");
       const now = last && lineScene(item.scene)?.clips.find(clip => clip.id === last.id), more = now ? now.to - now.from - before : 0;
       if (seq) toast(`Deleted clip ${item.id}.${more > 0.02 ? ` ${last.id} shows ${more.toFixed(2)} s more of its file.` : ""}`, more > 0.02 ? ["Close the gap instead", () => takeBack(steps().find(step => step.active.includes(seq))).then(() => closeGap(item))] : undoStep(seq), "info");
     });

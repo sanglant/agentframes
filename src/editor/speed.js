@@ -86,16 +86,32 @@ function spanned(how) {
 }
 const speedNow = how => S.live?.speed?.key === barKey(how.item) ? S.live.speed.value : how.speed.shown();
 
+/** How much longer a scene gets with another speed of the clip that ends it. Where the file is over earlier than the scene, the scene
+ *  gets shorter and no hole stays. If the length `moves`, the same part of the file plays as before. */
+function speedGains({ item, src, from, end, isOpen, begin, stop }, value, moves) {
+  if (item.kind !== "clip" || !takesScene(item, "to")) return 0;
+  const played = stop - begin, lasts = !isOpen || moves ? lastsFor(value, from, end) : Math.min(played, leftIn(src, from, value)), gains = wholeFrames(lasts) - played;
+  return Math.abs(gains) < 0.5 / fps() || gains > 0 && !moves ? 0 : gains;
+}
+/** The operations for a speed and for what follows from it. */
+const speedOps = (how, value, moves) => [...how.speed.ops(value), ...followOps(how, { gains: speedGains(how, value, moves), end: how.end }, true)];
+const changesLength = (how, isRamp) => !isRamp && how.item.kind === "clip" && S.curveAfter === "moves";
+
 /** Shows a speed without writing it: the picture, and the bars with those that follow. */
 function trySpeed(how, next) {
-  const value = speedFrom(next), { item, begin, from, end } = how, key = barKey(item);
+  const value = speedFrom(next), { item, begin, from, end } = how, key = barKey(item), moves = changesLength(how, next.isRamp), gains = speedGains(how, value, moves);
   S.live = { speed: { key, value } };
   if (item.kind === "clip") S.live.clips = { scene: item.scene, all: list(at(`script/scenes/${item.scene}/clips`)).map(clip => clip.id === item.id ? { ...clip, speed: value } : clip) };
   else if (item.kind === "audio" && !S.line.audio.find(bar => bar.id === item.id)?.loop) S.live.bars = { [key]: { from: begin, to: Math.min(total(), begin + lastsFor(value, from, end)) } };
-  tryLive(() => how.speed.ops(value));
+  if (gains) { const home = lineScene(item.scene); S.live.scene = { id: item.scene, seconds: home.to - home.from + gains }; }
+  tryLive(() => speedOps(how, value, moves));
   render();
 }
-const setSpeed = (how, next, label = "Change the speed", base) => { const value = speedFrom(next); return sendSteer({ ...how.speed, ops: () => how.speed.ops(value) }, () => value, label, base); };
+async function setSpeed(how, next, label = "Change the speed", base) {
+  const value = speedFrom(next), moves = changesLength(how, next.isRamp), gains = speedGains(how, value, moves), seq = await sendSteer({ ...how.speed, ops: () => speedOps(how, value, moves) }, () => value, label, base);
+  if (seq && gains) toast(`${how.item.scene} is ${Math.abs(gains).toFixed(2)} s ${gains > 0 ? "longer" : "shorter"} now${moves ? "" : `, because ${fileName(how.src)} is over there`}.`, undoStep(seq), "info");
+  return seq;
+}
 
 // ---------- One point, and the way to it
 
@@ -150,11 +166,12 @@ function viewSpeed(item) {
   const setKind = kind => { S.ratePoint = S.rateStretch = null; setSpeed(how, kind === "ramp" ? rampOf(how, now) : { ...now, isRamp: false, points: [{ ...points[0], rate: +clamp((how.end - how.from) / how.lasts, LEAST_RATE, MOST_RATE).toFixed(2) }] }); };
   return part("speed", "Speed", [
     switchField("It plays", isRamp ? "ramp" : "even", [["even", "Evenly", "At one speed"], ["ramp", "As a ramp", "The speed changes while it plays"]], setKind),
-    !isRamp && h("div", { key: "even", class: "rateline" }, numberField("Speed", { path: `${how.key}#rate`, value: even, look: () => speedOf(how.speed.get()).points[0].rate, ops: rate => how.speed.ops(speedFrom({ ...speedOf(how.speed.get()), points: [{ ...points[0], rate }], isRamp: false })), unit: "×", step: 0.05, least: LEAST_RATE, most: MOST_RATE, title: "1 is as recorded, 0.5 half as fast" }),
+    !isRamp && h("div", { key: "even", class: "rateline" }, numberField("Speed", { path: `${how.key}#rate`, value: even, look: () => speedOf(how.speed.get()).points[0].rate, ops: rate => speedOps(how, speedFrom({ ...speedOf(how.speed.get()), points: [{ ...points[0], rate }], isRamp: false }), changesLength(how, false)), unit: "×", step: 0.05, least: LEAST_RATE, most: MOST_RATE, title: "1 is as recorded, 0.5 half as fast" }),
       h("div", { class: "switch", role: "group", "aria-label": "Usual speeds" }, [0.25, 0.5, 1, 2, 4].map(rate => h("button", { key: rate, "aria-pressed": String(even === rate), onclick: () => even === rate || setSpeed(how, { ...now, points: [{ ...points[0], rate }] }) }, rateText(rate))))),
     isRamp && viewRateCurve(how, now), isRamp && viewRatePoint(how, now),
+    item.kind === "clip" && viewLengthChoice(),
     h("div", { key: "part", class: "acts" }, h("button", { title: "Slow down or speed up a part, with soft edges. Ctrl drag over its bar chooses one.", onclick: () => partHere(item) }, icon("watch"), "Speed of a part…"), !isRamp && h("button", { title: "In place of the timeline (G)", onclick: () => openRate(item) }, icon("graph"), "Curve")),
-    viewCurves(how, now),
+    viewCurves(how, now), item.kind !== "clip" && viewLengthChoice(),
     isChanged && !isSound && viewFrames(how, now),
     isChanged && (isSound || asset?.has_sound) && switchField("Pitch", now.pitch, [["keep", "Keeps", "It sounds as high as recorded"], ["follow", "Follows", "Deeper when slow and higher when fast, as on tape"]], pitch => setSpeed(how, { ...now, pitch })),
     canFollowBeat(item) && viewBeatSpeed(item, now)], isChanged && h("span", { class: "soft num" }, viewSpeedMark(value).kids));

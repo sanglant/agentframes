@@ -76,13 +76,13 @@ function grant() {
     get().then(value => value == null ? failed() : small.set(key, { value }), failed).finally(() => { running--; paint(); grant(); });
   }
 }
-const thumbOf = (src, t = 0, w = 160) => {
-  const asset = assetOf(src), last = Math.max(0, (asset?.seconds ?? 0) - 0.1), at = Math.min(t, last);
-  return wish(`${src}|${asset?.bytes}|${at.toFixed(2)}|${w}`, async () => {
-    const answer = await fetch(`/api/thumb?src=${encodeURIComponent(src)}&t=${at.toFixed(2)}&w=${w}`);
-    return answer.ok ? URL.createObjectURL(await answer.blob()) : null;
-  });
-};
+function thumbHow(src, t, w) {
+  const asset = assetOf(src), at = Math.min(t, Math.max(0, (asset?.seconds ?? 0) - 0.1)).toFixed(2);
+  return { key: `${src}|${asset?.bytes}|${at}|${w}`, get: async () => { const answer = await fetch(`/api/thumb?src=${encodeURIComponent(src)}&t=${at}&w=${w}`); return answer.ok ? URL.createObjectURL(await answer.blob()) : null; } };
+}
+const thumbOf = (src, t = 0, w = 160) => { const { key, get } = thumbHow(src, t, w); return wish(key, get); };
+/** Seconds of a file between the pictures along it, when so many pass in each. The same ones serve again when a clip is trimmed. */
+const thumbStep = seconds => [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60, 120].find(step => step >= seconds) ?? 300;
 const peaksOf = src => wish(`peaks|${src}|${assetOf(src)?.bytes}`, async () => (await api(`/api/peaks?src=${encodeURIComponent(src)}&n=${clamp(Math.round((assetOf(src)?.seconds ?? 10) * 25), 200, 6000)}`)).peaks);
 
 const waves = new Map();
@@ -111,7 +111,7 @@ function viewTiles(src, kind, inAt, from, to, height, speed) {
   const asset = assetOf(src), [w, hgt] = asset?.size ?? [16, 9], wide = clamp(height * w / hgt, 24, 140), pps = zoom(), width = (to - from) * pps;
   if (kind !== "video") { const url = thumbOf(src); return h("div", { key: "tiles", class: "tiles" }, h("i", { style: `left:0;width:${wide}px;${url ? `background-image:url(${url})` : ""}` })); }
   // Seconds of the file in one of them.
-  const passes = (fileAfter(speed, inAt, to - from) - inAt) / Math.max(to - from, 1e-3) * wide / pps, each = [0.05, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 60, 120].find(step => step >= passes) ?? 300, tiles = [];
+  const passes = (fileAfter(speed, inAt, to - from) - inAt) / Math.max(to - from, 1e-3) * wide / pps, each = thumbStep(passes), tiles = [];
   const left = from * pps, first = Math.max(0, Math.floor((S.view.x - left - wide) / wide)), last = Math.min(Math.ceil(width / wide), Math.ceil((S.view.x + room() - left) / wide));
   for (let i = first; i < last; i++) {
     const t = Math.round(fileAfter(speed, inAt, (i + 0.5) * wide / pps) / each) * each, url = thumbOf(src, t);
@@ -135,11 +135,17 @@ function edges(except) {
   for (const bar of S.line.audio) if (`/audio/${bar.id}` !== except && bar.from != null) found.push(bar.from, bar.to);
   return found;
 }
-/** How far to move so that one of these times meets an edge, or else a frame. */
+/** The same for the end of a scene. What moves along with it is no edge. */
+function edgesBefore(scene) {
+  const home = lineScene(scene), own = [...S.line.scenes.filter(other => other.to < home.to - 1e-3).map(other => other.to), ...home.elements.filter(bar => bar.timed).flatMap(bar => [bar.from, bar.to]), ...home.clips.map(clip => clip.from), ...(home.voice ? [home.voice.from, home.voice.to] : [])];
+  return [0, S.t, ...markers().map(marker => marker.at), ...beatEdges(), ...own, ...[...S.line.elements, ...S.line.audio].filter(bar => bar.from != null).flatMap(bar => [bar.from, bar.to]).filter(t => Math.abs(t - total()) > 1e-3)].filter(t => t > home.from + 1e-3 && Math.abs(t - home.to) > 1e-3);
+}
+/** How far to move so that one of these times meets an edge, or else a frame. A beat holds only where nothing else is as near. */
 function stick(times, sticky, e) {
   if (S.isSnapping && !e.altKey) {
-    const near = times.flatMap(t => sticky.map(edge => ({ by: edge - t, edge }))).sort((a, b) => Math.abs(a.by) - Math.abs(b.by))[0];
-    if (near && Math.abs(near.by) * zoom() <= 8) return { by: near.by, guide: near.edge };
+    const off = near => Math.abs(near.by) * zoom() + (beatHold.at.has(near.edge) ? 4 : 0), reach = near => beatHold.at.has(near.edge) ? beatHold.reach + 4 : 8;
+    const near = times.flatMap(t => sticky.map(edge => ({ by: edge - t, edge }))).filter(near => off(near) <= reach(near)).sort((a, b) => off(a) - off(b))[0];
+    if (near) return { by: near.by, guide: near.edge };
   }
   return { by: onFrame(times[0]) - times[0], guide: null };
 }
@@ -168,6 +174,37 @@ function spotAt(clientX, clientY, moment) {
   return { t, section, scene: scene?.id, row };
 }
 
+/** The picture of a file that is there already and lies nearest to a second. */
+function nearThumb(src, second) {
+  const start = `${src}|`, all = [...small].filter(([key, { value }]) => value && key.startsWith(start)).map(([key, { value }]) => ({ value, off: Math.abs(Number(key.split("|").at(-2)) - second) }));
+  return all.sort((a, b) => a.off - b.off)[0]?.value ?? null;
+}
+let isLookingUp = false, lookUp = null;
+/** The picture at a second that a pointer is changing. Only the newest one is asked for, or many that nobody needs would be made. */
+function thumbUnder(src, second) {
+  lookUp = thumbHow(src, Math.round(second * 25) / 25, 240);
+  const next = async () => {
+    if (isLookingUp || !lookUp) return;
+    const { key, get } = lookUp;
+    lookUp = null;
+    if (small.get(key)?.value) return;
+    isLookingUp = true;
+    const value = await get().catch(() => null);
+    if (value) small.set(key, { value });
+    isLookingUp = false;
+    // The pointer may have stopped there.
+    if (S.rateCard && value) { S.rateCard.url = nearThumb(src, S.rateCard.second); paint(); }
+    next();
+  };
+  next();
+  return nearThumb(src, second);
+}
+/** The frame with which a video begins or ends while that is dragged, beside the pointer. */
+function showEdge(src, second, edge, e) {
+  const last = edge === "to" ? Math.max(0, second - 1 / (assetOf(src)?.fps || 25)) : second;
+  S.rateCard = { x: e.clientX, y: e.clientY, isVideo: true, second: last, url: thumbUnder(src, last), text: `${second.toFixed(2)} s of the file` };
+}
+
 function dragElement(e, item, edge) {
   const pps = zoom(), now = timesOfItem(item), key = barKey(item), sticky = edges(key), base = S.film.revision, { start, end, begin, stop } = now;
   const inAt = read(item, "in") ?? 0, speed = speedAt(item), isVideo = read(item, "kind") === "video", isLayout = !!homeOf(item).over || barsTo(item).length > 1, isAlways = now.from == null && now.to == null && !isVideo;
@@ -177,7 +214,7 @@ function dragElement(e, item, edge) {
   follow(e, {
     scroller: $("lanes"),
     click: () => e.shiftKey ? toggleMore(item) : choose(item),
-    cancel: () => { S.live = null; endLive(false); },
+    cancel: () => { S.live = S.rateCard = null; endLive(false); },
     move: ({ dx, dy, e }) => {
       let d = dx / pps, guide = null;
       if (edge) {
@@ -187,6 +224,7 @@ function dragElement(e, item, edge) {
         next = from ? { from: t, to: stop } : { from: begin, to: t };
         guide = stuck.guide != null && Math.abs(stuck.guide - t) < 1e-6 ? stuck.guide : null;
         S.live = { bars: { [key]: { ...next, ...(from && isVideo && { in: fileAfter(speed, inAt, t - begin) }) } }, guide, tip: `${short(next.from)} – ${short(next.to)}, ${(next.to - next.from).toFixed(2)} s` };
+        if (isVideo) showEdge(read(item, "src"), fileAfter(speed, inAt, t - begin), edge, e);
         tryLive(() => trimOps(item, edge, next[edge], now, inAt));
         return paint();
       }
@@ -223,6 +261,7 @@ function dragElement(e, item, edge) {
       paint();
     },
     end: () => {
+      S.rateCard = null;
       if (S.live) { delete S.live.lift; delete S.live.layer; delete S.live.guide; delete S.live.tip; }
       const isMoved = Math.abs(next.from - begin) > 1e-3 || Math.abs(next.to - stop) > 1e-3;
       if (edge) return isMoved ? tryTo(() => trimOps(item, edge, next[edge], now, inAt), "Trim", null, base).then(done => done || (S.live = null)) : endLive(false);
@@ -323,16 +362,46 @@ function shiftClip({ scene, id }, by) {
   moveClip(scene, id, queue.findIndex(clip => clip.id === id) + by);
 }
 
-/** The cut between two clips rolls: what one loses, the next one gains. Other ends change one clip, and later ones follow. */
+/** Whether nothing but the clips of one place fills a scene, up to its end. Its length then follows from them, so that no hole stays. */
+function isFilled(scene) {
+  const home = lineScene(scene), last = home.clips.at(-1);
+  return !!last && home.clips.every(clip => clip.slot === last.slot) && Math.abs(last.to - home.to) < 0.5 / fps() && typeof resolve(`script/scenes/${scene}/length`).value === "number";
+}
+/** Whether trimming a clip here changes how long its scene is. The end is that of the last clip; the start counts only for a clip that
+ *  is alone. */
+function takesScene({ scene, id }, edge) {
+  const { clips } = lineScene(scene), i = clips.findIndex(clip => clip.id === id);
+  return isFilled(scene) && i === clips.length - 1 && (edge === "to" || i === 0);
+}
+/** The length of a scene without one of its clips, if the others do not fill it. The last one may show more of its file. */
+function lengthWithout({ scene, id }) {
+  const home = lineScene(scene), rest = home.clips.filter(clip => clip.id !== id), last = rest.at(-1);
+  if (!last || !isFilled(scene)) return null;
+  const isOpen = at(`script/scenes/${scene}/clips/${last.id}/out`) == null, all = rest.slice(0, -1).reduce((sum, clip) => sum + clip.to - clip.from, 0) + (isOpen ? leftIn(last.src, last.in ?? 0, speedAt({ kind: "clip", id: last.id, scene })) : last.to - last.from);
+  return all < home.to - home.from - 0.5 / fps() ? wholeFrames(all) : null;
+}
+/** A clip that takes its scene along and plays `by` seconds longer at this end. */
+function trimWithScene(item, edge, by) {
+  const { scene, id } = item, home = lineScene(scene), path = `script/scenes/${scene}`, own = at(`${path}/clips/${id}`), speed = pick(own.speed), begin = clipBar(item).from - home.from, whole = home.to - home.from, seconds = Math.max(begin + 1 / fps(), onFrame(whole + by)), more = seconds - whole, inAt = own.in ?? 0, clip = { ...own };
+  if (edge === "from") clip.in = ms(Math.max(0, fileAfter(speed, inAt, -more)));
+  else if (own.out != null) clip.out = ms(fileAfter(speed, inAt, seconds - begin));
+  const place = edge === "from" && fxItemOf(item), effects = place ? effectsOf(place) : [];
+  // The effects of the clip stay with its pictures.
+  const next = effects.some(isTimed) ? laterFx(more < 0 ? cutFx(effects, -more)[1] : effects, more) : null;
+  return { clip, seconds, ops: [...["in", "out"].filter(name => clip[name] !== own[name]).flatMap(name => write(`${path}/clips/${id}/${name}`, clip[name])), ...write(`${path}/length`, ms(seconds)), ...(next ? writes(place, { effects: next }) : [])] };
+}
+
+/** The cut between two clips rolls: what one loses, the next one gains. The end of the last one takes the scene along. Other ends change
+ *  one clip, and later ones follow. */
 function dragClip(e, scene, id, edge) {
   const item = { kind: "clip", id, scene }, home = lineScene(scene), path = `script/scenes/${scene}/clips`, all = structuredClone(list(at(path))), own = all.find(clip => clip.id === id);
   const queue = all.filter(clip => clip.slot === own.slot), i = queue.indexOf(own), before = queue[i - 1], bar = home.clips.find(clip => clip.id === id), pps = zoom(), base = S.film.revision, frame = 1 / fps();
-  const sticky = edges(barKey(item)), inAt = own.in ?? 0, speed = pick(own.speed), before_ = pick(before?.speed), left = leftIn(own.src, inAt, speed), early = lastsFor(speed, 0, inAt);
+  const inAt = own.in ?? 0, speed = pick(own.speed), before_ = pick(before?.speed), left = leftIn(own.src, inAt, speed), early = lastsFor(speed, 0, inAt), isWhole = edge && takesScene(item, edge), sticky = isWhole ? edgesBefore(scene) : edges(barKey(item));
   let ops = [], next = null;
   follow(e, {
     scroller: $("lanes"),
     click: () => choose(item),
-    cancel: () => { S.live = null; endLive(false); },
+    cancel: () => { S.live = S.rateCard = null; endLive(false); },
     move: ({ dx, e }) => {
       let d = dx / pps;
       const clips = structuredClone(all), clip = clips.find(other => other.id === id);
@@ -340,6 +409,15 @@ function dragClip(e, scene, id, edge) {
         const t = (e.clientX - $("lanes").getBoundingClientRect().left - LABEL + $("lanes").scrollLeft) / pps, bars = home.clips.filter(other => other.slot === own.slot && other.id !== id), to = bars.filter(other => t > (other.from + other.to) / 2).length;
         next = { to };
         S.live = { bars: {}, liftClip: { id, dx }, guide: bars.length ? bars[to]?.from ?? bars.at(-1).to : null, tip: "changes the order of the clips" };
+        return paint();
+      }
+      if (isWhole) {
+        // At the start the clip loses its first pictures, and its end is what moves.
+        const isFrom = edge === "from", wanted = isFrom ? -d : d, stuck = stick([bar.to + wanted], sticky, e), by = clamp(wanted + stuck.by, frame - (bar.to - bar.from), isFrom ? early : left - (bar.to - bar.from)), { clip: next, seconds, ops: all_ } = trimWithScene(item, edge, by);
+        ops = Math.abs(seconds - home.to + home.from) < 1e-3 ? [] : all_;
+        tryLive(() => ops);
+        showEdge(own.src, isFrom ? next.in ?? 0 : fileAfter(speed, inAt, seconds - bar.from + home.from), edge, e);
+        S.live = { scene: { id: scene, seconds }, clips: { scene, all: clips.map(other => other.id === id ? next : other) }, guide: stuck.guide != null && Math.abs(home.from + seconds - stuck.guide) < 1e-3 ? stuck.guide : null, tip: `${(seconds - bar.from + home.from).toFixed(2)} s` };
         return paint();
       }
       const stuck = stick([(edge === "from" ? bar.from : bar.to) + d], sticky, e);
@@ -356,10 +434,12 @@ function dragClip(e, scene, id, edge) {
         ops = clip.out == null ? own.out == null ? [] : [{ op: "remove", path: `${path}/${id}/out` }] : [{ op: "set", path: `${path}/${id}/out`, value: clip.out }];
       }
       tryLive(() => ops);
+      showEdge(own.src, edge === "from" ? clip.in : clip.out ?? fileAfter(speed, inAt, home.to - bar.from), edge, e);
       S.live = { clips: { scene, all: clips }, guide: before || edge === "to" ? stuck.guide : null, tip: edge === "from" ? `starts at ${clip.in.toFixed(2)} s of the file` : `ends at ${(clip.out ?? fileAfter(speed, inAt, home.to - bar.from)).toFixed(2)} s of the file` };
       paint();
     },
     end: () => {
+      S.rateCard = null;
       choose(item);
       if (edge) return tryTo(() => ops, "Trim the clip", null, base);
       if (!next || next.to === i) { S.live = null; return; }
@@ -369,7 +449,7 @@ function dragClip(e, scene, id, edge) {
 }
 
 function dragLength(e, id) {
-  const home = lineScene(id), pps = zoom(), sticky = edges(`scene/${id}`).filter(t => t > home.from), base = S.film.revision, seconds = home.to - home.from, least = 1 / fps();
+  const home = lineScene(id), pps = zoom(), sticky = edgesBefore(id), base = S.film.revision, seconds = home.to - home.from, least = 1 / fps();
   let next = seconds;
   follow(e, {
     scroller: $("lanes"),
@@ -425,6 +505,7 @@ function trimToPlayhead(edge) {
   if (item.kind === "clip") {
     const bar = clipBar(item), path = `script/scenes/${item.scene}/clips/${item.id}`;
     if (!isInside(t, bar.from, bar.to)) return toast(TOO_NEAR);
+    if (takesScene(item, edge)) return tryTo(() => trimWithScene(item, edge, edge === "from" ? bar.from - t : t - bar.to).ops, "Trim the clip", () => { if (edge === "from") S.t = snap(bar.from); });
     return tryTo(() => [{ op: "set", path: `${path}/${edge === "from" ? "in" : "out"}`, value: ms(fileAfter(speedAt(item), bar.in, t - bar.from)) }], "Trim the clip");
   }
   toast(item.kind === "voice" ? "A voice is as long as its recording." : "Select a layer, a clip or a sound first.");

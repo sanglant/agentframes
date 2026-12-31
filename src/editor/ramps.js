@@ -4,7 +4,8 @@
 // for a command, and the page tries and writes them.
 
 Object.assign(S, {
-  /** Whether a ready curve plays for as long as before, and what the last part was given. */
+  /** Whether something plays for as long as before with a ready curve, and a clip also with another even speed; and what the last part
+   *  was given. */
   curveAfter: "stays", partHow: { rate: 0.4, soft: 0.3, after: "moves" },
   /** The part of a bar that gets another speed: `{item, from, to}` in seconds of its file, and what was worked out for it. */
   stretch: null,
@@ -73,11 +74,12 @@ async function useCurve(item, curve, title) {
   render();
 }
 const curveDrawing = points => { const all = points.map(([at, rate, ease]) => ({ at, rate, ease })); return h("svg", { viewBox: "0 0 64 26", "aria-hidden": "true" }, h("path", { class: "one", d: "M0 13H64" }), h("path", { d: ratePath(all, 0, 1, at => at * 64, rate => 13 - Math.log10(rate) * 14, 12) })); };
+/** Whether another speed or a ready curve changes how long something plays. */
+const viewLengthChoice = () => switchField("Its length", S.curveAfter, [["stays", "Stays", "It plays for as long as now, and shows more or less of its file"], ["moves", "Changes", "It gets longer when slow and shorter when fast, and what follows moves"]], after => { S.curveAfter = after; render(); });
 function viewCurves(how, now) {
   const mine = readMine(), { item } = how, tile = (key, title, about, points, curve) => h("button", { key, disabled: !!S.busy, title: about, onclick: () => useCurve(item, curve, title) }, curveDrawing(points), h("span", null, title));
   return h("div", { key: "ready", class: "f" }, h("span", { class: "lab" }, "Ready curves"),
     h("div", { class: "ramps", role: "group", "aria-label": "Ready curves" }, list(S.kit?.curves).map(({ name, title, about, points }) => tile(name, title, nameOf(about), points, name)), mine && tile("mine", "My own", "The curve that you kept in this browser", mine, mine)),
-    switchField("Its length", S.curveAfter, [["stays", "Stays", "It plays for as long as now; only the speeds in it change"], ["moves", "Changes", "It plays at the speeds of the curve, and what follows moves"]], after => { S.curveAfter = after; render(); }),
     now.isRamp && h("button", { class: "link", title: "For this and other films, in this browser", onclick: () => keepMine(how, now) }, mine ? "Keep this curve as my own instead" : "Keep this curve as my own"));
 }
 

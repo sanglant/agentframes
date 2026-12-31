@@ -17,6 +17,7 @@ function paint() {
     if (!S.film) return;
     patch($("marks"), viewMarks());
     if (S.mode === "montage") patch($("time"), viewTimeArea());
+    drawCard();
     if (S.pop) drawPop();
     if (["media", "insert"].includes(S.side)) patch($("side"), viewSide());
   });

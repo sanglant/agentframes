@@ -141,11 +141,18 @@ function draggedTime(now, part, d, sticky, e) {
   const reached = { from: next.from, to: next.to, in: from + next.fadeIn, out: to - next.fadeOut }[part ?? "from"];
   return { change: next, guide: stuck.guide != null && Math.abs(reached - t) < 1e-6 ? stuck.guide : null };
 }
+/** Where the handle of a fade is drawn, in pixels from its end of the bar: a short fade has it a little further in. */
+const fadeSpot = (seconds, wide) => clamp(seconds * zoom(), 16, wide - 16);
+/** How much later than its fade the handle of one stands. A drag begins there, so that the handle stays under the pointer. */
+function fadeAhead(part, { from, to, fadeIn, fadeOut }) {
+  const pps = zoom(), wide = (to - from) * pps;
+  return part === "in" ? fadeSpot(fadeIn, wide) / pps - fadeIn : part === "out" ? fadeOut - fadeSpot(fadeOut, wide) / pps : 0;
+}
 const tellTime = (part, { from, to, fadeIn, fadeOut }) => part === "in" ? fadeIn > 1e-3 ? `comes in over ${fadeIn.toFixed(2)} s` : "is there at once" : part === "out" ? fadeOut > 1e-3 ? `goes away over ${fadeOut.toFixed(2)} s` : "ends at once" : `${short(from)} – ${short(to)}, ${(to - from).toFixed(2)} s`;
 const FX_DRAGS = { from: "Change when the effect starts", to: "Change when the effect ends", in: "Change how the effect comes in", out: "Change how the effect goes away" };
 
 function dragFx(e, item, id, part) {
-  const effect = effectsOf(item).find(own => own.id === id), now = fxTimes(item, effect), pps = zoom(), base = S.film.revision, isWhole = !part && !now.isFrom && !now.isTo;
+  const effect = effectsOf(item).find(own => own.id === id), now = fxTimes(item, effect), pps = zoom(), base = S.film.revision, isWhole = !part && !now.isFrom && !now.isTo, ahead = fadeAhead(part, now);
   const sticky = [...edges(), now.first, now.last, ...effectsOf(item).filter(own => own.id !== id && isTimed(own)).flatMap(own => { const { from, to } = fxTimes(item, own); return [from, to]; })];
   let change = null;
   follow(e, {
@@ -154,7 +161,7 @@ function dragFx(e, item, id, part) {
     cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
       if (isWhole) { S.live = { tip: `${id} lasts as long as ${item.id}. Drag one of its ends.` }; return paint(); }
-      const found = draggedTime(now, part, dx / pps, sticky, e), times = { ...now, ...found.change };
+      const found = draggedTime(now, part, dx / pps + ahead, sticky, e), times = { ...now, ...found.change };
       change = found.change;
       if (part === "from" || part === "to") Object.assign(times, fitFades(times.to - times.from, now.fadeIn, now.fadeOut));
       S.live = { fx: { key: fxKey(item, id), times }, guide: found.guide, tip: tellTime(part, times) };
@@ -180,14 +187,14 @@ function layerTimes(item) {
 }
 const layerFadeOps = (item, { fadeIn, fadeOut }) => fxSetAll(item, effect => ({ ...(fadeIn !== undefined && pick(effect.from) == null && { fade_in: fadeValue(fadeIn) }), ...(fadeOut !== undefined && pick(effect.to) == null && { fade_out: fadeValue(fadeOut) }) }));
 function dragLayerFade(e, item, part) {
-  const now = layerTimes(item), pps = zoom(), base = S.film.revision, sticky = edges(barKey(item));
+  const now = layerTimes(item), pps = zoom(), ahead = fadeAhead(part, now), base = S.film.revision, sticky = edges(barKey(item));
   let change = null;
   follow(e, {
     scroller: $("lanes"),
     click: () => choose(item),
     cancel: () => { S.live = null; endLive(false); },
     move: ({ dx, e }) => {
-      const found = draggedTime(now, part, dx / pps, sticky, e), times = { ...now, ...found.change }, own = change = found.change;
+      const found = draggedTime(now, part, dx / pps + ahead, sticky, e), times = { ...now, ...found.change }, own = change = found.change;
       S.live = { fades: { key: barKey(item), fadeIn: times.fadeIn, fadeOut: times.fadeOut }, guide: found.guide, tip: tellTime(part, times) };
       tryLive(() => layerFadeOps(item, own));
       paint();
@@ -199,11 +206,11 @@ function dragLayerFade(e, item, part) {
     },
   });
 }
-/** The fades of a bar with their handles in its upper corners. */
+/** The fades of a bar with their handles in its upper corners, beside its ends: those are what one takes hold of first. */
 function viewFades({ from, to, fadeIn, fadeOut, hasIn = true, hasOut = true }, drag) {
-  const pps = zoom(), wide = Math.max(3, (to - from) * pps), a = fadeIn * pps, b = fadeOut * pps, grip = (side, x, seconds) => h("b", { key: `fade-${side}`, class: `fadegrip ${side}`, "data-has": seconds > 1e-3, title: S.isDragging ? null : `Fade ${side}${seconds > 1e-3 ? `, ${seconds.toFixed(2)} s` : ""}. Drag it along the bar.`, "aria-hidden": "true", style: `${side === "in" ? "left" : "right"}:${clamp(x, 10, wide - 10).toFixed(1)}px`, onpointerdown: e => { if (e.button) return; e.stopPropagation(); e.preventDefault(); drag(e, side); } });
+  const pps = zoom(), wide = Math.max(3, (to - from) * pps), a = fadeIn * pps, b = fadeOut * pps, grip = (side, seconds) => h("b", { key: `fade-${side}`, class: `fadegrip ${side}`, "data-has": seconds > 1e-3, title: S.isDragging ? null : `Fade ${side}${seconds > 1e-3 ? `, ${seconds.toFixed(2)} s` : ""}. Drag it along the bar.`, "aria-hidden": "true", style: `${side === "in" ? "left" : "right"}:${fadeSpot(seconds, wide).toFixed(1)}px`, onpointerdown: e => { if (e.button) return; e.stopPropagation(); e.preventDefault(); drag(e, side); } });
   return [(a > 0.5 || b > 0.5) && h("svg", { key: "fades", class: "fades", viewBox: `0 0 ${wide.toFixed(1)} 100`, preserveAspectRatio: "none", "aria-hidden": "true" }, h("path", { d: `M0 0H${a.toFixed(1)}L0 100ZM${wide.toFixed(1)} 0H${(wide - b).toFixed(1)}L${wide.toFixed(1)} 100Z` })),
-    wide > 44 && hasIn && grip("in", a, fadeIn), wide > 44 && hasOut && grip("out", b, fadeOut)];
+    wide > 44 && hasIn && grip("in", fadeIn), wide > 44 && hasOut && grip("out", fadeOut)];
 }
 
 // ---------- The rows below a selected element

@@ -180,7 +180,7 @@ An ease of a speed must stay between both rates: `none` for a straight way, the 
 
 A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so (`clip-too-short`).
 
-For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts.
+For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts. A clip without `out` that plays faster shows more of its file; when that is over before the scene is, make `length` shorter too, or the check says `clip-too-short`.
 
 `speed` writes the points for what a person would do with a ready curve or a part of a clip. It cuts nothing, and the picture stays one clip:
 

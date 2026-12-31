@@ -133,10 +133,10 @@ function onBeat(how, points, i, at, rate, span, beat) {
   }
   return null;
 }
-/** The frame of the file at a second, beside the pointer. The last one stays until the next has come. */
-function showCard(how, scale, second, e, text) {
-  const isVideo = assetOf(how.src)?.kind === "video", url = isVideo ? thumbOf(how.src, Math.round(second * 25) / 25, 240) : null, strip = scale.isWide && isVideo && filmSecond(how, scale, scale.x(second));
-  S.rateCard = { x: e.clientX, y: e.clientY, isVideo, url: url ?? S.rateCard?.url ?? (strip !== false ? thumbOf(how.src, strip) : null), text: `${second.toFixed(2)} s of the file`, more: text };
+/** The frame of the file at a second, beside the pointer. One near to it stands in until it has come. */
+function showCard(how, second, e, text) {
+  const isVideo = assetOf(how.src)?.kind === "video", url = isVideo ? thumbUnder(how.src, second) : null;
+  S.rateCard = { x: e.clientX, y: e.clientY, isVideo, second, url, text: `${second.toFixed(2)} s of the file`, more: text };
 }
 function drawCard() {
   const own = S.rateCard, node = $("ratecard");
@@ -169,7 +169,7 @@ function dragRate(e, how, now, scale, { change, label, focus }) {
       S.rateTip = "";
       const told = change({ dx: dx / k, dy: dy / k, e });
       next = told.points;
-      showCard(how, scale, told.second, e, told.text);
+      showCard(how, told.second, e, told.text);
       trySpeed(how, { ...now, points: next, isRamp: true });
     },
     end: () => { clean(); if (next) setSpeed(how, { ...now, points: next, isRamp: true }, label, revision).then(() => focusRate(S.rateStretch || focus.startsWith(".ratehandle") ? focus : CHOSEN_POINT)); },
@@ -373,8 +373,8 @@ const filmSecond = (how, scale, x) => { const wide = filmWide(how); return clamp
 function viewFilm(how, scale) {
   const asset = assetOf(how.src);
   if (asset?.kind !== "video") return h("div", { key: "film", class: "ratefilm" }, viewWave(how.src, scale.from, scale.end - scale.from));
-  const wide = filmWide(how), n = Math.ceil(scale.w / wide);
-  return h("div", { key: "film", class: "ratefilm" }, Array.from({ length: n }, (_, i) => { const url = thumbOf(how.src, filmSecond(how, scale, (i + 0.5) * wide)); return h("i", { key: i, style: `left:${(i * wide).toFixed(1)}px;width:${Math.ceil(wide)}px;${url ? `background-image:url(${url})` : ""}` }); }));
+  const wide = filmWide(how), n = Math.ceil(scale.w / wide), each = thumbStep((scale.end - scale.from) / scale.w * wide);
+  return h("div", { key: "film", class: "ratefilm" }, Array.from({ length: n }, (_, i) => { const url = thumbOf(how.src, Math.round(filmSecond(how, scale, (i + 0.5) * wide) / each) * each); return h("i", { key: i, style: `left:${(i * wide).toFixed(1)}px;width:${Math.ceil(wide)}px;${url ? `background-image:url(${url})` : ""}` }); }));
 }
 function viewRateWide(item) {
   const how = speedHow(item), now = asRamp(how, speedOf(speedNow(how))), scale = rateScale(how, true), span = scale.end - scale.from, every = [0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300].find(step => step * scale.w / span >= 64) ?? 600, tracks = beatTracks().filter(bar => bar.id !== item.id), t = playedNow(how);
