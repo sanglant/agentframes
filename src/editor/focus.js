@@ -22,12 +22,33 @@ const USUAL_SHOT = { hold: "follow", place: MIDDLE, level: true, edges: "zoom", 
 const share3 = n => Math.round(clamp(n, 0, 1) * 1000) / 1000;
 const percent = n => +(n * 100).toFixed(1);
 
-/** Everything that can be written as `focus`, as a list of entries. */
-function shotsOf(value) {
-  const whole = value === "face" ? [value] : Array.isArray(value) ? value.length === 2 && value.every(Number.isFinite) ? [{ on: { point: value } }] : value : isObject(value) ? [value] : [];
-  const shots = whole.map(shot => shot === "face" ? { on: "face" } : shot).filter(shot => isObject(shot) && (shot.on === "face" || isObject(shot.on)));
-  return shots.length ? shots : [{ on: { point: MIDDLE } }];
+const isShare = n => Number.isFinite(n) && n >= 0 && n <= 1, isSpot = value => Array.isArray(value) && value.length === 2 && value.every(isShare), anyOf = (...names) => value => names.includes(value);
+const isArea = value => Array.isArray(value) && value.length === 4 && value.every(isShare) && value[2] > 0 && value[3] > 0 && value[0] + value[2] <= 1 + 1e-6 && value[1] + value[3] <= 1 + 1e-6;
+/** What the program accepts for each property (`focus.rs`). */
+const SHOT_VALUES = { from: Number.isFinite, to: Number.isFinite, hold: anyOf("follow", "lock"), size: n => isShare(n) && n > 0, place: isSpot, level: anyOf(true, false), edges: anyOf("zoom", "mirror"), glide: n => n >= 0 && n <= 60 };
+const isGiven = value => Object.fromEntries(Object.entries(value).filter(([, value]) => value != null));
+function readOn(on) {
+  if (!isObject(on)) return on === "face" ? on : null;
+  const at = on.at >= 0 && Number.isFinite(on.at) ? { at: on.at } : null;
+  return isSpot(on.face) ? at ? { face: on.face, ...at } : "face" : isArea(on.box) ? { box: on.box, ...at } : isSpot(on.point) ? { point: on.point } : null;
 }
+/** An entry without what the program would refuse, or `null`. */
+function readShot(shot) {
+  const on = readOn(isObject(shot) ? shot.on : null), read = on && { on, ...Object.fromEntries(Object.entries(isGiven(shot)).filter(([key, value]) => SHOT_VALUES[key]?.(value))) };
+  if (read?.hold === "lock" && !isFollowed(read)) delete read.hold;
+  return read;
+}
+/** Whether the times of a list are as the program wants them. */
+const isInOrder = shots => shots.every((shot, i) => (shot.from == null ? !i : !i || shot.from >= (shots[i - 1].from ?? 0)) && (shot.to == null || shot.to > (shot.from ?? -Infinity)));
+/** Everything that can be written as `focus`, as a list of entries in the order of their times. `isWhole` tells whether all of
+ *  it could be read, `isOrdered` whether it was written in order. */
+function readShots(value) {
+  const given = (value === "face" ? [value] : isSpot(value) ? [{ on: { point: value } }] : Array.isArray(value) ? value : isObject(value) ? [value] : []).map(shot => shot === "face" ? { on: "face" } : shot), read = given.map(readShot);
+  const isWhole = value === undefined || given.length > 0 && read.every((shot, i) => shot && same(shot, isGiven({ ...given[i], on: isObject(given[i].on) ? isGiven(given[i].on) : given[i].on })));
+  const known = read.filter(Boolean), isOrdered = isInOrder(known), shots = known.sort((a, b) => (a.from ?? -1) - (b.from ?? -1));
+  return { shots: shots.length ? shots : [{ on: { point: MIDDLE } }], isWhole, isOrdered };
+}
+const shotsOf = value => readShots(value).shots;
 /** The shortest way to write them, `undefined` for the middle. What is as usual is left out. */
 function focusFrom(shots) {
   const all = shots.map(shot => Object.fromEntries(Object.entries(shot).filter(([key, value]) => value != null && !same(value, USUAL_SHOT[key]))));
@@ -45,7 +66,8 @@ const isFollowed = shot => ["face", "thing"].includes(shotKind(shot));
 /** Whether the program has to look at the video for it. */
 const isSteered = how => shotsOf(how.focus.shown()).some(isFollowed) || steadyOf(how.stabilize.shown()) > 0;
 
-const steadyOf = value => value === "lock" ? Infinity : value === true ? STEADY : Number.isFinite(value) ? value : 0;
+const steadyOf = value => value === "lock" ? Infinity : value === true ? STEADY : isShare(value) ? value : 0;
+const isSteadyRead = value => value == null || value === "lock" || typeof value === "boolean" || isShare(value);
 const steadyFrom = share => share === Infinity ? "lock" : !share ? undefined : share === STEADY ? true : share;
 
 // ---------- Where it is written
@@ -76,34 +98,38 @@ const lastOf = how => ms(how.from + how.stop - how.begin);
 /** Changes the entries. `change` gets a copy of what the film says now, and returns the new list or changes it. */
 const shotOps = (how, change) => how.focus.ops(changedShots(how.focus.get(), change));
 const changedShots = (value, change) => { const shots = structuredClone(shotsOf(value)); return focusFrom(change(shots) ?? shots); };
-/** Sends a change. The first answer about a video takes as long as looking at it, so the controls go on with what was sent. */
-async function sendSteer({ path, shown, ops }, next, label) {
+/** The same for trying it on the picture, after what is still on its way. */
+const liveShots = (how, change) => how.focus.ops(changedShots(how.focus.shown(), change));
+/** Sends a change. The first answer about a video takes as long as looking at it, so the controls go on with what was sent.
+ *  A pointer gives as `base` the revision it started from. */
+async function sendSteer({ path, shown, ops }, next, label, base) {
   const sent = S.sentSteer.get(path) ?? { n: 0 };
   sent.value = next(shown());
   sent.n++;
   sent.timer ??= setTimeout(() => { sent.isSlow = true; render(); }, 400);
   S.sentSteer.set(path, sent);
   render();
-  const seq = await tryTo(() => ops(), label);
+  const seq = await tryTo(() => ops(), label, undefined, base);
   if (!--sent.n) { clearTimeout(sent.timer); S.sentSteer.delete(path); }
   render();
   return seq;
 }
-const setShots = (how, change, label = "Change the focus") => sendSteer({ ...how.focus, ops: () => shotOps(how, change) }, value => changedShots(value, change), label);
+const setShots = (how, change, label = "Change the focus", base) => sendSteer({ ...how.focus, ops: () => shotOps(how, change) }, value => changedShots(value, change), label, base);
 const setSteady = (how, share) => sendSteer({ ...how.stabilize, ops: () => how.stabilize.ops(steadyFrom(share)) }, () => steadyFrom(share), "Change the stabilization");
 const setShot = (how, i, values, label) => setShots(how, shots => { if (shots[i]) Object.assign(shots[i], values); }, label);
 
 /** What an entry looks at. What only something that moves can have goes with it. */
 function putOn(shot, on) {
+  const was = shotKind(shot);
   shot.on = on;
   if (isFollowed(shot)) return;
   delete shot.hold; delete shot.level; delete shot.edges;
-  if (on.point) { delete shot.size; delete shot.place; }
+  if (on.point) { delete shot.size; if (was !== "point") delete shot.place; }
 }
-const setOn = (how, i, on) => setShots(how, shots => { if (shots[i]) putOn(shots[i], on); });
+const setOn = (how, i, on, base) => setShots(how, shots => { if (shots[i]) putOn(shots[i], on); }, undefined, base);
 
 function openShot(how) {
-  const shots = shotsOf(how.focus.shown()), t = fileTime(how), here = shots.findLastIndex(shot => (shot.from ?? -Infinity) <= t + 1e-3);
+  const shots = shotsOf(how.focus.shown()), t = fileTime(how), begun = shot => (shot.from ?? -Infinity) <= t + 1e-3, now = shots.findLastIndex(shot => begun(shot) && (shot.to ?? Infinity) > t + 1e-3), here = now < 0 ? shots.findLastIndex(begun) : now;
   return S.shot?.key === how.focus.path && S.shot.n === shots.length ? S.shot.i : Math.max(0, here);
 }
 const keepShot = (how, i) => { S.shot = { key: how.focus.path, i, n: shotsOf(how.focus.shown()).length }; };
@@ -134,7 +160,7 @@ function removeShot(how, i) {
     if (before && before.to != null && before.to === gone.from) before.to = gone.to; else if (!before && next && gone.to != null && next.from === gone.to) next.from = gone.from;
   }, "Remove from the focus");
   keepShot(how, Math.max(0, i - 1));
-  setTimeout(() => (document.querySelector(".shots button[aria-pressed=true]") ?? $("focus-stage"))?.focus());
+  setTimeout(() => (document.querySelector(".shots button[aria-pressed=true]") ?? document.querySelector(".switchline.kinds button[aria-pressed=true]"))?.focus());
 }
 /** A neighbour that touches this end goes along. */
 function moveShot(shots, i, end, t) {
@@ -147,7 +173,7 @@ function moveShot(shots, i, end, t) {
 
 /** Asks for the frame once the playhead rests, one at a time, and for the faces in it. What was there stays until then. */
 function wantFrame(src, t) {
-  const asset = assetOf(src), at = ms(clamp(t, 0, Math.max(0, (asset?.seconds ?? Infinity) - 0.05))), key = `${src}|${asset?.bytes}|${at}`;
+  const asset = assetOf(src), at = asset && asset.seconds == null ? 0 : ms(clamp(t, 0, Math.max(0, (asset?.seconds ?? Infinity) - 0.05))), key = `${src}|${asset?.bytes}|${at}`;
   if (S.frameWish?.key === key || S.playing || S.isDragging) return;
   const isFirst = S.frameSeen?.src !== src;
   clearTimeout(S.frameWish?.timer);
@@ -165,10 +191,11 @@ async function readFrame() {
     // Decoded first, or the old one would go before the new one is there.
     await Object.assign(new Image(), { src: next.url }).decode();
   } catch (e) { next.error = `This frame could not be read: ${e.message}`; }
+  if (next.url && assetOf(src)?.kind === "image") Object.assign(next, { faces: [], error: "This file is a picture, and a video is needed here." });
   S.frameSeen = next;
   if (old?.url) setTimeout(URL.revokeObjectURL, 1000, old.url);
   render();
-  if (next.url && S.frameWish === wish) {
+  if (next.url && !next.faces && S.frameWish === wish) {
     try { next.faces = (await api(`/api/look?${query}`)).faces; } catch (e) { next.faces = []; next.error = `Faces could not be looked for: ${reason(e)}`; }
     render();
   }
@@ -194,13 +221,13 @@ function endMarking() {
   clearTimeout(mark.timer);
   keepShot(mark.how, mark.i);
   S.marking = S.shotWant = null;
-  setOn(mark.how, mark.i, mark.on);
+  return setOn(mark.how, mark.i, mark.on, mark.base);
 }
 /** What the arrow keys do is written once they rest, or every step would make the program look at the video. */
 function markLater(how, i, on) {
   clearTimeout(S.marking?.timer);
-  S.marking = { key: how.focus.path, i, how, on, timer: setTimeout(endMarking, 700) };
-  if (!on.box || on.at == null) tryLive(() => shotOps(how, shots => putOn(shots[i], on)));
+  S.marking = { key: how.focus.path, i, how, on, base: S.marking?.base ?? S.film.revision, timer: setTimeout(endMarking, 700) };
+  if (!on.box || on.at == null) tryLive(() => liveShots(how, shots => putOn(shots[i], on)));
   render();
 }
 
@@ -211,18 +238,20 @@ function viewStage(how, shots, i, kind) {
   const t = seen?.t ?? fileTime(how), box = isBoxed ? isWanted ? null : on.box : null, isElsewhere = on.at != null && Math.abs(on.at - t) > 0.6 / fps(), make = box => ({ box, ...(kind === "thing" && { at: t }) });
   const shareAt = (stage, e) => { const area = stage.getBoundingClientRect(); return [share3((e.clientX - area.left) / area.width), share3((e.clientY - area.top) / area.height)]; };
   const press = e => {
-    if (e.button || kind === "face") return;
-    const stage = e.currentTarget, from = shareAt(stage, e), put = on => { S.marking = { key, i, how, on }; render(); };
+    // Nobody marks something on a frame that is not there.
+    if (e.button || kind === "face" || isBoxed && !seen?.url) return;
+    const stage = e.currentTarget, from = shareAt(stage, e), base = S.film.revision, put = on => { S.marking = { key, i, how, on, base }; render(); };
     e.preventDefault();
     stage.focus({ preventScroll: true });
     endMarking();
-    if (isBoxed) return follow(e, { move: ({ e }) => put(make(boxBetween(from, shareAt(stage, e)))), end: endMarking, cancel: () => { S.marking = null; } });
-    const live = point => { put({ point }); tryLive(() => shotOps(how, shots => putOn(shots[i], { point }))); };
-    follow(e, { move: ({ e }) => live(shareAt(stage, e).map(n => Math.round(n * 100) / 100)), end: endMarking, click: () => { put({ point: from.map(n => Math.round(n * 100) / 100) }); endMarking(); }, cancel: () => { S.marking = null; endLive(false); } });
+    if (isBoxed) return follow(e, { isFree: true, move: ({ e }) => put(make(boxBetween(from, shareAt(stage, e)))), end: endMarking, cancel: () => { S.marking = null; } });
+    const live = point => { put({ point }); tryLive(() => liveShots(how, shots => putOn(shots[i], { point }))); };
+    follow(e, { isFree: true, move: ({ e }) => live(shareAt(stage, e).map(n => Math.round(n * 100) / 100)), end: endMarking, click: () => { put({ point: from.map(n => Math.round(n * 100) / 100) }); endMarking(); }, cancel: () => { S.marking = null; endLive(false); } });
   };
   const keys = e => {
     const by = ARROWS[e.key];
     if (kind === "face" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === "Escape" && mark?.timer) { e.preventDefault(); e.stopPropagation(); clearTimeout(mark.timer); S.marking = null; endLive(false); return render(); }
     if (e.key === "Enter" && isBoxed) { e.preventDefault(); if (!mark && !box) markLater(how, i, make(FIRST_BOX)); return endMarking(); }
     if (!by) return;
     e.preventDefault(); e.stopPropagation();
@@ -247,28 +276,32 @@ function viewStage(how, shots, i, kind) {
 
 // ---------- The controls
 
-const switchField = (label, value, options, set) => h("div", { key: label, class: "switchline", role: "group", "aria-label": label }, h("span", { class: "soft" }, label), h("div", { class: "switch" }, options.map(([name, text, about]) => h("button", { key: name, "aria-pressed": String(value === name), title: about, onclick: () => value !== name && set(name) }, text))));
+const switchField = (label, value, options, set, kind = "") => h("div", { key: label, class: `switchline ${kind}`, role: "group", "aria-label": label }, h("span", { class: "soft" }, label), h("div", { class: "switch" }, options.map(([name, text, about]) => h("button", { key: name, "aria-pressed": String(value === name), title: about, onclick: () => value !== name && set(name) }, text))));
+/** A value that keys or a slider change many times: shown at once, and written when they rest. */
+const REST = 350, typed = (path, value) => { const draft = S.drafts.get(path); return draft ? draft.raw : value; };
 /** A slider that shows its value on the picture while it is dragged. */
-function shareSlider(key, label, { value, start, make, set, usual, text, least = 1, about }) {
-  const now = S.scrub?.key === key ? S.scrub.value : value, live = n => { S.scrub = { key, value: n }; tryLive(() => make(n)); render(); };
-  const done = n => { S.scrub = null; return set(n); };
-  return h("label", { key, class: "slide", title: about }, h("span", null, label), h("input", { type: "range", min: String(least), max: "100", step: "1", value: String(Math.round((now ?? start) * 100)), "data-auto": now == null, "aria-valuetext": text(now), oninput: e => live(Number(e.target.value) / 100), onchange: e => done(Number(e.target.value) / 100), ondblclick: () => done(usual) }), h("b", { class: "num" }, text(now)));
+function shareSlider(path, label, { value, start, look, ops, usual, text, least = 1, about }) {
+  const now = typed(path, value), put = n => type(path, n, { label, look, ops, delay: REST });
+  return h("label", { key: path, class: "slide", title: about }, h("span", null, label), h("input", { type: "range", min: String(least), max: "100", step: "1", value: String(Math.round((now ?? start) * 100)), "data-auto": now == null, "aria-valuetext": text(now), oninput: e => put(Number(e.target.value) / 100), ondblclick: () => put(usual), onblur: () => S.drafts.has(path) && save(path) }), h("b", { class: "num" }, text(now)));
 }
+/** What went wrong with a value that was changed this way. */
+const typedFault = path => underField(path, null, S.drafts.get(path), "steer");
 
 function viewSteady(how) {
-  const { path, shown, ops } = how.stabilize, now = steadyOf(shown());
-  return h("div", { key: "steady", class: "f" }, switchField("Stabilize", now === Infinity ? "lock" : now ? "on" : "off", [["off", "Off", "As it was recorded"], ["on", "On", "Takes the shaking of the camera out"], ["lock", "Tripod", "Takes every move of the camera out. Only for a camera that was meant to stand still."]], name => setSteady(how, { off: 0, on: STEADY, lock: Infinity }[name])),
-    now > 0 && now < Infinity && h("div", { key: "size", class: "sizeline" }, shareSlider(path, "Strength", { value: now, make: n => ops(steadyFrom(n)), set: n => setSteady(how, n), usual: STEADY, text: n => `${percent(n)}%`, about: "How much of the shaking is taken out. Double click for the usual half." })));
+  const { path, get, shown, ops } = how.stabilize, now = steadyOf(shown()), strength = `${path}#strength`;
+  return h("div", { key: "steady", class: "f" }, switchField("Stabilize", !isSteadyRead(shown()) ? null : now === Infinity ? "lock" : now ? "on" : "off", [["off", "Off", "As it was recorded"], ["on", "On", "Takes the shaking of the camera out"], ["lock", "Tripod", "Takes every move of the camera out. Only for a camera that was meant to stand still."]], name => setSteady(how, { off: 0, on: STEADY, lock: Infinity }[name])),
+    now > 0 && now < Infinity && h("div", { key: "size", class: "sizeline" }, shareSlider(strength, "Strength", { value: now, look: () => steadyOf(get()), ops: n => ops(steadyFrom(n)), usual: STEADY, text: n => `${percent(n)}%`, about: "How much of the shaking is taken out. Double click for the usual half." })), typedFault(strength));
 }
 
 /** Where in the box the middle of the thing is. */
 function viewPlacePad(how, i, place) {
-  const key = `${how.focus.path}#${i}/place`, now = S.scrub?.key === key ? S.scrub.value : place, out = output(), aspect = clamp((how.box?.w || out?.w || 16) / (how.box?.h || out?.h || 9), 0.3, 4), wide = Math.min(112, 84 * aspect), change = place => shots => { if (shots[i]) shots[i].place = place; };
-  const live = place => { S.scrub = { key, value: place }; tryLive(() => shotOps(how, change(place))); render(); }, done = place => { S.scrub = null; setShots(how, change(place), "Change the place in the box"); };
+  const key = `${how.focus.path}#${i}/place`, now = S.scrub?.key === key ? S.scrub.value : typed(key, place), out = output(), aspect = clamp((how.box?.w || out?.w || 16) / (how.box?.h || out?.h || 9), 0.3, 4), wide = Math.min(112, 84 * aspect), change = place => shots => { if (shots[i]) shots[i].place = place; };
+  const live = place => { S.scrub = { key, value: place }; tryLive(() => liveShots(how, change(place))); render(); }, done = (place, base) => { S.scrub = null; setShots(how, change(place), "Change the place in the box", base); };
+  const step = place => type(key, place, { label: "Where in the box", look: () => { const shot = shotsOf(how.focus.get())[i]; return shot && (shot.place ?? MIDDLE); }, ops: place => shotOps(how, change(place)), delay: REST });
   const put = (pad, e, act) => { const area = pad.getBoundingClientRect(); act([[e.clientX, area.left, area.width], [e.clientY, area.top, area.height]].map(([at, from, size]) => { const n = share3((at - from) / size); return !e.altKey && Math.abs(n - 0.5) < 0.03 ? 0.5 : Math.round(n * 100) / 100; })); };
   return h("div", { key: "place", class: "placeline" }, h("span", { class: "soft" }, "Where in the box"), h("div", { class: "placepad", role: "slider", tabindex: "0", "aria-label": "Where in the box its middle is", "aria-valuetext": pointText(now), "aria-valuenow": String(percent(now[0])), "aria-valuemin": "0", "aria-valuemax": "100", title: "Drag the point. Double click puts it into the middle.", style: `width:${wide}px;height:${wide / aspect}px`,
-    onpointerdown: e => { if (e.button) return; const pad = e.currentTarget; e.preventDefault(); pad.focus({ preventScroll: true }); follow(e, { move: ({ e }) => put(pad, e, live), end: () => S.scrub && done(S.scrub.value), cancel: () => { S.scrub = null; endLive(false); } }); },
-    ondblclick: () => done(MIDDLE), onkeydown: e => { const by = ARROWS[e.key]; if (!by || e.ctrlKey || e.metaKey || e.altKey) return; e.preventDefault(); e.stopPropagation(); done(now.map((n, axis) => share3(n + by[axis] * (e.shiftKey ? 0.1 : 0.01)))); } }, h("i", { style: `left:${now[0] * 100}%;top:${now[1] * 100}%` })),
+    onpointerdown: e => { if (e.button) return; const pad = e.currentTarget, base = S.film.revision; e.preventDefault(); pad.focus({ preventScroll: true }); follow(e, { isFree: true, move: ({ e }) => put(pad, e, live), end: () => S.scrub && done(S.scrub.value, base), cancel: () => { S.scrub = null; endLive(false); } }); },
+    ondblclick: () => done(MIDDLE), onkeydown: e => { const by = ARROWS[e.key]; if (!by || e.ctrlKey || e.metaKey || e.altKey) return; e.preventDefault(); e.stopPropagation(); step(now.map((n, axis) => share3(n + by[axis] * (e.shiftKey ? 0.1 : 0.01)))); }, onblur: () => S.drafts.has(key) && save(key) }, h("i", { style: `left:${now[0] * 100}%;top:${now[1] * 100}%` })),
     h("b", { class: "num" }, `${percent(now[0])} / ${percent(now[1])}`));
 }
 
@@ -291,31 +324,38 @@ const lostOf = how => S.findings.filter(finding => finding.code === "focus-lost"
 /** Whether the server is still looking at the videos of the film that is shown. */
 const isLooking = () => S.checking != null && S.checking === S.film?.revision || [...S.sentSteer.values()].some(sent => sent.isSlow);
 
+/** What is said above the frame. It stays while something is dragged, or the frame would move away under the pointer. */
+let steerNotes = [];
 /** Everything about what of a video shows, for a clip and for an element. */
 function viewSteer(how) {
-  const { path } = how.focus, shots = shotsOf(how.focus.shown()), i = openShot(how), shot = shots[i], isList = shots.length > 1, key = `${path}#${i}`;
+  const { path } = how.focus, { shots, isWhole, isOrdered } = readShots(how.focus.shown()), i = openShot(how), shot = shots[i], isList = shots.length > 1, key = `${path}#${i}`;
   const kind = S.shotWant?.key === key ? S.shotWant.kind : S.marking?.key === path && S.marking.i === i ? shotKind(S.marking) : shotKind(shot), isMine = kind === shotKind(shot);
   const setKind = kind => {
     const { box } = shot.on;
     S.marking = null;
     if ((kind === "thing" || kind === "place") && !box) S.shotWant = { key, kind };
-    else { S.shotWant = null; if (kind !== shotKind(shot)) setOn(how, i, kind === "point" ? { point: MIDDLE } : kind === "face" ? "face" : { box, ...(kind === "thing" && { at: S.frameSeen?.src === how.src ? S.frameSeen.t : fileTime(how) }) }); }
+    else { S.shotWant = null; if (kind !== shotKind(shot) || !isWhole) setOn(how, i, kind === "point" ? { point: MIDDLE } : kind === "face" ? "face" : { box, ...(kind === "thing" && { at: S.frameSeen?.src === how.src ? S.frameSeen.t : fileTime(how) }) }); }
     // An entry that is worked on stays open, wherever the playhead goes.
     keepShot(how, i);
     render();
   };
   const isLocked = shot.hold === "lock", isTimed = isList || shot.from != null || shot.to != null, isPoint = shotKind(shot) === "point", lost = lostOf(how), usualSize = shotKind(shot) === "place" ? 0.8 : 0.5;
+  if (!S.isDragging) steerNotes = [!isLooking() && lost.map((finding, n) => h("p", { key: `lost${n}`, class: "lostnote", role: "status", title: finding.fix }, icon("warn"), h("span", null, nameOf(bare(finding.message)).trim() + "."))),
+    !(isWhole && isOrdered) && h("p", { key: "unread", class: "lostnote", role: "status" }, icon("warn"), h("span", null, !isWhole ? "A part of this focus cannot be read. " : isInOrder(shots) ? "The times of this focus are not in order. " : "Every entry but the first needs a “From”, and “Until” has to be later. ",
+      (!isWhole || isInOrder(shots)) && h("button", { class: "link", onclick: () => setShots(how, shots => shots, "Correct the focus") }, isWhole ? "Sort them" : "Leave it out")))];
   return part("camera", "Focus and stabilization", [viewSteady(how),
-    isLooking() && isSteered(how) ? h("p", { key: "looking", class: "lookingat soft", role: "status" }, h("progress", { "aria-hidden": "true" }), "Looking at the video…") : lost.map((finding, n) => h("p", { key: `lost${n}`, class: "lostnote", role: "status", title: finding.fix }, icon("warn"), h("span", null, nameOf(bare(finding.message)).trim() + "."))),
+    steerNotes,
     isList && viewShotList(how, shots, i),
-    switchField("Focus on", kind, SHOT_KINDS, setKind),
+    switchField("Focus on", kind, SHOT_KINDS, setKind, "kinds"),
     h("div", { key: "frame", class: "f" }, viewStage(how, shots, i, kind)),
-    isMine && isFollowed(shot) && switchField("Hold it", isLocked ? "lock" : "follow", [["follow", "Go along", "A calm camera goes along with it"], ["lock", "Lock", "It stays in one place and in one size, and the world moves around it"]], hold => setShots(how, shots => { shots[i].hold = hold; if (hold === "follow") { delete shots[i].level; delete shots[i].edges; } })),
+    isMine && isFollowed(shot) && switchField("Hold it", isLocked ? "lock" : "follow", [["follow", "Go along", "A calm camera goes along with it"], ["lock", "Lock", "It stays in one place and in one size, and the world moves around it"]], hold => setShots(how, shots => { shots[i].hold = hold; if (hold === "follow") delete shots[i].level; })),
     isMine && isFollowed(shot) && isLocked && check("Keep upright", shot.level !== false, isOn => setShot(how, i, { level: isOn }), "also when it leans"),
-    isMine && isFollowed(shot) && (isLocked || shot.edges === "mirror") && switchField("At the edges", shot.edges ?? "zoom", [["zoom", "Go closer", "The picture gets closer where the recording would end"], ["mirror", "Mirror", "The size stays, and what is missing is mirrored"]], edges => setShot(how, i, { edges })),
-    isMine && !isPoint && h("div", { key: "size", class: "sizeline" }, shareSlider(`${key}/size`, "Size", { value: shot.size, start: usualSize, make: size => shotOps(how, shots => { shots[i].size = size; }), set: size => setShot(how, i, { size }), usual: undefined, text: size => size == null ? "Automatic" : `${percent(size)}%`, about: "Its height as a share of the height of the box. Double click for automatic." }),
-      shot.size != null && h("button", { class: "link", "aria-label": "Automatic size", onclick: () => { setShot(how, i, { size: undefined }); setTimeout(() => document.querySelector(".sizeline input")?.focus()); } }, "Automatic")),
-    isMine && (!isPoint || shot.place) && viewPlacePad(how, i, shot.place ?? MIDDLE),
+    isMine && isFollowed(shot) && switchField("At the edges", shot.edges ?? "zoom", [["zoom", "Go closer", "The picture gets closer where the recording would end"], ["mirror", "Mirror", "The size stays, and what is missing is mirrored"]], edges => setShot(how, i, { edges })),
+    isMine && !isPoint && h("div", { key: "size", class: "sizeline" }, shareSlider(`${key}/size`, "Size", { value: shot.size, start: usualSize, look: () => shotsOf(how.focus.get())[i]?.size, ops: size => shotOps(how, shots => { if (shots[i]) shots[i].size = size; }), usual: undefined, text: size => size == null ? "Automatic" : `${percent(size)}%`, about: "Its height as a share of the height of the box. Double click for automatic." }),
+      typed(`${key}/size`, shot.size) != null && h("button", { class: "link", "aria-label": "Automatic size", onclick: e => { const slider = e.currentTarget.parentNode.querySelector("input"); setShot(how, i, { size: undefined }); slider.focus(); } }, "Automatic")),
+    isMine && !isPoint && typedFault(`${key}/size`),
+    isMine && (!isPoint || shot.place) && [viewPlacePad(how, i, shot.place ?? MIDDLE), typedFault(`${key}/place`)],
     isMine && (isTimed || !isPoint) && viewShotTimes(how, shots, i),
-    h("button", { key: "more", class: "thenbutton", disabled: S.t < how.begin - 1e-3 || S.t >= how.stop - 1e-3, title: "From the playhead on. The camera glides there.", onclick: () => addShot(how) }, "Then focus on something else from here")]);
+    h("button", { key: "more", class: "thenbutton", disabled: S.t < how.begin - 1e-3 || S.t >= how.stop - 1e-3, title: "From the playhead on. The camera glides there.", onclick: () => addShot(how) }, "Then focus on something else from here")],
+    isLooking() && isSteered(how) && h("p", { key: "looking", class: "lookingat soft", role: "status" }, h("progress", { "aria-hidden": "true" }), "Looking…"));
 }

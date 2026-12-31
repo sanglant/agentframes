@@ -383,7 +383,7 @@ h3.lab { margin: 0; font-size: 13px; font-weight: 600; }
 .unit { display: flex; align-items: center; gap: 5px; color: var(--soft); } .unit input { color: var(--ink); flex: 1; }
 .swatch { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 4px; }
 .swatch input { width: 32px; height: 28px; padding: 0; border: 1px solid var(--edge); border-radius: var(--r); background: none; cursor: pointer; }
-.switchline { display: flex; align-items: center; justify-content: space-between; gap: 4px; } .switchline .switch button { padding: 0 9px; min-height: 22px; }
+.switchline { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; } .switchline .switch button { padding: 0 9px; min-height: 22px; }
 .stageframe { position: relative; width: 100%; border-radius: var(--r); background: var(--stage) center / 100% 100% no-repeat; cursor: crosshair; touch-action: none; user-select: none; display: grid; place-items: center; overflow: hidden; } .stageframe[data-kind=face] { cursor: default; } .stageframe:focus-visible { outline-offset: 2px; }
 .stageframe .facebox, .stageframe .markbox { position: absolute; min-height: 0; padding: 0; border: 2px solid #fff; border-radius: 3px; background: none; box-shadow: 0 0 0 1px #000, inset 0 0 0 1px #000; } .stageframe .markbox { pointer-events: none; } .stageframe .markbox[data-far=true] { border-style: dashed; opacity: .75; }
 .stageframe .facebox:hover:not(:disabled) { background: rgb(255 255 255 / .25); } .stageframe .facebox[aria-pressed=true] { border-color: #74b5ff; border-width: 3px; background: rgb(116 181 255 / .2); } .stageframe .facebox:disabled { opacity: 1; }
