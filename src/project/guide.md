@@ -240,6 +240,8 @@ A scene can be planned before anything is recorded: `"note"` says what happens, 
 
 `hard-cut`, `whip-pan` and `match-cut` are other names for `cut`, `whip` and `match`.
 
+In fast films for social networks cuts lie on the beat, and one kind of transition comes back: `shape-cutout` with a `shape` and `count` for something light, `shake`, `whip` or `spin` for a hard beat, `paper-tear` or `film-roll` for a new chapter.
+
 For a morph give an element the same id in both scenes, also in different layouts or groups. Its entrance in the new scene and its exit in the old one do not play, because it is there all the time.
 
 ### Voice
@@ -355,7 +357,9 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 
 {effects}
 
-Most blurs, glows and `chromatic-aberration` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
+Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
+
+Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake` or `rgb-shake` with a track that takes `strength` or `amount` down to 0.
 
 `effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
 

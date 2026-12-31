@@ -110,13 +110,16 @@ pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLa
     each(jobs, |job| one(dir, job, fps)).into_iter().map(|made| Ok(made?.layer)).collect()
 }
 
-/// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output.
-pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64) -> Vec<Finding> {
+/// What is wrong with the clips, without converting any. Like those of `fill`, the findings name no output. Whether what a video
+/// should follow can be found in it is only known after looking into it.
+pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64, looks_into: bool) -> Vec<Finding> {
     let seen = each(&compiled.clips, |job| {
         let Examined { path, media, .. } = examine(dir, job, fps)?;
-        let steered = job.steer.as_ref().map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
+        let steer = job.steer.as_ref().filter(|_| looks_into);
+        let steered = steer.map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
         let mut missed: Vec<Finding> = steered.transpose()?.unwrap_or_default().into_iter().map(|message| lost(job, message)).collect();
-        let met = job.entry.matched.as_ref().map(|matched| met(dir, job, matched, (media.w, media.h), fps));
+        let matched = job.entry.matched.as_ref().filter(|_| looks_into);
+        let met = matched.map(|matched| met(dir, job, matched, (media.w, media.h), fps));
         missed.extend(met.and_then(Result::err).map(|e| unmatched(job, &e)));
         Ok((media.channels, missed))
     });
@@ -576,7 +579,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
     };
     let source = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
     let prepared = if layer.src == job.src { source.clone() } else { layer.src.clone() };
-    let what = format!("cut 2 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
+    let what = format!("cut 3 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
     let hash = blake3::hash(what.as_bytes()).to_hex()[..32].to_string();
     let files = ["cut", "matte"].map(|kind| clips.join(format!("{hash}-{kind}.mp4")));
     let names = ["cut", "matte"].map(|kind| format!("{CLIPS}/{hash}-{kind}.mp4"));
@@ -631,7 +634,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
 /// The path of a picture without its background, made now unless it is there.
 pub(super) fn cut_picture(dir: &Path, src: &str, cutout: &Cutout) -> Result<String> {
     let hash = content_hash(&dir.join(CLIPS), &dir.join(src)).with_context(|| format!("\"{src}\" cannot be read"))?;
-    let what = format!("cut 1 {hash} {}", serde_json::to_string(cutout)?);
+    let what = format!("cut 2 {hash} {}", serde_json::to_string(cutout)?);
     let name = format!("{CLIPS}/{}.png", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let file = dir.join(&name);
     if file.is_file() {

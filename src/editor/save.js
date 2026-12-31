@@ -184,7 +184,8 @@ function useMine(path) {
   save(path);
 }
 const useTheirs = path => { S.drafts.delete(path); render(); };
-const flush = () => Promise.all([...S.drafts.values()].filter(draft => draft.state === "typing" && !draft.problem).map(draft => save(draft.path)));
+/** Also what the arrow keys have marked on a frame and is waiting for them to rest. */
+const flush = () => Promise.all([S.marking?.timer && endMarking(), ...[...S.drafts.values()].filter(draft => draft.state === "typing" && !draft.problem).map(draft => save(draft.path))]);
 const reason = e => e.told?.details?.[0]?.message ? bare(e.told.details[0].message) : e.message;
 const bare = message => message.replace(/^(script|template)\/\S+: (?=\S)/, "");
 
@@ -199,15 +200,9 @@ async function act(make, label, after, base) {
       const ops = make();
       if (!ops?.length) return;
       render();
-      const send = base => api("/api/edit", { base, ops });
-      let told;
-      try {
-        told = await send(base ?? S.film.revision);
-      } catch (e) {
-        const from = S.changes.findIndex(change => change.revision === base);
-        if (e.status !== 409 || !base || base === S.film.revision || from < 0 || !S.changes.slice(from + 1).every(change => S.own.has(change.seq))) throw e;
-        told = await send(S.film.revision);
-      }
+      // What this page itself has saved since then is no conflict. An undo gives a film its old revision back, so the last counts.
+      const from = S.changes.findLastIndex(change => change.revision === base), isOwn = from >= 0 && S.changes.slice(from + 1).every(change => S.own.has(change.seq));
+      const told = await api("/api/edit", { base: base && !isOwn ? base : S.film.revision, ops });
       S.own.add(told.seq);
       fields.set(told.seq, field);
       S.clash = null;

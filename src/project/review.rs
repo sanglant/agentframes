@@ -22,11 +22,20 @@ const LARGE: f32 = 40.0;
 
 /// Errors first, then in the order of the scenes. A finding that several outputs share names them all.
 pub fn check(p: &Project, outputs: &[Output]) -> Vec<Finding> {
+    checked(p, outputs, true)
+}
+
+/// Without looking for faces and things in videos, which takes seconds the first time.
+pub fn check_quickly(p: &Project, outputs: &[Output]) -> Vec<Finding> {
+    checked(p, outputs, false)
+}
+
+fn checked(p: &Project, outputs: &[Output], is_whole: bool) -> Vec<Finding> {
     let mut found: Vec<Finding> = Vec::new();
     for output in outputs {
         let (compiled, mut own) = film::compiled(p, output);
         if let (Some(compiled), Ok((script, template))) = (compiled, p.typed(output)) {
-            own.extend(media::inspect(&p.dir, &compiled, script.fps));
+            own.extend(media::inspect(&p.dir, &compiled, script.fps, is_whole));
             own.extend(sound::inspect(p, &script, &compiled));
             own.extend(scenes(&script, &template, &compiled, output));
             own.extend(pace(&script, &template.rules, &compiled));

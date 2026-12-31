@@ -281,7 +281,9 @@ fn after(store: &Store, entry: &Entry) -> Result<Value> {
         told["notice"] = json!(format!("the notes do not follow the new names: {e:#}"));
     }
     // The change is written; a film that cannot be checked is told, not taken for a failed edit.
-    let found = store.project().and_then(|p| Ok(review::check(&p, &variant::outputs(&p.script)?)));
+    // The editor asks for the whole check by itself and goes on meanwhile; an agent reads this answer.
+    let check = if entry.author == Author::Editor { review::check_quickly } else { review::check };
+    let found = store.project().and_then(|p| Ok(check(&p, &variant::outputs(&p.script)?)));
     match found {
         Ok(found) => told["findings"] = json!(found),
         Err(e) => told["notice"] = json!(format!("the film cannot be checked: {e:#}")),

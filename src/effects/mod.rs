@@ -4,8 +4,11 @@
 mod blur;
 mod color;
 mod distort;
+mod drawn;
+pub(crate) mod motion;
 mod noise;
 pub(crate) mod rows;
+mod screen;
 mod transform;
 
 pub use transform::window;
@@ -70,6 +73,8 @@ pub enum Section {
     Transform,
     Distort,
     Noise,
+    Motion,
+    Style,
 }
 
 pub struct Spec {
@@ -96,7 +101,9 @@ pub fn never(_: &Given) -> bool {
 
 /// Every effect, by section.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    [color::EFFECTS, blur::EFFECTS, transform::EFFECTS, distort::EFFECTS, noise::EFFECTS].into_iter().flatten()
+    [color::EFFECTS, blur::EFFECTS, transform::EFFECTS, distort::EFFECTS, noise::EFFECTS, motion::EFFECTS, screen::EFFECTS, drawn::EFFECTS]
+        .into_iter()
+        .flatten()
 }
 
 pub fn named(name: &str) -> Option<&'static Spec> {

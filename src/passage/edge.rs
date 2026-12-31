@@ -32,17 +32,7 @@ pub const IRIS: Spec = Spec {
             let (inside, around, share) = if given.on("closes") { (before, after, 1.0 - share) } else { (after, before, share) };
             let ([w, h], middle, soft) = (size(before), field.at(given.n("x"), given.n("y")), given.n("feather") * field.k);
             let shape = outline(given, w / h).with_transform(&Matrix::rotate_deg(given.n("angle")));
-            // The edge of the picture, and a little more for what is soft.
-            let rim = |i: i32| {
-                let (on, out) = ((i % 32) as f32 / 32.0, soft * 0.6 + 1.0);
-                let (x, y) = ((w + 2.0 * out) * on - out, (h + 2.0 * out) * on - out);
-                let at = [(x, -out), (w + out, y), (w - x, h + out), (-out, h - y)][i as usize / 32];
-                Point::new(at.0 - middle[0], at.1 - middle[1])
-            };
-            let mut reach = corner(before, middle) / 2.0;
-            while !(0..128).all(|i| shape.contains(rim(i) * (1.0 / reach))) {
-                reach *= 1.02;
-            }
+            let reach = covering(&shape, middle, [w, h], soft * 0.6 + 1.0);
             let mut place = Matrix::translate((middle[0], middle[1]));
             place.pre_scale((share * reach, share * reach), None);
             let mut opening = Paint::default();
@@ -57,11 +47,29 @@ pub const IRIS: Spec = Spec {
     },
 };
 
+/// How many times larger the shape has to be around `middle` to cover the picture, and `out` more on every side.
+pub(super) fn covering(shape: &Path, middle: [f32; 2], [w, h]: [f32; 2], out: f32) -> f32 {
+    let rim = |i: i32| {
+        let on = (i % 32) as f32 / 32.0;
+        let (x, y) = ((w + 2.0 * out) * on - out, (h + 2.0 * out) * on - out);
+        let at = [(x, -out), (w + out, y), (w - x, h + out), (-out, h - y)][i as usize / 32];
+        Point::new(at.0 - middle[0], at.1 - middle[1])
+    };
+    let mut reach = middle[0].max(w - middle[0]).hypot(middle[1].max(h - middle[1])) / 2.0;
+    while !(0..128).all(|i| shape.contains(rim(i) * (1.0 / reach))) {
+        reach *= 1.02;
+    }
+    reach
+}
+
 /// The shape around 0, with a size of about 1.
-fn outline(given: &Given, aspect: f32) -> Path {
-    match SHAPES.iter().find(|shape| given.is("shape", shape)) {
-        Some(&"rectangle") => Path::rect(Rect::new(-aspect, -1.0, aspect, 1.0), None),
-        shape => outline::named(shape.unwrap_or(&"circle")),
+pub(super) fn outline(given: &Given, aspect: f32) -> Path {
+    const ALL: [&str; 9] = ["circle", "rectangle", "diamond", "hexagon", "star", "heart", "square", "triangle", "burst"];
+    match ALL.into_iter().find(|shape| given.is("shape", shape)).unwrap_or("circle") {
+        "rectangle" => Path::rect(Rect::new(-aspect, -1.0, aspect, 1.0), None),
+        // Its middle is that of the area, which is what an eye takes for the middle.
+        "triangle" => outline::named("triangle").with_transform(&Matrix::scale((1.15, 1.15))),
+        shape => outline::named(shape),
     }
 }
 

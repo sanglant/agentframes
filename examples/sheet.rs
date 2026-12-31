@@ -1,5 +1,5 @@
 //! Draws every effect, every transition and every mask, or those whose names are given, into one picture to look at:
-//! `cargo run --release --example sheet -- out.png [photo.jpg] [name ...]`
+//! `cargo run --release --example sheet -- out.png [photo.jpg] [name ...]`. Effects that are named are also drawn on a text alone.
 
 use agentframes::effects::{self, Field, Given};
 use agentframes::model::{Amount, Effect, Stencil};
@@ -61,11 +61,20 @@ fn main() {
     surface.canvas().draw_image_rect_with_sampling_options(&before, None, own, SamplingOptions::default(), &Paint::default());
     let layer = surface.image_snapshot();
 
+    let mut surface = surfaces::raster_n32_premul((W as i32, H as i32)).unwrap();
+    label(surface.canvas(), "Text g8", 70.0, 60.0, 100.0, Color::from_rgb(255, 214, 90));
+    surface.canvas().draw_circle((300.0, 215.0), 24.0, Paint::default().set_color(Color::from_argb(128, 230, 60, 60)).set_anti_alias(true));
+    let text = surface.image_snapshot();
+
     let mut tiles: Vec<(String, Image)> = vec![("(the layer)".into(), layer.clone())];
     for spec in effects::all().filter(|spec| is_wanted(spec.name)) {
         let field = Field { k: 1.0, own, t: 0.5, frame: 15 };
         let done = (spec.run)(&layer, &field, &Given::usual(spec.params)).unwrap_or_else(|| layer.clone());
         tiles.push((format!("{:?}: {}", spec.section, spec.name), done));
+        if !names.is_empty() {
+            let done = (spec.run)(&text, &field, &Given::usual(spec.params)).unwrap_or_else(|| text.clone());
+            tiles.push((format!("{} on a text", spec.name), done));
+        }
     }
     for spec in passage::PASSAGES.iter().filter(|spec| is_wanted(spec.name)) {
         for share in [0.2, 0.5, 0.8] {

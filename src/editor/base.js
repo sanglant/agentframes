@@ -112,7 +112,7 @@ const cutText = (text, longest) => text.length > longest ? text.slice(0, longest
 
 /** Follows a pointer from its press on: `move` once it has gone 3 pixels, then `end`, or `click` if it never did. A
  *  `scroller` moves on by itself while the pointer waits near one of its sides, which counts as distance. */
-function follow(e, { move, end, click, cancel, scroller }) {
+function follow(e, { move, end, click, cancel, scroller, isFree }) {
   if (e.button) return;
   const x = e.clientX, y = e.clientY;
   const left = scroller?.scrollLeft ?? 0, top = scroller?.scrollTop ?? 0;
@@ -132,8 +132,8 @@ function follow(e, { move, end, click, cancel, scroller }) {
   const moved = next => {
     last = next;
     if (!isMoving && Math.hypot(next.clientX - x, next.clientY - y) < 3) return;
-    // A change that is still being saved would make this one start from old numbers.
-    if (!isMoving && S.busy) return;
+    // A change that is still being saved would make this one start from old numbers, unless it `isFree` of them.
+    if (!isMoving && S.busy && !isFree) return;
     isMoving = true;
     move?.(held());
   };

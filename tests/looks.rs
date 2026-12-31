@@ -130,7 +130,7 @@ fn a_shader_transition_mixes_two_scenes_and_two_clips() {
 #[test]
 fn what_is_wrong_is_told_with_its_place() {
     let dir = TempDir::new();
-    let mut says = |own: Value, code: &str, words: &[&str]| {
+    let says = |own: Value, code: &str, words: &[&str]| {
         film(&dir, json!([square(own.clone())]), Value::Null);
         let found = found(&dir);
         assert!(found.iter().any(|(known, message)| known == code && words.iter().all(|word| message.contains(word))), "{own}: {found:#?}");
