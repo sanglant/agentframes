@@ -1,0 +1,99 @@
+//! What stays of a video or picture when its background is taken away.
+
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+
+use super::read::{loose, Loose};
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Cutout {
+    pub on: Subject,
+    /// Pixels of the film by which its edge goes outwards, or inwards below 0.
+    pub grow: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Subject {
+    /// The one whose face is seen most, or all who are seen where there is no face.
+    Person,
+    /// What is in this area, in shares of the picture, at this second of the file, wherever it goes. A picture needs no second.
+    Thing([f64; 4], f64),
+}
+
+impl Cutout {
+    pub fn faults(&self) -> Vec<(String, &'static str)> {
+        let mut faults = Vec::new();
+        if let Subject::Thing([x, y, w, h], at) = self.on {
+            if !(x >= 0.0 && y >= 0.0 && w > 0.0 && h > 0.0 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6 && at >= 0.0) {
+                let fix = "write it as [x, y, w, h], in shares of the width and height, tightly around the thing";
+                faults.push(("the `box` of the cutout reaches out of the picture or is empty".into(), fix));
+            }
+        }
+        if !(-50.0..=50.0).contains(&self.grow) {
+            faults
+                .push(("`grow` must be from -50 to 50 pixels".into(), "use a small number such as -1 to hide a rim of the old background"));
+        }
+        faults
+    }
+
+    /// Unless it makes no sense, which is told elsewhere.
+    pub fn used(cutout: &Option<Cutout>) -> Option<&Cutout> {
+        cutout.as_ref().filter(|cutout| cutout.faults().is_empty())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CutoutParts {
+    on: Value,
+    #[serde(default)]
+    grow: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoxParts {
+    r#box: [f64; 4],
+    #[serde(default)]
+    at: f64,
+}
+
+impl<'de> Loose<'de> for Cutout {
+    const EXPECTS: &'static str = "\"person\", or {\"on\": \"person\" or {\"box\": [x, y, w, h], \"at\": second}, \"grow\": pixels}";
+
+    fn text(s: &str) -> Option<Self> {
+        (s == "person").then_some(Cutout { on: Subject::Person, grow: 0.0 })
+    }
+
+    fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let CutoutParts { on, grow } = CutoutParts::deserialize(d)?;
+        if on == json!("person") {
+            return Ok(Cutout { on: Subject::Person, grow });
+        }
+        let BoxParts { r#box, at } = BoxParts::deserialize(on).map_err(|_| D::Error::custom(Self::EXPECTS))?;
+        Ok(Cutout { on: Subject::Thing(r#box, at), grow })
+    }
+}
+
+impl<'de> Deserialize<'de> for Cutout {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        loose(d)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_way_to_write_it() {
+        let read = |value: Value| serde_json::from_value::<Cutout>(value).ok();
+        assert_eq!(read(json!("person")), read(json!({ "on": "person" })));
+        let thing = read(json!({ "on": { "box": [0.1, 0.1, 0.5, 0.5], "at": 2 }, "grow": -1 })).unwrap();
+        assert!(thing == Cutout { on: Subject::Thing([0.1, 0.1, 0.5, 0.5], 2.0), grow: -1.0 } && thing.faults().is_empty());
+        assert!([json!("cat"), json!(true), json!({ "on": "cat" }), json!({})].into_iter().all(|wrong| read(wrong).is_none()));
+        assert_eq!(read(json!({ "on": { "box": [0.9, 0, 0.5, 0.5] } })).unwrap().faults().len(), 1);
+    }
+}

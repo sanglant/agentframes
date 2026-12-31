@@ -45,7 +45,7 @@ claude mcp add agentframes -- agentframes mcp                 # Linux, and Windo
 claude mcp add agentframes -- cmd /c agentframes mcp          # Windows after `npm install`
 ```
 
-It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
+It works on the film in the folder where Claude Code runs; `agentframes mcp /path/to/my-film` names another one. Any other MCP client can start the same command. The tools are `guide`, `new`, `get`, `edit`, `check`, `import`, `add_language`, `add_format`, `assets`, `listen`, `look`, `tighten`, `beats`, `velocity`, `transcribe`, `speech_programs`, `timeline`, `frame`, `render`, `history`, `undo`, `effects`, `open`, `notes`, `answer_note`, `add_note` and `remove_note`. An agent without MCP uses the commands with `--json`.
 
 The editor and the agent can work at the same time. Every change goes into one history, a change of the same value by both is refused instead of overwritten, and each can be undone.
 

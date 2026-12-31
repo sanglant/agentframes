@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::camera;
 use super::check::Finding;
+use super::cutout::{Cutout, CutoutParts};
 use super::focus::{Focus, OnParts, ShotParts, Steady};
 use super::pace::{Point, Speed, SpeedParts};
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
@@ -524,6 +525,9 @@ pub struct Clip {
     /// How much of the camera's shaking is taken out.
     #[serde(default)]
     pub stabilize: Option<Steady>,
+    /// What stays when the background is taken away.
+    #[serde(default)]
+    pub cutout: Option<Cutout>,
     /// Its own sound; without it the clip is silent.
     #[serde(default)]
     pub sound: Option<Sound>,
@@ -858,10 +862,10 @@ impl Kind {
             Kind::Ellipse => &["fill", "stroke"],
             Kind::Cover => &["amount", "radius"],
             Kind::Text => &["field", "content", "count", "style", "color", "align", "valign", "max_lines"],
-            Kind::Image => &["clip", "src", "field", "outline"],
+            Kind::Image => &["clip", "src", "field", "outline", "cutout"],
             Kind::Svg => &["clip", "src", "field"],
             Kind::Clip => &["radius"],
-            Kind::Video => &["src", "field", "in", "speed", "focus", "stabilize", "radius", "sound", "look"],
+            Kind::Video => &["src", "field", "in", "speed", "focus", "stabilize", "cutout", "radius", "sound", "look"],
             Kind::Captions => &["style", "color", "align", "valign", "max_lines", "max_chars", "item"],
             Kind::Repeat => &["item", "items", "where", "gap", "column", "states"],
         };
@@ -962,6 +966,9 @@ pub struct Element {
     /// How much of the camera's shaking is taken out of a video.
     #[serde(default)]
     pub stabilize: Option<Steady>,
+    /// What stays when the background is taken away.
+    #[serde(default)]
+    pub cutout: Option<Cutout>,
     /// A video's own sound; without it the video is silent.
     #[serde(default)]
     pub sound: Option<Sound>,
@@ -1125,7 +1132,7 @@ macro_rules! changeable {
     };
 }
 
-changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in speed focus stabilize sound look outline field style color align valign
+changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in speed focus stabilize cutout sound look outline field style color align valign
     max_lines max_chars content row column items r#where gap states motion effects blend mask motion_blur);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1615,6 +1622,7 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         SpeedParts,
         camera::View,
         Point,
+        CutoutParts,
         Rules,
         Format,
         Pads,
@@ -1731,6 +1739,9 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
     }
     for (message, fix) in element.focus.iter().flat_map(Focus::faults) {
         found.push(at.key("focus").error("out-of-range", message, Some(fix.into())));
+    }
+    for (message, fix) in element.cutout.iter().flat_map(Cutout::faults) {
+        found.push(at.key("cutout").error("out-of-range", message, Some(fix.into())));
     }
     for (message, fix) in element.speed.iter().flat_map(Speed::faults) {
         found.push(at.key("speed").error("out-of-range", message, Some(fix.into())));

@@ -1,7 +1,9 @@
 //! What is seen in a video: how its camera moves, and where a face or another thing is. Each stretch of a file is looked at once,
 //! small and in the film's rate, and what was found is kept.
 
+pub mod cut;
 pub mod face;
+pub mod matte;
 pub mod motion;
 
 use std::collections::HashMap;
@@ -15,12 +17,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::live::Kept;
 use crate::system;
-use crate::video::{self, Media};
+use crate::video::{self, Matrix, Media};
 use face::{Face, Finder, Picture};
 use motion::{Grey, Pyramid, Shift, Tracker};
 
 /// Goes into every key: raise it when the same video would give another answer.
-const RECIPE: u32 = 2;
+const RECIPE: u32 = 3;
 const FOLDER: &str = ".agentframes/cache/vision";
 /// The longest side at which movement is measured. Faces are looked for at half of it, and at all of it where there is none.
 const SIDE: usize = 960;
@@ -35,6 +37,12 @@ const SURE: f32 = 0.6;
 
 /// A round thing such as a cup can look a little like a face. One that is so much less sure than the surest one is none.
 const DOUBT: f32 = 0.15;
+
+/// From here on a move of the camera is believed.
+const TRUST: f32 = 0.4;
+
+/// Mean levels by which the pictures on both sides of a cut differ at least.
+const CUT: u32 = 6;
 
 /// What to look for.
 #[derive(Clone, Debug, PartialEq)]
@@ -173,6 +181,22 @@ impl Frames {
         Ok(Frames { child, pipe, size })
     }
 
+    /// The frames of a video that was prepared for the film, as they are shown.
+    fn prepared(file: &Path, size: (usize, usize), matrix: Matrix, fps: f64, first: usize, count: usize) -> Result<Frames> {
+        let mut c = video::ffmpeg();
+        if first > 0 {
+            // A quarter frame early, so rounding never skips the wanted frame.
+            c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
+        }
+        let matrix = if matrix == Matrix::Bt709 { "bt709" } else { "bt601" };
+        let filter = format!("scale=in_color_matrix={matrix}:in_range=tv:flags=accurate_rnd+full_chroma_int,format=bgr24");
+        c.arg("-i").arg(file).args(["-frames:v", &count.to_string(), "-vf", &filter, "-f", "rawvideo", "-"]);
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
+        let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
+        system::widen(&pipe);
+        Ok(Frames { child, pipe, size })
+    }
+
     /// Up to so many frames; fewer at the end of the file.
     fn some(&mut self, most: usize) -> Vec<Colour> {
         let (w, h) = self.size;
@@ -240,18 +264,28 @@ fn camera(at: &Stretch, (first, end): (usize, usize)) -> Result<Vec<Step>> {
     let mut frames = Frames::open(at, first, end - first)?;
     let high = frames.size.1 as f64;
     let mut steps: Vec<Step> = Vec::new();
-    let mut last: Option<Pyramid> = None;
+    let mut last: Option<(Pyramid, Vec<u8>)> = None;
     loop {
         let some = frames.some(TOGETHER);
-        let mut pyramids = at_once(&some, |frame| Pyramid::new(&frame.grey()));
+        let mut pyramids = at_once(&some, |frame| {
+            let grey = frame.grey();
+            let few = grey.px.iter().step_by(37).copied().collect();
+            (Pyramid::new(&grey), few)
+        });
         if pyramids.is_empty() {
             break;
         }
-        let pairs: Vec<(Option<&Pyramid>, &Pyramid)> =
+        let pairs: Vec<(Option<&(Pyramid, Vec<u8>)>, &(Pyramid, Vec<u8>))> =
             (0..pyramids.len()).map(|n| (if n == 0 { last.as_ref() } else { pyramids.get(n - 1) }, &pyramids[n])).collect();
         steps.extend(at_once(&pairs, |(before, after)| {
-            let (shift, sure) = motion::camera((*before)?, after);
-            (sure > 0.0).then(|| step(shift, high))
+            let before = (*before)?;
+            let (shift, sure) = motion::camera(&before.0, &after.0);
+            if sure >= TRUST {
+                return Some(step(shift, high));
+            }
+            // A black or empty picture that goes on is no cut, and a thing before an empty wall says nothing about the camera.
+            let apart: u32 = before.1.iter().zip(&after.1).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+            (sure > 0.0 || apart < CUT * after.1.len() as u32).then(|| step(Shift::IDENTITY, high))
         }));
         last = pyramids.pop();
     }

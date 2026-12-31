@@ -14,6 +14,7 @@ use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, Im
 use super::camera::Punch;
 use super::check::{rounded, Finding, Severity};
 use super::compile::{ClipJob, Compiled, Paced};
+use super::cutout::{Cutout, Subject};
 use super::focus::{On, Steer};
 use super::format::Look;
 use super::nodes::Matched;
@@ -222,7 +223,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
 }
 
 /// Several parts of a clip can say the same.
-fn once(found: Vec<Finding>) -> Vec<Finding> {
+pub(super) fn once(found: Vec<Finding>) -> Vec<Finding> {
     let mut all: Vec<Finding> = Vec::new();
     for finding in found {
         if !all.iter().any(|known| (&known.path, known.code, &known.message) == (&finding.path, finding.code, &finding.message)) {
@@ -506,7 +507,12 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
 fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
     let Examined { path, media, scales, frames } = examine(dir, job, fps)?;
     if job.node.is_some() {
-        return reel(dir, &path, &media, job, frames, fps);
+        let made = reel(dir, &path, &media, job, frames, fps)?;
+        let Some(cutout) = job.cutout.as_ref().filter(|_| made.frames > 0) else { return Ok(made) };
+        let [colour, matte, first] = cut_out(dir, &path, &media, job, cutout, &made, fps)?;
+        let src = if job.is_matte { matte } else { colour };
+        let first = made.layer.first - first.parse::<usize>().unwrap_or_default();
+        return Ok(Made { layer: VideoLayer { src, first, matrix: Matrix::Bt709, ..made.layer }, ..made });
     }
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
     if scales.is_none() && is_ready(&media, job, fps) {
@@ -546,6 +552,115 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
     let (made, trouble) = convert(dir, path, media, &whole, fps, None)?;
     Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble })
+}
+
+/// The frames that a job shows, without their background: the file with the picture, that with what stays, and the frame of the
+/// prepared video with which both begin.
+fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutout, made: &Made, fps: f64) -> Result<[String; 3]> {
+    let (layer, size) = (&made.layer, (made.layer.w, made.layer.h));
+    let whole = dir.join(&layer.src);
+    let there = video::probe(&whole)?.frames;
+    // In steps, so that a clip can be trimmed without cutting it out again.
+    let step = (5.0 * fps).round().max(1.0) as usize;
+    let first = layer.first / step * step;
+    let end = ((layer.first + made.frames).div_ceil(step) * step).min(there).max(layer.first + 1);
+    let clips = dir.join(CLIPS);
+    // A length of the film in pixels of the video, which covers its box.
+    let grow = cutout.grow * (size.0 as f64 / f64::from(job.rect.w.max(1.0))).min(size.1 as f64 / f64::from(job.rect.h.max(1.0)));
+    // The second of the source that a frame of the prepared video shows.
+    let second = |n: usize| match &job.paced {
+        Some(paced) => paced.pace.file_at(n as f64 / fps),
+        None => job.from + (n as f64 - layer.first as f64) / fps,
+    };
+    let source = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
+    let prepared = if layer.src == job.src { source.clone() } else { layer.src.clone() };
+    let what = format!("cut 2 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
+    let hash = blake3::hash(what.as_bytes()).to_hex()[..32].to_string();
+    let files = ["cut", "matte"].map(|kind| clips.join(format!("{hash}-{kind}.mp4")));
+    let names = ["cut", "matte"].map(|kind| format!("{CLIPS}/{hash}-{kind}.mp4"));
+    static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let turn = MAKING.lock().unwrap().entry(files[0].clone()).or_default().clone();
+    let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
+    if !files.iter().all(|file| video::probe(file).is_ok_and(|made| made.frames == end - first)) {
+        let part = vision::cut::Part { file: &whole, size, matrix: layer.matrix, fps, first, count: end - first, grow };
+        let last = frame_at(end_of(media), fps).saturating_sub(1);
+        let (from, to) = (frame_at(second(first), fps), frame_at(second(end), fps).min(last));
+        let count = (to + 1 - from.min(to)).max(1);
+        let stretch = vision::Stretch { dir, file: path, media, hash: &source, fps, first: from, count };
+        let what = match cutout.on {
+            Subject::Person => vision::What::Face(None),
+            Subject::Thing(area, at) => vision::What::Thing(area, frame_at(at, fps).min(last)),
+        };
+        let (_, mut places) = vision::look(&stretch, &[what])?;
+        let places = places.pop().unwrap_or_default();
+        // Without a face the whole picture is searched for people, which is less sure.
+        let has_places = matches!(cutout.on, Subject::Thing(..)) || places.iter().any(|place| place.is_seen);
+        let (high, wide) = (media.h as f64, media.w as f64 * media.sar);
+        let area = |n: usize| {
+            let place = places.get(frame_at(second(first + n), fps).saturating_sub(from)).or(places.last())?;
+            let (x, y, h) = (place.x * high, place.y * high, place.h * high);
+            let [left, top, w, h] = match cutout.on {
+                // As wide for its height as the one that was drawn.
+                Subject::Thing([_, _, w, own], _) => {
+                    let w = h * (w * wide) / (own * high);
+                    [x - w / 2.0, y - h / 2.0, w, h]
+                }
+                // From the hair to the hips, as far as the picture goes.
+                Subject::Person => {
+                    let (top, low) = ((y - 1.3 * h).max(0.0), (y + 4.0 * h).min(high));
+                    [x - 1.7 * h, top, 3.4 * h, low - top]
+                }
+            };
+            // Somebody who turns away for a moment is still there.
+            let is_there = place.is_seen || matches!(cutout.on, Subject::Person);
+            is_there.then_some([left / wide, top / high, w / wide, h / high])
+        };
+        let parts = files.each_ref().map(|file| part_of(file, ".mp4"));
+        let area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Sync)> = if has_places { Some(&area) } else { None };
+        let made = vision::cut::video(&part, area, [&parts[0], &parts[1]]).with_context(|| format!("cutting out of \"{}\"", job.src));
+        let kept = made.and_then(|()| Ok(parts.iter().zip(&files).try_for_each(|(part, file)| system::settle(part, file))?));
+        kept.inspect_err(|_| parts.iter().for_each(|part| drop(std::fs::remove_file(part))))?;
+    }
+    files.iter().for_each(|file| system::touch(file));
+    let [colour, matte] = names;
+    Ok([colour, matte, first.to_string()])
+}
+
+/// The path of a picture without its background, made now unless it is there.
+pub(super) fn cut_picture(dir: &Path, src: &str, cutout: &Cutout) -> Result<String> {
+    let hash = content_hash(&dir.join(CLIPS), &dir.join(src)).with_context(|| format!("\"{src}\" cannot be read"))?;
+    let what = format!("cut 1 {hash} {}", serde_json::to_string(cutout)?);
+    let name = format!("{CLIPS}/{}.png", &blake3::hash(what.as_bytes()).to_hex()[..32]);
+    let file = dir.join(&name);
+    if file.is_file() {
+        system::touch(&file);
+        return Ok(name);
+    }
+    let image = crate::draw::load_image(dir, src)?;
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let info = |kind| ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, kind, None);
+    let mut pixels = vec![0u8; w * h * 4];
+    let is_read = image.read_pixels(&info(AlphaType::Unpremul), &mut pixels, w * 4, (0, 0), skia_safe::image::CachingHint::Disallow);
+    ensure!(is_read, "\"{src}\" cannot be read");
+    let bgr: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+    let picture = vision::matte::Picture { w, h, bgr: &bgr };
+    let area = match cutout.on {
+        Subject::Person => None,
+        Subject::Thing([x, y, wide, high], _) => Some([x * w as f64, y * h as f64, wide * w as f64, high * h as f64].map(|v| v as f32)),
+    };
+    let mut matte = vision::cut::matte(&picture, area);
+    vision::cut::grown(&mut matte, w, h, cutout.grow);
+    let clean = vision::matte::cleaned(&picture, &matte);
+    for ((p, own), stays) in pixels.chunks_exact_mut(4).zip(clean.chunks_exact(3)).zip(&matte) {
+        p[..3].copy_from_slice(own);
+        p[3] = (u16::from(p[3]) * u16::from(*stays) / 255) as u8;
+    }
+    let cut = images::raster_from_data(&info(AlphaType::Unpremul), Data::new_copy(&pixels), w * 4).context("the picture cannot be made")?;
+    let png = cut.encode(None, skia_safe::EncodedImageFormat::PNG, None).context("the picture cannot be written")?;
+    std::fs::create_dir_all(dir.join(CLIPS))?;
+    let part = part_of(&file, ".png");
+    std::fs::write(&part, png.as_bytes()).and_then(|()| system::settle(&part, &file)).with_context(|| file.display().to_string())?;
+    Ok(name)
 }
 
 /// A video at other speeds, in the film's rate and from the frames of the source, so that one of 120 a second is slow without

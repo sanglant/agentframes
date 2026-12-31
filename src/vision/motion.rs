@@ -3,7 +3,8 @@
 //! - Middles of pixels are whole numbers, so the first pixel lies at 0, 0. A picture of half the size keeps every second pixel,
 //!   so a place in it is just half the place.
 //! - `camera` takes good points from the whole picture, finds each of them in the next frame (Lucas-Kanade) and looks for the
-//!   one move that most of them made.
+//!   one move that most of them made. If the points that are left made another move together and lie around these, they are the
+//!   background. What is blurred or soft is found in the smaller copies.
 //! - A `Tracker` cuts its thing into blocks of 8 x 8 cells, coarse and fine, and lays all of them over the new frame at once. It
 //!   compares with a look at the thing from an early frame, never with the frame before, so errors do not add up. A block
 //!   that does not fit (something in front, or background in a corner of the box) does not count.
@@ -264,6 +265,16 @@ const AREA: f32 = (WIDE * WIDE) as f32;
 const ALONG: usize = 24;
 /// The weaker of the two slopes that a point needs, in steps of grey for a pixel, squared.
 const SLOPE: f32 = 1.0;
+/// The same for a point in a soft background, which is looked for in a smaller copy with less noise.
+const SOFT: f32 = 0.1;
+
+/// A place that can be found again.
+#[derive(Clone, Copy, Debug)]
+struct Point {
+    at: [f32; 2],
+    /// The finest level at which there is something to see.
+    finest: usize,
+}
 
 /// The pixels around a point, without their mean, and their slopes.
 struct Window {
@@ -285,33 +296,32 @@ struct Pair {
     to: [f64; 2],
     /// How well the place is known in each direction (xx, xy, yy), at most 1: on an edge only across it.
     known: [f64; 3],
+    /// Less than 1 for a point that was found in a small copy only.
+    exact: f64,
 }
 
-/// The move of the background from one frame to the next, and how sure it is, from 0 to 1. Where there is nothing to go by (a
-/// cut, a black or empty frame), it is `IDENTITY` with 0.
+/// The move of the background from one frame to the next, and how sure it is, from 0 to 1. A thing before an empty wall is taken for
+/// the background, but with little certainty. Where there is nothing to go by (a cut, a black or empty frame), it is `IDENTITY`
+/// with 0.
 pub fn camera(before: &Pyramid, after: &Pyramid) -> (Shift, f32) {
     const NOTHING: (Shift, f32) = (Shift::IDENTITY, 0.0);
     if before.size() != after.size() {
         return NOTHING;
     }
-    let points = good_points(before);
-    if points.len() < 6 {
-        return NOTHING;
+    let starts = wide_moves(before, after);
+    // What is blurred by a fast move, or has soft shades only, is seen better in the smaller copies.
+    let mut best = None;
+    for finest in 0..before.levels.len().min(4) {
+        let found = camera_at(before, after, &starts, finest);
+        if let Some((shift, sure)) = found.filter(|found| best.is_none_or(|best: (Exact, f64)| found.1 > best.1)) {
+            best = Some((shift, sure));
+            if sure > 0.5 {
+                break;
+            }
+        }
     }
-    let mut pairs = Vec::with_capacity(points.len());
-    let gone = follow(before, after, &points, &wide_moves(before, after), &mut pairs);
-    let most = points.len() - gone;
-    if pairs.len() < 6 || most == 0 {
-        return NOTHING;
-    }
+    let Some((found, sure)) = best else { return NOTHING };
     let [w, h] = before.size();
-    let long = w.max(h) as f64;
-    let Some((found, near)) = common_move(&pairs, long) else { return NOTHING };
-    let share = near as f64 / most as f64;
-    let sure = ((share - 0.15) / 0.35).clamp(0.0, 1.0) * (near as f64 / 16.0).min(1.0);
-    if near < 6 || sure <= 0.0 || !found.is_finite() {
-        return NOTHING;
-    }
     // A picture that stands still has no move at all, rather than a ten thousandth of a pixel.
     let is_still = [[0.0, 0.0], [w as f64, h as f64]].into_iter().all(|[x, y]| {
         let [to_x, to_y] = found.apply([x, y]);
@@ -320,11 +330,58 @@ pub fn camera(before: &Pyramid, after: &Pyramid) -> (Shift, f32) {
     (if is_still { Shift::IDENTITY } else { found.into() }, sure as f32)
 }
 
+/// The move as the levels from the smallest copy to `finest` show it.
+fn camera_at(before: &Pyramid, after: &Pyramid, starts: &[[f32; 2]], finest: usize) -> Option<(Exact, f64)> {
+    let mut points = good_points(before, finest, SLOPE, 1.0);
+    let sharp = points.len();
+    if finest == 0 && before.levels.len() > 2 {
+        // Behind something sharp there is often a background out of focus. Without points there, the camera would seem to move
+        // with the thing in front.
+        let [w, h] = before.size();
+        let near = w.max(h) as f32 / ALONG as f32 * 0.9;
+        for soft in good_points(before, 2, SOFT, 0.5) {
+            if points[..sharp].iter().all(|point| (point.at[0] - soft.at[0]).abs().max((point.at[1] - soft.at[1]).abs()) > near) {
+                points.push(soft);
+            }
+        }
+    }
+    if points.len() < 6 {
+        return None;
+    }
+    let mut pairs = Vec::with_capacity(points.len());
+    let gone = follow(before, after, &points, starts, &mut pairs);
+    let [w, h] = before.size();
+    // Large soft shades have to say the same all over the picture, or they are only one thing in front of nothing.
+    let is_wide = |i: usize, size: usize| {
+        let (low, high) = pairs.iter().fold((f64::MAX, f64::MIN), |ends, pair| (ends.0.min(pair.from[i]), ends.1.max(pair.from[i])));
+        finest == 0 || high - low > size as f64 * 0.5
+    };
+    if pairs.len() < 6 || !is_wide(0, w) || !is_wide(1, h) {
+        return None;
+    }
+    let mut most = points.len() - gone;
+    let mut common = common_move(&pairs, w.max(h) as f64, (1 << finest) as f64)?;
+    if finest == 0 {
+        if let Some((back, rest)) = behind(&pairs, &common, w.max(h) as f64) {
+            (common, most) = (back, rest);
+        }
+    }
+    let Common { shift: found, near, tight } = common;
+    let share = near as f64 / most as f64;
+    let sure = ((share - 0.15) / 0.35).clamp(0.0, 1.0) * (near as f64 / 16.0).min(1.0);
+    // Points in one place only may lie on a thing before an empty wall.
+    let own: Vec<Pair> = pairs.iter().filter(|pair| off(pair, found) < tight).copied().collect();
+    let wide = (spread(&own) / ((w * h) as f64 / 12.0 * 0.25)).clamp(0.05, 1.0);
+    // Soft shades can also come from the encoder, so they have to agree well.
+    let least = if finest > 0 || sharp < 16 { 0.45 } else { 0.0 };
+    (near >= 6 && sure > least && found.is_finite()).then_some((found, sure * wide))
+}
+
 /// Corners and spots, at most one in each field of a grid (Shi-Tomasi).
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn good_points(frame: &Pyramid) -> Vec<[f32; 2]> {
+fn good_points(frame: &Pyramid, finest: usize, slope: f32, edges: f32) -> Vec<Point> {
     const AROUND: usize = 3;
-    let at = usize::from(frame.levels.len() > 2);
+    let at = finest.max(usize::from(frame.levels.len() > 2));
     let level = &frame.levels[at];
     let (w, h) = (level.w, level.h);
     let field = w.max(h).div_ceil(ALONG).max(6);
@@ -374,7 +431,7 @@ fn good_points(frame: &Pyramid) -> Vec<[f32; 2]> {
             }
             let [xx, xy, yy] = all.map(|sum| sum as f32);
             let half = (xx - yy) * 0.5;
-            *strength = (xx + yy) * 0.5 - (half * half + xy * xy).sqrt();
+            *strength = (xx + yy) * 0.5 - (half * half + xy * xy).sqrt() * edges;
         }
         let best = &mut best[y / field * cols..][..cols];
         for x in edge..w.saturating_sub(edge) {
@@ -384,10 +441,11 @@ fn good_points(frame: &Pyramid) -> Vec<[f32; 2]> {
         }
     }
     let top = best.iter().fold(0.0f32, |top, point| top.max(point.0));
-    let least = (SLOPE * STEP * STEP * (tall * tall) as f32).max(top * 0.001);
-    let size = (1 << at) as f32;
-    // Between the pixels, where the middle of a window of 16 lies.
-    best.iter().filter(|point| point.0 >= least).map(|point| [point.1 as f32 * size + 0.5, point.2 as f32 * size + 0.5]).collect()
+    let least = (slope * STEP * STEP * (tall * tall) as f32).max(top * 0.001);
+    let (size, between) = ((1 << at) as f32, (1 << finest) as f32 * 0.5);
+    // Between the pixels of the finest level, where the middle of a window of 16 lies.
+    let place = |x: usize, y: usize| [x as f32 * size + between, y as f32 * size + between];
+    best.iter().filter(|best| best.0 >= least).map(|&(_, x, y)| Point { at: place(x, y), finest }).collect()
 }
 
 /// Moves of the whole picture that may be the right one, from very small copies: none, and the best three.
@@ -409,10 +467,19 @@ fn wide_moves(before: &Pyramid, after: &Pyramid) -> Vec<[f32; 2]> {
         }
     }
     let size = (1 << at) as f32;
-    for _ in 0..3 {
+    let mut first = 0.0;
+    for n in 0..3 {
         let (i, score) = scores.iter().enumerate().fold((0, 0.0), |top, (i, &score)| if score > top.1 { (i, score) } else { top });
         if score < 0.2 {
             break;
+        }
+        if n == 0 {
+            first = score;
+        } else if n == 1 && score > 0.8 * first {
+            // The picture repeats itself, and the steps between these places may be too long to see all of them.
+            for (x, y) in [(1.0, 0.0), (0.7, 0.7), (0.0, 1.0), (-0.7, 0.7), (-1.0, 0.0), (-0.7, -0.7), (0.0, -1.0), (0.7, -0.7)] {
+                moves.push([x * size, y * size]);
+            }
         }
         let (x, y) = ((i % across) as i32, (i / across) as i32);
         if (x, y) != (far_x, far_y) {
@@ -622,23 +689,21 @@ impl Window {
 
 /// Finds the points of `before` in `after`. `starts` are moves to try. Gives back how many have left the picture.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn follow(before: &Pyramid, after: &Pyramid, points: &[[f32; 2]], starts: &[[f32; 2]], pairs: &mut Vec<Pair>) -> usize {
+fn follow(before: &Pyramid, after: &Pyramid, points: &[Point], starts: &[[f32; 2]], pairs: &mut Vec<Pair>) -> usize {
     let mut gone = 0;
     let top = (before.levels.len() - 1).min(3);
     let (w, h) = (before.levels[0].w as f32 - 1.0, before.levels[0].h as f32 - 1.0);
-    for &[x, y] in points {
+    for &Point { at: [x, y], finest } in points {
         let size = (1 << top) as f32;
         let window = Window::around::<false>(&before.levels[top], x / size, y / size);
-        let mut best = (f32::MIN, [x, y]);
-        for start in starts {
+        let ends = starts.iter().map(|start| {
             let to = window.settle::<false>(&after.levels[top], [(x + start[0]) / size, (y + start[1]) / size], 6);
             let (alike, _) = window.compare::<false>(&after.levels[top], to[0], to[1]);
-            if alike > best.0 {
-                best = (alike, [to[0] * size, to[1] * size]);
-            }
-        }
-        let mut to = best.1;
-        for at in (0..top).rev() {
+            let to = [to[0] * size, to[1] * size];
+            (alike, (to[0] - x).hypot(to[1] - y), to)
+        });
+        let mut to = nearest(ends).unwrap_or([x, y]);
+        for at in (finest..top).rev() {
             let size = (1 << at) as f32;
             let window = Window::around::<false>(&before.levels[at], x / size, y / size);
             let found = window.settle::<false>(&after.levels[at], [to[0] / size, to[1] / size], 6);
@@ -648,21 +713,38 @@ fn follow(before: &Pyramid, after: &Pyramid, points: &[[f32; 2]], starts: &[[f32
             gone += 1;
             continue;
         }
-        let window = Window::around::<true>(&before.levels[0], x, y);
-        to = window.settle::<true>(&after.levels[0], to, 4);
-        if window.compare::<true>(&after.levels[0], to[0], to[1]).0 < 0.6 {
+        let size = (1 << finest) as f32;
+        let (one, other) = (&before.levels[finest], &after.levels[finest]);
+        let from = [x / size, y / size];
+        let window = Window::around::<true>(one, from[0], from[1]);
+        let found = window.settle::<true>(other, [to[0] / size, to[1] / size], 4);
+        if window.compare::<true>(other, found[0], found[1]).0 < 0.6 {
             continue;
         }
         // The way back has to end where it began.
-        let back = Window::around::<false>(&after.levels[0], to[0], to[1]).settle::<false>(&before.levels[0], [x, y], 4);
-        if (back[0] - x).powi(2) + (back[1] - y).powi(2) > 0.25 {
+        let back = Window::around::<false>(other, found[0], found[1]).settle::<false>(one, from, 4);
+        if (back[0] - from[0]).powi(2) + (back[1] - from[1]).powi(2) > 0.25 {
             continue;
         }
+        to = [found[0] * size, found[1] * size];
         let [xx, xy, yy] = [window.xx, window.xy, window.yy].map(|value| value as f64);
         let most = (xx + yy) * 0.5 + ((xx - yy) * (xx - yy) * 0.25 + xy * xy).sqrt() + 1e-3;
-        pairs.push(Pair { from: [x as f64, y as f64], to: [to[0] as f64, to[1] as f64], known: [xx, xy, yy].map(|value| value / most) });
+        pairs.push(Pair {
+            from: [x as f64, y as f64],
+            to: [to[0] as f64, to[1] as f64],
+            known: [xx, xy, yy].map(|value| value / most),
+            exact: 1.0 / size as f64,
+        });
     }
     gone
+}
+
+/// What fits best, or something nearer that fits nearly as well: tiles and lines of text look the same some steps farther. Each
+/// one says how alike it is, from -1 to 1, and how far away.
+fn nearest<T>(all: impl Iterator<Item = (f32, f32, T)>) -> Option<T> {
+    let all: Vec<_> = all.collect();
+    let best = all.iter().fold(f32::MIN, |best, one| best.max(one.0));
+    all.into_iter().filter(|one| one.0 >= best - 0.05).min_by(|a, b| a.1.total_cmp(&b.1)).map(|one| one.2)
 }
 
 /// Always the same numbers, so that the same film always gets the same result.
@@ -677,8 +759,17 @@ impl Dice {
     }
 }
 
-/// The move that most pairs agree on, and how many do.
-fn common_move(pairs: &[Pair], long: f64) -> Option<(Exact, usize)> {
+/// A move that many pairs agree on.
+struct Common {
+    shift: Exact,
+    /// How many do.
+    near: usize,
+    /// By how much `off` can say that one agrees exactly.
+    tight: f64,
+}
+
+/// The move that most pairs agree on. `step` is the width of a pixel of the copy where they were found.
+fn common_move(pairs: &[Pair], long: f64, step: f64) -> Option<Common> {
     const TRIES: usize = 250;
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
     let mut best = (f64::MAX, Exact::IDENTITY);
@@ -688,12 +779,13 @@ fn common_move(pairs: &[Pair], long: f64) -> Option<(Exact, usize)> {
             best = (cost, shift);
         }
     };
-    consider(Exact::IDENTITY, 0.4);
+    let first = 0.4 * step.sqrt();
+    consider(Exact::IDENTITY, first);
     let apart = (long / 10.0).powi(2);
     for i in 0..TRIES {
         let one = pairs[dice.below(pairs.len())];
         if i % 8 == 0 {
-            consider(Exact::by(one.to[0] - one.from[0], one.to[1] - one.from[1]), 0.4);
+            consider(Exact::by(one.to[0] - one.from[0], one.to[1] - one.from[1]), first);
             continue;
         }
         let other = pairs[dice.below(pairs.len())];
@@ -707,10 +799,10 @@ fn common_move(pairs: &[Pair], long: f64) -> Option<(Exact, usize)> {
         if !(0.25..4.0).contains(&(a * a + b * b)) {
             continue;
         }
-        consider(Exact { a, b, x: one.to[0] - a * one.from[0] + b * one.from[1], y: one.to[1] - b * one.from[0] - a * one.from[1] }, 0.4);
+        consider(Exact { a, b, x: one.to[0] - a * one.from[0] + b * one.from[1], y: one.to[1] - b * one.from[0] - a * one.from[1] }, first);
     }
     let (_, mut shift) = best;
-    let mut tight = 0.6;
+    let mut tight = 1.5 * first;
     for _ in 0..8 {
         shift = weighted(pairs, |pair| {
             let far = off(pair, shift) / (tight * tight);
@@ -719,10 +811,42 @@ fn common_move(pairs: &[Pair], long: f64) -> Option<(Exact, usize)> {
         // How far the better half is off says how exact the points are.
         let mut offs: Vec<f64> = pairs.iter().map(|pair| off(pair, shift)).collect();
         offs.sort_unstable_by(f64::total_cmp);
-        tight = (offs[offs.len() * 3 / 10].sqrt() * 2.5).clamp(0.08, 0.8);
+        tight = (offs[offs.len() * 3 / 10].sqrt() * 2.5).clamp(0.08, 0.8 * step.sqrt());
     }
-    let near = (tight * 3.0).max(0.6).powi(2);
-    Some((shift, pairs.iter().filter(|pair| off(pair, shift) < near).count()))
+    let near = (tight * 3.0).max(1.5 * first).powi(2);
+    Some(Common { shift, near: pairs.iter().filter(|pair| off(pair, shift) < near).count(), tight: (tight * 3.0).powi(2) })
+}
+
+/// The move of what lies behind the thing that `front` belongs to, and how many pairs were left for it. A background shows on all
+/// sides of what is in front of it, so it is known by that, also where the thing in front has more points. In a recording of a
+/// screen, the same holds for the page that scrolls and what stands around it.
+fn behind(pairs: &[Pair], front: &Common, long: f64) -> Option<(Common, usize)> {
+    let rest: Vec<Pair> = pairs.iter().filter(|pair| off(pair, front.shift) >= front.tight).copied().collect();
+    if rest.len() < 12 {
+        return None;
+    }
+    let back = common_move(&rest, long, 1.0)?;
+    // Where the two moves are nearly the same, many points agree with both.
+    let of = |own: &Common, other: &Common| -> Vec<Pair> {
+        let is_own = |pair: &&Pair| off(pair, own.shift) < own.tight.min(off(pair, other.shift));
+        pairs.iter().filter(is_own).copied().collect()
+    };
+    let (near, own) = (of(front, &back), of(&back, front));
+    // Points that have not moved at all are hardly ever a thing in front of a camera that moves.
+    let still = own.iter().filter(|pair| (pair.to[0] - pair.from[0]).hypot(pair.to[1] - pair.from[1]) < 0.02).count();
+    let wider = if still * 10 > own.len() * 8 { 1.0 } else { 1.4 };
+    let is_behind = own.len() >= 12 && own.len() * 4 > near.len() && spread(&own) > wider * spread(&near);
+    is_behind.then_some((back, rest.len()))
+}
+
+/// How much of the picture some points lie in, as a product of how far they are from their middle on both ways.
+fn spread(pairs: &[Pair]) -> f64 {
+    let count = pairs.len().max(1) as f64;
+    let along = |i: usize| {
+        let middle = pairs.iter().map(|pair| pair.from[i]).sum::<f64>() / count;
+        (pairs.iter().map(|pair| (pair.from[i] - middle).powi(2)).sum::<f64>() / count).sqrt()
+    };
+    along(0) * along(1)
 }
 
 fn off(pair: &Pair, shift: Exact) -> f64 {
@@ -747,7 +871,7 @@ fn cost(pairs: &[Pair], shift: Exact, tight: f64, most: f64) -> f64 {
 }
 
 fn weighted(pairs: &[Pair], weight: impl Fn(&Pair) -> f64) -> Option<Exact> {
-    let weights: Vec<f64> = pairs.iter().map(weight).collect();
+    let weights: Vec<f64> = pairs.iter().map(|pair| pair.exact * weight(pair)).collect();
     let all: f64 = weights.iter().sum();
     if all.is_nan() || all < 1e-9 {
         return None;
@@ -993,7 +1117,7 @@ impl Tracker {
         let far = (frame.size()[0].max(frame.size()[1]) as f64 * 0.05).max(self.size[0].max(self.size[1]) * self.place.scale() * 0.5);
         let mut starts = vec![guess];
         starts.extend(self.search_near(self.now, frame, guess, far, 0.15));
-        let start = self.best_start(self.now, frame, &starts)?;
+        let start = self.best_start(self.now, frame, &starts, guess)?;
         let end = self.layers.len();
         let mut found = self.fit(self.now, frame, start.place, 1.min(end - 1)..end);
         // The older the look, the fewer errors went into it, so the oldest one that fits is taken.
@@ -1022,10 +1146,12 @@ impl Tracker {
         (self.size[0].min(self.size[1]) * place.scale()).max(1.0)
     }
 
-    /// The best of the starts, as the coarsest layer sees them.
-    fn best_start(&self, look: usize, frame: &Pyramid, starts: &[Exact]) -> Option<Fit> {
-        let fits = starts.iter().map(|&start| self.fit(look, frame, start, 0..1));
-        fits.reduce(|best, fit| if fit.sure > best.sure { fit } else { best })
+    /// The best of the starts, as the coarsest layer sees them, or one nearer to `around` that is hardly worse.
+    fn best_start(&self, look: usize, frame: &Pyramid, starts: &[Exact], around: Exact) -> Option<Fit> {
+        nearest(starts.iter().map(|&start| {
+            let fit = self.fit(look, frame, start, 0..1);
+            (fit.sure, (fit.place.x - around.x).hypot(fit.place.y - around.y) as f32, fit)
+        }))
     }
 
     fn is_possible(&self, frame: &Pyramid, place: Exact) -> bool {
@@ -1121,7 +1247,7 @@ impl Tracker {
         let is_near = |fit: &Fit| (fit.place.x - place.x).hypot(fit.place.y - place.y) <= far;
         for look in looks {
             let starts = self.search_near(look, frame, self.place, far, 0.0);
-            let Some(start) = self.best_start(look, frame, &starts) else { continue };
+            let Some(start) = self.best_start(look, frame, &starts, place) else { continue };
             let fit = self.fit(look, frame, start.place, 1.min(end - 1)..end);
             if fit.sure > 0.55 && fit.best > 0.75 && is_near(&fit) && self.is_possible(frame, fit.place) {
                 self.now = look;
@@ -1133,7 +1259,7 @@ impl Tracker {
         }
         let look = if self.lost_for.is_multiple_of(2) { self.now } else { 0 };
         let starts = self.search_all(look, frame);
-        let start = self.best_start(look, frame, &starts)?;
+        let start = self.best_start(look, frame, &starts, place)?;
         let fit = self.fit(look, frame, start.place, 1.min(end - 1)..end);
         let is_found = fit.sure > 0.65 && fit.best > 0.8 && self.is_possible(frame, fit.place);
         is_found.then(|| {
@@ -1152,7 +1278,7 @@ impl Tracker {
         let canvas = view.canvas([-0.5 * (wide as f32 - 1.0), -0.5 * (tall as f32 - 1.0)], wide, tall);
         let mut scores = vec![0.0; (2 * reach + 1) * (2 * reach + 1)];
         slide(small, &canvas, wide + WIDE, 2 * reach + 1, &mut scores);
-        let spots = peaks(&mut scores, 2 * reach + 1, 2, |x, y| {
+        let spots = peaks(&mut scores, 2 * reach + 1, 4, |x, y| {
             let far = (x as f32 - reach as f32).powi(2) + (y as f32 - reach as f32).powi(2);
             calm * far / (reach * reach) as f32
         });
@@ -1757,6 +1883,78 @@ mod tests {
             let (found, sure) = camera(&film(0.0, Shift::IDENTITY), &film(x, world));
             let off = apart(found.apply([200.0, 120.0]), world.apply([200.0, 120.0]));
             assert!(off < 0.1 && sure > 0.3, "{x}: off by {off}, {sure}");
+        }
+    }
+
+    /// The mean of some moments between two places, as while the shutter is open.
+    fn blurred(w: usize, h: usize, from: [f64; 2], to: [f64; 2], value: impl Fn(f64, f64) -> f64) -> Pyramid {
+        picture(w, h, |x, y| {
+            let at = |i: f64| value(x - from[0] - (to[0] - from[0]) * i, y - from[1] - (to[1] - from[1]) * i);
+            (0..10).map(|i| at((i as f64 + 0.5) / 10.0)).sum::<f64>() / 10.0
+        })
+    }
+
+    #[test]
+    fn a_soft_background_counts_more_than_the_sharp_thing_in_front() {
+        let film = |x: f64, world: [f64; 2]| {
+            picture(W * 2, H * 2, |px, py| {
+                if (px - 400.0 - x).abs() < 190.0 && py > 90.0 {
+                    return spots(2, px - x, py);
+                }
+                spots(1, (px - world[0]) / 14.0, (py - world[1]) / 14.0) * 0.8
+            })
+        };
+        for world in [[0.0, 0.0], [1.6, -0.9]] {
+            let (found, sure) = camera(&film(0.0, [0.0; 2]), &film(-2.5, world));
+            let off = apart(found.apply([400.0, 240.0]), [400.0 + world[0] as f32, 240.0 + world[1] as f32]);
+            assert!(off < 0.3 && sure > 0.3, "{world:?}: off by {off}, {sure}");
+        }
+    }
+
+    #[test]
+    fn a_page_that_scrolls_does_not_move_the_camera() {
+        let film = |y: f64| {
+            picture(W * 2, H * 2, |px, py| if px > 220.0 && py > 60.0 && py < 460.0 { spots(2, px, py + y) } else { spots(1, px, py) })
+        };
+        for y in [3.0, 7.0, 40.0] {
+            let (found, sure) = camera(&film(0.0), &film(y));
+            assert!(apart(found.apply([400.0, 240.0]), [400.0, 240.0]) < 0.05 && sure > 0.0, "{y}: {found:?}, {sure}");
+        }
+    }
+
+    #[test]
+    fn a_wall_of_tiles_is_not_mistaken_for_its_neighbours() {
+        let tiles = |x: f64, y: f64| {
+            let gap = |v: f64| (3.0 - (v.rem_euclid(40.0) - 20.0).abs()).clamp(0.0, 1.0);
+            spots(4, x, y) * 0.05 + 80.0 + 120.0 * gap(x).max(gap(y))
+        };
+        let at = |i: usize| [9.0 * (i as f64 * 1.3).sin(), 11.0 * (i as f64 * 0.9).cos()];
+        let film: Vec<Pyramid> = (0..12).map(|i| picture(W, H, |x, y| tiles(x - at(i)[0], y - at(i)[1]))).collect();
+        let mut tracker = Tracker::new(&film[0], [155.0, 75.0, 90.0, 90.0]);
+        for i in 1..film.len() {
+            let way = |from: usize| [(at(i)[0] - at(from)[0]) as f32, (at(i)[1] - at(from)[1]) as f32];
+            let (found, _) = camera(&film[i - 1], &film[i]);
+            assert!(apart(found.apply([0.0, 0.0]), way(i - 1)) < 0.2, "{i}: {found:?} for {:?}", way(i - 1));
+            let seen = tracker.next(&film[i]);
+            let off = apart(seen.place.apply(MIDDLE), [MIDDLE[0] + way(0)[0], MIDDLE[1] + way(0)[1]]);
+            assert!(!seen.is_lost && off < 0.2, "{i}: {seen:?}, off by {off}");
+        }
+    }
+
+    #[test]
+    fn a_shaken_camera_is_found_in_blurred_frames() {
+        let ways = [[0.0, 0.0], [26.0, 9.0], [2.0, -14.0], [-20.0, 12.0]];
+        let fine = |x: f64, y: f64| 0.5 * spots(1, x, y) + 0.5 * spots(6, x * 2.5, y * 2.5);
+        for ends in ways.windows(3) {
+            // The shutter is open for half of the way.
+            let middle = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+            let film = |from: [f64; 2], to: [f64; 2]| blurred(W, H, middle(from, to), to, fine);
+            let (found, sure) = camera(&film(ends[0], ends[1]), &film(ends[1], ends[2]));
+            let place = |from: [f64; 2], to: [f64; 2]| middle(middle(from, to), to);
+            let (one, other) = (place(ends[0], ends[1]), place(ends[1], ends[2]));
+            let way = [(other[0] - one[0]) as f32, (other[1] - one[1]) as f32];
+            let off = apart(found.apply([200.0, 120.0]), [200.0 + way[0], 120.0 + way[1]]);
+            assert!(off < 1.0 && sure > 0.3, "{way:?}: {found:?}, off by {off}, {sure}");
         }
     }
 

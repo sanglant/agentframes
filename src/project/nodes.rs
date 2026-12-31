@@ -8,17 +8,20 @@ use std::sync::Arc;
 use super::camera::Punch;
 use super::check::Finding;
 use super::compile::{Paced, Part};
+use super::cutout::Cutout;
 use super::focus::Steer;
 use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
+use super::media;
 use super::motion::{self, Moments, Moved};
 use super::pace::{self, Speed};
 use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg, Assets, Letter};
 use crate::model::{
-    Amount, Change, Ease, Effect, Fill, Mask, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stroke, Turn, Tween,
+    Amount, Change, Ease, Effect, Fill, Mask, MaskBy, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stroke,
+    Turn, Tween,
 };
 use crate::validate;
 use crate::video::Matrix;
@@ -69,6 +72,9 @@ pub struct Wanted {
     /// The box in the film, and what the cut before it does.
     pub rect: Rect,
     pub entry: Entry,
+    /// What stays of it, and whether this is the picture of where that is.
+    pub cutout: Option<Cutout>,
+    pub is_matte: bool,
     pub sound: Option<Sound>,
     /// Its own colours, instead of the film's.
     pub look: Option<Colours>,
@@ -507,6 +513,17 @@ impl<'a> Painter<'a> {
                 if own.kind == Kind::Svg {
                     Shape::Svg { src }
                 } else {
+                    let src = match Cutout::used(&own.cutout).map(|cutout| media::cut_picture(self.dir, &src, cutout)) {
+                        Some(Ok(cut)) => cut,
+                        Some(Err(e)) => {
+                            return self.lacks(
+                                placed,
+                                &format!("its background cannot be taken away: {e:#}"),
+                                "use another picture, or remove `cutout`",
+                            )
+                        }
+                        None => src,
+                    };
                     Shape::Image { src, outline: own.outline.clone() }
                 }
             }
@@ -824,6 +841,7 @@ impl<'a> Painter<'a> {
         let is_changed = |part: &Part| {
             steer(part, self.moments.fps).is_some()
                 || Speed::used(&part.clip.speed).is_some()
+                || part.clip.cutout.is_some()
                 || part.clip.transition.as_ref().is_some_and(is_cut_in)
         };
         let is_steered = self.slots[own.id.as_str()].iter().any(is_changed);
@@ -868,6 +886,8 @@ impl<'a> Painter<'a> {
                     paced: paced(old, fps, at),
                     rect: placed.rect,
                     entry: Entry::default(),
+                    cutout: Cutout::used(&old.clip.cutout).cloned(),
+                    is_matte: false,
                     sound: None,
                     look: old.clip.look,
                     is_loose: false,
@@ -899,6 +919,8 @@ impl<'a> Painter<'a> {
                 paced: paced(part, fps, at),
                 rect: placed.rect,
                 entry,
+                cutout: Cutout::used(&part.clip.cutout).cloned(),
+                is_matte: false,
                 sound: part.clip.sound,
                 look: part.clip.look,
                 is_loose: false,
@@ -939,6 +961,8 @@ impl<'a> Painter<'a> {
             paced: Paced::of(&own.speed, from, 0.0, seconds),
             rect: placed.rect,
             entry: Entry::default(),
+            cutout: Cutout::used(&own.cutout).cloned(),
+            is_matte: false,
             sound: own.sound,
             look: own.look,
             is_loose: own.to.is_none(),
@@ -996,7 +1020,16 @@ impl<'a> Painter<'a> {
         let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));
         let entry = Entry { since: wanted.entry.since + at - wanted.at, ..wanted.entry.clone() };
         self.wanted.push(Wanted { key, entry, paced, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
-        self.drawable(placed, node(Shape::Video(reel), placed.rect))
+        let Some(last) = self.wanted.last().filter(|wanted| wanted.cutout.is_some()).cloned() else {
+            return self.drawable(placed, node(Shape::Video(reel), placed.rect));
+        };
+        // Light where something stays, dark where the background was: a second video that masks the first.
+        let key = format!("{} matte", last.key);
+        let matte = node(Shape::Video(Reel { src: key.clone(), ..reel.clone() }), placed.rect);
+        self.wanted.push(Wanted { key, is_matte: true, sound: None, ..last });
+        let cut = Mask { node: matte, by: MaskBy::Light, invert: false };
+        let cut = Node { mask: Some(Box::new(cut)), ..node(Shape::Video(reel), placed.rect) };
+        self.drawable(placed, group(vec![cut], placed.rect))
     }
 
     fn lacks(&mut self, placed: &Placed, message: &str, fix: &str) -> Vec<Node> {

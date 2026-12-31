@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use super::camera;
 use super::check::{rounded, Finding, Site};
+use super::cutout::Cutout;
 use super::focus::Steer;
 use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
@@ -101,6 +102,9 @@ pub struct ClipJob {
     /// Its box, and what the cut before it does.
     pub rect: Rect,
     pub entry: Entry,
+    /// What stays of it, and whether this is the picture of where that is.
+    pub cutout: Option<Cutout>,
+    pub is_matte: bool,
     /// Times count from the first of these frames. It is 1 before the first tween, and empty if it is always 1.
     pub scale: Vec<Tween>,
     /// The clip's own sound; without it the clip is silent.
@@ -610,6 +614,8 @@ impl<'a> Compiler<'a> {
                 paced: wanted.paced,
                 rect: wanted.rect,
                 entry: wanted.entry,
+                cutout: wanted.cutout,
+                is_matte: wanted.is_matte,
                 scale: Vec::new(),
                 sound: wanted.sound,
                 look: self.look(wanted.look),
@@ -769,6 +775,8 @@ impl<'a> Compiler<'a> {
                     paced: None,
                     rect: Rect { x: shown.x as f32, y: shown.y as f32, w: shown.w as f32, h: shown.h as f32 },
                     entry: Entry::default(),
+                    cutout: None,
+                    is_matte: false,
                     scale: scale_between(shown, phase, (to - 1) as f64 / fps, fps),
                     sound: *sound,
                     look: self.look(*look),

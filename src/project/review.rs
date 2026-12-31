@@ -7,6 +7,7 @@ use skia_safe::Color;
 use super::accept::loose_ends;
 use super::check::{merged, rounded, Finding, Severity, Site};
 use super::compile::{Compiled, Moves, Staggered};
+use super::cutout::Cutout;
 use super::format::{Cue, Kind, Role, Rules, Scene, Script, Template};
 use super::layout::{Placed, Rect};
 use super::pace::{self, Speed};
@@ -323,6 +324,7 @@ fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
         }
         clip.focus.faults().into_iter().for_each(|(message, fix)| note(place.clone(), message, fix));
         clip.speed.iter().flat_map(Speed::faults).for_each(|(message, fix)| note(place.clone(), message, fix));
+        clip.cutout.iter().flat_map(Cutout::faults).for_each(|(message, fix)| note(place.clone(), message, fix));
     }
     for (i, view) in scene.camera.iter().enumerate() {
         view.faults().into_iter().for_each(|(message, fix)| note(format!("camera/{i}"), message, fix));

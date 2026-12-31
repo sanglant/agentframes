@@ -5,6 +5,7 @@ pub mod camera;
 pub mod check;
 pub mod compile;
 mod content;
+pub mod cutout;
 pub mod cutting;
 mod diff;
 pub mod files;

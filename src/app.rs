@@ -1313,6 +1313,48 @@ pub fn beats(dir: &Path, track: &str, every: usize, output: Option<&str>, author
     grown(dir, author, |p| cutting::beats(p, track, &heard, every, starts, length))
 }
 
+/// Lets a clip or a video element of a scene play slow on the beats of a track and fast between them.
+pub fn velocity(dir: &Path, scene: &str, video: &str, track: &str, how: Velocity, output: Option<&str>, author: Author) -> Result<Value> {
+    ensure!((1..=64).contains(&how.every), "`every` must be from 1 to 64");
+    let seen = timeline(dir, output)?;
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let music =
+        list(&seen["audio"]).into_iter().find(|item| item["id"] == track).with_context(|| format!("there is no track \"{track}\""))?;
+    let starts = music["from"].as_f64().context("the track does not play in this output")?;
+    let heard = listen::heard(dir, &source(dir, music["src"].as_str().unwrap_or_default())?)?;
+    ensure!(!heard.beats.is_empty(), "no beat can be heard in \"{track}\"");
+    let own =
+        list(&seen["scenes"]).into_iter().find(|item| item["id"] == scene).with_context(|| format!("there is no scene \"{scene}\""))?;
+    let clip = list(&own["clips"]).into_iter().find(|item| item["id"] == video).map(|bar| ("clips", bar));
+    let element =
+        || list(&own["elements"]).into_iter().find(|bar| bar["id"] == video && bar["kind"] == "video").map(|bar| ("elements", bar));
+    let (kind, bar) = clip.or_else(element).with_context(|| format!("the scene \"{scene}\" has no clip or video \"{video}\""))?;
+    ensure!(kind == "clips" || bar["source"] == "scene", "\"{video}\" belongs to the layout, so every scene would change");
+    let second = |value: &Value| value.as_f64().unwrap_or_default();
+    let (begin, end, from) = (second(&bar["from"]), second(&bar["to"]).min(second(&own["to"])), second(&bar["in"]));
+    let p = open(dir)?;
+    let track = p.script["audio"].as_array().into_iter().flatten().find(|item| item["id"] == track).cloned().unwrap_or_default();
+    let (speed, first) = (Speed::of(&track), second(&music["in"]));
+    let beats: Vec<f64> =
+        heard.beats.iter().filter(|beat| **beat >= first).map(|beat| starts + pace::takes(speed.as_ref(), first, *beat)).collect();
+    let beats: Vec<f64> = beats.into_iter().step_by(how.every).collect();
+    let file = video::glance(&source(dir, bar["src"].as_str().context("the video has no file")?)?)?.seconds;
+    // As much of the file as it shows now without its points, but no more than there is.
+    let whole = bar["out"].as_f64().map_or(end - begin, |out| out - from).min(file - from);
+    let points = cutting::velocity(from, (begin, end), whole, &beats, how.slow)?;
+    let speed = json!({ "rate": points, "frames": how.frames });
+    let op = json!([{ "op": "set", "path": format!("script/scenes/{scene}/{kind}/{video}/speed"), "value": speed }]);
+    let ops: Vec<Op> = serde_json::from_value(op)?;
+    grown(dir, author, |_| Ok(ops.clone()))
+}
+
+pub struct Velocity {
+    /// How fast it is on the beat, and on which of them.
+    pub slow: f64,
+    pub every: usize,
+    pub frames: pace::Frames,
+}
+
 /// The programs that write down speech, whether each is installed, and which one this film uses.
 pub fn programs(dir: Option<&Path>) -> Result<Value> {
     let chosen =

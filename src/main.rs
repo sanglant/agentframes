@@ -25,6 +25,7 @@ agentframes listen <project> <file>
 agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
+agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow] [--output NAME]
 agentframes speech [project]
 agentframes effects [word]                   effects, transitions, eases and blend modes, all or those that fit a word
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
@@ -60,6 +61,7 @@ const COMMANDS: &[&str] = &[
     "look",
     "tighten",
     "beats",
+    "velocity",
     "speech",
     "effects",
     "transcribe",
@@ -191,6 +193,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "look" => &["--at", "-o"],
         "tighten" => &["--pause"],
         "beats" => &["--every", "--output"],
+        "velocity" => &["--track", "--slow", "--every", "--frames", "--output"],
         "transcribe" => &["--scene", "--language", "--with"],
         "new" | "get" | "import" | "assets" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
@@ -242,7 +245,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let output = args.get("--output");
     args.only(match command {
         "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" => 2,
-        "tighten" | "answer" => 3,
+        "tighten" | "answer" | "velocity" => 3,
         _ => 1,
     })?;
     let told = match command {
@@ -270,6 +273,14 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             app::tighten(dir, scene, clip, args.number("--pause")?.unwrap_or(app::PAUSE), Author::Agent)?
         }
         "beats" => app::beats(dir, args.nth(1, "the track")?, args.number("--every")?.unwrap_or(1), output, Author::Agent)?,
+        "velocity" => {
+            let (scene, video) = (args.nth(1, "the scene")?, args.nth(2, "the clip or video")?);
+            let Some(track) = args.get("--track") else { return usage("--track is missing: the music") };
+            let frames = serde_json::from_value(json!(args.get("--frames").unwrap_or("flow")))
+                .or_else(|_| usage("--frames is sharp, blend or flow"))?;
+            let how = app::Velocity { slow: args.number("--slow")?.unwrap_or(0.4), every: args.number("--every")?.unwrap_or(1), frames };
+            app::velocity(dir, scene, video, track, how, output, Author::Agent)?
+        }
         "transcribe" => {
             let Ok(what) = app::spoken(args.plain.get(1).map(String::as_str), args.get("--scene")) else {
                 return usage("transcribe needs either a file or --scene");

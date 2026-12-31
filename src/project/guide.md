@@ -30,6 +30,7 @@ agentframes listen <project> <file>           silence, main part, speech and bea
 agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]        a frame of a video with a scale, and its faces
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
+agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
 agentframes speech [project]                 programs that write down speech
 agentframes effects [word]                   effects, transitions, eases and blend modes with their values
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
@@ -124,6 +125,7 @@ template.json:
 | `elements` | Extra elements of this scene only: `{"after": "title", "element": {...}}`; without `after` on top |
 | `overrides` | Changes of single elements in this scene: `{"title": {"y": 300, "hidden": false}}`. `null` takes a property away. Elements inside a repeat have a path: `"points/2/text"` |
 | `transition` | How the scene comes, see Transitions |
+| `camera` | Where the camera goes during the scene, see A camera over the scene |
 | `only` | The scene is only in outputs with these variants: `["social"]`, `["pl+tall"]` |
 
 ### Variants
@@ -164,6 +166,39 @@ On a clip and on a `video` element, both also in `overrides` and with a value fo
 
 All seconds are those of the file, as `in` and `out`, and all places are shares of the recording's width and height. `look` shows a frame with a scale and the faces in it, to read them from; draw a `box` tightly around the thing, and take a moment in which it is sharp and whole. A list has several, one after the other: `"focus": [{"on": {"box": [0.1, 0.2, 0.2, 0.1]}, "from": 2, "to": 5}, {"on": {"box": [0.6, 0.7, 0.3, 0.2]}, "from": 5, "to": 9}]` goes to two places of a screen recording and back. A recording is looked at once, which takes a part of its length; after that every change shows at once. A clip that is steered is drawn and not copied, so it renders slower than a plain one.
 
+### Speed
+
+`"speed"` on a clip, a `video` element or a track in `script/audio` lets it play faster or slower:
+
+- `"speed": 0.5` is half as fast, `2` twice as fast; from 0.1 to 10.
+- `"speed": [{"at": 2, "rate": 1}, {"at": 3, "rate": 0.3, "ease": "power2InOut"}, {"at": 3.6, "rate": 1.5}]` is a ramp. `at` is a second of the file, as `in` and `out`; between two points the speed goes from one `rate` to the next with the `ease` of the later one. Before the first and after the last it stays.
+- In full: `{"rate": 0.5, "pitch": "keep", "frames": "flow"}`, where `rate` is a number or such a list. `pitch` is `keep`, or `follow` for a sound that goes deeper and higher with the speed, as on tape. `frames` says what stands between the recorded pictures of a slow part: `sharp` repeats them, `blend` mixes two, `flow` makes new ones from the movement, which looks best and takes longest to prepare.
+
+A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so.
+
+For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts.
+
+### A cutout
+
+`"cutout": "person"` on a clip, a `video` or an `image` takes the background away: whoever shows their face most stays, and what lies below in the scene is seen around them. `"cutout": {"on": {"box": [0.2, 0.1, 0.4, 0.6], "at": 3}, "grow": -1}` keeps the thing that is in this box at second 3 of the file, wherever it goes; all numbers are shares of the picture, and `look` shows them. `grow` moves the edge outwards or inwards, in pixels.
+
+- Put text or another picture between the whole video and the same video with a `cutout` above it, and somebody stands before the text.
+- `outline`, `glow` and a shadow follow the edge.
+- It is good for people and for compact things that stand out. Single hairs, wheels with spokes and people who touch each other come out badly: look at the frames. Each second takes some seconds to prepare, once.
+
+### A camera over the scene
+
+`"camera": [{"at": 1, "look_at": "price", "size": 0.6, "length": 0.8}, {"at": 4}]` goes to an element and back to the whole picture. Everything in the scene moves with it, except captions and the film's own elements.
+
+| Property | Meaning |
+|---|---|
+| `at` | Second of the scene at which it leaves |
+| `look_at` | Id of an element. Or `box`: `[x, y, w, h]` in pixels of the film. Without both it goes to the whole picture |
+| `size` | How much of the picture's height or width that fills at the end, whichever comes first; 0.7 without it |
+| `length`, `ease` | How long it takes to get there, 0.8 s without it, and how |
+
+It never shows what lies beside the picture. With `motion_blur` in the script a fast one is blurred.
+
 ### Looks
 
 `"look": "subtle"` in the script changes the colours of all clips and videos, on a clip or `video` element only of that one. Pictures and graphics keep theirs. By name: `none`, `subtle`, `vivid`, `warm`, `cool`, `mono`. Or in numbers: `{"contrast": 0.12, "saturation": 1.07, "brightness": 0, "warmth": 0.06}`; `saturation` 1 is as recorded, the others go from -1 to 1 with 0 as recorded.
@@ -195,8 +230,14 @@ A scene can be planned before anything is recorded: `"note"` says what happens, 
 | `crossfade` | The new one fades in over the old one |
 | `slide` | Both move; `direction` says where to: `left` (usual), `right`, `up`, `down` |
 | `wipe` | An edge moves in the `direction` (usually `right`) and uncovers the new one |
+| `punch-in` | A hard cut to a closer view that stays until the next cut: `{"kind": "punch-in", "scale": 1.3, "x": 0.5, "y": 0.4}`, where `x` and `y` are the point that it goes to |
+| `match` | A cut on which a face stays in its place and size while everything around it changes; then the picture goes to its own framing. For anything else give its boxes in both recordings, in shares: `"old": [x, y, w, h], "new": [x, y, w, h]` |
+| `j-cut` | The picture cuts, but the sound of the new video was heard before, by `length` |
+| `l-cut` | The picture cuts, and the sound of the old video goes on for `length` |
 | `morph` | Between scenes only. An element that has the same id and kind in both goes from its old place, size, angle and colour to the new ones, all others fade |
 | {transitions} | A shader mixes both pictures. Its values stand beside `kind`: `{"kind": "iris", "x": 0.3}`; `effects` tells what each takes and how long it usually is |
+
+`hard-cut`, `whip-pan` and `match-cut` are other names for `cut`, `whip` and `match`.
 
 For a morph give an element the same id in both scenes, also in different layouts or groups. Its entrance in the new scene and its exit in the old one do not play, because it is there all the time.
 

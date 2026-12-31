@@ -262,6 +262,15 @@ impl Editor {
                 let every = body["every"].as_u64().unwrap_or(1) as usize;
                 app::beats(dir, body["track"].as_str().context("`track` is missing")?, every, body["output"].as_str(), Author::Editor)?
             }
+            ("POST", "/api/velocity") => {
+                let body = body()?;
+                let name = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                let frames =
+                    serde_json::from_value(json!(body["frames"].as_str().unwrap_or("flow"))).context("`frames` is sharp, blend or flow")?;
+                let every = body["every"].as_u64().unwrap_or(1) as usize;
+                let how = app::Velocity { slow: body["slow"].as_f64().unwrap_or(0.4), every, frames };
+                app::velocity(dir, name("scene")?, name("video")?, name("track")?, how, body["output"].as_str(), Author::Editor)?
+            }
             ("POST", "/api/transcribe") => {
                 let body = body()?;
                 let what = app::spoken(body["file"].as_str(), body["scene"].as_str())?;
