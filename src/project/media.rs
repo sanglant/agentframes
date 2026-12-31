@@ -729,7 +729,7 @@ fn retimed(
     let clips = dir.join(CLIPS);
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", whole.src))?;
     let start = pace.file_at(0.0);
-    let what = format!("paced 3 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {rate} {} {filters}", serde_json::to_string(speed)?);
+    let what = format!("paced 4 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {rate} {} {filters}", serde_json::to_string(speed)?);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
     static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
