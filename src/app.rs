@@ -15,7 +15,7 @@ use crate::project::check::{Finding, Severity};
 use crate::project::compile::{Moves, Staggered};
 use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
-use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt};
+use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt, TransitionKind};
 use crate::project::grow;
 use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
@@ -194,7 +194,7 @@ fn shown_fields(value: &Value, fields: &mut Vec<String>) {
                     Some(name) if name != "caption" && !fields.iter().any(|known| known == name) => fields.push(name.into()),
                     Some(_) => {}
                     // What a repeat over rows reads belongs to the rows.
-                    None if key == "item" && map["items"]["field"].is_string() => {}
+                    None if key == "item" && map.get("items").is_some_and(|items| items["field"].is_string()) => {}
                     None => shown_fields(inside, fields),
                 }
             }
@@ -587,23 +587,14 @@ fn transitions() -> Value {
         way["usual"] = json!(usual);
         json!([way])
     };
-    let number = |name: &str, usual: f64, least: f64, most: f64, about: &str| json!({ "name": name, "takes": "number", "usual": usual, "least": least, "most": most, "unit": "", "about": about });
+    let own = |kind: TransitionKind| json!(crate::effects::told_params(kind.params()));
     let plain = [
         ("cut", "Nothing: the next one is there at once.", 0.0, json!([])),
         ("crossfade", "The next one fades in over this one.", 0.5, json!([])),
         ("slide", "Both move, one pushes the other away.", 0.5, way("left")),
         ("wipe", "An edge uncovers the next one.", 0.5, way("right")),
         ("morph", "What is in both scenes travels to its new place, the rest fades. Between scenes only.", 0.5, json!([])),
-        (
-            "punch-in",
-            "A hard cut to a closer view, which stays until the next cut.",
-            0.12,
-            json!([
-                number("scale", 1.3, 1.0, 4.0, "how much closer"),
-                number("x", 0.5, 0.0, 1.0, "the point that it goes to, as a share of the width"),
-                number("y", 0.5, 0.0, 1.0, "and of the height")
-            ]),
-        ),
+        ("punch-in", "A hard cut to a closer view, which stays until the next cut.", 0.12, own(TransitionKind::PunchIn)),
         (
             "match",
             "A cut on which a face, or the thing in two boxes, stays in its place and size; then the new picture goes to its own framing.",
@@ -616,10 +607,7 @@ fn transitions() -> Value {
             "cutout",
             "The person in the next picture jumps in first, cut out and with a line around, then the rest of it comes.",
             0.9,
-            json!([
-                number("outline", 10.0, 0.0, 100.0, "width of the line in pixels"),
-                { "name": "outline_color", "takes": "color", "usual": "#ffffff", "unit": "", "about": "of the line" }
-            ]),
+            own(TransitionKind::Cutout),
         ),
     ];
     let mut all: Vec<Value> = plain
@@ -1224,7 +1212,7 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
             };
             let origin = element.origin.unwrap_or((r.w / 2.0, r.h / 2.0));
             let (outer, is_seen) = parent.map_or_else(
-                || (if is_film || element.kind == Kind::Captions { Matrix::default() } else { camera }, true),
+                || (if is_film || review::shows_captions(placed) { Matrix::default() } else { camera }, true),
                 |parent| around[parent],
             );
             let m = Matrix::concat(&outer, &turned((r.x + origin.0, r.y + origin.1), &state));

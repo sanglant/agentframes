@@ -23,6 +23,7 @@ use crate::draw::{load_face, Assets, Shared, LARGEST};
 use crate::model::{self, Ease, Film, Font, Node, Prop, Tween};
 use crate::passage;
 use crate::validate::is_side;
+use crate::video;
 
 /// Seconds that stand in for a voice that cannot be read.
 const GUESS: f64 = 3.0;
@@ -376,9 +377,13 @@ impl<'a> Compiler<'a> {
                     } else if goes && is_early {
                         sound.fades.1 = Some(seconds);
                     } else if goes {
+                        // What the file has after the picture ends. One that cannot be read is told elsewhere.
+                        let whole = video::glance(&self.dir.join(&sound.src)).map_or(f64::MAX, |media| media.seconds);
+                        let there = sound.paced.as_ref().map_or(whole - sound.from, |paced| paced.pace.played_at(whole) - paced.played);
+                        led = led.max(seconds.min(there - sound.seconds));
                         sound.seconds += seconds;
                         sound.fades.1 = Some(seconds);
-                        (led, has_sound) = (seconds, true);
+                        has_sound = true;
                     } else if comes {
                         sound.fades.0 = Some(seconds.min(0.25).max(0.01));
                     }
@@ -393,7 +398,10 @@ impl<'a> Compiler<'a> {
                         ),
                         fix,
                     ))
-                } else if is_early && led < seconds.min(0.1) {
+                } else if !is_early && led < seconds.min(0.1) {
+                    let fix = "let the clip end earlier in its file with `out`, or use a longer file";
+                    Some(("the old recording ends with its last picture, so its sound cannot go on".to_string(), fix))
+                } else if led < seconds.min(0.1) {
                     let fix = "let the clip begin later in its file with `in`, by at least the `length` of the cut";
                     Some(("the new recording has nothing before its first picture, so its sound cannot come earlier".to_string(), fix))
                 } else {
@@ -493,7 +501,14 @@ impl<'a> Compiler<'a> {
         let old = self.paint(before, pass).wanted.into_iter().filter(|(is_own, _)| *is_own).map(|(_, old)| old).max_by(largest);
         let new = wanted.iter_mut().filter(|(is_own, new)| *is_own && new.at < 0.5 / fps).map(|(_, new)| new).max_by(|a, b| largest(a, b));
         match (old, new) {
-            (Some(old), Some(new)) => new.entry.matched = Matched::of(Some(how), old.last(fps), new.from).map(Arc::new),
+            (Some(old), Some(new)) => {
+                let mut last = old.last(fps);
+                // The camera of the scene that comes is the last one by now.
+                if let Some(moves) = self.compiled.cameras.iter().rev().nth(1) {
+                    last.rect = camera::seen(moves, last.rect, end - 1.0 / fps, self.cx.format);
+                }
+                new.entry.matched = Matched::of(Some(how), last, new.from).map(Arc::new);
+            }
             _ => {
                 let message = "a match cut needs a video at the end of one scene and at the start of the next".to_string();
                 let fix = "use `morph` for texts and graphics, or a plain cut";

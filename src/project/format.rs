@@ -634,6 +634,15 @@ const PLAIN: [(&str, TransitionKind); 10] = [
     ("cutout", TransitionKind::Cutout),
 ];
 
+/// What those take that are no shaders, beside what all transitions have.
+const PUNCH: &[effects::Param] = &[
+    effects::number("scale", [1.3, 1.0, 4.0], "×", "how much closer"),
+    effects::number("x", [0.5, 0.0, 1.0], "", "the point that it goes to, as a share of the width"),
+    effects::number("y", [0.5, 0.0, 1.0], "", "and of the height"),
+];
+const CUTOUT: &[effects::Param] =
+    &[effects::number("outline", [10.0, 0.0, 100.0], "px", "width of the line"), effects::color("outline_color", "#ffffff", "of the line")];
+
 /// Other names for them, as film people say.
 const ALSO: [(&str, &str); 3] = [("hard-cut", "cut"), ("whip-pan", "whip"), ("match-cut", "match")];
 
@@ -649,6 +658,16 @@ impl TransitionKind {
     pub fn is_cut(self) -> bool {
         use TransitionKind::{Cut, JCut, LCut, Match, PunchIn};
         matches!(self, Cut | PunchIn | Match | JCut | LCut)
+    }
+
+    /// The numbers, colours and words that it takes.
+    pub fn params(self) -> &'static [effects::Param] {
+        match self {
+            TransitionKind::Passage(name) => passage::params(name),
+            TransitionKind::PunchIn => PUNCH,
+            TransitionKind::Cutout => CUTOUT,
+            _ => &[],
+        }
     }
 
     pub fn named(name: &str) -> Option<TransitionKind> {
@@ -719,13 +738,16 @@ impl<'de> Deserialize<'de> for Transition {
             let word = taken_word(&mut map, "direction")?;
             let read = |word: String| Direction::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(word));
             direction = word.map(read).transpose()?;
-            let own: &[&str] = match kind {
-                TransitionKind::PunchIn => &["scale", "x", "y"],
-                TransitionKind::Cutout => &["outline", "outline_color"],
-                _ => &[],
-            };
-            if let Some(name) = map.keys().find(|name| !own.contains(&name.as_str())) {
-                let hint = read::suggestion(name, TRANSITION.into_iter()).0;
+            let own = kind.params();
+            if let Some(name) = map.keys().find(|name| !own.iter().any(|param| param.name == name.as_str())) {
+                let more: &[&str] = match kind {
+                    TransitionKind::Slide | TransitionKind::Wipe => &["direction"],
+                    TransitionKind::Match => &["old", "new"],
+                    TransitionKind::Cutout => &["on"],
+                    _ => &[],
+                };
+                let known = ["kind", "length", "ease"].into_iter().chain(more.iter().copied()).chain(own.iter().map(|param| param.name));
+                let hint = read::suggestion(name, known).0;
                 return Err(D::Error::custom(format!("`{name}` means nothing for \"{}\"{hint}", kind.name())));
             }
         }
@@ -1901,12 +1923,26 @@ fn check_shutter(degrees: Option<f64>, at: &Spot, found: &mut Vec<Finding>) {
 fn check_transition(transition: Option<&Transition>, at: &Spot, found: &mut Vec<Finding>) {
     let Some(transition) = transition else { return };
     let at = at.key("transition");
-    if let Some(how) = transition.how(&BTreeMap::new()) {
-        let params = passage::params(&how.kind);
-        // Names of colours are looked up in the template later.
-        let is_name = |name: &String| params.iter().any(|param| param.name == name && matches!(param.takes, effects::Takes::Color(_)));
-        let faults = how.faults(params).into_iter().filter(|(name, _)| !is_name(name));
-        found.extend(faults.map(|(name, message)| at.key(&name).error("invalid-value", message, None)));
+    let (kind, params) = (transition.kind.name(), transition.kind.params());
+    let how = model::Effect { kind: kind.into(), values: transition.values.clone(), changes: Vec::new() };
+    // Names of colours are looked up in the template later.
+    let is_name = |name: &String| params.iter().any(|param| param.name == name && matches!(param.takes, effects::Takes::Color(_)));
+    let faults = how.faults(params).into_iter().filter(|(name, _)| !is_name(name));
+    found.extend(faults.map(|(name, message)| at.key(&name).error("invalid-value", message, None)));
+    if transition.length.is_some_and(|length| length < 0.0) {
+        let fix = Some("write its seconds, or leave it out for the usual length".into());
+        found.push(at.key("length").error("out-of-range", "a transition cannot be shorter than 0 s".into(), fix));
+    }
+    for (name, area) in [("old", transition.old), ("new", transition.new)] {
+        let cutout = area.map(|area| Cutout { on: Subject::Thing(area, 0.0), grow: 0.0 });
+        for (_, fix) in cutout.iter().flat_map(Cutout::faults) {
+            let message = format!("the box `{name}` reaches out of the recording or is empty");
+            found.push(at.key(name).error("out-of-range", message, Some(fix.into())));
+        }
+    }
+    let cutout = transition.on.clone().map(|on| Cutout { on, grow: 0.0 });
+    for (message, fix) in cutout.iter().flat_map(Cutout::faults) {
+        found.push(at.key("on").error("out-of-range", message, Some(fix.into())));
     }
 }
 

@@ -313,7 +313,7 @@ fn hides(exit: &Staggered, entrance: &Staggered) -> Option<f64> {
     }
 }
 
-pub(super) fn shows_captions(placed: &Placed) -> bool {
+pub fn shows_captions(placed: &Placed) -> bool {
     placed.element.kind == Kind::Captions || placed.children.iter().any(shows_captions)
 }
 

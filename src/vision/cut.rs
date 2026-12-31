@@ -32,8 +32,8 @@ pub struct Part<'a> {
 }
 
 /// Writes the part twice: with clean edges, and as light where something stays. `area` tells where the thing is in a frame, in
-/// shares of the picture, or `None` where it is not seen; without `area` people stay.
-pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Sync)>, to: [&Path; 2]) -> Result<()> {
+/// shares of the picture, or `None` where it is not seen; without `area` people stay. Returns whether anything did.
+pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Sync)>, to: [&Path; 2]) -> Result<bool> {
     let (w, h) = part.size;
     let mut frames = Frames::prepared(part.file, part.size, part.matrix, part.fps, part.first, part.count)?;
     let open = |out: &Path, format: &str| -> Result<std::process::Child> {
@@ -52,7 +52,7 @@ pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Syn
         sinks.push(sink);
     }
     let mut last: Option<(Colour, Vec<u8>)> = None;
-    let mut n = 0;
+    let (mut n, mut has_any) = (0, false);
     let written = loop {
         let some = frames.some(TOGETHER);
         if some.is_empty() {
@@ -86,6 +86,7 @@ pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Syn
             grown(&mut whole, frame.w, frame.h, part.grow);
             (cleaned(&frame.picture(), &whole), whole)
         });
+        has_any |= made.iter().any(|(_, matte)| !is_bare(matte));
         let sent = made.iter().try_for_each(|(colour, matte)| sinks[0].write_all(colour).and_then(|()| sinks[1].write_all(matte)));
         if let Err(e) = sent {
             break Err(e);
@@ -99,7 +100,12 @@ pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Syn
     }
     written.context("ffmpeg stopped reading")?;
     ensure!(n > 0, "the video has no picture there");
-    Ok(())
+    Ok(has_any)
+}
+
+/// Whether nothing is left that anybody would see.
+pub fn is_bare(matte: &[u8]) -> bool {
+    matte.iter().filter(|stays| **stays >= 128).count() <= matte.len() / 2000
 }
 
 fn cut(small: &Colour, area: Option<[f32; 4]>) -> Vec<u8> {

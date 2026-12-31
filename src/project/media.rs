@@ -98,6 +98,8 @@ struct Made {
     channels: u32,
     /// What ffmpeg complained about while it made the layer all the same.
     trouble: Option<String>,
+    /// Its background was taken away, and nothing was left.
+    is_bare: bool,
 }
 
 /// A layer the engine accepts that shows the job's part of the clip. Paths start at the project folder `dir`.
@@ -115,18 +117,19 @@ pub fn prepare_all(dir: &Path, jobs: &[ClipJob], fps: f64) -> Result<Vec<VideoLa
 pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64, looks_into: bool) -> Vec<Finding> {
     let seen = each(&compiled.clips, |job| {
         let Examined { path, media, .. } = examine(dir, job, fps)?;
-        let steered = job
-            .steer
-            .as_ref()
-            .filter(|_| looks_into)
-            .map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
-        Ok((media.channels, steered.transpose()?.unwrap_or_default()))
+        let steer = job.steer.as_ref().filter(|_| looks_into);
+        let steered = steer.map(|steer| views(dir, &path, &media, steer, fps, (media.w, media.h), 1.0).map(|made| made.1));
+        let mut missed: Vec<Finding> = steered.transpose()?.unwrap_or_default().into_iter().map(|message| lost(job, message)).collect();
+        let matched = job.entry.matched.as_ref().filter(|_| looks_into);
+        let met = matched.map(|matched| met(dir, job, matched, (media.w, media.h), fps));
+        missed.extend(met.and_then(Result::err).map(|e| unmatched(job, &e)));
+        Ok((media.channels, missed))
     });
     let mut found = Vec::new();
     for (job, seen) in compiled.clips.iter().zip(seen) {
-        let missed = seen.as_ref().map_or_else(|_| Vec::new(), |(_, missed)| missed.clone());
-        found.extend(findings(job, seen.map(|(channels, _)| (channels, None))));
-        found.extend(missed.into_iter().map(|message| lost(job, message)));
+        let (seen, missed) = seen.map_or_else(|e| (Err(e), Vec::new()), |(channels, missed)| (Ok((channels, None)), missed));
+        found.extend(findings(job, seen));
+        found.extend(missed);
     }
     once(found)
 }
@@ -139,6 +142,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
     for (job, made) in compiled.clips.iter().zip(made) {
         let told = made.map(|mut made| {
             let told = (made.channels, made.trouble.take());
+            found.extend(made.is_bare.then(|| bare(job)));
             match &job.node {
                 Some(node) => drop(reels.insert(node, (made, job))),
                 None => compiled.film.scenes[job.index].video = Some(made.layer),
@@ -194,14 +198,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
             let matched = job.entry.matched.as_ref().and_then(|matched| match met(dir, job, matched, size, fps) {
                 Ok(view) => Some((view, matched)),
                 Err(e) => {
-                    let finding = lost(job, format!("{e:#}, so this is a plain cut"));
-                    unseen.push(Finding {
-                        code: "match-lost",
-                        fix: Some(
-                            "mark the thing in both recordings with the boxes `old` and `new`; `look` shows a frame with a scale".into(),
-                        ),
-                        ..finding
-                    });
+                    unseen.push(unmatched(job, &e));
                     None
                 }
             });
@@ -275,6 +272,7 @@ fn met(dir: &Path, job: &ClipJob, matched: &Matched, size: (usize, usize), fps: 
             View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 }
         }
     };
+    let seen = old.punch.map_or(seen, |(punch, since)| closer(seen, &punch, since));
     let thing =
         subject(&path, &media, old.second, boxes.0, own, Some(&seen)).context("no face was found in the last picture before the cut")?;
     let new_path = dir.join(&job.src);
@@ -325,6 +323,20 @@ fn lost(job: &ClipJob, message: String) -> Finding {
     let scene = place.starts_with("script/scenes/").then(|| job.scene.clone());
     let finding = Finding::error("focus-lost", place, format!("{place}: {message}"), Some(fix.into()));
     Finding { severity: Severity::Warning, scene, element: Some(job.element.clone()), ..finding }
+}
+
+fn bare(job: &ClipJob) -> Finding {
+    let who = if job.cutout.as_ref().is_some_and(|cutout| cutout.on == Subject::Person) { "nobody" } else { "nothing" };
+    let message = format!("{who} was found in \"{}\" that stands out from its background, so the cutout is empty", job.src);
+    Finding { code: "cutout-lost", fix: Some(EMPTY.into()), ..lost(job, message) }
+}
+
+/// What to do about a cutout without anything in it.
+pub(super) const EMPTY: &str = "see with `look` what is there, and draw a `box` tightly around the thing at a moment where it is clear";
+
+fn unmatched(job: &ClipJob, e: &anyhow::Error) -> Finding {
+    let fix = "mark the thing in both recordings with the boxes `old` and `new`; `look` shows a frame with a scale";
+    Finding { code: "match-lost", fix: Some(fix.into()), ..lost(job, format!("{e:#}, so this is a plain cut")) }
 }
 
 /// The part of a video that shows in each of its frames, from the start of the clip on, and what could not be followed.
@@ -515,17 +527,18 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
         let made = reel(dir, &path, &media, job, frames, fps)?;
         let Some(cutout) = job.cutout.as_ref().filter(|_| made.frames > 0) else { return Ok(made) };
         let [colour, matte, first] = cut_out(dir, &path, &media, job, cutout, &made, fps)?;
+        let is_bare = nothing_left(&dir.join(&matte)).is_file();
         let src = if job.is_matte { matte } else { colour };
         let first = made.layer.first - first.parse::<usize>().unwrap_or_default();
-        return Ok(Made { layer: VideoLayer { src, first, matrix: Matrix::Bt709, ..made.layer }, ..made });
+        return Ok(Made { layer: VideoLayer { src, first, matrix: Matrix::Bt709, ..made.layer }, is_bare, ..made });
     }
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
     if scales.is_none() && is_ready(&media, job, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
     }
     let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref())?;
-    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble })
+    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
 }
 
 /// A video for `Shape::Video`. It is converted in long pieces and in its own shape, so that cutting, moving and resizing it
@@ -543,11 +556,11 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     if let Some(paced) = job.paced.as_ref().filter(|_| frames > 0) {
         let first = frame_at(paced.played, fps);
         let (made, trouble) = retimed(dir, path, media, &whole, paced, first + frames, fps)?;
-        return Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble });
+        return Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false });
     }
     if frames == 0 || !media.alpha && is_ready(media, &whole, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
     }
     // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
     let begin = ((job.from / PIECE).floor() * PIECE * fps).round() / fps;
@@ -556,7 +569,7 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
     let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
     let (made, trouble) = convert(dir, path, media, &whole, fps, None)?;
-    Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble })
+    Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
 }
 
 /// The frames that a job shows, without their background: the file with the picture, that with what stays, and the frame of the
@@ -625,12 +638,22 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
         let parts = files.each_ref().map(|file| part_of(file, ".mp4"));
         let area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Sync)> = if has_places { Some(&area) } else { None };
         let made = vision::cut::video(&part, area, [&parts[0], &parts[1]]).with_context(|| format!("cutting out of \"{}\"", job.src));
-        let kept = made.and_then(|()| Ok(parts.iter().zip(&files).try_for_each(|(part, file)| system::settle(part, file))?));
+        let kept = made.and_then(|has_any| {
+            if !has_any {
+                save(&nothing_left(&files[1]), "")?;
+            }
+            Ok(parts.iter().zip(&files).try_for_each(|(part, file)| system::settle(part, file))?)
+        });
         kept.inspect_err(|_| parts.iter().for_each(|part| drop(std::fs::remove_file(part))))?;
     }
     files.iter().for_each(|file| system::touch(file));
     let [colour, matte] = names;
     Ok([colour, matte, first.to_string()])
+}
+
+/// The file that says of one with a cutout that nothing was left.
+pub(super) fn nothing_left(file: &Path) -> PathBuf {
+    file.with_extension("none")
 }
 
 /// The path of a picture without its background, made now unless it is there.
@@ -657,6 +680,10 @@ pub(super) fn cut_picture(dir: &Path, src: &str, cutout: &Cutout) -> Result<Stri
     };
     let mut matte = vision::cut::matte(&picture, area);
     vision::cut::grown(&mut matte, w, h, cutout.grow);
+    std::fs::create_dir_all(dir.join(CLIPS))?;
+    if vision::cut::is_bare(&matte) {
+        save(&nothing_left(&file), "")?;
+    }
     let clean = vision::matte::cleaned(&picture, &matte);
     for ((p, own), stays) in pixels.chunks_exact_mut(4).zip(clean.chunks_exact(3)).zip(&matte) {
         p[..3].copy_from_slice(own);
@@ -664,7 +691,6 @@ pub(super) fn cut_picture(dir: &Path, src: &str, cutout: &Cutout) -> Result<Stri
     }
     let cut = images::raster_from_data(&info(AlphaType::Unpremul), Data::new_copy(&pixels), w * 4).context("the picture cannot be made")?;
     let png = cut.encode(None, skia_safe::EncodedImageFormat::PNG, None).context("the picture cannot be written")?;
-    std::fs::create_dir_all(dir.join(CLIPS))?;
     let part = part_of(&file, ".png");
     std::fs::write(&part, png.as_bytes()).and_then(|()| system::settle(&part, &file)).with_context(|| file.display().to_string())?;
     Ok(name)
@@ -712,7 +738,7 @@ fn retimed(
     let clips = dir.join(CLIPS);
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", whole.src))?;
     let start = pace.file_at(0.0);
-    let what = format!("{RECIPE} {hash} {start} {count} {w}x{h} {fps} {taken} {} {filters}", serde_json::to_string(speed)?);
+    let what = format!("paced 2 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {taken} {} {filters}", serde_json::to_string(speed)?);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
     static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
@@ -794,7 +820,8 @@ fn picked(mut input: Command, mut encode: Command, size: usize, places: &[f64], 
         } else if to - from > 1.01 {
             // It plays fast: all that passes.
             sums.fill(0);
-            let last = (to.ceil() as usize - 1).max(frame);
+            // One that only begins where the next picture does belongs to that.
+            let last = ((two[1] - 1e-3).ceil() as usize).saturating_sub(1).max(frame);
             for n in frame..=last {
                 read(n, &mut before, &mut now);
                 sums.iter_mut().zip(&now).for_each(|(sum, v)| *sum += u32::from(*v));
