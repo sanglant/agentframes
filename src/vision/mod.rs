@@ -3,6 +3,7 @@
 
 pub mod cut;
 pub mod face;
+pub mod flow;
 pub mod matte;
 pub mod motion;
 
@@ -249,7 +250,7 @@ impl Colour {
 }
 
 /// The work for every item on all cores, in the order of the items.
-fn at_once<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> Vec<T> {
+pub(crate) fn at_once<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> Vec<T> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
     let per = jobs.len().div_ceil(cores).max(1);
     std::thread::scope(|scope| {

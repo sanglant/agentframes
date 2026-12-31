@@ -714,10 +714,7 @@ fn retimed(
     let step = (PIECE / 4.0 * fps).round().max(1.0) as usize;
     let count = (frame_at(paced.whole, fps).max(least)).div_ceil(step).saturating_mul(step).min(there).max(least);
     let rate = if media.fps > 0.0 { media.fps.clamp(1.0, 240.0) } else { fps };
-    let slowest = speed.slowest();
-    let is_flowing = speed.frames == Frames::Flow && rate * slowest < fps * 0.99;
-    // Frames a second that are taken from the source.
-    let taken = if is_flowing { (fps / slowest).min(rate * 8.0).min(480.0).round() } else { rate };
+    let is_flowing = speed.frames == Frames::Flow && rate * speed.slowest() < fps * 0.99;
     let (mut filters, encoding, kind) = match media.alpha {
         true => (clear(media, (w, h), rate), &CLEAR[..], ".mkv"),
         false => (filters(media, (w, h), 1, (0.5, 0.5), rate)?, &ENCODING[..], ".mp4"),
@@ -725,20 +722,13 @@ fn retimed(
     if let Some(look) = &whole.look {
         filters += &format!(",{}", coloured(look));
     }
-    if is_flowing {
-        if media.alpha {
-            return Err(fault("unsupported", "a see-through video cannot get new frames".into(), "use `\"frames\": \"blend\"`"));
-        }
-        if !has_filter("minterpolate") {
-            let fix = "use `\"frames\": \"blend\"`, or install an ffmpeg with minterpolate";
-            return Err(fault("unsupported", "this ffmpeg cannot make new frames for slow motion".into(), fix));
-        }
-        filters += &format!(",minterpolate=fps={taken}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
+    if is_flowing && media.alpha {
+        return Err(fault("unsupported", "a see-through video cannot get new frames".into(), "use `\"frames\": \"blend\"`"));
     }
     let clips = dir.join(CLIPS);
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", whole.src))?;
     let start = pace.file_at(0.0);
-    let what = format!("paced 2 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {taken} {} {filters}", serde_json::to_string(speed)?);
+    let what = format!("paced 3 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {rate} {} {filters}", serde_json::to_string(speed)?);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
     static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
@@ -764,8 +754,12 @@ fn retimed(
     let part = part_of(&file, kind);
     encode.arg(video::literal(&part));
     let size = w * h * if media.alpha { 5 } else { 3 } / 2;
-    let places: Vec<f64> = (0..=count).map(|n| ((pace.file_at(n as f64 / fps) - first) * taken).max(0.0)).collect();
-    let made = picked(input, encode, size, &places, speed.frames).with_context(|| format!("preparing \"{}\"", whole.src));
+    let places: Vec<f64> = (0..=count).map(|n| ((pace.file_at(n as f64 / fps) - first) * rate).max(0.0)).collect();
+    let made = match is_flowing {
+        true => flowing(input, encode, (w, h), &places),
+        false => picked(input, encode, size, &places, speed.frames),
+    };
+    let made = made.with_context(|| format!("preparing \"{}\"", whole.src));
     let kept = made.and_then(|said| {
         match said.is_empty() {
             true => drop(std::fs::remove_file(&log)),
@@ -829,10 +823,6 @@ fn picked(mut input: Command, mut encode: Command, size: usize, places: &[f64], 
             let count = (last - frame + 1) as u32;
             out.iter_mut().zip(&sums).for_each(|(o, sum)| *o = ((sum + count / 2) / count) as u8);
             &out
-        } else if frames == Frames::Flow {
-            // There are frames for every place here, so none has to be mixed.
-            read((from + 0.499) as usize, &mut before, &mut now);
-            &now
         } else {
             read(frame + 1, &mut before, &mut now);
             // The next frame may have been read already for the picture before this one.
@@ -855,6 +845,109 @@ fn picked(mut input: Command, mut encode: Command, size: usize, places: &[f64], 
     let _ = decoder.child.kill();
     let messages = if is_over { decoder.finish().unwrap_or_default() } else { String::new() };
     Ok([messages, encoder.finish()?].join("\n").trim().into())
+}
+
+/// Most frames of the source that are in memory together while new ones are made between them.
+const TOGETHER: usize = 24;
+
+/// As `picked`, but where it plays slowly every place gets a frame of its own, made by the movement between its two neighbours.
+fn flowing(mut input: Command, mut encode: Command, size: (usize, usize), places: &[f64]) -> Result<String> {
+    input.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut decoder = Piped::start(input)?;
+    encode.stdin(Stdio::piped());
+    let mut encoder = Piped::start(encode)?;
+    let mut source = decoder.child.stdout.take().context("no pipe from ffmpeg")?;
+    let mut sink = encoder.child.stdin.take().context("no pipe to ffmpeg")?;
+    system::widen(&source);
+    system::widen(&sink);
+    let bytes = size.0 * size.1 * 3 / 2;
+    // From which frame on, up to which, and how far from the first to the next one, or `None` for the mean of all of them.
+    let part = |two: &[f64]| {
+        let (frame, last) = ((two[0] + 1e-3) as usize, ((two[1] - 1e-3).ceil() as usize).saturating_sub(1));
+        let share = (two[0] - frame as f64).clamp(0.0, 1.0) as f32;
+        if two[1] - two[0] > 1.01 {
+            (frame, last.max(frame), None)
+        } else if share < 2e-3 {
+            (frame, frame, Some(0.0))
+        } else {
+            (frame, frame + 1, Some(share))
+        }
+    };
+    let parts: Vec<_> = places.windows(2).map(part).collect();
+    let most = 2 * std::thread::available_parallelism().map_or(4, |n| n.get());
+    let (mut known, mut read, mut is_over): (HashMap<usize, Vec<u8>>, usize, bool) = (HashMap::new(), 0, false);
+    let mut ways: HashMap<usize, vision::flow::Way> = HashMap::new();
+    let mut rest = &parts[..];
+    let mut sent = Ok(());
+    while let Some((from, ..)) = rest.first().copied() {
+        let count = rest.iter().take(most).take_while(|(_, last, _)| *last < from + TOGETHER).count().max(1);
+        let (some, others) = rest.split_at(count);
+        rest = others;
+        let end = some.iter().map(|(_, last, _)| last + 1).max().unwrap_or(from + 1);
+        known.retain(|n, _| *n >= from || *n + 1 == read);
+        ways.retain(|n, _| *n >= from);
+        while read < end && !is_over {
+            let mut frame = vec![0; bytes];
+            is_over = source.read_exact(&mut frame).is_err();
+            if !is_over {
+                known.insert(read, frame);
+                read += 1;
+            }
+        }
+        if read == 0 {
+            drop((source, sink));
+            decoder.finish()?;
+            return Err(anyhow::anyhow!("the file has no picture there"));
+        }
+        // The last frame of the source stands in for all after it.
+        let frame = |n: usize| &known[&n.min(read - 1)];
+        let mut missing: Vec<usize> =
+            some.iter().filter(|(_, last, share)| share.is_some_and(|share| share > 0.0) && *last < read).map(|part| part.0).collect();
+        missing.dedup();
+        missing.retain(|n| !ways.contains_key(n));
+        let found = vision::at_once(&missing, |n| vision::flow::way(frame(*n), frame(n + 1), size));
+        ways.extend(missing.into_iter().zip(found));
+        let made = vision::at_once(some, |(from, last, share)| match share {
+            None => mean((*from..=*last).map(frame), bytes),
+            Some(share) => match ways.get(from).filter(|_| *share > 0.0) {
+                Some(way) => {
+                    let mut out = vec![0; bytes];
+                    vision::flow::between(way, frame(*from), frame(from + 1), size, *share, &mut out);
+                    out
+                }
+                None => frame(*from).clone(),
+            },
+        });
+        sent = made.iter().try_for_each(|frame| sink.write_all(frame));
+        if sent.is_err() {
+            break;
+        }
+    }
+    drop((source, sink));
+    if sent.is_err() {
+        return encoder.finish().and(sent.map(|()| String::new()).context("ffmpeg stopped reading"));
+    }
+    let _ = decoder.child.kill();
+    let messages = if is_over { decoder.finish().unwrap_or_default() } else { String::new() };
+    Ok([messages, encoder.finish()?].join("\n").trim().into())
+}
+
+fn mean<'a>(frames: impl Iterator<Item = &'a Vec<u8>>, bytes: usize) -> Vec<u8> {
+    let (mut sums, mut count) = (vec![0u32; bytes], 0);
+    for frame in frames {
+        sums.iter_mut().zip(frame).for_each(|(sum, v)| *sum += u32::from(*v));
+        count += 1;
+    }
+    sums.iter().map(|sum| ((sum + count / 2) / count.max(1)) as u8).collect()
+}
+
+fn has_filter(name: &str) -> bool {
+    static LISTED: OnceLock<String> = OnceLock::new();
+    let listed = LISTED.get_or_init(|| {
+        let listed = system::command("ffmpeg").args(["-hide_banner", "-filters"]).output().map(|out| out.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&listed).into_owned()
+    });
+    listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
 fn end_of(media: &Media) -> f64 {
@@ -1088,15 +1181,6 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
 
 fn can_tone_map() -> bool {
     has_filter("zscale") && has_filter("tonemap")
-}
-
-fn has_filter(name: &str) -> bool {
-    static LISTED: OnceLock<String> = OnceLock::new();
-    let listed = LISTED.get_or_init(|| {
-        let listed = system::command("ffmpeg").args(["-hide_banner", "-filters"]).output().map(|out| out.stdout).unwrap_or_default();
-        String::from_utf8_lossy(&listed).into_owned()
-    });
-    listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
 /// HDR to BT.709 in limited range, if this ffmpeg can.
