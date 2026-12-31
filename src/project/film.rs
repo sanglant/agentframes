@@ -206,13 +206,38 @@ fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
 }
 
 /// A frame of a file with the shares of its width and height at the edges and lines at every tenth, and with these areas marked, so
-/// that somebody who cannot point can write down where something is.
-pub fn measured(picture: &[u8], areas: &[[f64; 4]]) -> Result<Vec<u8>> {
+/// that somebody who cannot point can write down where something is. Of a `part` (x, y, width and height, in shares) it shows only
+/// that, as large, with lines at finer steps.
+pub fn measured(picture: &[u8], areas: &[[f64; 4]], part: Option<[f64; 4]>) -> Result<Vec<u8>> {
     let image = Image::from_encoded(Data::new_copy(picture)).context("the picture cannot be read")?;
-    let (w, h) = (image.width() as f32, image.height() as f32);
-    let mut surface = surfaces::raster_n32_premul((image.width(), image.height())).context("the picture is too large")?;
+    let [left, top, wide, high] = part.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let is_inside = left >= 0.0 && top >= 0.0 && wide >= 0.001 && high >= 0.001 && left + wide <= 1.0 + 1e-6 && top + high <= 1.0 + 1e-6;
+    ensure!(is_inside, "the area is [x, y, w, h] in shares of the picture's width and height, and has to lie inside of it");
+    let [left, top, wide, high] = [left, top, wide, high].map(|n| n as f32);
+    let own = Rect::from_xywh(
+        left * image.width() as f32,
+        top * image.height() as f32,
+        wide * image.width() as f32,
+        high * image.height() as f32,
+    );
+    // As wide or as high as the whole one, whichever comes first.
+    let k = (image.width() as f32 / own.width()).min(image.height() as f32 / own.height());
+    let (w, h) = ((own.width() * k).round().max(1.0), (own.height() * k).round().max(1.0));
+    let mut surface = surfaces::raster_n32_premul((w as i32, h as i32)).context("the picture is too large")?;
     let canvas = surface.canvas();
-    canvas.draw_image(image, (0, 0), None);
+    if part.is_some() {
+        let smooth = SamplingOptions::from(skia_safe::CubicResampler::catmull_rom());
+        let whole = Rect::from_wh(w, h);
+        canvas.draw_image_rect_with_sampling_options(
+            image,
+            Some((&own, skia_safe::canvas::SrcRectConstraint::Fast)),
+            whole,
+            smooth,
+            &Paint::default(),
+        );
+    } else {
+        canvas.draw_image(image, (0, 0), None);
+    }
     let face = FontMgr::new().new_from_data(Data::new_copy(JOST), None).context("the font of the labels")?;
     let font = Font::new(face, 15.0);
     let paint = |color: Color, width: f32| {
@@ -224,18 +249,41 @@ pub fn measured(picture: &[u8], areas: &[[f64; 4]]) -> Result<Vec<u8>> {
         canvas.draw_rect(Rect::from_xywh(x, y, font.measure_str(text, None).0 + 6.0, 18.0), &paint(Color::from_argb(190, 0, 0, 0), 1.0));
         canvas.draw_str(text, (x + 3.0, y + 14.0), &font, &paint(Color::WHITE, 1.0));
     };
-    for n in 1..10 {
-        let (x, y) = (w * n as f32 / 10.0, h * n as f32 / 10.0);
-        let line = paint(Color::from_argb(if n == 5 { 150 } else { 80 }, 255, 255, 255), 1.0);
-        canvas.draw_line((x, 0.0), (x, h), &line).draw_line((0.0, y), (w, y), &line);
-        write(canvas, &format!(".{n}"), x + 2.0, 0.0);
-        write(canvas, &format!(".{n}"), 0.0, y + 2.0);
+    // The finest round step that leaves at most ten lines.
+    let steps = |wide: f32| {
+        let step = [0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1].into_iter().find(|step| wide / step <= 10.01);
+        step.unwrap_or(0.1f32)
+    };
+    let lines = |first: f32, wide: f32| {
+        let step = steps(wide);
+        (1..10000)
+            .map(move |n| n as f32 * step)
+            .skip_while(move |at| *at <= first + step * 0.05)
+            .take_while(move |at| *at < first + wide - step * 0.05)
+    };
+    let label = |at: f32| {
+        let text = format!("{at:.4}");
+        text.trim_start_matches('0').trim_end_matches('0').to_string()
+    };
+    for (is_down, first, long) in [(false, left, wide), (true, top, high)] {
+        for at in lines(first, long) {
+            let line = paint(Color::from_argb(if (at - 0.5).abs() < 1e-5 { 150 } else { 80 }, 255, 255, 255), 1.0);
+            let place = (at - first) / long * if is_down { h } else { w };
+            let ends = if is_down { ((0.0, place), (w, place)) } else { ((place, 0.0), (place, h)) };
+            canvas.draw_line(ends.0, ends.1, &line);
+        }
+        for at in lines(first, long) {
+            let place = (at - first) / long * if is_down { h } else { w };
+            let (x, y) = if is_down { (0.0, place + 2.0) } else { (place + 2.0, 0.0) };
+            write(canvas, &label(at), x, y);
+        }
     }
-    for (n, [x, y, wide, high]) in areas.iter().enumerate() {
-        let [x, y, wide, high] = [*x as f32 * w, *y as f32 * h, *wide as f32 * w, *high as f32 * h];
+    for (n, [x, y, across, down]) in areas.iter().enumerate() {
+        let [x, y, across, down] =
+            [(*x as f32 - left) / wide * w, (*y as f32 - top) / high * h, *across as f32 / wide * w, *down as f32 / high * h];
         let mut edge = paint(Color::from_rgb(255, 196, 0), 3.0);
         edge.set_style(skia_safe::PaintStyle::Stroke);
-        canvas.draw_rect(Rect::from_xywh(x, y, wide, high), &edge);
+        canvas.draw_rect(Rect::from_xywh(x, y, across, down), &edge);
         write(canvas, &format!("face {}", n + 1), x, y);
     }
     let data = surface.image_snapshot().encode(None, EncodedImageFormat::JPEG, 88).context("the picture cannot be written")?;

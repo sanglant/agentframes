@@ -16,12 +16,13 @@ use super::lines::is_space;
 use super::media;
 use super::motion::{self, Moments, Moved};
 use super::pace::{self, Speed};
+use super::pin;
 use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg, Assets, Letter};
 use crate::model::{
-    Amount, Change, Ease, Effect, Fill, Mask, MaskBy, Node, Part as Paintable, Prop, Radial, Reel, Shadow, Shape, Slice, State, Stencil,
-    Stroke, Turn, Tween,
+    Amount, Change, Ease, Effect, Fill, Mask, MaskBy, Node, Part as Paintable, Pin, Prop, Radial, Reel, Shadow, Shape, Slice, State,
+    Stencil, Stroke, Turn, Tween,
 };
 use crate::validate;
 use crate::video::Matrix;
@@ -49,6 +50,10 @@ const COVER: f32 = 24.0;
 /// Whether one of the elements, however deep, shows what lies below it changed: blurred, or mixed with its own colours.
 pub fn covers(placed: &[Placed]) -> bool {
     placed.iter().any(|placed| placed.element.kind == Kind::Cover || placed.element.blend.is_some() || covers(&placed.children))
+}
+
+fn has_cover(placed: &Placed) -> bool {
+    placed.element.kind == Kind::Cover || placed.children.iter().any(has_cover)
 }
 
 /// A video that has to be prepared for a `Shape::Video`.
@@ -185,7 +190,7 @@ pub fn subject(dir: &Path, nodes: &[Node], wanted: &[&Wanted], on: &Subject) -> 
             let plain = |reel| Node::new(Shape::Video(reel), [node.x, node.y, node.w, node.h]);
             let mask = Mask { node: plain(matte), by: MaskBy::Light, invert: false };
             let inside = Node { mask: Some(Box::new(mask)), ..plain(picture) };
-            Ok(Node { shape: Shape::Group { children: vec![inside] }, ..node.clone() })
+            Ok(Node { shape: Shape::Group { children: vec![inside] }, pins: Vec::new(), ..node.clone() })
         }
         _ => Ok(node.clone()),
     };
@@ -290,6 +295,13 @@ pub struct Painter<'a> {
     /// Something blurs what lies below, so that must not be copied in afterwards.
     pub has_cover: bool,
     pub shown: Option<Shown>,
+    /// Ids of the clips on which something is pinned, so they have to be drawn.
+    pub held: BTreeSet<String>,
+    /// What is pinned, and the clip or video on which it is. `lay_pins` puts it there when all is painted.
+    pinned: Vec<(On, Pin)>,
+    is_pinning: bool,
+    /// Whether the elements are those of the film.
+    is_film: bool,
     pub wanted: Vec<Wanted>,
     /// The videos with sound, for as long as the scene lasts, whatever the pass shows of them.
     pub heard: Vec<Wanted>,
@@ -300,6 +312,13 @@ pub struct Painter<'a> {
     parents: Vec<&'a Placed>,
     /// Element, code and message of the findings, those of the engine without numbers, because a repeated item has the same fault every time.
     known: BTreeSet<(String, &'static str, String)>,
+}
+
+/// The video on which something is pinned: a clip, or an element of the scene or of the film.
+#[derive(Clone, PartialEq)]
+enum On {
+    Clip(String),
+    Element(String),
 }
 
 fn is_cut(prop: Prop) -> bool {
@@ -339,6 +358,10 @@ impl<'a> Painter<'a> {
             is_small: false,
             has_cover: false,
             shown: None,
+            held: BTreeSet::new(),
+            pinned: Vec::new(),
+            is_pinning: false,
+            is_film: false,
             wanted,
             heard,
             moves,
@@ -354,6 +377,7 @@ impl<'a> Painter<'a> {
 
     /// Elements of the film, whose start and end are given in seconds of this scene.
     pub fn paint_over(&mut self, placed: &'a [Placed], film: Window) -> Sides {
+        self.is_film = true;
         self.all(placed, None, film)
     }
 
@@ -372,8 +396,74 @@ impl<'a> Painter<'a> {
         usize::from(self.shown.is_some())
     }
 
-    /// `given` is what the element around it does to its shape.
+    /// Puts what is pinned into the videos on which it lies. `wanted` are those that belong to these nodes.
+    pub fn lay_pins(&mut self, wanted: std::ops::Range<usize>, nodes: &mut [&mut Vec<Node>]) {
+        let mut pinned = std::mem::take(&mut self.pinned);
+        while !pinned.is_empty() {
+            let (on, pin) = pinned.remove(0);
+            let is_on = |wanted: &&Wanted| match &on {
+                On::Clip(id) => wanted.clip.as_ref() == Some(id),
+                On::Element(id) => wanted.clip.is_none() && wanted.element == *id,
+            };
+            let keys: BTreeSet<&str> = self.wanted[wanted.clone()]
+                .iter()
+                .filter(|wanted| !wanted.is_matte)
+                .filter(is_on)
+                .map(|wanted| wanted.key.as_str())
+                .collect();
+            let mut put = |node: &mut Node| {
+                if matches!(&node.shape, Shape::Video(reel) if keys.contains(reel.src.as_str())) {
+                    node.pins.push(pin.clone());
+                }
+            };
+            nodes.iter_mut().for_each(|nodes| Node::each_video(nodes, &mut put));
+            // It may lie on a video that is pinned itself.
+            pinned.iter_mut().for_each(|(_, other)| Node::each_video(std::slice::from_mut(&mut other.node), &mut put));
+        }
+    }
+
+    /// Paints an element that lies on a surface, which then shows nothing where it stands itself.
+    fn pinned(&mut self, placed: &'a Placed, own: &pin::Pin, item: Item, around: Window) {
+        self.is_pinning = true;
+        let nodes: Vec<Node> = self.standing(placed, item, around, Moved::default()).into_iter().flatten().collect();
+        self.is_pinning = false;
+        if !self.parents.is_empty() {
+            let fix = "put it directly into the layout or the scene, or pin the whole group around it";
+            return self.note(placed, "unsupported", "only an element that lies in no other one can be pinned".into(), fix);
+        }
+        if has_cover(placed) {
+            let fix = "leave the cover out, or let a `blur` lie on a copy of the picture";
+            return self.note(placed, "unsupported", "a cover cannot lie on a surface: there is nothing below it".into(), fix);
+        }
+        let Rect { w, h, .. } = placed.rect;
+        if w <= 0.0 || h <= 0.0 {
+            return self.note(placed, "invalid-value", "what is pinned has no size".into(), "give it `w` and `h`");
+        }
+        let on = match (&own.clip, &own.video) {
+            (Some(clip), None) => On::Clip(clip.clone()),
+            (None, Some(video)) => On::Element(video.clone()),
+            _ => return,
+        };
+        // What makes no sense is told where the format is checked.
+        if nodes.is_empty() || !own.faults().is_empty() {
+            return;
+        }
+        let scene = if self.is_film { String::new() } else { format!("scenes/{}/", self.moments.scene.id) };
+        let mark = own.mark(placed.element.kind, &placed.id, format!("script/{scene}elements/{}", placed.id));
+        let node = group(nodes, placed.rect);
+        self.pinned.push((on, Pin { node, area: pin::of(placed.rect), spots: Vec::new(), mark: Some(mark) }));
+    }
+
     fn element(&mut self, placed: &'a Placed, item: Item, around: Window, given: Moved) -> Sides {
+        if let Some(own) = &placed.element.pin {
+            self.pinned(placed, own, item, around);
+            return Sides::default();
+        }
+        self.standing(placed, item, around, given)
+    }
+
+    /// `given` is what the element around it does to its shape.
+    fn standing(&mut self, placed: &'a Placed, item: Item, around: Window, given: Moved) -> Sides {
         let item = placed.item.or(item);
         let own = &placed.element;
         let start = around.0 + own.from.unwrap_or_default();
@@ -932,12 +1022,14 @@ impl<'a> Painter<'a> {
             steer(part, self.moments.fps).is_some()
                 || Speed::used(&part.clip.speed).is_some()
                 || part.clip.cutout.is_some()
+                || self.held.contains(&part.clip.id)
                 || part.clip.transition.as_ref().is_some_and(is_cut_in)
         };
         let is_steered = self.slots[own.id.as_str()].iter().any(is_changed);
         let is_alone = !self.pass.is_drawn
             && !is_steered
             && !self.is_moved
+            && !self.is_pinning
             && !self.has_cover
             && !has_joins
             && self.shown.is_none()

@@ -27,7 +27,7 @@ agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes listen <project> <file>           silence, main part, speech and beat of a sound
-agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]        a frame of a video with a scale, and its faces
+agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]  a frame of a video, or a part of it, with a scale, and its faces
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
@@ -186,6 +186,28 @@ For an edit to music, let `velocity` write the points: slow on every beat, fast 
 - `outline`, `glow` and a shadow follow the edge.
 - It is good for people and for compact things that stand out. Single hairs, wheels with spokes and people who touch each other come out badly: look at the frames. Each second takes some seconds to prepare, once.
 
+### On a surface in a video
+
+`"pin"` lays an element onto something flat in a recording, such as a billboard, a screen, a page or a wall. It goes along with it and takes its perspective, while the camera moves:
+
+```json
+{ "id": "ad", "kind": "text", "w": "hug", "content": [{ "text": "Open now" }], "style": "title", "pin": { "clip": "c1", "corners": [[0.31, 0.22], [0.58, 0.27], [0.57, 0.49], [0.3, 0.51]], "at": 2.4, "size": 0.8 } }
+```
+
+| Property | Meaning |
+|---|---|
+| `clip` or `video` | Id of a clip of the scene, or of a `video` element, in whose picture the surface is |
+| `corners`, `at` | Where the corners of the surface are at this second of the file: top left, top right, bottom right, bottom left, as the surface itself has them, each `[x, y]` in shares of the recording's width and height |
+| `fit` | `"fill"`: stretched until it covers the surface. `"contain"`: as large as fits, with its own proportions. Without it a text keeps its proportions and everything else fills |
+| `size` | How much of the surface it takes, 1 without it |
+
+- `look` shows a frame with a scale, and with `area` a part of it enlarged. Take a second at which the whole surface is seen and sharp, look at each corner in an area of about 0.1 x 0.1, and write it to a thousandth: everything follows from them. Then look at `frame` for that second, correct what is off, and look at some other moments.
+- It works with every element but a `cover`, and only on one that lies in no other element. To hide what is there, pin a group or a `rect` with a `fill` that covers the surface, with the text in it: give it about the proportions of the surface, or the text is stretched.
+- `x` and `y` do not count, but motion does: it happens on the surface, in pixels of the element. Effects and `mask` work as anywhere. With `"blend": "multiply"` the light and the shadows of the surface stay visible.
+- It lies on the picture of the video and below what comes above that. If somebody walks past in front, put the same video with a `cutout` of them above it.
+- It moves, zooms and fades with its clip, under transitions too, and it is cut where the clip ends. After the surface has been hidden for a moment, it shows again when that is seen again; `surface-lost` tells for how long it is gone.
+- The surface is found by what is on it and by its edges. Glass, water, and a wall without edges or pattern give nothing to go by.
+
 ### A camera over the scene
 
 `"camera": [{"at": 1, "look_at": "price", "size": 0.6, "length": 0.8}, {"at": 4}]` goes to an element and back to the whole picture. Everything in the scene moves with it, except captions and the film's own elements.
@@ -311,7 +333,7 @@ Every element has `id` and `kind`. `x` and `y` count from the box around it.
 | `repeat` | `items` (`"scenes"` or `{"field": name}`), `item` (one element), `gap`, `column`, `where` `{"layout": name}`, `states` |
 | `captions` | Shows the spoken lines, each in its time: `style`, `color`, `align`, `valign`, `max_lines`, `max_chars`, or an `item` that shows the field `caption` |
 
-All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`, `effects`, `blend`, `mask`, `motion_blur`. `clip` on a group, rect or picture cuts its content to the box with that corner radius.
+All kinds: `x`, `y`, `w`, `h`, `from`, `to`, `hidden`, `opacity`, `rotation`, `scale`, `origin` `[x, y]`, `shadow` `{"dy", "blur", "color"}`, `motion`, `effects`, `blend`, `mask`, `motion_blur`, `pin` (see On a surface in a video). `clip` on a group, rect or picture cuts its content to the box with that corner radius.
 
 - `w` and `h` are pixels, `"hug"` (as large as the content) or `"fill"` (what is left of the box around). A text without `h` is as high as its lines.
 - `row` or `column` on a group or rect places its children one after the other: `{"gap": 24, "align": "center", "justify": "start", "pad": [16, 32]}`. `align` is across, `justify` along (`start` `center` `end`), `pad` is one number or `[top and bottom, left and right]`.
@@ -411,6 +433,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
 | `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let the new one begin later in its file with `in`, or the old one end earlier with `out` |
 | `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |
+| `surface-lost` | Warning: the surface of a `pin` is not seen for a while, or its corners cannot be used, and the element shows nothing then. Mark the corners where the whole surface is seen and sharp, or show the element only while it is |
 | `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
 | `length-below-voice` | Use `"voice"` as the length. Only a warning while the voice is planned |
 | `motion-overlap` | Two motions change one property at once: join them |

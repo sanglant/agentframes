@@ -1230,7 +1230,8 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
             );
             let m = Matrix::concat(&outer, &turned((r.x + origin.0, r.y + origin.1), &state));
             let shows = t >= moves.window.0 - 1e-6 && t < moves.window.1 - 1e-6 && placed.item.is_none_or(|(from, to)| t >= from && t < to);
-            let is_seen = is_seen && shows && state.opacity > 0.0;
+            // What is pinned is not where it stands itself.
+            let is_seen = is_seen && shows && state.opacity > 0.0 && element.pin.is_none();
             around.push((m, is_seen));
             let id = placed.id.as_str();
             // A shape that changes its size takes its mask along.
@@ -1276,12 +1277,17 @@ pub fn look(dir: &Path, src: &str, seconds: f64) -> Result<Value> {
     Ok(json!({ "src": src, "at": seconds, "size": [(media.w as f64 * media.sar).round(), media.h], "faces": told }))
 }
 
-/// The same as a picture, with a scale at its edges.
-pub fn looked(dir: &Path, src: &str, seconds: f64, width: usize) -> Result<(Value, Vec<u8>)> {
-    let told = look(dir, src, seconds)?;
+/// The same as a picture, with a scale at its edges. Of a part, given as x, y, width and height in shares, it shows only that.
+pub fn looked(dir: &Path, src: &str, seconds: f64, width: usize, part: Option<[f64; 4]>) -> Result<(Value, Vec<u8>)> {
+    let mut told = look(dir, src, seconds)?;
     let boxes: Vec<[f64; 4]> =
         told["faces"].as_array().into_iter().flatten().filter_map(|face| serde_json::from_value(face["box"].clone()).ok()).collect();
-    let picture = film::measured(&thumb(dir, src, seconds, width)?, &boxes)?;
+    if let Some(part) = part {
+        told["area"] = json!(part);
+    }
+    // For a part all pixels of the recording count.
+    let width = if part.is_some() { 1920 } else { width };
+    let picture = film::measured(&thumb(dir, src, seconds, width)?, &boxes, part)?;
     Ok((told, picture))
 }
 

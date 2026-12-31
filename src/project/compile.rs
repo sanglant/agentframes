@@ -612,6 +612,10 @@ impl<'a> Compiler<'a> {
         painter.is_moved = !moves.is_empty() || transition.is_some_and(|how| how.kind == TransitionKind::Match);
         painter.has_cover = covers(placed) || covers(over);
         painter.motion_blur = cx.script.motion_blur;
+        painter.held = placed.iter().filter_map(|element| element.element.pin.as_ref()?.clip.clone()).collect();
+        if !pass.is_drawn {
+            self.found.extend(pin_faults(site, slots, placed, over));
+        }
         let mut sides = Sides::default();
         let mut each = Vec::new();
         let filmed = |nodes: Vec<Node>| camera::under(&moves, nodes, cx.format, cx.script.motion_blur);
@@ -636,7 +640,9 @@ impl<'a> Compiler<'a> {
         }
         sides.iter_mut().zip(together).for_each(|(side, nodes)| side.extend(filmed(nodes)));
         let (own_found, own_moves, own_wanted) = (painter.found.len(), painter.moves.len(), painter.wanted.len());
-        let over = painter.paint_over(over, (-begin, film - begin));
+        painter.lay_pins(0..own_wanted, &mut sides.iter_mut().chain(&mut each).collect::<Vec<_>>());
+        let mut over = painter.paint_over(over, (-begin, film - begin));
+        painter.lay_pins(own_wanted..painter.wanted.len(), &mut over.iter_mut().collect::<Vec<_>>());
         let Painter { shown, mut found, mut moves, mut wanted, heard, .. } = painter;
         let of_the_film = found.split_off(own_found);
         found.extend(of_the_film.into_iter().map(|finding| of_film(finding, &scene.id)));
@@ -856,6 +862,49 @@ impl<'a> Compiler<'a> {
             });
         }
     }
+}
+
+/// What is pinned to something that is no video, or that is somewhere else.
+fn pin_faults(site: Site, slots: &BTreeMap<&str, Vec<Part>>, placed: &[Placed], over: &[Placed]) -> Vec<Finding> {
+    fn all<'p>(placed: &'p [Placed], into: &mut Vec<&'p Placed>) {
+        for one in placed {
+            into.push(one);
+            all(&one.children, into);
+        }
+    }
+    let mut found = Vec::new();
+    for (list, is_film) in [(placed, false), (over, true)] {
+        let mut known = Vec::new();
+        all(list, &mut known);
+        for one in list {
+            let Some(pin) = &one.element.pin else { continue };
+            let place = format!("elements/{}", one.id);
+            let mut note = |finding: Finding| found.push(if is_film { of_film(finding, site.scene) } else { finding });
+            if let (Some(_), true) = (&pin.clip, is_film) {
+                let message = "an element of the film cannot be pinned to a clip, which belongs to a scene".into();
+                note(site.error("kind-mismatch", &place, Some(&one.id), message, "put it into the `elements` of the scene".into()));
+            } else if let Some(clip) = &pin.clip {
+                let clips: Vec<&str> = slots.values().flatten().map(|part| part.clip.id.as_str()).collect();
+                if !clips.contains(&clip.as_str()) {
+                    note(site.unknown(&place, Some(&one.id), "clip", clip, clips));
+                }
+            } else if let Some(video) = &pin.video {
+                let target = known.iter().find(|other| other.id == *video);
+                let videos = known.iter().filter(|other| other.element.kind == Kind::Video).map(|other| other.id.as_str()).collect();
+                match target {
+                    // One that is hidden, or in another variant, is not here.
+                    None => note(super::review::warning(site.unknown(&place, Some(&one.id), "video", video, videos))),
+                    Some(target) if target.element.kind != Kind::Video || target.id == one.id => {
+                        let message = format!("\"{video}\" is no video on which something could lie");
+                        let fix = "name an element of the kind `video`, or a clip as `clip`";
+                        note(site.error("kind-mismatch", &place, Some(&one.id), message, fix.into()));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    found
 }
 
 /// A finding about an element of the film, which was made as if the scene had it.

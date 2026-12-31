@@ -200,7 +200,7 @@ function check(label, isOn, set, about) {
 const colorField = (item, prop, label, usual) => colorButton(label, colorHow(item, prop, { get: () => read(item, prop), make: value => writes(item, { [prop]: value }), style: usual, usual: usual ? "As the style" : undefined }));
 
 function viewElement(item) {
-  const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), isFree = box?.free !== false;
+  const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), isPinned = isObject(read(item, "pin")), isFree = box?.free !== false;
   const about = `${KIND_NAME[kind] ?? kind}, ${item.source === "film" ? "over the whole film" : over ? `from the layout “${layout}”` : `only in scene ${item.scene}`}`, src = read(item, "src"), set = (values, label = "Change") => act(() => writes(item, values), label);
   const words = kind === "text" && wordsOf(item), stack = stackOf(item), i = stack.indexOf(item.id), isText = kind === "text" || kind === "captions", sizes = ["fill", "hug"], unitOf = item.source === "film" ? "Seconds of the film" : "Seconds of the scene";
   const corner = kind === "image" || kind === "svg" || kind === "group" ? "clip" : ["rect", "video", "clip", "cover"].includes(kind) ? "radius" : null, style = read(item, "style"), styleColor = pick(S.film.template.tokens?.text?.[style]?.color);
@@ -216,7 +216,8 @@ function viewElement(item) {
       h("div", { key: "align", class: "row" }, iconChoice("Align", read(item, "align") ?? "left", SIDEWAYS, value => set({ align: value === "left" ? undefined : value }, "Align")), iconChoice("In its box", read(item, "valign") ?? "top", UPWARDS, value => set({ valign: value === "top" ? undefined : value }, "Align")))]),
     part("place", "Place and size", [
       !isFree && h("p", { key: "fixed", class: "soft" }, `${parentOf(box).id} places it. `, h("button", { class: "link", onclick: () => choose(itemOfBox(parentOf(box)), { isKept: true }) }, `Select ${parentOf(box).id}`)),
-      h("div", { key: "numbers", class: "pair" }, isFree && !S.anim && elementNumber(item, "x", "X", { hint: "0", isOptional: true }), isFree && !S.anim && elementNumber(item, "y", "Y", { hint: "0", isOptional: true }),
+      isPinned && h("p", { key: "laid", class: "soft" }, "It lies on a surface in the video, see below."),
+      h("div", { key: "numbers", class: "pair" }, isFree && !isPinned && !S.anim && elementNumber(item, "x", "X", { hint: "0", isOptional: true }), isFree && !isPinned && !S.anim && elementNumber(item, "y", "Y", { hint: "0", isOptional: true }),
         elementNumber(item, "w", "Width", { words: sizes, hint: box ? String(Math.round(box.w)) : "", isOptional: true }), elementNumber(item, "h", "Height", { words: sizes, hint: box ? String(Math.round(box.h)) : "", isOptional: true }),
         !S.anim && elementNumber(item, "rotation", "Rotation", { unit: "°", hint: "0", isOptional: true }),
         corner && elementNumber(item, corner, "Corner radius", { hint: "0", least: 0, isOptional: true })),
@@ -230,6 +231,7 @@ function viewElement(item) {
     kind === "video" && viewSpeed(item),
     kind === "video" && viewSteer(steerOfElement(item)),
     ["video", "image"].includes(kind) && viewCutoutPart(steerOfElement(item), kind === "image"),
+    canBePinned(item) && viewPinPart(item),
     viewEffects(item),
     kind === "video" && part("sound", "Sound", viewSound(`${base}/sound`, () => read(item, "sound"), value => writes(item, { sound: value }), src)),
     part("time", "Time", h("div", { class: "pair" }, elementNumber(item, "from", "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: from the beginning.` }), elementNumber(item, "to", "Ends at", { unit: "s", hint: String(+(now.stop - now.start).toFixed(2)), least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: until the end.` }),

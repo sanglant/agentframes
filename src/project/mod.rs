@@ -25,6 +25,7 @@ pub mod notes;
 pub mod ops;
 pub mod pace;
 mod path;
+pub mod pin;
 mod read;
 mod ready;
 mod refs;

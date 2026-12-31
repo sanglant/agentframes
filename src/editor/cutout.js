@@ -64,7 +64,7 @@ function viewJoinMarks(item, join) {
       : stage("on", sides.here, `In ${sides.here?.name ?? item.id}`)));
 }
 /** What the check says, for this output. What to do about somebody who was not found is a click away here. */
-const MARK_IT = { "cutout-lost": "Choose “Thing” and draw a box closely around who or what should stay", "match-lost": "Choose “A thing” and mark it on both sides" };
+const MARK_IT = { "cutout-lost": "Choose “Thing” and draw a box closely around who or what should stay", "match-lost": "Choose “A thing” and mark it on both sides", "surface-lost": "Mark the corners where the whole surface is seen and sharp, or let the element end before it is hidden" };
 const viewFaults = isIt => S.findings.filter(finding => (!finding.outputs.length || finding.outputs.includes(S.out)) && isIt(finding)).map((finding, n) => { const fix = MARK_IT[finding.code] ?? (finding.fix && nameOf(finding.fix)); return h("p", { key: `fault${n}`, class: "lostnote", role: "status", title: finding.fix }, icon("warn"), h("span", null, `${nameOf(bare(finding.message)).trim()}.${fix ? ` ${fix}.` : ""}`)); });
 /** Also that no face or person was found, which is told of the video or picture that comes. */
 const viewJoinFaults = (item, join) => item.of !== "layer" && viewFaults(({ message, code }) => message.startsWith(`${joinPath(item)}: `)

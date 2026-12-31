@@ -51,7 +51,7 @@ impl Kind {
             "preset" => Kind::Preset,
             "layout" => Kind::Layout,
             "scene" => Kind::Scene,
-            "after" | "child" | "look_at" => Kind::Element,
+            "after" | "child" | "look_at" | "video" => Kind::Element,
             "slot" => Kind::Slot,
             "clip" => Kind::Clip,
             "cue" => Kind::Cue,

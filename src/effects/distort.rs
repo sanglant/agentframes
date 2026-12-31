@@ -6,6 +6,7 @@ use skia_safe::Image;
 
 use super::transform::{is_within, lay, replace, warp, whole, Around, Points, Reader};
 use super::{choice, color, never, none, number, switch, Field, Given, Section, Spec};
+use crate::plane::Sheet;
 
 const NOTHING: [Around; 2] = [Around::Nothing; 2];
 
@@ -533,25 +534,8 @@ fn turned(corners: [[f32; 2]; 4]) -> bool {
 }
 
 fn unpinned(corners: [[f32; 2]; 4]) -> Option<[[f32; 3]; 3]> {
-    let [[x0, y0], [x1, y1], [x2, y2], [x3, y3]] = corners.map(|corner| corner.map(f64::from));
-    let (sx, sy) = (x0 - x1 + x2 - x3, y0 - y1 + y2 - y3);
-    let (ax, ay, bx, by) = (x1 - x2, y1 - y2, x3 - x2, y3 - y2);
-    let whole = ax * by - bx * ay;
-    if whole.abs() < 1e-6 {
-        return None;
-    }
-    let (g, h) = ((sx * by - bx * sy) / whole, (ax * sy - sx * ay) / whole);
-    let m = [[x1 - x0 + g * x1, x3 - x0 + h * x3, x0], [y1 - y0 + g * y1, y3 - y0 + h * y3, y0], [g, h, 1.0]];
-    let cut = |r: usize, c: usize| {
-        let (r1, r2, c1, c2) = ((r + 1) % 3, (r + 2) % 3, (c + 1) % 3, (c + 2) % 3);
-        m[r1][c1] * m[r2][c2] - m[r1][c2] * m[r2][c1]
-    };
-    let det = (0..3).map(|c| m[0][c] * cut(0, c)).sum::<f64>();
-    if det.abs() < 1e-9 {
-        return None;
-    }
-    let back: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| cut(c, r) / det));
-    Some(back.map(|row| row.map(|v| v as f32)))
+    let back = Sheet::onto(corners.map(|corner| corner.map(f64::from)))?.inverse()?;
+    Some(back.0.map(|row| row.map(|v| v as f32)))
 }
 
 const SHADOW_REACH: f32 = 1.4;

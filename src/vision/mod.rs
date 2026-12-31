@@ -1,4 +1,4 @@
-//! What is seen in a video: how its camera moves, and where a face or another thing is. Each stretch of a file is looked at once,
+//! What is seen in a video: how its camera moves, and where a face, another thing or a flat surface is. Each stretch of a file is looked at once,
 //! small and in the film's rate, and what was found is kept.
 
 pub mod cut;
@@ -6,6 +6,7 @@ pub mod face;
 pub mod flow;
 pub mod matte;
 pub mod motion;
+pub mod surface;
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -17,6 +18,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::live::Kept;
+use crate::plane::Quad;
 use crate::system;
 use crate::video::{self, Matrix, Media};
 use face::{Face, Finder, Picture};
@@ -221,6 +223,62 @@ impl Drop for Frames {
     }
 }
 
+/// Bytes that the grey frames of all stretches may take together, and those of one.
+const REMEMBERED: usize = 384 << 20;
+const LONGEST: usize = 288 << 20;
+
+/// The frames of a stretch in grey, unless they are too many to stay in memory. Reading them takes most of the time, so somebody who
+/// corrects a mark does not wait for that again.
+fn remembered(at: &Stretch, (first, end): (usize, usize)) -> Result<Option<Arc<Vec<Grey>>>> {
+    static KNOWN: Kept<Arc<Vec<Grey>>> = Kept::new(REMEMBERED);
+    let (w, h) = small(at.media);
+    let bytes = w * h * (end - first);
+    if bytes > LONGEST {
+        return Ok(None);
+    }
+    let read = || {
+        let mut frames = Frames::open(at, first, end - first)?;
+        let mut all = Vec::new();
+        loop {
+            let some = frames.some(TOGETHER);
+            if some.is_empty() {
+                return Ok((Arc::new(all), bytes));
+            }
+            all.extend(at_once(&some, Colour::grey));
+        }
+    };
+    KNOWN.get(at.file, &format!("{} {first} {end}", at.fps), read).map(Some)
+}
+
+/// Grey frames one after the other, from a program that reads the file or from memory.
+enum Greys {
+    Read(Frames),
+    Known(Arc<Vec<Grey>>, std::ops::Range<usize>),
+}
+
+impl Greys {
+    /// `known` begins with the frame `from`.
+    fn open(at: &Stretch, known: Option<&(Arc<Vec<Grey>>, usize)>, first: usize, count: usize) -> Result<Greys> {
+        Ok(match known {
+            Some((all, from)) => Greys::Known(all.clone(), first - from..(first + count - from).min(all.len())),
+            None => Greys::Read(Frames::open(at, first, count)?),
+        })
+    }
+
+    /// The pyramids of up to so many frames, each with a few of its pixels.
+    fn some(&mut self, most: usize) -> Vec<(Pyramid, Vec<u8>)> {
+        let of = |grey: &Grey| (Pyramid::new(grey), grey.px.iter().step_by(37).copied().collect());
+        match self {
+            Greys::Read(frames) => at_once(&frames.some(most), |frame| of(&frame.grey())),
+            Greys::Known(all, left) => {
+                let next = left.start.min(left.end)..(left.start + most).min(left.end);
+                left.start = next.end;
+                at_once(&all[next], of)
+            }
+        }
+    }
+}
+
 struct Colour {
     w: usize,
     h: usize,
@@ -263,17 +321,15 @@ pub(crate) fn at_once<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Syn
 // ---------- The camera
 
 fn camera(at: &Stretch, (first, end): (usize, usize)) -> Result<Vec<Step>> {
-    let mut frames = Frames::open(at, first, end - first)?;
-    let high = frames.size.1 as f64;
+    camera_in(at, Greys::open(at, None, first, end - first)?, first)
+}
+
+fn camera_in(at: &Stretch, mut frames: Greys, first: usize) -> Result<Vec<Step>> {
+    let high = small(at.media).1 as f64;
     let mut steps: Vec<Step> = Vec::new();
     let mut last: Option<(Pyramid, Vec<u8>)> = None;
     loop {
-        let some = frames.some(TOGETHER);
-        let mut pyramids = at_once(&some, |frame| {
-            let grey = frame.grey();
-            let few = grey.px.iter().step_by(37).copied().collect();
-            (Pyramid::new(&grey), few)
-        });
+        let mut pyramids = frames.some(TOGETHER);
         if pyramids.is_empty() {
             break;
         }
@@ -346,6 +402,127 @@ fn thing(at: &Stretch, (first, end): (usize, usize), area: [f64; 4], n: usize) -
     before.reverse();
     before.extend(after);
     Ok(before)
+}
+
+// ---------- A flat surface
+
+/// Where the corners of a surface are, in shares of the picture's width and height. None where nobody can know.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub corners: Option<Quad>,
+    /// Whether it was seen there, or is only thought to be there.
+    pub is_seen: bool,
+}
+
+/// Where the surface with these corners at frame `n` is in every frame, and how the camera moved to it from the one before.
+pub fn surface(at: &Stretch, corners: Quad, n: usize) -> Result<Vec<Spot>> {
+    let end = at.first + at.count;
+    let per = (STEP * at.fps).round().max(1.0) as usize;
+    let (first, end) = (at.first.min(n) / per * per, end.max(n + 1).div_ceil(per) * per);
+    // Only read if one of the two is not known yet.
+    let known = || anyhow::Ok(remembered(at, (first, end))?.map(|all| (all, first)));
+    let camera: Arc<Vec<Step>> =
+        kept(at, (first, end), "camera", || camera_in(at, Greys::open(at, known()?.as_ref(), first, end - first)?, first))?;
+    let spots = kept(at, (first, end), &format!("surface 1 {corners:?} {n}"), || {
+        let mut spots = followed(at, known()?.as_ref(), (first, end), corners, n)?;
+        let (w, h) = small(at.media);
+        bridge(&mut spots, &camera, w as f64 / h as f64);
+        Ok(spots)
+    })?;
+    Ok(cut_out(&spots, at.first - first, at.count))
+}
+
+fn followed(
+    at: &Stretch,
+    known: Option<&(Arc<Vec<Grey>>, usize)>,
+    (first, end): (usize, usize),
+    corners: Quad,
+    n: usize,
+) -> Result<Vec<Spot>> {
+    let (w, h) = small(at.media);
+    let size = [w as f64, h as f64];
+    // The first pixel lies at 0, so what is told from the edge is half a pixel more.
+    let own = corners.map(|corner| [0, 1].map(|i| corner[i] * size[i] - 0.5));
+    let spot = |seen: surface::Seen| Spot {
+        corners: Some(seen.corners.map(|corner| [0, 1].map(|i| (corner[i] + 0.5) / size[i]))),
+        is_seen: !seen.is_lost,
+    };
+    let mut frames = Greys::open(at, known, n, end - n)?;
+    let mut some = frames.some(TOGETHER);
+    ensure!(!some.is_empty(), "the file has no picture at {} s", n as f64 / at.fps);
+    let look = some[0].0.clone();
+    let start = || surface::Surface::new(&look, own).context("the corners of the surface lie on a line, or are too close to each other");
+    let (mut forwards, mut backwards) = (start()?, start()?);
+    let (mut after, mut before) = (Vec::new(), Vec::new());
+    let mut is_marked = true;
+    while !some.is_empty() {
+        for (pyramid, _) in &some {
+            if std::mem::take(&mut is_marked) {
+                after.push(Spot { corners: Some(corners), is_seen: true });
+            } else {
+                after.push(spot(forwards.next(pyramid)));
+            }
+        }
+        some = frames.some(TOGETHER);
+    }
+    // Backwards a piece at a time, as for a thing.
+    let mut to = n;
+    while to > first {
+        let from = to.saturating_sub(TOGETHER).max(first);
+        let some = Greys::open(at, known, from, to - from)?.some(to - from);
+        for (pyramid, _) in some.iter().rev() {
+            before.push(spot(backwards.next(pyramid)));
+        }
+        to = from;
+    }
+    before.reverse();
+    before.extend(after);
+    Ok(before)
+}
+
+/// Where a surface is that is not seen for a while: it goes along with the camera from where it was seen last, and to where it is seen
+/// next. `aspect` is the width of the picture over its height.
+fn bridge(spots: &mut [Spot], camera: &[Step], aspect: f64) {
+    let is_cut = |n: usize| camera.get(n).is_none_or(Option::is_none);
+    let along = |corners: Quad, [a, b, x, y]: [f64; 4]| {
+        corners.map(|[cx, cy]| {
+            let cx = cx * aspect;
+            [(a * cx - b * cy + x) / aspect, b * cx + a * cy + y]
+        })
+    };
+    let back = |[a, b, x, y]: [f64; 4]| {
+        let size = (a * a + b * b).max(1e-9);
+        let (a, b) = (a / size, -b / size);
+        [a, b, b * y - a * x, -b * x - a * y]
+    };
+    let mut n = 0;
+    while n < spots.len() {
+        if spots[n].is_seen {
+            n += 1;
+            continue;
+        }
+        let end = (n..spots.len()).find(|i| spots[*i].is_seen).unwrap_or(spots.len());
+        let (mut ahead, mut behind): (Vec<Option<Quad>>, Vec<Option<Quad>>) = (vec![None; end - n], vec![None; end - n]);
+        let mut last = n.checked_sub(1).and_then(|i| spots[i].corners);
+        for i in n..end {
+            last = last.filter(|_| !is_cut(i)).zip(camera.get(i).copied().flatten()).map(|(corners, step)| along(corners, step));
+            ahead[i - n] = last;
+        }
+        let mut next = spots.get(end).and_then(|spot| spot.corners);
+        for i in (n..end).rev() {
+            next =
+                next.filter(|_| !is_cut(i + 1)).zip(camera.get(i + 1).copied().flatten()).map(|(corners, step)| along(corners, back(step)));
+            behind[i - n] = next;
+        }
+        for i in n..end {
+            let share = (i - n + 1) as f64 / (end - n + 1) as f64;
+            spots[i].corners = match (ahead[i - n], behind[i - n]) {
+                (Some(a), Some(b)) => Some(std::array::from_fn(|c| [0, 1].map(|k| a[c][k] + (b[c][k] - a[c][k]) * share))),
+                (one, other) => one.or(other),
+            };
+        }
+        n = end;
+    }
 }
 
 // ---------- Faces
@@ -647,4 +824,27 @@ pub fn faces_at(file: &Path, media: &Media, seconds: f64) -> Result<Vec<[f64; 5]
         Ok((Arc::new(faces), size))
     };
     KNOWN.get(file, &format!("{seconds:.3}"), look).map(|faces| faces.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_surface_out_of_sight_goes_along_with_the_camera() {
+        let square = |x: f64, y: f64| Some([[x, y], [x + 0.1, y], [x + 0.1, y + 0.2], [x, y + 0.2]]);
+        let hidden = Spot { corners: square(0.9, 0.9), is_seen: false };
+        let mut spots = vec![hidden; 12];
+        // It moves by a hundredth of the width and by two of the height with every frame, and is seen in the frames 2, 3 and 7.
+        let place = |n: usize| square(0.2 + 0.01 * n as f64, 0.1 + 0.02 * n as f64);
+        [2, 3, 7].into_iter().for_each(|n| spots[n] = Spot { corners: place(n), is_seen: true });
+        let mut camera: Vec<Step> = vec![Some([1.0, 0.0, 0.02, 0.02]); 12];
+        camera[10] = None;
+        bridge(&mut spots, &camera, 2.0);
+        for n in 0..10 {
+            let (own, wanted) = (spots[n].corners.unwrap(), place(n).unwrap());
+            assert!(own.iter().flatten().zip(wanted.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{n}: {own:?}");
+        }
+        assert!(spots[10].corners.is_none() && spots[11].corners.is_none(), "after a cut nobody knows");
+    }
 }

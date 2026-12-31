@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod model;
 mod outline;
 pub mod passage;
+pub mod plane;
 pub mod project;
 pub mod render;
 pub mod server;

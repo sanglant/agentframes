@@ -19,8 +19,9 @@ use super::focus::{On, Steer};
 use super::format::Look;
 use super::nodes::Matched;
 use super::pace::Frames;
+use super::pin;
 use super::steer::{self, Move, Pose, Seen};
-use crate::model::{Node, Reel, Tween, VideoLayer, View};
+use crate::model::{Mark, Node, Pin, Reel, Shape, Tween, VideoLayer, View};
 use crate::system;
 use crate::video::{self, Matrix, Media};
 use crate::vision;
@@ -138,6 +139,24 @@ pub fn inspect(dir: &Path, compiled: &Compiled, fps: f64, looks_into: bool) -> V
         found.extend(findings(job, seen));
         found.extend(missed);
     }
+    if looks_into {
+        let mut pins = Vec::new();
+        let nodes = compiled.film.scenes.iter().flat_map(|scene| scene.under.iter().chain(&scene.over));
+        nodes.for_each(|node| {
+            node.each_pin(&mut |reel, pin| {
+                let job = compiled.clips.iter().find(|job| job.node.as_ref() == Some(&reel.src));
+                // A scene with several clips has all its nodes more than once.
+                let is_new = |(_, known, other): &(_, &Reel, &Pin)| known.src != reel.src || other.mark != pin.mark;
+                if let Some(job) = job.filter(|_| pins.iter().all(is_new)) {
+                    pins.push((job, reel, pin));
+                }
+            })
+        });
+        let laid = |(job, reel, pin): &(&ClipJob, &Reel, &Pin)| laid(dir, job, reel.at, job.frames, pin, fps).map(|laid| laid.missed);
+        for ((job, _, pin), missed) in pins.iter().zip(each(&pins, laid)) {
+            found.extend(missed.unwrap_or_else(|e| Some(format!("{e:#}"))).and_then(|message| unpinned(job, pin, message)));
+        }
+    }
     once(found)
 }
 
@@ -159,6 +178,25 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         found.extend(findings(job, told));
     }
     let mut unseen = Vec::new();
+    let mut put = |node: &mut Node| {
+        let Shape::Video(reel) = &node.shape else { return };
+        let Some((made, job)) = reels.get(reel.src.as_str()) else { return node.pins.clear() };
+        for pin in &mut node.pins {
+            let missed = match laid(dir, job, reel.at, made.frames, pin, fps) {
+                Ok(Laid { area, spots, missed }) => {
+                    (pin.area, pin.spots) = (area, spots);
+                    missed
+                }
+                Err(e) => Some(format!("{e:#}")),
+            };
+            found.extend(missed.and_then(|message| unpinned(job, pin, message)));
+            pin.mark = None;
+        }
+    };
+    for scene in &mut compiled.film.scenes {
+        Node::each_video(&mut scene.under, &mut put);
+        Node::each_video(&mut scene.over, &mut put);
+    }
     let mut show = |reel: &mut Reel, area: (f32, f32)| {
         let Some((Made { layer, frames, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
             return false;
@@ -178,14 +216,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
                 let shown = views.iter().skip(skipped.min(views.len().saturating_sub(1))).take(count);
                 return anyhow::Ok((shown.copied().collect(), missed));
             };
-            let start = frame_at(paced.played, fps);
-            let view = |n: usize| {
-                let mut second = paced.pace.file_at((start + n) as f64 / fps);
-                if paced.speed.frames == Frames::Sharp && media.fps > 0.0 {
-                    second = (second * media.fps + 1e-3).floor() / media.fps;
-                }
-                view_between(&views, second * fps - begin)
-            };
+            let view = |n: usize| view_between(&views, shown_at(paced, &media, n, fps) * fps - begin);
             Ok(((0..count).map(view).collect(), missed))
         });
         let (views, missed) = steered.transpose().map_or_else(|e| (Vec::new(), vec![format!("{e:#}")]), Option::unwrap_or_default);
@@ -229,6 +260,72 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
     }
     found.extend(unseen);
     once(found)
+}
+
+/// The second of the file from which the picture comes that is seen in this frame of a clip with a speed.
+fn shown_at(paced: &Paced, media: &Media, n: usize, fps: f64) -> f64 {
+    let second = paced.pace.file_at((frame_at(paced.played, fps) + n) as f64 / fps);
+    if paced.speed.frames == Frames::Sharp && media.fps > 0.0 {
+        (second * media.fps + 1e-3).floor() / media.fps
+    } else {
+        second
+    }
+}
+
+/// Where something that is pinned lies: the box that covers the surface, where that is in every frame, and what was not found.
+struct Laid {
+    area: [f32; 4],
+    spots: Vec<Option<[[f32; 2]; 4]>>,
+    missed: Option<String>,
+}
+
+/// `at` is the second of the scene at which the clip shows its first of `frames` pictures.
+fn laid(dir: &Path, job: &ClipJob, at: f64, frames: usize, pin: &Pin, fps: f64) -> Result<Laid> {
+    let mark = pin.mark.as_ref().context("nobody has marked the surface")?;
+    let path = dir.join(&job.src);
+    let media = video::probe(&path)?;
+    let hash = content_hash(&dir.join(CLIPS), &path).with_context(|| path.display().to_string())?;
+    let end = frame_at(end_of(&media), fps).max(1);
+    let marked = frame_at(mark.at, fps);
+    ensure!(marked < end, "`at` of the pin is {} s, but the file ends at {} s", mark.at, rounded(end_of(&media)));
+    let last = (end - 1) as f64;
+    // In frames of the file at the film's rate.
+    let place = |n: usize| match &job.paced {
+        Some(paced) => shown_at(paced, &media, n, fps) * fps,
+        None => (frame_at(job.from, fps) + n) as f64,
+    };
+    let places: Vec<f64> = (0..frames.max(1)).map(|n| place(n).clamp(0.0, last)).collect();
+    let first = places.iter().copied().fold(last, f64::min) as usize;
+    let count = places.iter().copied().fold(0.0, f64::max) as usize + 2 - first;
+    let stretch = vision::Stretch { dir, file: &path, media: &media, hash: &hash, fps, first, count };
+    let seen = vision::surface(&stretch, mark.corners, marked)?;
+    let shown = pin::shown(&seen, fps);
+    ensure!(!shown.is_empty(), "no picture could be read from {} s on", first as f64 / fps);
+    let spot = |place: &f64| {
+        let n = (*place as usize - first).min(shown.len() - 1);
+        let (one, next, share) = (shown[n]?, shown[(n + 1).min(shown.len() - 1)], place.fract());
+        let mix = |c: usize, i: usize| (one[c][i] + (next.map_or(one[c][i], |next| next[c][i]) - one[c][i]) * share) as f32;
+        Some(std::array::from_fn(|c| std::array::from_fn(|i| mix(c, i))))
+    };
+    let spots: Vec<Option<[[f32; 2]; 4]>> = places.iter().map(spot).collect();
+    // Only the time in which it shows counts.
+    let is_wanted = |n: &usize| !crate::draw::bounds(&pin.node, at + *n as f64 / fps, &Default::default()).is_empty();
+    let gone: Vec<usize> = (0..spots.len()).filter(|n| spots[*n].is_none()).filter(is_wanted).collect();
+    let missed = gone.first().zip(gone.last()).map(|(from, to)| {
+        let [from, to] = [from, to].map(|n| rounded((places[*n] / fps * 10.0).round() / 10.0));
+        let seconds = rounded((gone.len() as f64 / fps * 10.0).round() / 10.0);
+        format!("the surface is not seen for {seconds} s between {from} s and {to} s of \"{}\", so nothing shows there", job.src)
+    });
+    let picture = (media.w as f64 * media.sar, media.h as f64);
+    Ok(Laid { area: pin::area(mark, pin.area, picture), spots, missed })
+}
+
+fn unpinned(job: &ClipJob, pin: &Pin, message: String) -> Option<Finding> {
+    let Mark { path, element, .. } = pin.mark.as_ref()?;
+    let fix = "mark the corners at a moment in which the whole surface is seen and sharp, or show the element only while it is, with `from` and `to`";
+    let scene = path.starts_with("script/scenes/").then(|| job.scene.clone());
+    let finding = Finding::error("surface-lost", path, format!("{path}: {message}"), Some(fix.into()));
+    Some(Finding { severity: Severity::Warning, scene, element: Some(element.clone()), ..finding })
 }
 
 /// Several parts of a clip can say the same.

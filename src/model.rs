@@ -268,8 +268,12 @@ fn bt709() -> Matrix {
 impl Reel {
     /// The part that shows at a time of the scene. `fps` is the film's.
     pub fn view(&self, t: f64, fps: f64) -> Option<View> {
-        let n = ((t - self.at) * fps).round().max(0.0) as usize;
-        self.views.get(n.min(self.views.len().saturating_sub(1))).copied()
+        self.views.get(self.nth(t, fps).min(self.views.len().saturating_sub(1))).copied()
+    }
+
+    /// How many frames have shown before this time of the scene.
+    pub fn nth(&self, t: f64, fps: f64) -> usize {
+        ((t - self.at) * fps).round().max(0.0) as usize
     }
 
     pub fn shows(&self, t: f64) -> bool {
@@ -277,7 +281,7 @@ impl Reel {
     }
 
     pub fn frame(&self, t: f64, fps: f64) -> usize {
-        let n = ((t - self.at) * fps).round().max(0.0) as usize;
+        let n = self.nth(t, fps);
         self.first + self.plays.map_or(n, |plays| n.min(plays.saturating_sub(1)))
     }
 
@@ -572,6 +576,36 @@ impl Blend {
     ];
 }
 
+/// Something that lies on a flat surface in a video and goes along with it in perspective.
+#[derive(Deserialize, Serialize, Clone)]
+pub struct Pin {
+    pub node: Node,
+    /// The box of the film (x, y, width and height) that covers the surface. `node` lies in it.
+    pub area: [f32; 4],
+    /// Where the corners of the surface are in every frame from the first one that the video shows on, in shares of its picture:
+    /// top left, top right, bottom right, bottom left. The last one stays, and without corners nothing shows.
+    #[serde(default)]
+    pub spots: Vec<Option<[[f32; 2]; 4]>>,
+    /// Stands in for `area` and `spots` until the video is prepared.
+    #[serde(default, skip_serializing)]
+    pub mark: Option<Mark>,
+}
+
+/// Where a surface was marked, and how something lies on it.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub corners: [[f64; 2]; 4],
+    /// Second of the file.
+    pub at: f64,
+    /// Whether what lies there is stretched until it covers the surface, or keeps its proportions.
+    pub is_stretched: bool,
+    /// How much of the surface it covers in the direction in which it reaches farther.
+    pub size: f64,
+    /// The element, and where it is written.
+    pub element: String,
+    pub path: String,
+}
+
 /// Of the content of a node only what lies in this shape is seen. `stencil` has the table of the shapes.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct Stencil {
@@ -759,6 +793,9 @@ pub struct Node {
     /// Seconds for which a frame is exposed: what moves in that time is blurred along its way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutter: Option<f64>,
+    /// What lies on surfaces in the picture of a video, the lowest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pins: Vec<Pin>,
 }
 
 impl Node {
@@ -780,6 +817,7 @@ impl Node {
             mask: None,
             stencil: None,
             shutter: None,
+            pins: Vec::new(),
         }
     }
 
@@ -790,7 +828,7 @@ impl Node {
             Shape::Passage { before, after, .. } => [before, after],
             _ => [&[], &[]],
         };
-        a.iter().chain(b).chain(self.mask.as_deref().map(|mask| &mask.node))
+        a.iter().chain(b).chain(self.mask.as_deref().map(|mask| &mask.node)).chain(self.pins.iter().map(|pin| &pin.node))
     }
 
     /// The node with everything put in place that changes its shape at this moment. What its state says stays with the state.
@@ -861,6 +899,11 @@ impl Node {
                 Node::retain_reels(&mut inside, f);
                 mask.node = inside.pop().unwrap_or_else(|| Node::new(Shape::Group { children: Vec::new() }, [0.0; 4]));
             }
+            for pin in &mut node.pins {
+                let mut inside = vec![std::mem::replace(&mut pin.node, Node::new(Shape::Group { children: Vec::new() }, [0.0; 4]))];
+                Node::retain_reels(&mut inside, f);
+                pin.node = inside.pop().unwrap_or_else(|| Node::new(Shape::Group { children: Vec::new() }, [0.0; 4]));
+            }
             match &mut node.shape {
                 Shape::Video(reel) => return f(reel, (node.w, node.h)),
                 Shape::Group { children } => Node::retain_reels(children, f),
@@ -869,6 +912,30 @@ impl Node {
             }
             true
         });
+    }
+
+    /// Calls `f` with the nodes of all moving pictures in these.
+    pub fn each_video(nodes: &mut [Node], f: &mut dyn FnMut(&mut Node)) {
+        for node in nodes {
+            if let Shape::Video(_) = node.shape {
+                f(node);
+            }
+            match &mut node.shape {
+                Shape::Group { children } => Node::each_video(children, f),
+                Shape::Passage { before, after, .. } => [before, after].into_iter().for_each(|side| Node::each_video(side, f)),
+                _ => {}
+            }
+            node.mask.iter_mut().for_each(|mask| Node::each_video(std::slice::from_mut(&mut mask.node), f));
+            node.pins.iter_mut().for_each(|pin| Node::each_video(std::slice::from_mut(&mut pin.node), f));
+        }
+    }
+
+    /// Calls `f` with everything that lies on a video in here.
+    pub fn each_pin<'a>(&'a self, f: &mut dyn FnMut(&'a Reel, &'a Pin)) {
+        if let Shape::Video(reel) = &self.shape {
+            self.pins.iter().for_each(|pin| f(reel, pin));
+        }
+        self.inside().for_each(|node| node.each_pin(f));
     }
 
     /// Calls `f` with every moving picture in here.

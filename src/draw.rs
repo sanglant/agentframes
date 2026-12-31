@@ -17,10 +17,14 @@ use skia_safe::{
     Path as SkPath, PathMeasure, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode, Typeface,
 };
 
+use crate::effects::rows::{self, Beyond, Reader};
 use crate::effects::{self, Field};
 use crate::live::Kept;
-use crate::model::{Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Reel, Shadow, Shape, Span, State, Stroke, Tip, View};
+use crate::model::{
+    Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Pin, Reel, Shadow, Shape, Span, State, Stroke, Tip, View,
+};
 use crate::passage;
+use crate::plane::{is_flat, sides, Quad, Sheet};
 use crate::stencil;
 
 /// The longest side of a picture, a film or a surface drawn ahead.
@@ -1274,6 +1278,127 @@ fn resting(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect, pa
     canvas.restore();
 }
 
+/// The frame of a video that shows at this moment.
+fn filmed(canvas: &Canvas, assets: &Assets, reel: &Reel, r: Rect, t: f64) {
+    let reels = assets.reels.borrow();
+    let Some(image) = reels.get(&reel_key(reel)) else { return };
+    let m = canvas.local_to_device_as_3x3();
+    // The picture is that of a whole frame, also while it is painted at several times.
+    if let Some(view) = reel.view(assets.frame.get().unwrap_or(t), assets.fps) {
+        return steered(canvas, image, r, view);
+    }
+    let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
+    // One to one it is copied. Everything else that is not turned is made by loops of our own, which are several times faster.
+    let (kx, ky) = (m.scale_x() * r.width() / w, m.scale_y() * r.height() / h);
+    let is_copied = (kx - 1.0).abs().max((ky - 1.0).abs()) < 1e-4;
+    if m.is_scale_translate() && kx > 0.0 && ky > 0.0 && !is_copied && r.width() > 0.0 && r.height() > 0.0 {
+        return steered(canvas, image, r, View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 });
+    }
+    let part = Rect::from_xywh(x, y, w, h);
+    let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < w * 0.99;
+    let sampling = if shrinks {
+        SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
+    } else {
+        SamplingOptions::from(CubicResampler::catmull_rom())
+    };
+    canvas.draw_image_rect_with_sampling_options(image, Some((&part, SrcRectConstraint::Strict)), r, sampling, &Paint::default());
+}
+
+/// Where the corners of a surface in the picture of a video are in its box `r`.
+fn on_video(reel: &Reel, r: Rect, corners: [[f32; 2]; 4], t: f64, fps: f64) -> Quad {
+    let (wide, high) = (reel.size.0 as f32, reel.size.1 as f32);
+    let View { x, y, w, h, turn } = reel.view(t, fps).unwrap_or_else(|| {
+        let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, wide, high));
+        View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 }
+    });
+    let (sin, cos) = turn.to_radians().sin_cos();
+    corners.map(|corner| {
+        let (dx, dy) = (corner[0] * wide - x, corner[1] * high - y);
+        let own = [(dx * cos + dy * sin) / w * r.width(), (dy * cos - dx * sin) / h * r.height()];
+        [f64::from(r.center_x() + own[0]), f64::from(r.center_y() + own[1])]
+    })
+}
+
+/// Lays something on a surface in the picture of a video, which fills `r`. It is painted flat, as large as it is seen where it is
+/// nearest, and then read from there in perspective: so everything a node can do works, and one that rests is painted once.
+fn lay(canvas: &Canvas, assets: &Assets, pin: &Pin, reel: &Reel, r: Rect, t: f64) {
+    /// More pixels than this would cost more than anybody sees.
+    const MOST: f32 = (1 << 24) as f32;
+    // The picture is that of a whole frame, also while it is painted at several times.
+    let moment = assets.frame.get().unwrap_or(t);
+    let spot = pin.spots.get(reel.nth(moment, assets.fps).min(pin.spots.len().saturating_sub(1)));
+    let Some(corners) = spot.copied().flatten() else { return };
+    let ctm = canvas.local_to_device_as_3x3();
+    let device = on_video(reel, r, corners, moment, assets.fps).map(|[x, y]| {
+        let at = ctm.map_point((x as f32, y as f32));
+        [f64::from(at.x), f64::from(at.y)]
+    });
+    let Some(onto) = Sheet::from_box(pin.area.map(f64::from), device) else { return };
+    // What reaches beyond the surface is on its plane too, but not so far that it would be beside the eye.
+    let [x, y, w, h] = pin.area;
+    let area = Rect::from_xywh(x, y, w, h);
+    let mut room = bounds(&pin.node, t, &Matrix::default()).with_outset((1.0, 1.0));
+    let corners_of = |room: Rect| {
+        let mut corners = [[0.0; 2]; 4];
+        for (to, from) in
+            corners.iter_mut().zip([(room.left, room.top), (room.right, room.top), (room.right, room.bottom), (room.left, room.bottom)])
+        {
+            *to = onto.at([from.0.into(), from.1.into()])?;
+        }
+        is_flat(&corners).then_some(corners)
+    };
+    if room.is_empty() || !room.intersect(area.with_outset((w, h))) {
+        return;
+    }
+    let mut seen = corners_of(room);
+    if seen.is_none() && room.intersect(area) {
+        seen = corners_of(room);
+    }
+    let Some(seen) = seen else { return };
+    let [top, low, left, right] = sides(&seen).map(|side| side as f32);
+    let k = (top.max(low) / room.width()).max(left.max(right) / room.height());
+    let is_still = pin.node.is_static();
+    // In a few sizes only, so that it need not be painted again while the camera comes closer.
+    let k = if is_still { 2f32.powf((k.max(1e-3).log2() * 2.0).ceil() / 2.0) } else { k };
+    let k = k.min((MOST / (room.width() * room.height())).sqrt()).min(LARGEST / room.width().max(room.height()));
+    let size = ((room.width() * k).ceil() as i32, (room.height() * k).ceil() as i32);
+    let (across, down) = ([0, 1, 2, 3].map(|i| seen[i][0] as f32), [0, 1, 2, 3].map(|i| seen[i][1] as f32));
+    let least = |all: [f32; 4]| all.into_iter().fold(f32::INFINITY, f32::min);
+    let most = |all: [f32; 4]| all.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let whole: IRect = Rect::new(least(across), least(down), most(across), most(down)).round_out();
+    let part = canvas.device_clip_bounds().and_then(|clip| IRect::intersect(&clip, &whole)).filter(|part| !part.is_empty());
+    let (Some(part), true) = (part, size.0 > 0 && size.1 > 0) else { return };
+    let mut to = Matrix::scale((k, k));
+    to.pre_translate((-room.left, -room.top));
+    let key = format!("pin {k} {room:?} {}", serde_json::to_string(&pin.node).expect("nodes are plain data"));
+    let flat = assets.finished(key, Some(t).filter(|_| !is_still), || {
+        let mut surface = surfaces::raster_n32_premul(size)?;
+        surface.canvas().concat(&to);
+        draw(surface.canvas(), assets, &pin.node, t);
+        rows::readable(&surface.image_snapshot())
+    });
+    let to_flat = Sheet([[k.into(), 0.0, f64::from(-room.left * k)], [0.0, k.into(), f64::from(-room.top * k)], [0.0, 0.0, 1.0]]);
+    let (Some(flat), Some(back)) = (flat, onto.inverse().map(|back| back.then(to_flat))) else { return };
+    let Some(mut reader) = Reader::new(&flat, Beyond::Nothing, part.width()) else { return };
+    // On the far side of the horizon, everything has the other sign.
+    let front = back.0[2].iter().zip([seen[0][0], seen[0][1], 1.0]).map(|(a, b)| a * b).sum::<f64>().signum();
+    let place = |_: usize, xs: &mut [f32], ys: &mut [f32]| {
+        for (x, y) in xs.iter_mut().zip(ys) {
+            let (dx, dy) = (f64::from(*x) + f64::from(part.left), f64::from(*y) + f64::from(part.top));
+            let [u, v, depth] = back.0.map(|[a, b, c]| a * dx + b * dy + c);
+            (*x, *y) = if depth * front > 1e-12 { ((u / depth) as f32, (v / depth) as f32) } else { (-1e4, -1e4) };
+        }
+    };
+    let Some(image) = rows::written([part.width(), part.height()], false, |y, row| reader.row(y, row, place)) else { return };
+    let mut paint = Paint::default();
+    paint.set_blend_mode(blend_of(&pin.node).map_or(BlendMode::SrcOver, mode));
+    canvas.save();
+    canvas.clip_rect(r, None, true);
+    canvas.reset_matrix();
+    canvas.draw_image(image, (part.left, part.top), Some(&paint));
+    canvas.restore();
+}
+
 fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
     let r = Rect::from_xywh(node.x, node.y, node.w, node.h);
     match &node.shape {
@@ -1391,30 +1516,11 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             Some(line) => outlined(canvas, assets, src, r, line),
             None => picture(canvas, assets, src, r, r),
         },
-        Shape::Video(reel) => {
-            let reels = assets.reels.borrow();
-            let Some(image) = reels.get(&reel_key(reel)).filter(|_| reel.shows(t)) else { return };
-            let m = canvas.local_to_device_as_3x3();
-            // The picture is that of a whole frame, also while it is painted at several times.
-            if let Some(view) = reel.view(assets.frame.get().unwrap_or(t), assets.fps) {
-                return steered(canvas, image, r, view);
-            }
-            let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
-            // One to one it is copied. Everything else that is not turned is made by loops of our own, which are several times faster.
-            let (kx, ky) = (m.scale_x() * r.width() / w, m.scale_y() * r.height() / h);
-            let is_copied = (kx - 1.0).abs().max((ky - 1.0).abs()) < 1e-4;
-            if m.is_scale_translate() && kx > 0.0 && ky > 0.0 && !is_copied && r.width() > 0.0 && r.height() > 0.0 {
-                return steered(canvas, image, r, View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 });
-            }
-            let part = Rect::from_xywh(x, y, w, h);
-            let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < w * 0.99;
-            let sampling = if shrinks {
-                SamplingOptions::new(FilterMode::Linear, MipmapMode::Linear)
-            } else {
-                SamplingOptions::from(CubicResampler::catmull_rom())
-            };
-            canvas.draw_image_rect_with_sampling_options(image, Some((&part, SrcRectConstraint::Strict)), r, sampling, &Paint::default());
+        Shape::Video(reel) if reel.shows(t) => {
+            filmed(canvas, assets, reel, r, t);
+            node.pins.iter().for_each(|pin| lay(canvas, assets, pin, reel, r, t));
         }
+        Shape::Video(_) => {}
         Shape::Passage { how, before, after } => pass(canvas, assets, how, [before, after], r, node.at(t).drawn, t),
         Shape::Svg { src } => {
             resting(canvas, assets, src, r, r, |c| {

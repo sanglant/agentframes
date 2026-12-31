@@ -305,9 +305,10 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "look",
-            "A frame of a video or picture as it was recorded, with a scale of shares along its edges, and the boxes of the faces in it: what a `focus` that follows a face, or a `box` around any other thing, is written from.",
+            "A frame of a video or picture as it was recorded, with a scale of shares along its edges, and the boxes of the faces in it: what a `focus` that follows a face, a `box` around any other thing, and the `corners` of a surface for a `pin` are written from.",
             json!({ "file": { "type": "string", "description": "Path in the film's folder, such as assets/talk.mp4" },
-                "at": { "type": "number", "description": "Second of the file; 0 without it" } }),
+                "at": { "type": "number", "description": "Second of the file; 0 without it" },
+                "area": { "type": "array", "items": { "type": "number" }, "description": "Only this part, enlarged and with a finer scale: [x, y, w, h] in shares of the picture. Look at each corner of a surface like this" } }),
             &["file"],
             true,
         ),
@@ -468,8 +469,10 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         }
         "listen" => app::listen(&dir, word("file").context("`file` is missing")?)?,
         "look" => {
-            let (told, picture) =
-                app::looked(&dir, word("file").context("`file` is missing")?, arguments["at"].as_f64().unwrap_or(0.0), WIDTH)?;
+            let part = Some(&arguments["area"]).filter(|area| !area.is_null()).map(|area| serde_json::from_value::<[f64; 4]>(area.clone()));
+            let part = part.transpose().context("`area` is [x, y, w, h] in shares of the picture")?;
+            let at = arguments["at"].as_f64().unwrap_or(0.0);
+            let (told, picture) = app::looked(&dir, word("file").context("`file` is missing")?, at, WIDTH, part)?;
             return Ok(vec![text(&told), json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" })]);
         }
         "tighten" => {

@@ -1,11 +1,11 @@
 ---
-refs: ["src/vision/mod.rs", "src/vision/motion.rs", "src/vision/face.rs", "src/project/steer.rs", "src/project/media.rs#views"]
+refs: ["src/vision/mod.rs", "src/vision/motion.rs", "src/vision/face.rs", "src/vision/surface.rs", "src/project/steer.rs", "src/project/pin.rs", "src/project/media.rs#views", "src/draw.rs#lay"]
 tags: []
 ---
 
 # Looking at videos
 
-Scope: How faces and things are followed and a camera is stabilized, and what keeps the crop on the right frame.
+Scope: How faces, things and flat surfaces are followed and a camera is stabilized, and what keeps the crop on the right frame.
 
 ## Decisions
 
@@ -22,8 +22,17 @@ Scope: How faces and things are followed and a camera is stabilized, and what ke
 - New frames for slow motion are made by `vision/flow.rs` and not by ffmpeg's `minterpolate`: that runs on one core and needed 2.4 s for every source frame of 2592x1080, about nine times as much, and showed ghosts around fast things.
 - A sound at another speed is made by `project/stretch.rs`, which pins strikes to their place, because the filters of ffmpeg move them by 8 to 60 ms and take no ramps.
 
+- A surface (`vision/surface.rs`) is compared with how it looked where it was marked, never with the frame before, so nothing drifts. The `Tracker` of a thing goes ahead of it, because it finds things again but knows no perspective. A look also has a rim of three cells around the surface: an empty board is known by its edges alone.
+- How strongly the last place of a surface pulls (`surface::LOOSE`) grows with what the picture leaves unexplained. Without that, the hidden corners of a board fly off while somebody stands before it.
+- What is pinned belongs to the node of the video (`Node::pins`) and not to a layer of its own. So crop, focus, camera, motion, masks and transitions of the video apply to it without knowing about it. `Painter::lay_pins` puts it there after all elements are painted, because it may be listed before or after its video.
+- Its corners are kept in shares of the recording and mapped at the moment of drawing (`draw::on_video`), so one way of following serves every crop and size.
+- It is painted flat and then read in perspective by our own loops (`draw::lay`), instead of giving Skia a canvas in perspective: effects, shadows, blurs and kept pictures all ask the canvas for one scale, which there is none of in perspective. What rests is painted once, in steps of √2 in size.
+
 ## Gotchas
 
+- A surface seen from one side only does not tell its proportions for sure (`plane::proportions`): a wide board close by looks as a narrow one farther away through another lens. In a strong perspective in both directions they are exact.
+- Reading the frames takes several times as long as following a surface in them, so its grey frames stay in memory (`vision::remembered`), up to a length: whoever corrects a corner in the editor waits about a second and not for the whole recording again.
+- A clip on which something is pinned is drawn and not copied (`Painter::held`).
 - `vision::camera` counts a frame without a known move as a cut only if the pictures differ. A black picture that goes on, or somebody before an empty wall, says nothing about the camera.
 - Several places may want different frames of one video at once (`live::frame`). A reader that somebody waits for must not make room for another one: on a slow computer they replaced each other until the memory was full.
 

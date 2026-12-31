@@ -22,7 +22,7 @@ agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
 agentframes listen <project> <file>
-agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]
+agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow] [--output NAME]
@@ -190,7 +190,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "note" => &["--scene", "--element", "--clip", "--at", "--to", "--remove"],
         "answer" => &["--open"],
         "open" => &["--port"],
-        "look" => &["--at", "-o"],
+        "look" => &["--at", "--area", "-o"],
         "tighten" => &["--pause"],
         "beats" => &["--every", "--output"],
         "velocity" => &["--track", "--slow", "--every", "--frames", "--output"],
@@ -261,7 +261,9 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "listen" => app::listen(dir, args.nth(1, "the file")?)?,
         "look" => {
             let (file, at) = (args.nth(1, "the file")?, args.number("--at")?.unwrap_or(0.0));
-            let (mut told, picture) = app::looked(dir, file, at, 1920)?;
+            let part = args.get("--area").map(|area| serde_json::from_str::<[f64; 4]>(&format!("[{area}]")));
+            let Ok(part) = part.transpose() else { return usage("--area is x,y,w,h in shares of the picture, such as 0.3,0.2,0.1,0.1") };
+            let (mut told, picture) = app::looked(dir, file, at, 1920, part)?;
             if let Some(out) = args.get("-o") {
                 std::fs::write(out, picture).with_context(|| out.to_string())?;
                 told["picture"] = json!(out);

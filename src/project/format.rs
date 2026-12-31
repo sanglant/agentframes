@@ -10,6 +10,7 @@ use super::check::Finding;
 use super::cutout::{Cutout, CutoutParts, Subject};
 use super::focus::{Focus, OnParts, ShotParts, Steady};
 use super::pace::{Point, Speed, SpeedParts};
+use super::pin::Pin;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::variant::{check_only, Names};
@@ -925,8 +926,10 @@ impl Kind {
             "blend",
             "mask",
             "motion_blur",
+            "pin",
         ];
-        shared.contains(&property) && !(self == Kind::Cover && ["effects", "blend", "mask"].contains(&property)) || own.contains(&property)
+        shared.contains(&property) && !(self == Kind::Cover && ["effects", "blend", "mask", "pin"].contains(&property))
+            || own.contains(&property)
     }
 }
 
@@ -1062,6 +1065,9 @@ pub struct Element {
     /// Instead of the script's.
     #[serde(default)]
     pub motion_blur: Option<f64>,
+    /// The surface in a video on which it lies.
+    #[serde(default)]
+    pub pin: Option<Pin>,
 }
 
 /// Where an element is seen.
@@ -1244,7 +1250,7 @@ macro_rules! changeable {
 }
 
 changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in speed focus stabilize cutout sound look outline field style color align valign
-    max_lines max_chars content row column items r#where gap states motion effects blend mask motion_blur);
+    max_lines max_chars content row column items r#where gap states motion effects blend mask motion_blur pin);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Size {
@@ -1734,6 +1740,7 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         camera::View,
         Point,
         CutoutParts,
+        Pin,
         Rules,
         Format,
         Pads,
@@ -1860,6 +1867,9 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
     }
     for (message, fix) in element.cutout.iter().flat_map(Cutout::faults) {
         found.push(at.key("cutout").error("out-of-range", message, Some(fix.into())));
+    }
+    for (message, fix) in element.pin.iter().flat_map(Pin::faults) {
+        found.push(at.key("pin").error("out-of-range", message, Some(fix.into())));
     }
     for (message, fix) in element.speed.iter().flat_map(Speed::faults) {
         found.push(at.key("speed").error("out-of-range", message, Some(fix.into())));

@@ -123,10 +123,10 @@ impl Exact {
 const PAD: usize = 24;
 const LEVELS: usize = 7;
 /// Levels hold 16 steps for each step of grey, so that nothing is lost by softening.
-const STEP: f32 = 16.0;
+pub(super) const STEP: f32 = 16.0;
 
 #[derive(Debug)]
-struct Level {
+pub(super) struct Level {
     w: usize,
     h: usize,
     long: usize,
@@ -165,7 +165,7 @@ impl Pyramid {
     }
 
     /// The level whose pixels come nearest to `step` pixels of the frame, and how many of these one of its pixels is.
-    fn level_for(&self, step: f64) -> (&Level, f64) {
+    pub(super) fn level_for(&self, step: f64) -> (&Level, f64) {
         let (mut at, mut size) = (0, 1.0);
         while at + 1 < self.levels.len() && step > size * std::f64::consts::SQRT_2 {
             (at, size) = (at + 1, size * 2.0);
@@ -199,9 +199,15 @@ impl Level {
         }
     }
 
+    /// Whether a place lies in the picture.
+    #[inline(always)]
+    pub(super) fn has(&self, [x, y]: [f64; 2]) -> bool {
+        x >= 0.0 && y >= 0.0 && x <= (self.w - 1) as f64 && y <= (self.h - 1) as f64
+    }
+
     /// The value between four pixels. A place far outside gets the edge.
     #[inline(always)]
-    fn at(&self, x: f32, y: f32) -> f32 {
+    pub(super) fn at(&self, x: f32, y: f32) -> f32 {
         let x = (x + PAD as f32).max(0.0).min((self.w + 2 * PAD - 2) as f32);
         let y = (y + PAD as f32).max(0.0).min((self.h + 2 * PAD - 2) as f32);
         let (left, top) = (x as usize, y as usize);
@@ -1734,10 +1740,10 @@ fn judge(layer: &Layer, blocks: &[Block], sums: &[Sums], order: &mut Vec<f32>) -
     (good / all, best)
 }
 
-/// Solves four equations whose matrix is the same on both sides of its diagonal; only the upper half is read.
-fn solve(matrix: [[f64; 4]; 4], right: [f64; 4]) -> Option<[f64; 4]> {
-    let mut low = [[0.0f64; 4]; 4];
-    for row in 0..4 {
+/// Solves equations whose matrix is the same on both sides of its diagonal; only the upper half is read.
+pub(super) fn solve<const N: usize>(matrix: [[f64; N]; N], right: [f64; N]) -> Option<[f64; N]> {
+    let mut low = [[0.0f64; N]; N];
+    for row in 0..N {
         for col in 0..=row {
             let sum: f64 = (0..col).map(|i| low[row][i] * low[col][i]).sum();
             let rest = matrix[col][row] - sum;
@@ -1752,23 +1758,23 @@ fn solve(matrix: [[f64; 4]; 4], right: [f64; 4]) -> Option<[f64; 4]> {
         }
     }
     let mut out = right;
-    for row in 0..4 {
+    for row in 0..N {
         let sum: f64 = (0..row).map(|i| low[row][i] * out[i]).sum();
         out[row] = (out[row] - sum) / low[row][row];
     }
-    for row in (0..4).rev() {
-        let sum: f64 = (row + 1..4).map(|i| low[i][row] * out[i]).sum();
+    for row in (0..N).rev() {
+        let sum: f64 = (row + 1..N).map(|i| low[i][row] * out[i]).sum();
         out[row] = (out[row] - sum) / low[row][row];
     }
     out.iter().all(|value| value.is_finite()).then_some(out)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Soft spots without an end, always the same for one `kind`: a picture that can be read at any place.
-    fn spots(kind: u32, x: f64, y: f64) -> f64 {
+    pub fn spots(kind: u32, x: f64, y: f64) -> f64 {
         let corner = |x: i64, y: i64| {
             let mixed = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32).wrapping_mul(0x85eb_ca77) ^ kind.wrapping_mul(0xc2b2_ae3d);
             let mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x2c1b_3c6d);
@@ -1784,7 +1790,7 @@ mod tests {
         30.0 + 130.0 * layer(x / 17.0, y / 17.0) + 65.0 * layer(x / 6.0 + 9.5, y / 6.0 + 4.5)
     }
 
-    fn picture(w: usize, h: usize, value: impl Fn(f64, f64) -> f64) -> Pyramid {
+    pub fn picture(w: usize, h: usize, value: impl Fn(f64, f64) -> f64) -> Pyramid {
         let px = (0..w * h).map(|i| value((i % w) as f64, (i / w) as f64).round().clamp(0.0, 255.0) as u8).collect();
         Pyramid::new(&Grey { w, h, px })
     }

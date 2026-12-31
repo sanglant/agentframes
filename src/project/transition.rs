@@ -270,6 +270,7 @@ pub fn units(placed: &[Placed]) -> Vec<Placed> {
             && own.effects.is_empty()
             && own.blend.is_none()
             && own.mask.is_none()
+            && own.pin.is_none()
             && (own.shadow.is_none() || own.kind == Kind::Rect);
         match own.kind {
             Kind::Group | Kind::Repeat if is_plain => all.extend(units(&element.children)),
@@ -283,8 +284,9 @@ pub fn units(placed: &[Placed]) -> Vec<Placed> {
     all
 }
 
-/// Ids of the elements that a morph takes from one scene to the next.
+/// Ids of the elements that a morph takes from one scene to the next. What lies on a surface of a video belongs to that.
 pub fn carried(before: &[Placed], after: &[Placed]) -> Vec<String> {
+    let units = |placed: &[Placed]| units(placed).into_iter().filter(|unit| unit.element.pin.is_none()).collect::<Vec<_>>();
     let before = units(before);
     units(after).into_iter().filter(|new| before.iter().any(|old| is_same(old, new))).map(|new| new.id).collect()
 }
@@ -347,6 +349,7 @@ pub fn shift(nodes: &mut [Node], seconds: f64) {
         if let Some(mask) = &mut node.mask {
             shift(std::slice::from_mut(&mut mask.node), seconds);
         }
+        node.pins.iter_mut().for_each(|pin| shift(std::slice::from_mut(&mut pin.node), seconds));
         match &mut node.shape {
             Shape::Group { children } => shift(children, seconds),
             Shape::Passage { before, after, .. } => [before, after].into_iter().for_each(|side| shift(side, seconds)),

@@ -349,7 +349,8 @@ fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
 
 /// Text that reaches out of the picture, and anything else that lies wholly outside. Judged without motion, so at rest.
 fn outside(placed: &[Placed], film: Rect, site: Site, found: &mut Vec<Finding>) {
-    for element in placed {
+    // What is pinned lies on its surface, wherever it stands itself.
+    for element in placed.iter().filter(|element| element.element.pin.is_none()) {
         let rect = element.rect;
         let is_drawn = !matches!(element.element.kind, Kind::Group | Kind::Repeat | Kind::Captions);
         let is_gone = rect.x >= film.w || rect.y >= film.h || rect.x + rect.w <= 0.0 || rect.y + rect.h <= 0.0;
@@ -401,6 +402,9 @@ fn contrast(placed: &[Placed], template: &Template, site: Site, found: &mut Vec<
 fn look<'a>(placed: &'a [Placed], is_still: bool, grounds: &mut Vec<Ground>, text: &mut dyn FnMut(&'a Placed, &[Ground])) {
     for element in placed {
         let own = &element.element;
+        // On a surface in a video nobody knows what lies below.
+        let mut nothing = Vec::new();
+        let grounds = if own.pin.is_some() { &mut nothing } else { &mut *grounds };
         let is_still = is_still && own.motion.is_empty() && own.opacity.is_none_or(|n| n >= 1.0) && element.item.is_none();
         match own.kind {
             Kind::Text => text(element, grounds),

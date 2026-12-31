@@ -29,7 +29,9 @@ function markEnded(box, scene) {
 }
 const itemOfBox = box => box.source === "film" ? ofFilm(box.id) : ofScene(S.boxes.scene, box.id, box.source);
 const boxOf = item => item?.kind === "element" ? S.boxes.all.find(box => box.id === item.id && (box.source === "film") === (item.source === "film")) : null;
-const boxForPick = () => S.pick && (S.pick.source === "film" || S.pick.scene === S.boxes.scene) ? boxOf(S.pick) : null;
+/** What lies on a surface in a video is not where it stands itself, and nor is what it holds, so it has no box to work on. */
+const isLaid = box => !!box && [box, ...aroundOf(box)].some(one => isObject(read(itemOfBox(one), "pin")));
+const boxForPick = () => { const box = S.pick && (S.pick.source === "film" || S.pick.scene === S.boxes.scene) ? boxOf(S.pick) : null; return isLaid(box) ? null : box; };
 const parentOf = box => box.parent == null ? null : S.boxes.all[box.parent];
 const aroundOf = box => { const chain = []; for (let next = parentOf(box); next; next = parentOf(next)) chain.push(next); return chain; };
 
@@ -425,6 +427,7 @@ function viewUnseen() {
   const box = boxForPick();
   if (box?.seen) return null;
   const { begin, stop } = timesOfItem(item), isNow = S.t >= begin - 1e-6 && S.t < stop - 1e-6;
+  if (isNow && isLaid(boxOf(item))) return null;
   if (read(item, "hidden") === true) return h("div", { key: "unseen", class: "badge act" }, `${item.id} is hidden.`, h("button", { onclick: () => act(() => writes(item, { hidden: undefined }), "Show") }, "Show it"));
   if (isNow || !(stop > begin)) return h("div", { key: "unseen", class: "badge" }, `${item.id} cannot be seen at this moment.`);
   return h("div", { key: "unseen", class: "badge act" }, `${item.id} shows from ${clock(begin)} to ${clock(stop)}.`, h("button", { onclick: () => seek(Math.min(begin + 0.5, (begin + stop) / 2), true) }, "Go there"));
