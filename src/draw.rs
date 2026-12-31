@@ -1390,6 +1390,12 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
                 return steered(canvas, image, r, view);
             }
             let (x, y, w, h) = reel.crop.unwrap_or((0.0, 0.0, image.width() as f32, image.height() as f32));
+            // One to one it is copied. Everything else that is not turned is made by loops of our own, which are several times faster.
+            let (kx, ky) = (m.scale_x() * r.width() / w, m.scale_y() * r.height() / h);
+            let is_copied = (kx - 1.0).abs().max((ky - 1.0).abs()) < 1e-4;
+            if m.is_scale_translate() && kx > 0.0 && ky > 0.0 && !is_copied && r.width() > 0.0 && r.height() > 0.0 {
+                return steered(canvas, image, r, View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 });
+            }
             let part = Rect::from_xywh(x, y, w, h);
             let shrinks = m.scale_x().hypot(m.skew_y()) * r.width() < w * 0.99;
             let sampling = if shrinks {
