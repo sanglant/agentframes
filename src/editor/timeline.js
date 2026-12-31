@@ -4,7 +4,7 @@
 
 let LABEL = 244;
 const RULER = 24, TALL = 36, LOW = 24;
-const KIND_ICON = { text: "text", image: "image", svg: "image", video: "video", rect: "rect", clip: "video", group: "group", repeat: "group", captions: "caption", path: "shape", radials: "rect", ellipse: "ellipse", cover: "cover" };
+const KIND_ICON = { text: "text", image: "image", svg: "image", video: "video", rect: "rect", clip: "video", group: "group", repeat: "group", captions: "caption", path: "shape", radials: "rect", ellipse: "ellipse", cover: "cover", adjust: "effect" };
 
 const room = () => Math.max(200, S.view.w - LABEL);
 const fitZoom = () => (room() - 28) / Math.max(total(), 0.1);
@@ -206,6 +206,7 @@ function dragElement(e, item, edge) {
       if (others.length) {
         const by = clamp(next.from - begin, Math.max(start - begin, ...others.map(({ now }) => now.start - now.begin)), Math.min(end - stop + (isOpen ? stop - begin - frame : 0), ...others.map(({ now }) => now.end - now.stop)));
         next = { from: begin + by, to: isOpen ? stop : stop + by };
+        tryLive(() => [[item, now], ...others.map(({ other, now }) => [other, now])].flatMap(([one, now]) => moveOps(one, { from: now.begin + by, to: now.stop + by }, now)));
         S.live = { bars: Object.fromEntries([[key, next], ...others.map(({ other, now }) => [barKey(other), { from: now.begin + by, to: now.to == null ? now.stop : now.stop + by }])]), guide, tip: `${others.length + 1} layers, ${by >= 0 ? "+" : "−"}${Math.abs(by).toFixed(2)} s` };
         return paint();
       }
@@ -216,13 +217,16 @@ function dragElement(e, item, edge) {
       note = target ? `into scene ${target}` : leaves ? "over the film" : item.source === "film" && spot?.section === "scene" ? `into scene ${spot.scene}` : isAlways ? "shows all the time; drag an end to change that" : "";
       S.live = { bars: { [key]: next }, lift: { key, dy }, guide, layer: spot && { y: spot.y }, tip: `${isAlways ? "" : `${short(next.from)} – ${short(next.to)}`}${note ? `${isAlways ? "" : ", "}${note}` : ""}` };
       S.live.at = { x: e.clientX - box.left, y: e.clientY - box.top };
+      const above = spot?.section === "film" || spot?.section === "scene" ? spot.above : undefined;
+      if (!isAlways || spot) tryLive(target ? () => intoScene(item, target, next, spot?.section === "scene" && spot.scene === target ? above : undefined) : leaves ? () => toFilm(item, { ...next, above: spot?.section === "film" ? above : undefined })
+        : item.source === "film" && spot?.section === "scene" ? () => { const home = lineSceneAt(clamp(spot.t, next.from, next.to - frame)); return toScene(item, home.id, { ...next, above: home.id === spot.scene ? above : undefined }); } : () => [...(isAlways ? [] : moveOps(item, next, now)), ...(above !== undefined && above !== item.id ? layerOps(item, above) : [])]);
       paint();
     },
     end: () => {
       if (S.live) { delete S.live.lift; delete S.live.layer; delete S.live.guide; delete S.live.tip; }
       const isMoved = Math.abs(next.from - begin) > 1e-3 || Math.abs(next.to - stop) > 1e-3;
       if (edge) return isMoved ? tryTo(() => trimOps(item, edge, next[edge], now, inAt), "Trim", null, base).then(done => done || (S.live = null)) : endLive(false);
-      if (others.length) return isMoved ? tryTo(() => [[item, now, next], ...others.map(({ other, now }) => [other, now, { from: now.begin + next.from - begin, to: now.stop + next.from - begin }])].flatMap(([one, now, next]) => moveOps(one, next, now)), `Move ${others.length + 1} layers`, null, base) : (S.live = null);
+      if (others.length) return isMoved ? tryTo(() => [[item, now, next], ...others.map(({ other, now }) => [other, now, { from: now.begin + next.from - begin, to: now.stop + next.from - begin }])].flatMap(([one, now, next]) => moveOps(one, next, now)), `Move ${others.length + 1} layers`, null, base) : (S.live = null, endLive(false));
       if (target) return tryTo(() => intoScene(item, target, next, spot?.section === "scene" && spot.scene === target ? spot.above : undefined), "Move into another scene", () => choose(ofScene(target, item.id)), base);
       if (item.source !== "film" && !isLayout && (spot?.section === "film" || next.from < start - 1e-3 || next.to > end + 1e-3))
         return tryTo(() => toFilm(item, { ...next, above: spot?.section === "film" ? spot.above : undefined }), "Show it over the film", () => choose(ofFilm(item.id)), base);
@@ -232,7 +236,7 @@ function dragElement(e, item, edge) {
       }
       choose(item);
       const stack = stackOf(item), place = stack[stack.indexOf(item.id) - 1] ?? null, isLayered = spot && (item.source === "film" || spot.scene === item.scene) && spot.above !== undefined && spot.above !== item.id && spot.above !== place;
-      if (!isMoved && !isLayered) { S.live = null; return; }
+      if (!isMoved && !isLayered) { S.live = null; return endLive(false); }
       tryTo(() => [...(isMoved ? moveOps(item, next, now) : []), ...(isLayered ? layerOps(item, spot.above) : [])], isLayered ? "Change the layer" : "Move", null, base);
     },
   });
@@ -243,9 +247,10 @@ function intoScene(item, scene, { from, to }, above) {
   if (elementIn(sceneOf(scene).elements, item.id) || elementIn(S.film.template.layouts?.[pick(sceneOf(scene).layout)]?.elements, item.id)) throw new Error(`${scene} has a ${item.id} already. Rename one of them first.`);
   if (from - home.from > 1e-3) element.from = ms(from - home.from); else delete element.from;
   if (home.to - to > 1e-3 && now.to != null || element.to != null) element.to = ms(to - home.from);
+  shiftFx(element, now.start - home.from + from - now.begin);
   return [...unfollow(item.scene, item.id), ...forgetViews([item]), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` }, { op: "insert", path: `script/scenes/${scene}/elements`, value: { ...(after && { after }), element }, ...(before && { before }) }];
 }
-const moveOps = (item, { from, to }, now) => writes(item, { from: from - now.start < 1e-3 && now.from == null ? undefined : ms(from - now.start), ...(now.to != null && { to: ms(to - now.start) }) });
+const moveOps = (item, { from, to }, now) => writes(item, { from: from - now.start < 1e-3 && now.from == null ? undefined : ms(from - now.start), ...(now.to != null && { to: ms(to - now.start) }), ...movedFx(item, from - now.begin) });
 function trimOps(item, edge, t, now = timesOfItem(item), inAt = read(item, "in") ?? 0) {
   const isVideo = read(item, "kind") === "video";
   if (edge === "from") {
@@ -403,7 +408,8 @@ function dragScene(e, id) {
 
 /** Sets the start or the end of what is selected to the playhead. */
 function trimToPlayhead(edge) {
-  const item = S.pick, t = S.t;
+  const item = S.pick, t = S.t, effect = pickedFx();
+  if (effect) return trimFx(effect.item, effect.id, edge);
   if (!item) return toast("Select a layer, a clip or a sound first.");
   if (item.kind === "element") {
     const now = timesOfItem(item);
@@ -428,7 +434,7 @@ function trimToPlayhead(edge) {
 
 const slotsOf = scene => [...new Set([...allElements(S.film.template.layouts?.[pick(sceneOf(scene.id)?.layout)]?.elements), ...allElements(sceneOf(scene.id)?.elements)].filter(element => element.kind === "clip").map(element => element.id).concat(scene.clips.map(clip => clip.slot)))];
 
-function barView(item, bar, { label, title, height, tiles, wave, speed, onpointerdown, edges = ["from", "to"], isOpen, extra }) {
+function barView(item, bar, { label, title, height, tiles, wave, speed, onpointerdown, edges = ["from", "to"], isOpen, extra, fades }) {
   const pps = zoom(), lift = S.live?.lift?.key === barKey(item) ? S.live.lift.dy : 0, width = Math.max(3, (bar.to - bar.from) * pps), isOn = isPicked(item);
   return h("div", {
     key: barKey(item), class: "bar", role: "button", tabindex: "0", "aria-pressed": String(isOn), "aria-label": title, title: S.isDragging ? null : title, "data-kind": item.kind === "element" ? bar.kind : item.kind, "data-from": item.source, "data-on": isOn, "data-lift": !!lift,
@@ -438,25 +444,33 @@ function barView(item, bar, { label, title, height, tiles, wave, speed, onpointe
     oncontextmenu: e => { e.preventDefault(); e.stopPropagation(); if (!isPicked(item)) choose(item); openMenu(barEntries(item), e.clientX, e.clientY); },
   },
     tiles, wave, width > 34 && h("span", { key: "name", class: "name", translate: "no" }, h("span", { style: `left:${Math.max(0, S.view.x - bar.from * pps).toFixed(0)}px` }, label)), width > 72 && viewSpeedMark(speed),
-    width > 14 && edges.map(edge => h("b", { key: edge, class: `edge ${edge}`, "data-edge": edge })), viewPartOn(item, bar));
+    width > 14 && edges.map(edge => h("b", { key: edge, class: `edge ${edge}`, "data-edge": edge })), fades, viewPartOn(item, bar));
 }
 
 /** The menu of a bar. */
 function barEntries(item) {
   if (item.kind === "element") return layerEntries(item);
   if (item.kind === "voice") return [["Delete the voice", () => deleteItem(), "Del"], null, ["Note to the agent", () => noteOn(item), "C"]];
-  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Speed of a part…", () => partHere(item), "Ctrl drag"], ["Speed as a curve", () => openRate(item), "G"], null, ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"], null, ["Note to the agent", () => noteOn(item), "C"]];
+  return [["Split at the playhead", () => split(), "S"], ["Duplicate", () => copyItem(), "Ctrl D"], ["Delete", () => deleteItem(), "Del"], item.kind === "clip" && ["Delete and close the gap", () => closeGap(), "Shift Del"], item.kind === "clip" && assetOf(clipBar(item)?.src)?.has_sound && ["Cut pauses…", () => askPauses(item, document.querySelector('.bar[data-on="true"]').getBoundingClientRect())], null, item.kind === "clip" && ["Earlier", () => shiftClip(item, -1)], item.kind === "clip" && ["Later", () => shiftClip(item, 1)], ["Speed of a part…", () => partHere(item), "Ctrl drag"], ["Speed as a curve", () => openRate(item), "G"], item.kind === "clip" && fxItemOf(item) && ["Add an effect…", () => openGallery("effects", fxItemOf(item), { clip: item, span: "part" })], null, ["Start at the playhead", () => trimToPlayhead("from"), "["], ["End at the playhead", () => trimToPlayhead("to"), "]"], null, ["Note to the agent", () => noteOn(item), "C"]];
 }
 const sceneEntries = id => [["Split at the playhead", () => split(null), "S"], ["Duplicate", () => duplicate(id), "Ctrl D"], ["Delete the scene", () => remove(id), "Del"], null, ["Earlier", () => step(id, -1), "Alt ↑"], ["Later", () => step(id, 1), "Alt ↓"], null, ["Work area on this scene", () => { const time = timesOf(id); setArea(time.start, time.start + time.seconds); }], ["Zoom the timeline to it", () => { const time = timesOf(id); S.zoom = Math.min(LARGEST_ZOOM, (room() - 40) / time.seconds); draw(); $("lanes").scrollLeft = time.start * zoom() - 20; }], null, ["Note to the agent", () => beginNote(placeAt({ scene: id })), "C"]];
 
 function viewElementBar(item, bar, height) {
   const src = bar.src, isVideo = bar.kind === "video", speed = isVideo ? speedAt(item) : null, to = isVideo && src ? Math.min(bar.to, bar.from + leftIn(src, bar.in ?? 0, speed)) : bar.to, inner = height - 4;
+  if (bar.kind === "adjust") return viewLayerBar(item, bar, height);
   const from = { film: "Over the film", scene: `Only in scene ${item.scene}`, layout: "From the template" }[item.source];
   return barView(item, { ...bar, to }, {
     label: [bar.id, bar.text && h("em", null, ` ${bar.text}`)], height, title: `${bar.id} (${bar.kind}). ${from}. ${short(bar.from)} – ${short(to)}`,
     tiles: src && isPicture(bar.kind) && height > LOW && viewTiles(src, bar.kind, bar.in ?? 0, bar.from, to, inner, speed), speed,
     wave: isVideo && bar.sound != null && viewWave(src, bar.in ?? 0, to - bar.from, false, loudness(bar.sound), speed), onpointerdown: (e, edge) => dragElement(e, item, edge),
   });
+}
+
+/** The bar of a layer of effects: with the names of its effects, and with its fades. */
+function viewLayerBar(item, bar, height) {
+  const kinds = effectsOf(item).filter(effect => pick(effect.on) !== false).map(effect => kitName(effect.kind)), about = kinds.join(", ") || "no effect", isNamed = effectsOf(item).length === 1 && freeId(effectsOf(item)[0].kind, new Set()) === item.id.replace(/-\d+$/, "");
+  return barView(item, bar, { label: [icon("effect"), isNamed ? kinds[0] ?? item.id : [item.id, h("em", null, ` ${about}`)]], height, title: `${item.id}: ${about}. Changes what lies below it ${item.source === "film" ? "in the whole film" : `in scene ${item.scene}`}, ${short(bar.from)} – ${short(bar.to)}`,
+    onpointerdown: (e, edge) => dragElement(e, item, edge), fades: viewFades(layerTimes(item), (e, side) => dragLayerFade(e, item, side)) });
 }
 
 function lane(section, key, height, label, kids, props = {}) {
@@ -498,14 +512,15 @@ function viewTime() {
   // Lanes are made from the film as it is, so that they stay while a bar is dragged.
   const packs = new Map(S.line.scenes.map(scene => [scene.id, packBars(scene.elements)])), layers = Math.max(...[...packs.values()].map(all => all.length)), slots = Math.max(...line.scenes.map(scene => slotsOf(scene).length));
   const film = packBars(S.line.elements).toReversed().map(all => all.map(bar => line.elements.find(own => own.id === bar.id))), isTall = bar => isTallKind(bar?.kind);
-  const joins = (bars, make) => bars.slice(1).map((bar, i) => viewJoin(layerCut(make(bar), bars[i].id), Math.min(bar.to - bar.from, bars[i].to - bars[i].from) * pps));
+  const joins = (bars, make) => bars[0]?.kind === "adjust" ? [] : bars.slice(1).map((bar, i) => viewJoin(layerCut(make(bar), bars[i].id), Math.min(bar.to - bar.from, bars[i].to - bars[i].from) * pps));
   const cuts = line.scenes.slice(0, -1).map(scene => h("i", { key: `cut-${scene.id}`, class: "cutline", style: `left:${(scene.to * pps).toFixed(1)}px` }));
   // Below an open layer lie its values and what is in it. A layer that is selected opens by itself.
   const chosen = S.pick?.kind === "element" && isThere(S.pick) && barsTo(S.pick).length ? S.pick : null, path = chosen ? barsTo(chosen).map(bar => bar.id) : [];
+  const clipSlot = S.pick?.kind === "clip" ? fxItemOf() : null;
   const isOnWay = item => chosen && path.length > 1 && path.slice(0, -1).includes(item.id) && chosen.source === item.source && (chosen.scene ?? null) === (item.scene ?? null);
   const below = (item, bar, depth = 1) => {
     const state = laneState(item), isAround = isOnWay(item), kids = list(bar.inside).filter(kid => path.includes(kid.id) && isAround || ["all", "kids"].includes(state) && !kid.id.includes("/")).toReversed();
-    return [["all", "keys"].includes(state) && viewKeyRows(item, state === "all", depth), kids.map(kid => {
+    return [["all", "keys"].includes(state) && [viewFxRows(item, cuts, depth), viewKeyRows(item, state === "all", depth)], kids.map(kid => {
       const own = { ...item, id: kid.id }, lived = { ...kid, ...live?.bars?.[barKey(own)] };
       return [lane("keys", `inner-${barKey(own)}`, LOW, [viewTwisty(own), icon(KIND_ICON[kid.kind] ?? "rect"), h("span", { class: "cut grow", translate: "no" }, kid.id, kid.text && h("span", { class: "soft" }, ` ${kid.text}`))], [cuts, viewElementBar(own, lived, LOW)], { class: "lane inner", style: `height:${LOW}px;--depth:${depth}`, labelProps: { "data-on": isPicked(own), title: `${kid.id} is inside ${item.id}`, onclick: e => { if (e.target.closest("button")) return; S.inside = item.id; choose(own, { isKept: true }); } } }), below(own, kid, depth + 1)];
     })];
@@ -541,7 +556,7 @@ function viewTime() {
       return [lane("scene", `layer-${n}`, height, [laneNames(all, line).bar ? viewTwisty(ofScene(laneNames(all, line).scene.id, laneNames(all, line).bar.id, laneNames(all, line).bar.source)) : h("i", { class: "twisty" }), icon(KIND_ICON[laneNames(all, line).kind] ?? "layers"), h("span", { class: "cut grow", translate: "no", "data-other": !laneNames(all, line).isHere }, laneNames(all, line).text)], [cuts, all.map(([scene, bar]) => bar && viewElementBar(ofScene(scene.id, bar.id, bar.source), bar, height)), !live?.lift && line.scenes.map(scene => joins(list(packs.get(scene.id)?.[n]).map(own => scene.elements.find(bar => bar.id === own.id)), bar => ofScene(scene.id, bar.id, bar.source)))],
         { "data-n": n, "data-first": i === 0, labelProps: { title: `${laneNames(all, line).text}: in ${laneNames(all, line).isHere ? "this scene" : "other scenes"}. Higher lanes lie in front.`, "data-on": all.some(([scene, bar]) => bar && isPicked(ofScene(scene.id, bar.id, bar.source))), onpointerdown: e => { const { bar, scene } = laneNames(all, line); if (bar) dragLane(e, ofScene(scene.id, bar.id, bar.source)); } } }), all.map(([scene, bar]) => bar && below(ofScene(scene.id, bar.id, bar.source), bar))];
     }),
-    Array.from({ length: slots }, (_, n) => lane("clips", `clips-${n}`, TALL + 2, [icon("video"), h("span", { class: "cut" }, slots > 1 ? `Clips ${n + 1}` : "Clips")], [cuts, line.scenes.map(scene => {
+    Array.from({ length: slots }, (_, n) => [lane("clips", `clips-${n}`, TALL + 2, [icon("video"), h("span", { class: "cut" }, slots > 1 ? `Clips ${n + 1}` : "Clips")], [cuts, line.scenes.map(scene => {
       const slot = slotsOf(scene)[n], clips = scene.clips.filter(clip => clip.slot === slot);
       if (slot && !clips.length) return h("span", { key: `none-${scene.id}`, class: "gap", style: `left:${(scene.from * pps).toFixed(1)}px;width:${((scene.to - scene.from) * pps).toFixed(1)}px` }, `Drop a video for “${slot}”`);
       return clips.map(clip => {
@@ -549,7 +564,7 @@ function viewTime() {
         return barView({ kind: "clip", id: clip.id, scene: scene.id }, clip, { label: fileName(clip.src), title: `Clip ${clip.id} in “${slot}” of ${scene.id}: ${fileName(clip.src)}, ${clip.in.toFixed(2)} – ${fileAfter(speed, clip.in, clip.to - clip.from).toFixed(2)} s of the file`, speed,
           tiles: viewTiles(clip.src, "video", clip.in, clip.from, clip.to, TALL - 2, speed), wave: clip.sound != null && viewWave(clip.src, clip.in, clip.to - clip.from, false, loudness(clip.sound), speed), onpointerdown: (e, edge) => dragClip(e, scene.id, clip.id, edge), extra: lift ? { "data-lift": true, style: `left:${clip.from * pps + lift}px;width:${(clip.to - clip.from) * pps}px` } : {} });
       }).concat(live?.clips || live?.liftClip ? [] : clips.slice(1).map((clip, i) => viewJoin(clipCut(scene.id, clip.id), Math.min(clip.to - clip.from, clips[i].to - clips[i].from) * pps)));
-    })], { "data-n": n, "data-first": n === 0, labelProps: { title: "Videos in the places that the layouts keep for them" } })),
+    })], { "data-n": n, "data-first": n === 0, labelProps: { title: "Videos in the places that the layouts keep for them" } }), clipSlot && slotsOf(lineScene(clipSlot.scene))[n] === clipSlot.id && [viewFxRows(clipSlot, cuts), viewKeyRows(clipSlot, false)]]),
     lane("voice", "voice", TALL - 6, [icon("voice"), "Voice"], [cuts, line.scenes.map(scene => scene.voice && barView({ kind: "voice", id: "voice", scene: scene.id }, scene.voice, {
       label: scene.voice.planned ? [h("b", null, "Planned "), h("em", null, scene.voice.text)] : scene.voice.text || fileName(scene.voice.src), title: scene.voice.planned ? `Narration of ${scene.id}, not recorded yet; its length is a guess` : `Voice of ${scene.id}`,
       wave: !scene.voice.planned && !/\.json$/.test(scene.voice.src) && viewWave(scene.voice.src, 0, scene.voice.to - scene.voice.from), onpointerdown: e => dragVoice(e, scene.id), edges: [], extra: { "data-planned": scene.voice.planned },
@@ -583,7 +598,7 @@ function keepInSight() {
 
 function viewTransport() {
   if (!S.film) return [];
-  const isOff = !total(), frame = 1 / fps(), item = S.pick;
+  const isOff = !total(), frame = 1 / fps(), effect = pickedFx(), item = S.pick, name = effect?.id ?? item?.id;
   const toStart = () => { const start = timesOf(sceneAt(S.t))?.start ?? 0; const before = sceneAt(start - frame); seek(S.t > start + frame / 2 ? start : timesOf(before)?.start ?? 0); };
   const preview = S.playError ? ["warn", S.playError] : S.job && !S.job.export ? [null, `Rendering preview${shareOf(S.job) == null ? "…" : ` ${shareOf(S.job)}%`}`] : isOff ? [null, ""]
     : [null, ""];
@@ -591,11 +606,11 @@ function viewTransport() {
   const ratio = Math.log(zoom() / fitZoom()) / Math.log(LARGEST_ZOOM / fitZoom());
   return [
     h("div", { key: "edit", class: "tools" },
-      h("button", { class: "bare", disabled: isOff, title: `Split ${item && item.kind !== "view" ? item.id : "the scene"} at the playhead (S)`, onclick: () => split() }, icon("split"), "Split"),
-      iconButton("copy", `Duplicate ${item && item.kind !== "view" ? item.id : "the scene"} (Ctrl+D)`, { disabled: isOff || ["voice", "view"].includes(item?.kind), onclick: () => copyItem() }),
-      iconButton("bin", `Delete ${item ? allPicked().length > 1 ? "the selected layers" : item.kind === "marker" ? "the marker" : item.kind === "view" ? "the camera move" : item.id : "the scene"} (Del)`, { disabled: isOff, onclick: () => deleteItem() }),
-      ["clip", "element"].includes(item?.kind) && S.more.length === 0 && iconButton("close", `Delete ${item.id} and close the gap (Shift Del)`, { disabled: isOff, onclick: () => closeGap() }),
-      h("button", { class: "bare", "aria-pressed": String(S.isSnapping), title: "Bars and pictures stick to edges (N). Hold Alt to turn it off for one drag.", onclick: () => { S.isSnapping = !S.isSnapping; remember(); render(); } }, icon("magnet"), "Snap"), h("button", { class: "bare", "aria-pressed": String(!!S.graph || !!wideRate()), disabled: isOff, title: "Values and speed over time as curves (G)", onclick: toggleGraph }, icon("graph"), "Graph"), hasSpeed(item) && S.more.length === 0 && iconButton("watch", `Speed of a part of ${item.id} (Ctrl drag over its bar)`, { class: "icon bare roomy", disabled: isOff, "aria-pressed": String(!!S.stretch), onclick: () => partHere(item) }), iconButton("mark", "Add a marker at the playhead, also while playing (M)", { disabled: isOff, onclick: addMarker })),
+      h("button", { class: "bare", disabled: isOff, title: `Split ${item && item.kind !== "view" ? name : "the scene"} at the playhead (S)`, onclick: () => split() }, icon("split"), "Split"),
+      iconButton("copy", `Duplicate ${item && item.kind !== "view" ? name : "the scene"} (Ctrl+D)`, { disabled: isOff || ["voice", "view"].includes(item?.kind), onclick: () => copyItem() }),
+      iconButton("bin", `Delete ${item ? allPicked().length > 1 ? "the selected layers" : item.kind === "marker" ? "the marker" : item.kind === "view" ? "the camera move" : name : "the scene"} (Del)`, { disabled: isOff, onclick: () => deleteItem() }),
+      ["clip", "element"].includes(item?.kind) && !isLayer(item) && !effect && S.more.length === 0 && iconButton("close", `Delete ${item.id} and close the gap (Shift Del)`, { disabled: isOff, onclick: () => closeGap() }),
+      h("button", { class: "bare", "aria-pressed": String(S.isSnapping), title: "Bars and pictures stick to edges (N). Hold Alt to turn it off for one drag.", onclick: () => { S.isSnapping = !S.isSnapping; remember(); render(); } }, icon("magnet"), "Snap"), h("button", { class: "bare", "aria-pressed": String(!!S.graph || !!wideRate()), disabled: isOff, title: "Values and speed over time as curves (G)", onclick: toggleGraph }, icon("graph"), "Graph"), h("button", { id: "fx-new", class: "bare", disabled: isOff || !S.kit, "aria-haspopup": "dialog", title: "Add an effect over a part of the film, from the playhead on (E)", onclick: openLayerGallery }, icon("effect"), "Effect"), hasSpeed(item) && S.more.length === 0 && iconButton("watch", `Speed of a part of ${item.id} (Ctrl drag over its bar)`, { class: "icon bare roomy", disabled: isOff, "aria-pressed": String(!!S.stretch), onclick: () => partHere(item) }), iconButton("mark", "Add a marker at the playhead, also while playing (M)", { disabled: isOff, onclick: addMarker })),
     h("div", { key: "play", class: "tools middle" },
       iconButton("start", "To the start of the scene", { disabled: isOff, onclick: toStart }),
       iconButton("back", "One frame back (,)", { disabled: isOff, onclick: () => seek(S.t - frame, true) }),

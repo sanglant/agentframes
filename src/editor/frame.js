@@ -51,6 +51,7 @@ function commands() {
   add("Add", "Text", () => addText(), "T", isMontage);
   add("Add", "Rectangle", () => addRect(), "R", isMontage);
   add("Add", "Captions", addCaptions, null, isMontage);
+  add("Add", "Effect over a part of the film…", openLayerGallery, "E", isMontage && !!S.line);
   add("Add", "Import files", () => { S.side = "media"; $("files").click(); render(); }, "Ctrl I");
   add("Add", "Marker at the playhead", addMarker, "M", isMontage);
   add("Add", "Camera: go closer from the playhead on", () => beginAim(sceneNow()), null, isMontage && !!S.line);
@@ -71,6 +72,7 @@ function commands() {
     if (canHaveEffects(item)) { add("Layer", "Add an effect…", () => openGallery("effects", item)); add("Layer", "Blend…", () => openGallery("blend", item)); for (const spec of kitOf("effects")) add("Effect", kitName(spec.name), () => { S.tab = "props"; addEffect(item, spec.name); }); }
     for (const [line, name] of LINES) add("Layer", `Align: ${name}`, () => alignTo(line));
   }
+  if (!item && isMontage && S.line) for (const spec of kitOf("effects")) add("Effect", kitName(spec.name), () => addLayer(spec.name, fxPlan({ to: "film", span: "part" })));
   if (S.pick?.kind === "cut" && isMontage) for (const spec of kindsFor(S.pick)) add("Transition", kitName(spec.name), () => setJoin(S.pick, { kind: spec.name }));
   add("View", "Whole picture", zoomFit, "Shift 1", isMontage); add("View", "Zoom to the selection", zoomToPick, "Shift 2", isMontage && !!item); add("View", "Picture at 100%", zoomFull, "Shift 0", isMontage);
   add("View", S.graph ? "Close the graph" : "Graph of values and speed", toggleGraph, "G", isMontage); add("View", "Show only what moves", showMoves, "U", isMontage); add("View", "Whole film on the timeline", () => { S.zoom = null; render(); }, "\\", isMontage);

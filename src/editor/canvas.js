@@ -48,8 +48,8 @@ function isWithin(box, { x, y }) {
   const p = point(new DOMMatrix(box.matrix).inverse(), x, y), more = box.w < 8 || box.h < 8 ? 4 / scaleOfFrame() : 0;
   return p.x >= box.x - more && p.x <= box.x + box.w + more && p.y >= box.y - more && p.y <= box.y + box.h + more;
 }
-/** The uppermost thing at a place; a group is only met through what it shows. */
-const hitAt = place => S.boxes.all.findLast(box => box.seen && !isLocked(itemOfBox(box)) && !["group", "repeat", "captions"].includes(box.kind) && isWithin(box, place) && meetsShape(box, point(new DOMMatrix(box.matrix).inverse(), place.x, place.y)));
+/** The uppermost thing at a place; a group is only met through what it shows, and a layer of effects shows nothing itself. */
+const hitAt = place => S.boxes.all.findLast(box => box.seen && !isLocked(itemOfBox(box)) && !["group", "repeat", "captions", "adjust"].includes(box.kind) && isWithin(box, place) && meetsShape(box, point(new DOMMatrix(box.matrix).inverse(), place.x, place.y)));
 /** What a click there selects: the outermost element, or a part of the group that is open. */
 function pickAt(place) {
   const box = hitAt(place);

@@ -290,17 +290,18 @@ function dragLane(e, item) {
   follow(e, {
     scroller: $("lanes"),
     click: () => e.shiftKey || e.ctrlKey || e.metaKey ? toggleMore(item) : choose(item),
-    cancel: () => { S.live = null; },
+    cancel: () => { S.live = null; endLive(false); },
     move: ({ e }) => {
       spot = spotAt(clamp(e.clientX, $("lanes").getBoundingClientRect().left + 1, innerWidth), e.clientY, S.t);
       if (!["film", "scene"].includes(spot?.section) || barsTo(item).length > 1) spot = null;
       const isAway = spot && (spot.section === "film") !== (item.source === "film");
       S.live = { layer: spot && { y: spot.y }, tip: !spot ? "Drop it above or below another layer" : isAway ? spot.section === "film" ? `${item.id} over the film` : `${item.id} into scene ${spot.scene}` : `${item.id} ${spot.above ? `above ${spot.above}` : "at the bottom"}` };
+      if (spot && !isAway && spot.above !== item.id) tryLive(() => layerOps(item, spot.above ?? null)); else endLive(false);
       paint();
     },
     end: () => {
       S.live = null;
-      if (!spot || spot.above === item.id) return;
+      if (!spot || spot.above === item.id) return endLive(false);
       if (spot.section === "film" && item.source === "scene") return tryTo(() => toFilm(item, { above: spot.above }), "Show it over the film", () => choose(ofFilm(item.id)), base);
       if (spot.section === "scene" && item.source === "film") return tryTo(() => toScene(item, spot.scene, { above: spot.above }), "Put it into a scene", () => choose(ofScene(spot.scene, item.id)), base);
       tryTo(() => layerOps(item, spot.above ?? null), "Change the order", () => choose(item), base);
@@ -316,6 +317,7 @@ function openedRows() {
   for (const [key, state] of S.openLanes) {
     const [scene, , ...rest] = key.split("/"), id = rest.join("/"), bars = scene ? lineScene(scene)?.elements : S.line.elements, item = scene ? ofScene(scene, id) : ofFilm(id);
     if (state === "shut" || !barsTo(item).length || !bars) continue;
+    if (state !== "kids") sum += fxRowCount(item) * LOW;
     if (state === "all") sum += rowsOf(item, true).length * ROW + list(barsTo(item).at(-1).inside).filter(kid => !kid.id.includes("/")).length * LOW;
     else if (state === "keys") sum += rowsOf(item).length * ROW;
   }

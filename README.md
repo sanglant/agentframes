@@ -57,6 +57,8 @@ A film is data, but it can do much of what is otherwise written in code: 35 ease
 
 A clip can be stabilized, up to a camera as on a tripod, and its crop can follow a face or any other thing: calmly, as a person with a camera would, or locked, so that the thing stays in one place, in one size and upright while the world moves around it. It also goes to places of a screen recording and back. Faces are found on your computer by a small network inside the program; nothing is sent or downloaded. "A focus that follows" in `agentframes schema` has all of it.
 
+**Effects over a part of the film**: a layer of effects has a bar on the timeline and changes everything below it, over the whole film or in one scene. In the editor press `E`, or "Effect" above the timeline, and choose one by its picture; drag the bar, its ends, and the dots in its corners for the fades. An effect of one clip or layer has the same bar below it.
+
 **For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between, and `speed` gives a ready curve (montage, hero, bullet, jump cut, flash in, flash out) or makes a part slower with soft edges. In the editor the curve opens in place of the timeline, with handles to bend it, frames of the file and beats to stick to. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
 
 ## Tell the agent what to change

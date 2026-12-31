@@ -9,6 +9,7 @@ const lineSceneAt = t => S.line?.scenes.find(scene => t >= scene.from - 1e-6 && 
 function choose(item, { isKept } = {}) {
   if (!isSame(item, S.pick)) S.keys = new Set();
   S.more = [];
+  S.fxPick = null;
   S.pick = item;
   if (!isKept) S.inside = null;
   if (item?.scene) S.sel = item.scene;
@@ -94,6 +95,7 @@ function toFilm(item, { from, to, above } = {}) {
   const now = timesOfItem(item), element = withWords(structuredClone(elementOf(item)), item.scene);
   element.from = ms(Math.max(0, from ?? now.begin));
   element.to = ms(Math.min(total(), to ?? now.stop));
+  shiftFx(element, now.start + (from ?? now.begin) - now.begin);
   const others = list(S.film.script.elements).map(idOf), before = above === undefined ? null : others[above == null ? 0 : others.indexOf(above) + 1];
   return [...unfollow(item.scene, item.id), ...forgetViews([item]), { op: "remove", path: `script/scenes/${item.scene}/elements/${item.id}` },
     { op: "insert", path: "script/elements", value: element, ...(before && { before }) }];
@@ -104,6 +106,7 @@ function toScene(item, scene, { from, to, above } = {}) {
   if (begin > (from ?? now.begin) && element.kind === "video") element.in = ms(fileAfter(pick(element.speed), element.in ?? 0, begin - (from ?? now.begin)));
   if (begin - home.from > 1e-3) element.from = ms(begin - home.from); else delete element.from;
   if (home.to - stop > 1e-3) element.to = ms(stop - home.from); else delete element.to;
+  shiftFx(element, (from ?? now.begin) - now.begin - home.from);
   const { after, before } = above === undefined ? {} : ownPlace(scene, item.id, above);
   return [{ op: "remove", path: `script/elements/${item.id}` }, { op: "insert", path: `script/scenes/${scene}/elements`, value: { ...(after && { after }), element }, ...(before && { before }) }];
 }
@@ -122,6 +125,8 @@ const isInside = (t, from, to) => t > from + 0.5 / fps() && t < to - 0.5 / fps()
 const atEnd = entry => isObject(entry?.at) && "end" in entry.at;
 
 function split(item = S.pick, t = S.t) {
+  const effect = item === S.pick && pickedFx();
+  if (effect) return splitFx(effect.item, effect.id, t);
   if (!item || ["cut", "marker", "view"].includes(item.kind)) return splitScene(sceneAt(t) ?? S.sel, t);
   if (item.kind === "voice") return toast("A voice cannot be cut here. Split its text in the script view.");
   if (item.kind === "audio") return splitTrack(item, t);
@@ -131,15 +136,16 @@ function split(item = S.pick, t = S.t) {
   if (!isInside(t, begin, stop)) return toast(TOO_NEAR);
   const id = freeElement(item.id);
   tryTo(() => {
-    const { base } = homeOf(item), first = elementOf(item), second = { ...structuredClone(first), id, from: ms(t - start) };
+    const { base } = homeOf(item), whole = elementOf(item), [first, rest] = cutFx(whole.effects, t - start).map(effects => withFx(whole, effects)), second = { ...structuredClone(rest), id, from: ms(t - start) };
     if (first.kind === "video") second.in = ms(fileAfter(speedAt(item), read(item, "in") ?? 0, t - begin));
     const ops = [{ op: "set", path: `${base}/to`, value: ms(t - start) }];
+    if (!same(first.effects, whole.effects)) ops.push(first.effects ? { op: "set", path: `${base}/effects`, value: first.effects } : { op: "remove", path: `${base}/effects` });
     // What moves in stays with the first part, what moves out with the second.
-    const motion = list(pick(first.motion));
+    const motion = list(pick(whole.motion)), kept = list(pick(first.motion));
     if (motion.length) {
       // Own keyframes go on in both parts; they are only counted from another start.
-      const isOwn = entry => entry.tracks && !atEnd(entry), ins = motion.filter(entry => !atEnd(entry)), outs = [...later(motion.filter(isOwn), t - begin), ...motion.filter(atEnd)];
-      if (ins.length < motion.length) ops.push(ins.length ? { op: "set", path: `${base}/motion`, value: ins } : { op: "remove", path: `${base}/motion` });
+      const isOwn = entry => entry.tracks && !atEnd(entry), ins = kept.filter(entry => !atEnd(entry)), moves = list(pick(rest.motion)), outs = [...later(moves.filter(isOwn), t - begin), ...moves.filter(atEnd)];
+      if (!same(ins, motion)) ops.push(ins.length ? { op: "set", path: `${base}/motion`, value: ins } : { op: "remove", path: `${base}/motion` });
       if (outs.length) second.motion = structuredClone(outs); else delete second.motion;
     }
     return [...ops, ...insertAbove(item, second)];
@@ -203,12 +209,13 @@ function cutElements(extras, cut) {
   const first = [], second = [];
   for (const extra of list(extras)) {
     const element = extra.element, from = element.from ?? 0, to = element.to ?? Infinity;
-    if (from < cut) { const { to: _, ...rest } = element; first.push({ ...extra, element: to > cut ? rest : element }); }
+    const [one, two] = to > cut && from < cut ? cutFx(element.effects, cut).map(effects => withFx(element, effects)) : [element, element];
+    if (from < cut) { const { to: _, ...rest } = one; first.push({ ...extra, element: to > cut ? rest : element }); }
     if (to > cut) {
-      const { from: _, ...rest } = element, own = { ...rest, ...(from > cut && { from: ms(from - cut) }), ...(element.to != null && { to: ms(to - cut) }) };
+      const { from: _, ...rest } = two, own = { ...rest, ...(from > cut && { from: ms(from - cut) }), ...(element.to != null && { to: ms(to - cut) }) };
       if (from < cut && Array.isArray(own.motion)) own.motion = later(own.motion, cut - from);
       if (element.kind === "video" && from < cut) own.in = ms(fileAfter(pick(element.speed), element.in ?? 0, cut - from));
-      second.push({ ...extra, element: own });
+      second.push({ ...extra, element: shiftFx(own, -cut) });
     }
   }
   return [first, second];
@@ -236,9 +243,9 @@ function splitScene(id, t, texts) {
     const [clips, laterClips] = cutClips(scene.clips, cut), [elements, laterElements] = cutElements(scene.elements, cut);
     // An element that is only in one of the parts cannot be gone to in the other.
     const [views, laterViews] = [elements, laterElements].map((there, i) => everyCamera(scene.camera, all => viewsWithout(cutViews(all, cut)[i], list(scene.elements).filter(extra => !elementIn(there, idOf(extra))).flatMap(extra => namesIn(extra.element)))));
-    const kept = (value, key) => value.length !== 0 ? { [key]: value } : {}, { clips: _, elements: __, camera: ___, ...rest } = structuredClone(scene);
-    const first = { ...rest, length: isLed ? "voice" : cut, ...kept(clips, "clips"), ...kept(elements, "elements"), ...kept(views, "camera") };
-    const second = { ...structuredClone(rest), id: next, length: isLed ? "voice" : ms(time.to - time.from - cut), ...kept(laterClips, "clips"), ...kept(laterElements, "elements"), ...kept(laterViews, "camera") };
+    const kept = (value, key) => value.length !== 0 ? { [key]: value } : {}, { clips: _, elements: __, camera: ___, ...rest } = structuredClone(scene), [changes, laterChanges] = cutOverrides(rest.overrides, cut);
+    const first = { ...rest, length: isLed ? "voice" : cut, ...kept(clips, "clips"), ...kept(elements, "elements"), ...kept(views, "camera"), ...(rest.overrides && { overrides: changes }) };
+    const second = { ...structuredClone(rest), id: next, length: isLed ? "voice" : ms(time.to - time.from - cut), ...kept(laterClips, "clips"), ...kept(laterElements, "elements"), ...kept(laterViews, "camera"), ...(rest.overrides && { overrides: laterChanges }) };
     delete second.transition;
     if (texts) { first.voice = { ...voice, text: texts[0] }; second.voice = { ...structuredClone(voice), text: texts[1] }; delete first.voice.captions; delete second.voice.captions; }
     else delete second.voice;
@@ -252,6 +259,8 @@ function splitScene(id, t, texts) {
 function copyItem(item = S.pick) {
   if (!item) return S.sel && duplicate(S.sel);
   if (["voice", "cut", "marker", "view"].includes(item.kind)) return;
+  const effect = item === S.pick && pickedFx();
+  if (effect) return copyEffect(effect.item, effect.id);
   if (item === S.pick && allPicked().length > 1) return copyElements().then(pasteElements);
   if (item.kind === "audio") {
     const id = freeId(item.id, new Set(list(S.film.script.audio).map(idOf))), bar = S.line?.audio.find(track => track.id === item.id);
@@ -270,6 +279,7 @@ function copyItem(item = S.pick) {
     }, "Duplicate the clip", () => choose({ ...item, id }));
   }
   if (homeOf(item).over) return toast(`${item.id} comes from the template. Duplicate the scene, or add an element of your own.`);
+  if (isLayer(item)) return copyLayer(item);
   const id = freeElement(item.id);
   tryTo(() => {
     const element = { ...structuredClone(elementOf(item)), id };
@@ -282,6 +292,8 @@ function copyItem(item = S.pick) {
 
 function deleteItem(item = S.pick) {
   if (item === S.pick && pickedKeys().size) return deleteKeys();
+  const effect = item === S.pick && pickedFx();
+  if (effect) return removeEffect(effect.item, effect.id);
   if (item === S.pick && allPicked().length > 1) return deleteMany();
   if (item?.kind === "marker") return deleteMarker(item.id);
   if (!item) return S.sel && remove(S.sel);

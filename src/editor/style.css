@@ -20,6 +20,7 @@
   /* Kinds of bars. Muted, so that the thumbnails in them stay the most colourful thing. */
   --k-picture: light-dark(#cfdcec, #2c3c50); --k-text: light-dark(#ece0c2, #473c22); --k-shape: light-dark(#dcdcd8, #3d3d3b);
   --k-sound: light-dark(#cfe5d6, #24432f); --k-voice: light-dark(#e2d6ec, #40304e);
+  --k-effect: light-dark(#b9e0e2, #1d4c50); --w-effect: light-dark(#0b7a80, #5fd3d9);
   --w-sound: light-dark(#2f7d4c, #7ccb98); --w-voice: light-dark(#7a4b9d, #c79fe6);
   --mark: light-dark(#0a5fc4, #74b5ff);
   /* Keyframes and everything that moves. */
@@ -584,3 +585,15 @@ progress { width: 100%; height: 8px; accent-color: var(--ink); }
   .scene[data-fresh=true] { animation: fresh 2.4s ease-out; }
   @keyframes fresh { from { background: var(--warn-ground); } }
 }
+
+/* Effects over time */
+.bar[data-kind=adjust], .bar[data-kind=effect] { background: var(--k-effect); } .bar:is([data-kind=adjust], [data-kind=effect]) .name > span { margin-left: 13px; } .bar[data-kind=adjust] .name .i { width: 12px; height: 12px; margin: 0 4px -2px 0; }
+.bar[data-kind=effect][data-whole=true] { background: color-mix(in srgb, var(--k-effect) 45%, transparent); } .bar[data-off=true] { opacity: .45; }
+.fades { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; } .bar:has(> .fades) > .name { z-index: 1; } .fades path { fill: var(--panel); opacity: .72; }
+.fadegrip { position: absolute; z-index: 3; top: 1px; width: 9px; height: 9px; border: 1.5px solid var(--panel); border-radius: 50%; background: var(--w-effect); cursor: ew-resize; touch-action: none; opacity: 0; } .fadegrip.in { translate: -50% 0; } .fadegrip.out { translate: 50% 0; } .fadegrip::before { content: ""; position: absolute; inset: -3px -4px; }
+.bar:hover .fadegrip, .bar[data-on=true] .fadegrip, .fadegrip[data-has=true], html.dragging .bar[data-on=true] .fadegrip { opacity: 1; }
+.lane.fxlane { background: light-dark(#f0f6f6, #1c2122); } .lane.fxlane .label { background: light-dark(#f0f6f6, #1c2122); cursor: grab; } .lane.fxlane .label[data-on=true] { background: var(--lift); }
+.lane.fxlane[data-drop=before] { box-shadow: inset 0 2px var(--focus); } .lane.fxlane[data-drop=after] { box-shadow: inset 0 -2px var(--focus); }
+.fxplaces { display: grid; gap: 5px; padding-bottom: var(--s2); border-bottom: 1px solid var(--line); } .fxplaces .switch button { padding: 0 8px; } .fxplaces p { margin: 0; }
+.fxtime { display: grid; gap: 6px; margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); } .fxname > .fxwhen { flex: none; margin-left: auto; }
+.fxhere { position: absolute; right: var(--s2); top: var(--s2); display: flex; flex-wrap: wrap; justify-content: end; gap: 4px; max-width: 45%; } .fxhere button { gap: 4px; min-height: 24px; max-width: 150px; padding: 0 8px 0 6px; font-size: 12px; background: var(--panel); } .fxhere button:hover { background: var(--lift); } .fxhere .i { width: 13px; height: 13px; color: var(--w-effect); } .fxhere button[aria-pressed=true] { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); background: var(--panel); }

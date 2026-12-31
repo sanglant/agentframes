@@ -461,6 +461,25 @@ fn a_clip_below_is_copied_only_where_nothing_changes_it() {
     assert!(compiled.clips.iter().all(|job| job.node.is_none()));
 }
 
+/// How the editor limits an effect to one of the clips that follow each other in a slot.
+#[test]
+fn an_effect_can_change_one_clip_of_a_slot() {
+    let dir = TempDir::new();
+    record(&dir.join("a.mp4"), 60, None, |_| Picture::plain(W, H, DARK));
+    record(&dir.join("b.mp4"), 60, None, |_| Picture::plain(W, H, LIGHT));
+    let screen = json!({ "id": "screen", "kind": "clip", "x": 0, "y": 0, "w": W, "h": H });
+    let clips = json!([{ "id": "c1", "slot": "screen", "src": "a.mp4", "out": 0.5 }, { "id": "c2", "slot": "screen", "src": "b.mp4" }]);
+    let changed = json!({ "clips": clips, "overrides": { "screen": { "effects": [invert(json!({ "from": 0.5, "fade_out": 0.2 }))] } } });
+    let p = project(&dir, (W, H), json!([screen]), json!({ "scenes": scenes(&[json!({ "clips": clips }), changed]) }));
+    let pictures = fine(&p);
+    let middle = (W / 2, H / 2);
+    for (frame, wanted) in [(5, DARK), (20, LIGHT), (35, DARK), (44, DARK), (45, opposite(LIGHT)), (53, opposite(LIGHT))] {
+        seen(&pictures, frame, middle, wanted, "one clip of two");
+    }
+    seen(&pictures, 57, middle, mean(LIGHT, opposite(LIGHT)), "its fade");
+    same_in_the_editor(&p, &pictures, &[44, 45, 57]);
+}
+
 #[test]
 fn captions_above_it_stay_as_they_are() {
     let dir = TempDir::new();

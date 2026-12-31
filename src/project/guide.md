@@ -375,6 +375,8 @@ An effect can have a time: `{"id": "soft", "kind": "blur", "amount": 20, "from":
 - `from` and `to` are seconds that count from the same moment as `from` and `to` of the element itself: the start of the scene, of the film for `script/elements`, or of a group around it that has a `from`. They do not count from the element's own `from`, on which its motion does count. Without them the effect is there as long as the element.
 - `fade_in` and `fade_out` are seconds after `from` and before `to`, or after the element comes and before it goes, in which the picture without the effect turns evenly into the one with it, and back. If both are longer than the effect they are shortened. To let a blur grow from 0 instead of fading in, give `<id>.amount` keyframes; both work together.
 - While it is off it is not calculated.
+- An element that gets another `from` leaves the times of its effects where they were, so change these with it.
+- Clips have no effects of their own; those of the layout's `clip` element change all clips in it. To change one clip in one scene, write them into `overrides/<slot>/effects` of the scene, with the `from` and `to` of that clip in seconds of the scene.
 
 {effects}
 

@@ -51,7 +51,7 @@ function viewColorPop() {
 // ---------- Copying how something looks
 
 const LOOKING = ["style", "color", "align", "valign", "fill", "radius", "clip", "opacity", "stroke", "shadow", "outline", "look", "effects", "blend", "motion_blur", "w", "h"];
-const CAN_HAVE = { style: ["text", "captions"], color: ["text", "captions"], align: ["text", "captions"], valign: ["text", "captions"], fill: ["rect", "path"], radius: ["rect", "video", "clip"], clip: ["image", "svg", "group"], stroke: ["rect"], outline: ["image"], look: ["video"], effects: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), blend: Object.keys(KIND_ICON).filter(kind => kind !== "cover") };
+const CAN_HAVE = { style: ["text", "captions"], color: ["text", "captions"], align: ["text", "captions"], valign: ["text", "captions"], fill: ["rect", "path"], radius: ["rect", "video", "clip", "adjust"], clip: ["image", "svg", "group"], stroke: ["rect"], outline: ["image"], look: ["video"], effects: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), blend: Object.keys(KIND_ICON).filter(kind => kind !== "cover"), motion_blur: Object.keys(KIND_ICON).filter(kind => kind !== "adjust"), shadow: Object.keys(KIND_ICON).filter(kind => kind !== "adjust") };
 function copyLook(isMove) {
   const item = S.pick;
   if (item?.kind !== "element") return toast("Select the layer whose look you want to copy first.");

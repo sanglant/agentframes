@@ -65,7 +65,9 @@ function lookAt(item) {
 function packBars(bars, isSound) {
   const lanes = [];
   for (const bar of list(bars)) {
-    const lane = lanes.at(-1), first = lane?.[0], last = lane?.at(-1), isLike = lane && isTallKind(first.kind) === isTallKind(bar.kind) && first.source === bar.source && (!isSound || first.src === bar.src);
+    // Layers of effects share a lane as long as none of them overlap, whatever is between them.
+    if (bar.kind === "adjust" && lanes.at(-1)?.every(other => other.kind === "adjust" && other.source === bar.source && (other.to <= bar.from + 1e-3 || other.from >= bar.to - 1e-3))) { const lane = lanes.at(-1), n = lane.findIndex(other => other.from > bar.from); lane.splice(n < 0 ? lane.length : n, 0, bar); continue; }
+    const lane = lanes.at(-1), first = lane?.[0], last = lane?.at(-1), isLike = lane && ![first.kind, bar.kind].includes("adjust") && isTallKind(first.kind) === isTallKind(bar.kind) && first.source === bar.source && (!isSound || first.src === bar.src);
     const joins = (a, b) => a.from != null && b.from != null && !a.loop && Math.abs(b.from - a.to) <= (isSound ? Infinity : 1.5 / fps()) && b.from >= a.to - 1e-3 || !isSound && b.from > a.from && b.to > a.to && a.to > b.from && a.to - b.from <= Math.min(3, (b.to - b.from) / 2, (a.to - a.from) / 2) && isFading(a, b);
     if (isLike && joins(last, bar)) lane.push(bar); else if (isLike && joins(bar, first)) lane.unshift(bar); else lanes.push([bar]);
   }
@@ -298,6 +300,7 @@ async function asOwn(item) {
   const kind = read(item, "kind"), { over } = homeOf(item), isFree = !over && barsTo(item).length < 2, changes = over ? at(over) : null;
   if (item.id.includes("/")) { toast("A row of a list belongs to its list and cannot be taken by itself."); return null; }
   const element = withWords({ ...structuredClone(elementOf(item)), ...Object.fromEntries(Object.entries(structuredClone(changes ?? {})).filter(([, value]) => value != null)) }, item.scene ?? S.sel);
+  shiftFx(element, -(element.from ?? 0));
   for (const key of ["from", "to", "motion", "hidden"]) delete element[key];
   if (isFree) return element;
   // Every format has it at another place.
