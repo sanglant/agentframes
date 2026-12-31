@@ -569,6 +569,9 @@ fn wrong_times_are_found() {
     };
     unseen(one(json!({ "from": 0.7 })));
     unseen(one(json!({ "to": 0.1 })));
+    // A scene that was made shorter takes the time away from its effects. The film can still be rendered.
+    unseen(one(json!({ "from": 0.7, "to": 0.9, "fade_in": 0.1, "fade_out": 0.1 })));
+    unseen(one(json!({ "from": 0.6, "to": 0.9 })));
 
     let layers = |elements: Value| told(&check(&project(&dir, (W, H), elements, json!({ "scenes": scenes(&[json!({})]) }))));
     unseen(layers(json!([adjust("fx", invert(json!({})), json!({})), ground(DARK)])));

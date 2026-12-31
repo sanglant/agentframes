@@ -730,14 +730,17 @@ impl<'a> Painter<'a> {
 
     /// The effects that are on, with their values and how these change, each with its time.
     fn effects(&self, placed: &Placed, changes: &[(String, String, Amount, Vec<Change>)], during: &[Option<During>]) -> Vec<Effect> {
-        let made = placed.element.effects.iter().zip(during).filter(|(effect, _)| effect.on).map(|(own, during)| {
-            let mut effect = Effect { kind: own.kind.clone(), values: own.values.clone(), changes: Vec::new(), during: *during };
-            for (_, name, first, all) in changes.iter().filter(|(id, ..)| *id == own.id) {
-                effect.values.insert(name.clone(), first.clone());
-                effect.changes.extend(all.clone());
-            }
-            effect
-        });
+        // One whose time comes only after the end of its element is never seen. `look_at_times` tells that.
+        let is_seen = |during: &Option<During>| during.and_then(|own| own.from.zip(own.to)).is_none_or(|(from, to)| from < to);
+        let made =
+            placed.element.effects.iter().zip(during).filter(|(effect, during)| effect.on && is_seen(during)).map(|(own, during)| {
+                let mut effect = Effect { kind: own.kind.clone(), values: own.values.clone(), changes: Vec::new(), during: *during };
+                for (_, name, first, all) in changes.iter().filter(|(id, ..)| *id == own.id) {
+                    effect.values.insert(name.clone(), first.clone());
+                    effect.changes.extend(all.clone());
+                }
+                effect
+            });
         // One that does not exist is told where the format is checked.
         made.filter(|effect| crate::effects::named(&effect.kind).is_some()).collect()
     }

@@ -23,6 +23,7 @@ Scope: Why the entries of the two tables are made as they are, what to watch whe
 
 ## Gotchas
 
+- An element that ends before one of its effects begins, as after its scene was made shorter, is no error: `nodes::effects` leaves that effect out, and `effect-unseen` tells it. `validate` would refuse a time that ends before it starts, and with it the film.
 - `Plate::update` has to paint the whole area anew that an `adjust` or a cover reads (`draw::covers`), and never a part of it: outside of the painted boxes the plate still holds the finished picture, with the effect in it, which would then be changed twice. So `adjust` also works on the same area whatever the clip is.
 - An `adjust` cannot change the recording that the engine copies in, which is not on the plate. `nodes::covers` lets clips be drawn then, and `validate` refuses such a `film.json`.
 - A pattern finer than about two points, as the lines of `crt` in the small picture of the editor, shows a coarse one that is not there. Its strength is multiplied by what a point averages out of it (`seen` in `screen::crt`).
