@@ -31,8 +31,10 @@ agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]        a frame of
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
+agentframes speed <project> <clip, video or track> --curve NAME [--scene SCENE] [--after stays|moves] [--frames sharp|blend|flow]  a ready speed curve
+agentframes speed <project> <clip, video or track> --from SECONDS --to SECONDS --rate N [--soft 0.3] [--after moves|stays]       a part slower or faster
 agentframes speech [project]                 programs that write down speech
-agentframes effects [word]                   effects, transitions, eases and blend modes with their values
+agentframes effects [word]                   effects, transitions, eases, blend modes and speed curves with their values
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
@@ -174,9 +176,20 @@ All seconds are those of the file, as `in` and `out`, and all places are shares 
 - `"speed": [{"at": 2, "rate": 1}, {"at": 3, "rate": 0.3, "ease": "power2InOut"}, {"at": 3.6, "rate": 1.5}]` is a ramp. `at` is a second of the file, as `in` and `out`; between two points the speed goes from one `rate` to the next with the `ease` of the later one. Before the first and after the last it stays.
 - In full: `{"rate": 0.5, "pitch": "keep", "frames": "flow"}`, where `rate` is a number or such a list. `pitch` is `keep`, or `follow` for a sound that goes deeper and higher with the speed, as on tape. `frames` says what stands between the recorded pictures of a slow part: `sharp` repeats them, `blend` mixes two, `flow` makes new ones from the movement, which looks best and takes longest to prepare.
 
-A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so.
+An ease of a speed must stay between both rates: `none` for a straight way, the `power`, `sine`, `circ` and `expo` eases, or `bezier(a,b,c,d)` with all four from 0 to 1, whose handles a person drags in the editor. One that goes beyond them, such as `backOut` or `elasticOut`, is refused (`out-of-range`), because the recording would stand still or run back. Two points on the same second are a jump. Where the way is level at a point on both sides, as with `bezier(0.5,0,0.5,1)`, nobody notices that the speed turns there.
+
+A scene keeps its length, so a slow clip shows less of its file and a fast one more; if the file ends too early, `check` says so (`clip-too-short`).
 
 For an edit to music, let `velocity` write the points: slow on every beat, fast between, over at the same second of its file as before. `beats` puts markers there for cuts.
+
+`speed` writes the points for what a person would do with a ready curve or a part of a clip. It cuts nothing, and the picture stays one clip:
+
+- `"curve"`: {curves}. A list of `[share of what plays, rate, ease]` is a curve of your own, such as `[[0.2, 3], [0.5, 0.4], [0.8, 3]]`. It plays for as long as before, because all rates are brought to that; `"after": "moves"` takes them as they are.
+- `"from"`, `"to"`, `"rate"`: this part of the file, in its own seconds, gets another speed, whatever the rest has. `"soft"` is how many seconds of the file before and after it the speed takes to get there and back; 0 makes a jump.
+- `"after"` says what a new length does to the rest. `moves`, as usual for a part: it takes the time that it needs, later clips follow, and the scene gets longer or shorter by as much, unless its voice gives its length. Elements, cues and effects of the scene stay at their times, so check them. `stays`, as usual for a curve: it is as long as before, and with a part ends at another second of its file.
+- `"frames"`: without it, new pictures are made (`flow`) where it is slower than the recording has pictures for, and something chosen before stays.
+
+It refuses what makes no sense: a part outside of what plays, a rate that is not from 0.1 to 10, a video that belongs to the layout, or an id that several scenes have, which then needs `scene`.
 
 ### A cutout
 

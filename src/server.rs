@@ -25,7 +25,7 @@ macro_rules! parts {
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
     "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
-    "speed.js" "focus.js" "cutout.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
+    "speed.js" "rates.js" "ramps.js" "focus.js" "cutout.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
@@ -272,6 +272,7 @@ impl Editor {
                 let how = app::Velocity { slow: body["slow"].as_f64().unwrap_or(0.4), every, frames };
                 app::velocity(dir, name("scene")?, name("video")?, name("track")?, how, body["output"].as_str(), Author::Editor)?
             }
+            ("POST", "/api/ramp") => app::ramp(&body()?)?,
             ("POST", "/api/transcribe") => {
                 let body = body()?;
                 let what = app::spoken(body["file"].as_str(), body["scene"].as_str())?;

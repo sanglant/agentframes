@@ -133,6 +133,8 @@ const propName = prop => PROP_NAME[prop] ?? rowAt(rowOf(prop))[0];
 const hueOf = prop => HUES[prop] ?? ["var(--g-blur)", "var(--g-turn)", "var(--g-opacity)", "var(--g-scale)"][[...prop].reduce((sum, c) => sum + c.charCodeAt(0), 0) % 4];
 const isDashed = prop => ["w", "h", "radius"].includes(prop) || isOfEffect(prop);
 function toggleGraph() {
+  if (wideRate()) return closeRate();
+  if (!S.graph && ["clip", "audio"].includes(S.pick?.kind)) return openRate(S.pick);
   if (!S.graph && S.pick?.kind !== "element") return toast("Select a layer that moves first. The graph shows its values over time.");
   if (S.graph) { S.zoom = S.graph.zoom; S.graph = null; return render(); }
   S.graph = { kind: "value", off: new Set(), zoom: S.zoom };
@@ -321,6 +323,7 @@ function openedRows() {
 }
 /** The height of the timeline while nobody has set it: what its lanes need, and not more than two fifths of the window. */
 function fitHeight() {
+  if (wideRate()) return Math.round(clamp(Math.max(S.height, innerHeight * 0.44), 270, Math.max(270, innerHeight - 250)));
   if (S.sized || !S.line) return S.height;
   const packs = S.line.scenes.map(scene => packBars(scene.elements)), layers = Math.max(0, ...packs.map(all => all.length)), isTall = bars => bars.some(bar => isTallKind(bar?.kind));
   let sum = RULER + TALL + 2 + 44 + 14 + noteLaneHeight() + cameraLaneHeight();

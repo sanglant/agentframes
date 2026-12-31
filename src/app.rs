@@ -21,7 +21,8 @@ use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
 use crate::project::ops::{apply, Op};
-use crate::project::pace::{self, Speed};
+use crate::project::pace::{self, Frames, Speed};
+use crate::project::ramp::{self, Wish};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
@@ -548,9 +549,14 @@ pub fn guide() -> String {
     }
     let effects: Vec<String> = sections.into_iter().map(|(section, all)| format!("- {section}: {}", listed(&json!(all)))).collect();
     let eases: Vec<String> = crate::ease::told().as_array().into_iter().flatten().map(|family| listed(&family["eases"])).collect();
+    let word = |of: &Value, key: &str| of[key].as_str().unwrap_or_default().to_string();
+    let curves = ramp::told();
+    let curves: Vec<String> =
+        curves.as_array().into_iter().flatten().map(|own| format!("`{}` ({})", word(own, "name"), word(own, "about"))).collect();
     GUIDE
         .replace("{effects}", &effects.join("\n"))
         .replace("{transitions}", &listed(&crate::passage::told()))
+        .replace("{curves}", &curves.join(", "))
         .replace("{eases}", &eases.join(", "))
         .replace("{masks}", &listed(&crate::stencil::told()))
         .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
@@ -574,6 +580,7 @@ pub fn effects(word: Option<&str>) -> Value {
     }
     eases.as_array_mut().into_iter().for_each(|all| all.retain(|family| family["eases"].as_array().is_some_and(|eases| !eases.is_empty())));
     told.insert("eases".into(), eases);
+    told.insert("curves".into(), kept(ramp::told()));
     told.insert("blends".into(), kept(json!(Blend::ALL.map(|blend| json!({ "name": blend })))));
     Value::Object(told)
 }
@@ -1374,6 +1381,129 @@ pub fn velocity(dir: &Path, scene: &str, video: &str, track: &str, how: Velocity
     let op = json!([{ "op": "set", "path": format!("script/scenes/{scene}/{kind}/{video}/speed"), "value": speed }]);
     let ops: Vec<Op> = serde_json::from_value(op)?;
     grown(dir, author, |_| Ok(ops.clone()))
+}
+
+/// Gives a clip, a video or a track a ready speed curve, or a part of it another speed. What follows moves, or it plays for as long as before.
+pub fn speed(
+    dir: &Path,
+    id: &str,
+    scene: Option<&str>,
+    wish: &Wish,
+    frames: Option<Frames>,
+    output: Option<&str>,
+    author: Author,
+) -> Result<Value> {
+    let p = open(dir)?;
+    let output = film::output(&p, output)?;
+    let seen = timeline(dir, Some(&output.name))?;
+    let (script, _) = p.typed(&output).map_err(Refused)?;
+    let second = |value: &Value| value.as_f64().unwrap_or_default();
+    let all = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut found = Vec::new();
+    for own in all(&seen["scenes"]).into_iter().filter(|own| scene.is_none_or(|scene| own["id"] == scene)) {
+        for kind in ["clips", "elements"] {
+            let is_it = |bar: &Value| bar["id"] == id && (kind == "clips" || bar["kind"] == "video");
+            found.extend(all(&own[kind]).into_iter().filter(is_it).map(|bar| (kind, bar, Some(own.clone()))));
+        }
+    }
+    if scene.is_none() {
+        found.extend(
+            all(&seen["elements"]).into_iter().filter(|bar| bar["id"] == id && bar["kind"] == "video").map(|bar| ("film", bar, None)),
+        );
+        found.extend(all(&seen["audio"]).into_iter().filter(|bar| bar["id"] == id).map(|bar| ("audio", bar, None)));
+    }
+    if let Some(scene) = scene {
+        ensure!(all(&seen["scenes"]).iter().any(|own| own["id"] == scene), "there is no scene \"{scene}\"");
+    }
+    ensure!(found.len() < 2, "there is more than one \"{id}\": name its `scene`");
+    let (kind, bar, home) = found.pop().with_context(|| format!("there is no clip, video or track \"{id}\""))?;
+    ensure!(kind != "elements" || bar["source"] == "scene", "\"{id}\" belongs to the layout, so every scene would change");
+    ensure!(bar["from"].is_number(), "\"{id}\" does not play in this output");
+    let name = home.as_ref().map(|home| home["id"].as_str().unwrap_or_default());
+    let place = match (kind, name) {
+        ("audio", _) => format!("script/audio/{id}"),
+        ("film", _) => format!("script/elements/{id}"),
+        (_, name) => format!("script/scenes/{}/{kind}/{id}", name.unwrap_or_default()),
+    };
+    let own = script.scenes.iter().find(|own| Some(own.id.as_str()) == name);
+    let element = |all: &[&Element]| all.iter().find(|own| own.id == id).map(|own| (own.speed.clone(), own.to));
+    let (now, to) = match kind {
+        "clips" => (own.and_then(|own| own.clips.iter().find(|clip| clip.id == id)).and_then(|clip| clip.speed.clone()), None),
+        "audio" => (script.audio.iter().find(|track| track.id == id).and_then(|track| track.speed.clone()), None),
+        "film" => element(&script.elements.iter().collect::<Vec<_>>()).unwrap_or_default(),
+        _ => own.and_then(|own| element(&own.elements.iter().map(|extra| &extra.element).collect::<Vec<_>>())).unwrap_or_default(),
+    };
+    let used = Speed::used(&now);
+
+    // What plays of the file: to its `out`, or for as long as it shows and there is something of it.
+    let media = video::glance(&source(dir, bar["src"].as_str().context("it has no file")?)?)?;
+    let (begin, stop, from) = (second(&bar["from"]), second(&bar["to"]), second(&bar["in"]));
+    let is_over = |end: f64| end.min(media.seconds.max(from));
+    let end = is_over(bar["out"].as_f64().unwrap_or_else(|| match bar["loop"] == true {
+        true => media.seconds,
+        false => pace::reaches(used, from, stop - begin),
+    }));
+    let made = ramp::made(used, (from, end), media.seconds, wish)?;
+
+    let next = Speed { points: made.points.clone(), pitch: now.as_ref().map(|now| now.pitch).unwrap_or_default(), frames: Frames::Sharp };
+    // Where it is slower than there are frames for, new ones are made, unless it was as slow before and somebody chose something else.
+    let lacks = |speed: Option<&Speed>| kind != "audio" && media.fps * speed.map_or(1.0, Speed::slowest) < script.fps * 0.99;
+    let chosen = now.as_ref().map(|now| now.frames).unwrap_or_default();
+    let was_slow = lacks(used) && used.is_some_and(|speed| speed.slowest() < 1.0);
+    let is_new = chosen == Frames::Sharp && lacks(Some(&next)) && next.slowest() < 1.0 && !was_slow;
+    let frames = frames.unwrap_or(if is_new { Frames::Flow } else { chosen });
+    let mut speed = Map::from_iter([("rate".to_string(), made.rate())]);
+    if frames != Frames::Sharp && kind != "audio" {
+        speed.insert("frames".into(), json!(frames));
+    }
+    if next.pitch != Default::default() {
+        speed.insert("pitch".into(), json!(next.pitch));
+    }
+    let set = |path: String, value: Value| json!({ "op": "set", "path": path, "value": value });
+    let mut ops = vec![set(format!("{place}/speed"), if speed.len() == 1 { made.rate() } else { json!(speed) })];
+    // A clip or a track that ends at a second of its file ends at another one to be as long as before. Music that the film ends does not.
+    let has_end = !bar["out"].is_null() || kind == "audio" && bar["loop"] != true && end > media.seconds - 1e-3;
+    if has_end && (made.end - end).abs() > 1e-3 {
+        ops.push(set(format!("{place}/out"), json!(rounded(made.end))));
+    }
+    if let Some(to) = to.filter(|_| made.gains != 0.0 && wish.moves) {
+        ops.push(set(format!("{place}/to"), json!(rounded(to + made.gains))));
+    }
+    let length = own.map(|own| &own.length);
+    let mut notice = None;
+    if let (Some(home), Some(name), true) = (&home, name, wish.moves && made.gains != 0.0) {
+        let whole = second(&home["to"]) - second(&home["from"]);
+        // One that ends before its scene does only pushes the end of it when it gets that far.
+        let ends = stop.min(second(&home["to"])) - second(&home["from"]) + made.gains;
+        let is_last = kind == "clips" || to.is_none() && (stop - second(&home["to"])).abs() < 0.5 / script.fps;
+        let next = if is_last { whole + made.gains } else { whole.max(ends) };
+        if matches!(length, Some(Length::Seconds(_))) && (next - whole).abs() > 1e-3 {
+            ops.push(set(format!("script/scenes/{name}/length"), json!(rounded(next.max(1.0 / script.fps)))));
+        }
+        notice = Some("what else is timed in this scene, such as elements, cues and effects, stays where it was: check it");
+    }
+    for op in &ops[1..] {
+        let path = op["path"].as_str().unwrap_or_default();
+        ensure!(!p.value(path).is_ok_and(|value| value.is_object()), "`{path}` differs by variant; give it one value first");
+    }
+    let ops: Vec<Op> = serde_json::from_value(json!(ops))?;
+    let mut told = grown(dir, author, |_| Ok(ops.clone()))?;
+    (told["played"], told["plays"]) =
+        (json!(rounded(pace::takes(used, from, end))), json!(rounded(pace::takes(used, from, end) + made.gains)));
+    told["frames"] = json!(frames);
+    if let Some(notice) = notice {
+        told["notice"] = json!(notice);
+    }
+    Ok(told)
+}
+
+/// The points of a wish for a file at some speed, for the editor, which tries them and writes them itself: it knows what one output
+/// has of its own.
+pub fn ramp(given: &Value) -> Result<Value> {
+    let number = |key: &str| given[key].as_f64().with_context(|| format!("`{key}` is missing"));
+    let now: Option<Speed> = serde_json::from_value(given["speed"].clone()).context("`speed` cannot be read")?;
+    let made = ramp::made(Speed::used(&now), (number("in")?, number("out")?), number("seconds")?, &Wish::of(given)?)?;
+    Ok(json!({ "rate": made.rate(), "gains": made.gains, "end": rounded(made.end) }))
 }
 
 pub struct Velocity {

@@ -9,7 +9,7 @@ use super::read::{loose, Loose};
 use crate::model::Ease;
 
 /// The slowest and the fastest.
-const LIMITS: std::ops::RangeInclusive<f64> = 0.1..=10.0;
+pub(super) const LIMITS: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 /// Pieces into which a glide from one speed to the next is taken apart.
 const PIECES: usize = 48;
 
@@ -31,7 +31,7 @@ pub struct Point {
     pub ease: Ease,
 }
 
-fn glide() -> Ease {
+pub(super) fn glide() -> Ease {
     Ease::Power2InOut
 }
 
