@@ -78,16 +78,19 @@ fn find<'a>(placed: &'a [Placed], id: &str) -> Option<&'a Placed> {
 }
 
 /// The moves of a scene's camera, outermost first, and the names of elements that it does not have.
-pub fn moves(views: &[View], transition: Option<&Transition>, placed: &[Placed], (w, h): (usize, usize)) -> (Vec<Move>, Vec<String>) {
+pub fn moves(views: &[View], punch: Option<Punch>, placed: &[Placed], (w, h): (usize, usize)) -> (Vec<Move>, Vec<String>) {
     let (w, h) = (w as f32, h as f32);
     let mut moves = Vec::new();
-    if let Some(punch) = transition.and_then(Punch::of) {
-        let away = |share: f32, side: f32| (0.5 - share) * side * (punch.scale - 1.0);
-        let (x, y) = (away(punch.x, w), away(punch.y, h));
+    if let Some(punch) = punch {
+        let (from, to) = (punch.from, punch.end());
         let tween = |prop, from, to| tween(prop, from, to, 0.0, punch.length, punch.ease);
         moves.push(Move {
             base: State::default(),
-            tweens: vec![tween(Prop::Scale, 1.0, punch.scale), tween(Prop::X, 0.0, x), tween(Prop::Y, 0.0, y)],
+            tweens: vec![
+                tween(Prop::Scale, from[0], to[0]),
+                tween(Prop::X, from[1] * w, to[1] * w),
+                tween(Prop::Y, from[2] * h, to[2] * h),
+            ],
         });
     }
     let mut unknown = Vec::new();
@@ -161,6 +164,8 @@ pub struct Punch {
     pub y: f32,
     pub length: f64,
     pub ease: Ease,
+    /// The view that it begins with, as `end` tells one.
+    from: [f32; 3],
 }
 
 impl Punch {
@@ -175,13 +180,26 @@ impl Punch {
             y: number("y", 0.5).clamp(0.0, 1.0),
             length: transition.length.unwrap_or(0.12).max(0.0),
             ease: transition.ease.unwrap_or(Ease::Power3Out),
+            from: [1.0, 0.0, 0.0],
         })
     }
 
-    /// How much closer it is, so many seconds after the cut.
-    pub fn at(&self, seconds: f64) -> f32 {
+    /// The same after another one. It begins with the view that is there, or the picture would jump back for a moment.
+    pub fn after(self, before: Option<Punch>) -> Punch {
+        Punch { from: before.map_or(self.from, |before| before.end()), ..self }
+    }
+
+    /// How large everything is, and how far it has moved, in shares of the picture.
+    fn end(&self) -> [f32; 3] {
+        let away = |share: f32| (0.5 - share) * (self.scale - 1.0);
+        [self.scale, away(self.x), away(self.y)]
+    }
+
+    /// The same as `end`, so many seconds after the cut.
+    pub fn at(&self, seconds: f64) -> [f32; 3] {
         let share = if self.length > 0.0 { (seconds / self.length).clamp(0.0, 1.0) } else { 1.0 };
-        1.0 + (self.scale - 1.0) * self.ease.apply(share as f32)
+        let (share, end) = (self.ease.apply(share as f32), self.end());
+        [0, 1, 2].map(|i| self.from[i] + (end[i] - self.from[i]) * share)
     }
 }
 

@@ -230,7 +230,7 @@ A scene can be planned before anything is recorded: `"note"` says what happens, 
 | `crossfade` | The new one fades in over the old one |
 | `slide` | Both move; `direction` says where to: `left` (usual), `right`, `up`, `down` |
 | `wipe` | An edge moves in the `direction` (usually `right`) and uncovers the new one |
-| `punch-in` | A hard cut to a closer view that stays until the next cut: `{"kind": "punch-in", "scale": 1.3, "x": 0.5, "y": 0.4}`, where `scale` is from 1 to 4, and `x` and `y` are the point that it goes to, as shares |
+| `punch-in` | A hard cut to a closer view that stays until the next cut: `{"kind": "punch-in", "scale": 1.3, "x": 0.5, "y": 0.4}`, where `scale` is from 1 to 4, and `x` and `y` are the point that it goes to, as shares. One right after another goes on from there, so give it a larger `scale` |
 | `match` | A cut on which a face stays in its place and size while everything around it changes; then the picture goes to its own framing. For anything else give its boxes in both recordings, in shares: `"old": [x, y, w, h], "new": [x, y, w, h]` |
 | `j-cut` | The picture cuts, but the sound of the new video was heard before, by `length` |
 | `l-cut` | The picture cuts, and the sound of the old video goes on for `length` |

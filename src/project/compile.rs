@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::camera;
+use super::camera::{self, Punch};
 use super::check::{rounded, Finding, Site};
 use super::cutout::{Cutout, Subject};
 use super::focus::Steer;
@@ -213,7 +213,9 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
     let mut stages: Vec<Stage> = Vec::new();
     for (scene, frames) in script.scenes.iter().zip(lengths) {
         let first = stages.last().map_or(0, |before| before.first.saturating_add(before.frames));
-        stages.push(compiler.stage(scene, first, frames, film));
+        let before = stages.last().map(|before| before.punch);
+        let punch = scene.transition.as_ref().and_then(Punch::of).zip(before).map(|(punch, before)| punch.after(before));
+        stages.push(Stage { punch, ..compiler.stage(scene, first, frames, film) });
     }
     // The first scene has nothing to come from.
     let joins: Vec<Option<Join>> = (0..stages.len()).map(|i| if i > 0 { compiler.join(&stages[i]) } else { None }).collect();
@@ -298,6 +300,8 @@ struct Stage<'a> {
     placed: Vec<Placed>,
     /// The elements of the film that show during the scene.
     over: Vec<Placed>,
+    /// What the cut before it does, if that goes closer.
+    punch: Option<Punch>,
 }
 
 struct Painted {
@@ -335,7 +339,7 @@ impl<'a> Compiler<'a> {
         let elements: Vec<Element> = cx.script.elements.iter().filter(shows).cloned().collect();
         let (over, found) = layout::place_over(cx, scene, &elements);
         self.found.extend(found.into_iter().map(|finding| of_film(finding, &scene.id)));
-        Stage { scene, first, frames, film, slots, placed, over }
+        Stage { scene, first, frames, film, slots, placed, over, punch: None }
     }
 
     /// Lets the sound of a clip or scene begin before its picture, or that of the one before go on after it.
@@ -570,7 +574,7 @@ impl<'a> Compiler<'a> {
 
     fn paint(&mut self, stage: &Stage<'a>, pass: Pass) -> Painted {
         let cx = self.cx;
-        let Stage { scene, first, frames, film, slots, placed, over } = stage;
+        let Stage { scene, first, frames, film, slots, placed, over, .. } = stage;
         let fps = cx.script.fps;
         let (begin, end) = (*first as f64 / fps, *frames as f64 / fps);
         let clips = slots.values().flatten().map(|part| (part.clip.id.as_str(), part.first as f64 / fps)).collect();
@@ -578,7 +582,7 @@ impl<'a> Compiler<'a> {
         let (language, spoken, lead) = (cx.output.language.as_str(), cx.spoken.get(&scene.id), self.pads(scene).lead);
         let moments = Moments { site, language, scene, spoken, lead, end, fps, clips };
         let transition = scene.transition.as_ref().filter(|_| *first > 0);
-        let (moves, unknown) = camera::moves(&scene.camera, transition, placed, cx.format);
+        let (moves, unknown) = camera::moves(&scene.camera, stage.punch, placed, cx.format);
         if !pass.is_drawn {
             for name in unknown {
                 let known = placed.iter().map(|element| element.id.as_str()).collect();

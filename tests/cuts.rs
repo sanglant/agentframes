@@ -704,3 +704,41 @@ fn a_cutout_comes_before_the_rest_of_its_picture() {
     let found = check(&project(&dir, (W, H), json!([back()]), json!({ "scenes": scenes })));
     assert_eq!(told(&found), [("cutout-lost", "script/scenes/b/transition".to_string(), true)], "nobody in the picture");
 }
+
+/// Each one goes on from where the last one was. Going back to the whole picture for a frame looks like a fault.
+#[test]
+fn one_punch_after_another() {
+    let dir = TempDir::new();
+    let (red, blue) = ((180.0, 120.0), (300.0, 160.0));
+    film(&dir, "one.mp4", 70, None, Picture::textured(W, H).disc(red, 12.0, RED).disc(blue, 12.0, BLUE));
+    let punch = |scale: f64, x: f64| json!({ "kind": "punch-in", "scale": scale, "x": x, "y": 0.5 });
+    let own = |id: &str, r#in: f64, more: Value| {
+        let mut own = clip(id, "one.mp4", more);
+        own["in"] = json!(r#in);
+        own
+    };
+    let scenes = [
+        json!([
+            scene("a", 0.5, json!({ "clips": [own("c", 0.0, json!({}))] })),
+            scene("b", 0.5, json!({ "clips": [own("c", 0.5, json!({}))], "transition": punch(1.3, 0.4) })),
+            scene("c", 0.5, json!({ "clips": [own("c", 1.0, json!({}))], "transition": punch(1.6, 0.5) })),
+        ]),
+        json!([scene(
+            "a",
+            1.5,
+            json!({ "clips": [
+            own("c1", 0.0, json!({ "out": 0.5 })),
+            own("c2", 0.5, json!({ "out": 1.0, "transition": punch(1.3, 0.4) })),
+            own("c3", 1.0, json!({ "transition": punch(1.6, 0.5) })),
+        ] })
+        )]),
+    ];
+    for (what, scenes) in ["scenes", "clips"].into_iter().zip(scenes) {
+        let p = project(&dir, (W, H), json!([whole("screen", "clip", json!({}))]), json!({ "scenes": scenes }));
+        let (pictures, found) = export(&p);
+        assert_eq!((pictures.len(), found), (45, vec![]), "{what}");
+        let wide: Vec<f64> = pictures.iter().map(|picture| picture.mark(BLUE).0 - picture.mark(RED).0).collect();
+        assert!(wide.windows(2).all(|two| two[1] > two[0] - 1.0), "{what}: it goes back, {wide:.0?}");
+        assert!((wide[28] - 120.0 * 1.3).abs() < 1.5 && (wide[44] - 120.0 * 1.6).abs() < 1.5, "{what}: {wide:.0?}");
+    }
+}

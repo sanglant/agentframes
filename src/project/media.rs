@@ -248,8 +248,9 @@ fn between(a: &View, b: &View, share: f32) -> View {
 
 /// A smaller part of a view, around a point that stays where it is.
 fn closer(view: View, punch: &Punch, since: f64) -> View {
-    let share = 1.0 / punch.at(since);
-    let (dx, dy) = ((punch.x - 0.5) * view.w * (1.0 - share), (punch.y - 0.5) * view.h * (1.0 - share));
+    let [scale, x, y] = punch.at(since);
+    let share = 1.0 / scale;
+    let (dx, dy) = (-x * share * view.w, -y * share * view.h);
     let (sin, cos) = view.turn.to_radians().sin_cos();
     View { x: view.x + dx * cos - dy * sin, y: view.y + dx * sin + dy * cos, w: view.w * share, h: view.h * share, ..view }
 }

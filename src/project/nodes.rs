@@ -988,7 +988,8 @@ impl<'a> Painter<'a> {
                 let last = Last { src: old.clip.src.clone(), second: second_of, rect: placed.rect, focus, steer, punch };
                 Matched::of(transition, last, second)
             });
-            let entry = Entry { punch: transition.and_then(Punch::of), matched: matched.map(Arc::new), since: 0.0 };
+            let punch = transition.and_then(Punch::of).map(|punch| punch.after(old_entry.punch));
+            let entry = Entry { punch, matched: matched.map(Arc::new), since: 0.0 };
             before = Some((part, entry.clone()));
             let wanted = Wanted {
                 key: String::new(),
