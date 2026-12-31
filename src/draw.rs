@@ -1200,6 +1200,23 @@ fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View) {
         let Some(clip) = canvas.device_clip_bounds() else { return };
         let whole: IRect = m.map_rect(r).0.round_out();
         let Some(seen) = IRect::intersect(&whole, &clip) else { return };
+        let size = (seen.width() as usize, seen.height() as usize);
+        let onto = |drawn: Image| {
+            canvas.save();
+            canvas.clip_rect(r, None, true);
+            canvas.reset_matrix();
+            canvas.draw_image(drawn, (seen.left, seen.top), None);
+            canvas.restore();
+        };
+        if view.turn == 0.0 {
+            // From the canvas itself, so that every part of it is the same however it is cut up for painting.
+            let step = [f64::from(sx) / f64::from(m.scale_x()), f64::from(sy) / f64::from(m.scale_y())];
+            let middle = [m.scale_x() * r.center_x() + m.translate_x(), m.scale_y() * r.center_y() + m.translate_y()];
+            let first = [0, 1].map(|i| f64::from([view.x, view.y][i]) + (0.5 - f64::from(middle[i])) * step[i]);
+            if let Some(drawn) = effects::scaled(image, size, (seen.left, seen.top), first, step) {
+                return onto(drawn);
+            }
+        }
         let (kx, ky) = (1.0 / m.scale_x(), 1.0 / m.scale_y());
         let local = |x: f32, y: f32| taken((x - m.translate_x()) * kx, (y - m.translate_y()) * ky);
         let (left, top) = (seen.left as f32 + 0.5, seen.top as f32 + 0.5);
@@ -1207,15 +1224,8 @@ fn steered(canvas: &Canvas, image: &Image, r: Rect, view: View) {
         let way = |to: [f32; 2]| [to[0] - first[0], to[1] - first[1]];
         // Over a long way, so that nothing is lost by rounding.
         let (right, down) = (way(local(left + 1024.0, top)), way(local(left, top + 1024.0)));
-        let size = (seen.width() as usize, seen.height() as usize);
-        let drawn = effects::window(image, size, first, right.map(|v| v / 1024.0), down.map(|v| v / 1024.0));
-        if let Some(drawn) = drawn {
-            canvas.save();
-            canvas.clip_rect(r, None, true);
-            canvas.reset_matrix();
-            canvas.draw_image(drawn, (seen.left, seen.top), None);
-            canvas.restore();
-            return;
+        if let Some(drawn) = effects::window(image, size, first, right.map(|v| v / 1024.0), down.map(|v| v / 1024.0)) {
+            return onto(drawn);
         }
     }
     let mut to_box = Matrix::translate((r.center_x(), r.center_y()));

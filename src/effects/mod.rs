@@ -11,7 +11,7 @@ pub(crate) mod rows;
 mod screen;
 mod transform;
 
-pub use transform::window;
+pub use transform::{scaled, window};
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
