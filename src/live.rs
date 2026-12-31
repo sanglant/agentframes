@@ -203,3 +203,34 @@ impl Frames {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    /// Whoever waits for a frame that never comes would hang without a word.
+    #[test]
+    fn everyone_hears_that_a_program_cannot_start() {
+        let path = std::env::temp_dir().join(format!("af-no-video-{}", std::process::id()));
+        // Asked again, it is tried again and fails again.
+        for time in 0..2 {
+            let (told, hears) = channel();
+            for n in 0..4 {
+                let (told, path) = (told.clone(), path.clone());
+                std::thread::spawn(move || {
+                    let open = |_| {
+                        // So that the others wait by then.
+                        std::thread::sleep(Duration::from_millis(100));
+                        Err(anyhow!("no such program"))
+                    };
+                    let _ = told.send(frame(&path, "", n, 16, open).map(|_| ()).map_err(|e| format!("{e:#}")));
+                });
+            }
+            for _ in 0..4 {
+                let answer = hears.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("somebody still waits, time {time}"));
+                assert_eq!(answer, Err("no such program".into()));
+            }
+        }
+    }
+}

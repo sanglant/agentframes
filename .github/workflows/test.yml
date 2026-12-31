@@ -35,7 +35,7 @@ jobs:
           key: ${{ matrix.os }}-${{ hashFiles('Cargo.lock') }}
       - name: FFmpeg, and for Linux what Skia links to
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then choco install ffmpeg --no-progress -y; else sudo apt-get update && sudo apt-get install -y ffmpeg libfontconfig-dev libfreetype-dev; fi
+          if [ "$RUNNER_OS" = Windows ]; then choco install ffmpeg --no-progress -y; else sudo apt-get update && sudo apt-get install -y ffmpeg libfontconfig-dev libfreetype-dev fonts-dejavu-core; fi
           ffmpeg -version | head -1
       - run: cargo build --release --locked
       - run: cargo test --release --locked --no-fail-fast

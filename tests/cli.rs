@@ -307,6 +307,8 @@ fn the_editor_server() {
     assert_eq!(http(port, "POST", "/api/edit", "Content-Type: text/plain\r\n", &edit).0, 403);
     assert_eq!(http(port, "POST", "/api/edit", &format!("{json_head}Origin: http://evil.example\r\n"), &edit).0, 403);
     assert_eq!(http(port, "GET", "/api/film", "Host: evil.example\r\n", "").0, 403);
+    let from = |path: &str, site: &str| http(port, "GET", path, &format!("Sec-Fetch-Site: {site}\r\n"), "").0;
+    assert_eq!((from("/api/film", "cross-site"), from("/api/film", "same-origin"), from("/", "cross-site")), (403, 200, 200));
     assert_eq!(http(port, "POST", "/api/edit", json_head, &edit).0, 200);
     let late = edit.replace("By hand", "Too late");
     assert_eq!(http(port, "POST", "/api/edit", json_head, &late).0, 409);

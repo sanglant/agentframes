@@ -44,6 +44,10 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
         w,
         h,
         focus: (0.5, 0.5),
+        steer: None,
+        paced: None,
+        rect: Default::default(),
+        entry: Default::default(),
         scale: Vec::new(),
         sound: None,
         look: None,
@@ -92,6 +96,7 @@ fn compiled(job: &ClipJob, size: (usize, usize)) -> Compiled {
         over: Vec::new(),
         moves: Vec::new(),
         sounds: Vec::new(),
+        cameras: Vec::new(),
     }
 }
 

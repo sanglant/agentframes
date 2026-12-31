@@ -54,22 +54,25 @@ pub fn link(to: &Path, from: &Path) -> bool {
 
 /// Puts a stand-in for a program into a folder; `stand_in.rs` tells as what. On Windows npm starts programs from a `.cmd` file.
 pub fn stand_in(folder: &Path, name: &str, what: &str, is_from_npm: bool) {
-    static MADE: LazyLock<(TempDir, PathBuf)> = LazyLock::new(|| {
-        let dir = TempDir::new();
-        let (source, file) = (Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/stand_in.rs"), dir.join("made.exe"));
+    static MADE: LazyLock<PathBuf> = LazyLock::new(|| {
+        // Nothing ends a static, so a folder for temporary files would stay behind.
+        let test = std::env::current_exe().unwrap();
+        let name = format!("stand-in-{}.exe", test.file_stem().unwrap().to_str().unwrap());
+        let (source, file) =
+            (Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/common/stand_in.rs"), Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
         let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
         let made = Command::new(compiler).args(["--edition", "2021", "-o"]).arg(&file).arg(source).output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
-        (dir, file)
+        file
     });
     std::fs::create_dir_all(folder).unwrap();
     std::fs::write(folder.join(format!("{name}.do")), format!("{what}\n{}", env!("CARGO_BIN_EXE_agentframes"))).unwrap();
     if cfg!(windows) && is_from_npm {
-        std::fs::copy(&MADE.1, folder.join(format!("{name}-own.exe"))).unwrap();
+        std::fs::copy(&*MADE, folder.join(format!("{name}-own.exe"))).unwrap();
         std::fs::write(folder.join(name), "#!/bin/sh\nexit 9\n").unwrap();
         std::fs::write(folder.join(format!("{name}.cmd")), format!("@ECHO off\r\n\"%~dp0\\{name}-own.exe\" %*\r\n")).unwrap();
     } else {
-        std::fs::copy(&MADE.1, folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).unwrap();
+        std::fs::copy(&*MADE, folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))).unwrap();
     }
 }
 
