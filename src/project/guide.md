@@ -234,6 +234,7 @@ A scene can be planned before anything is recorded: `"note"` says what happens, 
 | `match` | A cut on which a face stays in its place and size while everything around it changes; then the picture goes to its own framing. For anything else give its boxes in both recordings, in shares: `"old": [x, y, w, h], "new": [x, y, w, h]` |
 | `j-cut` | The picture cuts, but the sound of the new video was heard before, by `length` |
 | `l-cut` | The picture cuts, and the sound of the old video goes on for `length` |
+| `cutout` | The person in the new picture jumps in over the old one, cut out and with a line around, then the rest of it comes. `on` takes another thing, as for a cutout: `{"box": [x, y, w, h], "at": 3}`; `outline` is the width of the line (10), `outline_color` its colour |
 | `morph` | Between scenes only. An element that has the same id and kind in both goes from its old place, size, angle and colour to the new ones, all others fade |
 | {transitions} | A shader mixes both pictures. Its values stand beside `kind`: `{"kind": "iris", "x": 0.3}`; `effects` tells what each takes and how long it usually is |
 
@@ -402,6 +403,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
+| `cutout-lost` | Warning: a `cutout` transition found no video or picture to cut something out of, and is a plain fade |
 | `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
 | `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let it begin later in its file with `in` |
 | `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |

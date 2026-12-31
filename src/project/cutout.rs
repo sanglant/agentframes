@@ -22,6 +22,17 @@ pub enum Subject {
     Thing([f64; 4], f64),
 }
 
+impl Subject {
+    /// From `"person"` or an object with `box` and `at`.
+    pub(super) fn read(value: Value) -> Result<Subject, &'static str> {
+        if value == json!("person") {
+            return Ok(Subject::Person);
+        }
+        let read = BoxParts::deserialize(value).map(|BoxParts { r#box, at }| Subject::Thing(r#box, at));
+        read.map_err(|_| "`on` is \"person\" or {\"box\": [x, y, w, h], \"at\": second}")
+    }
+}
+
 impl Cutout {
     pub fn faults(&self) -> Vec<(String, &'static str)> {
         let mut faults = Vec::new();
@@ -69,11 +80,7 @@ impl<'de> Loose<'de> for Cutout {
 
     fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let CutoutParts { on, grow } = CutoutParts::deserialize(d)?;
-        if on == json!("person") {
-            return Ok(Cutout { on: Subject::Person, grow });
-        }
-        let BoxParts { r#box, at } = BoxParts::deserialize(on).map_err(|_| D::Error::custom(Self::EXPECTS))?;
-        Ok(Cutout { on: Subject::Thing(r#box, at), grow })
+        Ok(Cutout { on: Subject::read(on).map_err(D::Error::custom)?, grow })
     }
 }
 

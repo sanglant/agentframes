@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::camera::Punch;
 use super::check::Finding;
 use super::compile::{Paced, Part};
-use super::cutout::Cutout;
+use super::cutout::{Cutout, Subject};
 use super::focus::Steer;
 use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
@@ -133,6 +133,62 @@ impl Wanted {
         let second = self.paced.as_ref().map_or(self.from + after, |paced| paced.file_at(after));
         Last { src: self.src.clone(), second, rect: self.rect, focus: self.focus, steer: self.steer.clone() }
     }
+}
+
+/// The largest video or picture in these nodes alone, where it lies in them and without its background, and what has to be prepared
+/// for that. `None` if there is none.
+pub fn subject(dir: &Path, nodes: &[Node], wanted: &[&Wanted], on: &Subject) -> Option<anyhow::Result<(Vec<Node>, Vec<Wanted>)>> {
+    fn largest(nodes: &[Node], way: &mut Vec<usize>, best: &mut (f32, Vec<usize>)) {
+        for (i, node) in nodes.iter().enumerate() {
+            way.push(i);
+            match &node.shape {
+                Shape::Video(_) | Shape::Image { .. } if node.w * node.h > best.0 => *best = (node.w * node.h, way.clone()),
+                Shape::Group { children } => largest(children, way, best),
+                _ => {}
+            }
+            way.pop();
+        }
+    }
+    let mut best = (0.0, Vec::new());
+    largest(nodes, &mut Vec::new(), &mut best);
+    let cutout = Cutout { on: on.clone(), grow: 0.0 };
+    let mut more = Vec::new();
+    fn alone(nodes: &[Node], way: &[usize], cut: &mut dyn FnMut(&Node) -> anyhow::Result<Node>) -> anyhow::Result<Node> {
+        let node = &nodes[way[0]];
+        match &node.shape {
+            Shape::Group { children } => {
+                let children = vec![alone(children, &way[1..], cut)?];
+                Ok(Node { shape: Shape::Group { children }, ..node.clone() })
+            }
+            _ => cut(node),
+        }
+    }
+    let mut cut = |node: &Node| match &node.shape {
+        Shape::Image { src, outline } => {
+            let shape = Shape::Image { src: media::cut_picture(dir, src, &cutout)?, outline: outline.clone() };
+            Ok(Node { shape, ..node.clone() })
+        }
+        Shape::Video(reel) => {
+            let Some(own) = wanted.iter().find(|own| own.key == reel.src).filter(|own| own.cutout.is_none()) else {
+                return Ok(node.clone());
+            };
+            let named = |what: &str| Reel { src: format!("{} {what}", reel.src), ..reel.clone() };
+            let (picture, matte) = (named("cut"), named("cut matte"));
+            let part =
+                |src: &str, is_matte| Wanted { key: src.into(), is_matte, cutout: Some(cutout.clone()), sound: None, ..(*own).clone() };
+            more.extend([part(&picture.src, false), part(&matte.src, true)]);
+            let plain = |reel| Node::new(Shape::Video(reel), [node.x, node.y, node.w, node.h]);
+            let mask = Mask { node: plain(matte), by: MaskBy::Light, invert: false };
+            let inside = Node { mask: Some(Box::new(mask)), ..plain(picture) };
+            Ok(Node { shape: Shape::Group { children: vec![inside] }, ..node.clone() })
+        }
+        _ => Ok(node.clone()),
+    };
+    if best.1.is_empty() {
+        return None;
+    }
+    let node = alone(nodes, &best.1, &mut cut);
+    Some(node.map(|node| (vec![node], more)))
 }
 
 /// What of a scene is painted.
@@ -939,6 +995,17 @@ impl<'a> Painter<'a> {
             };
             let node = self.reel(placed, wanted, (window.0.max(at), window.1.min(end)));
             match join.filter(|_| below.is_some()) {
+                Some(join) if join.kind == TransitionKind::Cutout => {
+                    let (before, after): (Vec<Node>, Vec<Node>) = (below.into_iter().collect(), node.into_iter().collect());
+                    let on = transition.and_then(|how| how.on.clone()).unwrap_or(Subject::Person);
+                    match subject(self.dir, &after, &self.wanted.iter().collect::<Vec<_>>(), &on) {
+                        Some(Ok((alone, more))) => {
+                            self.wanted.extend(more);
+                            nodes.extend(join.cut_out(before, alone, after, placed.rect));
+                        }
+                        _ => nodes.extend(join.mix(before, after, placed.rect)),
+                    }
+                }
                 Some(join) => nodes.extend(join.mix(below.into_iter().collect(), node.into_iter().collect(), placed.rect)),
                 None => nodes.extend(node),
             }

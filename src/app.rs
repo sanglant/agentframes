@@ -610,6 +610,15 @@ fn transitions() -> Value {
         ),
         ("j-cut", "The picture cuts, and the new sound was heard before.", 0.6, json!([])),
         ("l-cut", "The picture cuts, and the old sound goes on.", 0.6, json!([])),
+        (
+            "cutout",
+            "The person in the next picture jumps in first, cut out and with a line around, then the rest of it comes.",
+            0.9,
+            json!([
+                number("outline", 10.0, 0.0, 100.0, "width of the line in pixels"),
+                { "name": "outline_color", "takes": "color", "usual": "#ffffff", "unit": "", "about": "of the line" }
+            ]),
+        ),
     ];
     let mut all: Vec<Value> = plain
         .into_iter()

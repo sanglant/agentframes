@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use super::camera;
 use super::check::{rounded, Finding, Site};
-use super::cutout::Cutout;
+use super::cutout::{Cutout, Subject};
 use super::focus::Steer;
 use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
-use super::nodes::{covers, Entry, Files, Matched, Painter, Pass, Shown, Sides, Wanted};
+use super::nodes::{covers, subject, Entry, Files, Matched, Painter, Pass, Shown, Sides, Wanted};
 pub use super::nodes::{Moves, Staggered};
 use super::pace::{self, Pace, Speed};
 use super::review::{shows_captions, warning};
@@ -515,6 +515,24 @@ impl<'a> Compiler<'a> {
                 (Vec::new(), self.paint(stage, pass))
             }
         });
+        let mut alone = None;
+        if let Some(how) = stage.scene.transition.as_ref().filter(|_| join.kind == TransitionKind::Cutout) {
+            let new = &mut painted[1].1;
+            let wanted: Vec<&Wanted> = new.wanted.iter().map(|(_, wanted)| wanted).collect();
+            let site = Site { output: &self.cx.output.name, scene: &stage.scene.id };
+            let lost = |message: String| {
+                let fix = "give the scene a video or picture in which somebody or something stands out, or use another transition";
+                warning(site.error("cutout-lost", "transition", None, message, fix.into()))
+            };
+            match subject(self.dir, &new.each.concat(), &wanted, how.on.as_ref().unwrap_or(&Subject::Person)) {
+                Some(Ok((nodes, more))) => {
+                    new.wanted.extend(more.into_iter().map(|wanted| (true, wanted)));
+                    alone = Some(nodes);
+                }
+                Some(Err(e)) => self.found.push(lost(format!("nothing could be cut out of the new picture: {e:#}"))),
+                None => self.found.push(lost("a cutout needs a video or picture in the scene that comes".into())),
+            }
+        }
         for (_, painted) in &mut painted {
             self.want(stage.scene, std::mem::take(&mut painted.wanted));
         }
@@ -522,6 +540,8 @@ impl<'a> Compiler<'a> {
         old.each.iter_mut().for_each(|nodes| shift(nodes, -old_end));
         let mut nodes = if is_morph {
             join.morph(old_units.into_iter().zip(old.each).collect(), new_units.into_iter().zip(new.each).collect())
+        } else if let Some(alone) = alone {
+            join.cut_out(old.each.concat(), alone, new.each.concat(), film)
         } else {
             join.mix(old.each.concat(), new.each.concat(), film)
         };
