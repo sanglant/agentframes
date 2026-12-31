@@ -26,7 +26,7 @@ Scope: How faces, things and flat surfaces are followed and a camera is stabiliz
 - How strongly the last place of a surface pulls (`surface::LOOSE`) grows with what the picture leaves unexplained. Without that, the hidden corners of a board fly off while somebody stands before it.
 - What is pinned belongs to the node of the video (`Node::pins`) and not to a layer of its own. So crop, focus, camera, motion, masks and transitions of the video apply to it without knowing about it. `Painter::lay_pins` puts it there after all elements are painted, because it may be listed before or after its video.
 - Its corners are kept in shares of the recording and mapped at the moment of drawing (`draw::on_video`), so one way of following serves every crop and size.
-- It is painted flat and then read in perspective by our own loops (`draw::lay`), instead of giving Skia a canvas in perspective: effects, shadows, blurs and kept pictures all ask the canvas for one scale, which there is none of in perspective. What rests is painted once, in steps of √2 in size.
+- It is painted flat and then read in perspective by our own loops (`draw::lay`), instead of giving Skia a canvas in perspective: effects, shadows, blurs and kept pictures all ask the canvas for one scale, which there is none of in perspective. Its size goes in steps of √2: what rests is painted once, and letters, which are set on whole pixels, do not tremble while the camera comes closer.
 
 ## Gotchas
 

@@ -275,3 +275,22 @@ fn a_corner_can_be_looked_at_closely() {
         assert!(look(Some(wrong)).is_err(), "{wrong:?}");
     }
 }
+
+#[test]
+fn what_moves_is_painted_as_large_as_what_rests() {
+    let dir = TempDir::new();
+    filmed(&dir, false);
+    let film = |motion: Value| {
+        let mut own = marks(pin("clip", "c", 1.2));
+        own["motion"] = motion;
+        let scenes = json!({ "scenes": [{ "id": "a", "layout": "main", "length": 2.5, "clips": [clip(json!({}))] }] });
+        with(project(&dir, (W, H), screen(W, H, json!({})), scenes), own)
+    };
+    // Painted in another size with every frame, letters and edges would tremble while the camera comes closer.
+    let shines = json!([{ "id": "m", "at": 0, "tracks": { "opacity": [[0, 0.9], [0.1, 1]], "x": [[0, 5], [0.1, 0]] } }]);
+    let (moving, still) = (film(shines), film(json!([])));
+    for time in [0.5, 1.3, 2.2] {
+        let likeness = quick(&moving, time).likeness(&quick(&still, time));
+        assert!(likeness > 60.0, "at {time} s: {likeness:.1} dB");
+    }
+}

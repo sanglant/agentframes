@@ -1358,8 +1358,9 @@ fn lay(canvas: &Canvas, assets: &Assets, pin: &Pin, reel: &Reel, r: Rect, t: f64
     let [top, low, left, right] = sides(&seen).map(|side| side as f32);
     let k = (top.max(low) / room.width()).max(left.max(right) / room.height());
     let is_still = pin.node.is_static();
-    // In a few sizes only, so that it need not be painted again while the camera comes closer.
-    let k = if is_still { 2f32.powf((k.max(1e-3).log2() * 2.0).ceil() / 2.0) } else { k };
+    // In a few sizes only: letters are set on whole pixels, so in a size that changes with every frame they would tremble. One that
+    // rests need not be painted again either while the camera comes closer.
+    let k = 2f32.powf((k.max(1e-3).log2() * 2.0).ceil() / 2.0);
     let k = k.min((MOST / (room.width() * room.height())).sqrt()).min(LARGEST / room.width().max(room.height()));
     let size = ((room.width() * k).ceil() as i32, (room.height() * k).ceil() as i32);
     let (across, down) = ([0, 1, 2, 3].map(|i| seen[i][0] as f32), [0, 1, 2, 3].map(|i| seen[i][1] as f32));
