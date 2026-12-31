@@ -31,6 +31,7 @@ agentframes look <project> <file> [--at SECONDS] [-o FILE.jpg]        a frame of
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
+agentframes clone <project> <scene> <clip or video> [--src FILE] [--in SECOND] [--by auto|mask|cutout] [--output NAME]  the same person twice
 agentframes speech [project]                 programs that write down speech
 agentframes effects [word]                   effects, transitions, eases and blend modes with their values
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
@@ -185,6 +186,27 @@ For an edit to music, let `velocity` write the points: slow on every beat, fast 
 - Put text or another picture between the whole video and the same video with a `cutout` above it, and somebody stands before the text.
 - `outline`, `glow` and a shadow follow the edge.
 - It is good for people and for compact things that stand out. Single hairs, wheels with spokes and people who touch each other come out badly: look at the frames. Each second takes some seconds to prepare, once.
+
+### The same person twice
+
+`clone` lays a second take over a clip or `video` of a scene, so that somebody stands beside themselves: `agentframes clone . talk first --src assets/second.mp4 --in 3`. The take can also be another moment of the same file: leave `src` out and give `in`, a second of that file. Without `in` another file begins at 0, and the same file with what follows the first take.
+
+It measures both recordings and writes one `video` element above the first, with the same time, speed and look, in one step to undo:
+
+- Its place: a camera that was touched between the takes is off by some pixels, and `x`, `y`, `w`, `h` and `rotation` bring the backgrounds together.
+- The seam: a `mask` with a soft edge, a `line` or a `rectangle`, as far from everybody as it can be and where both takes look the same. Where people cross or come too close it is a `cutout`, which takes no shadow along. `by` forces `mask` or `cutout`.
+- Its light: a `look` in numbers, if exposure or colours of the background differ so much that it can be seen.
+
+Call it again, on the first take, for a third and a fourth person: each goes above the last and leaves room for all before. The answer has `clone` with `shift` (pixels of the film), `fit` (`background` is the share of it that looks the same), `by` and `why`, `seam` (`margin` in pixels to the nearest person, `difference` in levels along it: above 6 look closely) and `light`, and `notices` with what to look at. A strip of the second take is missing where it was moved; if a person reaches that edge, `clone` has a `camera` for the scene that hides it. Then look at frames, first at the feet and at the seam. If the takes do not belong together, the finding `clone-unfit` says why, and nothing is written.
+
+To film it:
+
+- The camera on a tripod, not touched between the takes, with the same zoom. Lock exposure, white balance and focus, or they change with where the person stands.
+- One take after the other without a long break: the sun and its shadows move.
+- Agree on a line that nobody crosses, also not with an arm or a shadow, and leave a step of room on both sides. Mirrors and shining floors show a person beyond it.
+- What moves in the background, such as leaves or passers-by, should not be at the seam.
+
+The first take cannot have a `focus` that follows something or `stabilize`; the scene's `camera` goes closer to all takes at once. Move the seam by the numbers of the `mask`. The second take is silent until it gets `sound`.
 
 ### A camera over the scene
 
@@ -408,6 +430,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |
 | `clip-without-sound` | Remove `sound` |
 | `cutout-lost` | Warning: nobody or nothing stands out where a `cutout` looks, so it is empty; or a `cutout` transition has no video or picture to cut something out of, and is a plain fade. Draw a `box` tightly around the thing at a moment where it is clear |
+| `clone-unfit` | Of `clone` only: the second take shows another place, has nobody new in it, or a camera moves. The message says which; nothing was written |
 | `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
 | `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let the new one begin later in its file with `in`, or the old one end earlier with `out` |
 | `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |

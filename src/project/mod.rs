@@ -3,6 +3,7 @@
 mod accept;
 pub mod camera;
 pub mod check;
+pub mod clone;
 pub mod compile;
 mod content;
 pub mod cutout;
@@ -28,6 +29,7 @@ mod path;
 mod read;
 mod refs;
 pub mod review;
+mod seam;
 pub mod sound;
 pub mod speech;
 mod steer;

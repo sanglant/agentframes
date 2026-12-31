@@ -1,11 +1,11 @@
 ---
-refs: ["src/vision/mod.rs", "src/vision/motion.rs", "src/vision/face.rs", "src/project/steer.rs", "src/project/media.rs#views"]
+refs: ["src/vision/mod.rs", "src/vision/takes.rs", "src/project/clone.rs", "src/project/seam.rs", "src/vision/motion.rs", "src/vision/face.rs", "src/project/steer.rs", "src/project/media.rs#views"]
 tags: []
 ---
 
 # Looking at videos
 
-Scope: How faces and things are followed and a camera is stabilized, and what keeps the crop on the right frame.
+Scope: How faces and things are followed and a camera is stabilized, what keeps the crop on the right frame, and how two takes of one place are joined.
 
 ## Decisions
 
@@ -22,6 +22,11 @@ Scope: How faces and things are followed and a camera is stabilized, and what ke
 - New frames for slow motion are made by `vision/flow.rs` and not by ffmpeg's `minterpolate`: that runs on one core and needed 2.4 s for every source frame of 2592x1080, about nine times as much, and showed ghosts around fast things.
 - A sound at another speed is made by `project/stretch.rs`, which pins strikes to their place, because the filters of ffmpeg move them by 8 to 60 ms and take no ramps.
 
+- `clone` writes one plain video element with a place, a mask and a look, and nothing of its own: so it can be corrected by hand in the editor, and the film does not depend on the measuring. Takes that lie there already are known by their place and by their seam or cutout (`First::is_take`), not by their name.
+- Before the backgrounds of two takes are compared, people are filled softly from around them (`takes::filled`). Painted in one colour, their outline would be the clearest thing in the picture, and would move with them.
+- What the networks take for a person counts for `clone` only where the takes differ. A coat on a chair, or somebody who sits there in both takes, would otherwise block every seam.
+- A seam is judged by how different both takes look along it (root of the mean square) and by its distance to the people together. The difference finds shadows and reflections, which no network does.
+
 ## Gotchas
 
 - `vision::camera` counts a frame without a known move as a cut only if the pictures differ. A black picture that goes on, or somebody before an empty wall, says nothing about the camera.
@@ -31,3 +36,5 @@ Scope: How faces and things are followed and a camera is stabilized, and what ke
 - A lock whose thing comes near the edge of the recording has to go closer, or it would show nothing there; its size is constant only as far as every frame has room. `edges: "mirror"` keeps the size.
 - YuNet finds faces from about 10 to 300 pixels high. They are looked for at half of 960 pixels, and at all of it where there is none.
 - Skia takes about eight times as long to read a turned video frame as `effects::window`; it stays only for boxes that are turned themselves.
+- A video that lies askew by a hundredth of a degree is drawn anew by Skia and becomes softer. `clone::settled` leaves out a turn or a change of size that moves nothing by more than 0.15 pixels.
+- `look` has no gain: its curves hold black and white in place. An exposure that is off by 15% is corrected to about one level on average, but near white some difference stays.

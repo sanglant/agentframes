@@ -219,6 +219,7 @@ fn mcp() {
             "tighten",
             "beats",
             "velocity",
+            "clone",
             "transcribe",
             "speech_programs",
             "timeline",

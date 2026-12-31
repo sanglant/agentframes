@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::agents::{self, Program, Runs};
 use crate::app;
+use crate::project::clone::{self, Wish};
 use crate::project::film::Export;
 use crate::project::history::{self, Author, EditError, Store};
 use crate::project::notes::{self, By, Desk};
@@ -25,7 +26,7 @@ macro_rules! parts {
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
     "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
-    "speed.js" "focus.js" "cutout.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
+    "speed.js" "focus.js" "cutout.js" "clone.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
@@ -271,6 +272,13 @@ impl Editor {
                 let every = body["every"].as_u64().unwrap_or(1) as usize;
                 let how = app::Velocity { slow: body["slow"].as_f64().unwrap_or(0.4), every, frames };
                 app::velocity(dir, name("scene")?, name("video")?, name("track")?, how, body["output"].as_str(), Author::Editor)?
+            }
+            ("POST", "/api/clone") => {
+                let body = body()?;
+                let name = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                let (scene, video, by) = (name("scene")?, name("video")?, clone::By::named(body["by"].as_str())?);
+                let wish = Wish { scene, video, src: body["src"].as_str(), from: body["in"].as_f64(), by, output: body["output"].as_str() };
+                app::clone(dir, &wish, Author::Editor)?
             }
             ("POST", "/api/transcribe") => {
                 let body = body()?;

@@ -230,6 +230,7 @@ function viewElement(item) {
     kind === "video" && viewSpeed(item),
     kind === "video" && viewSteer(steerOfElement(item)),
     ["video", "image"].includes(kind) && viewCutoutPart(steerOfElement(item), kind === "image"),
+    kind === "video" && viewClonePart(item, steerOfElement(item)),
     viewEffects(item),
     kind === "video" && part("sound", "Sound", viewSound(`${base}/sound`, () => read(item, "sound"), value => writes(item, { sound: value }), src)),
     part("time", "Time", h("div", { class: "pair" }, elementNumber(item, "from", "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: from the beginning.` }), elementNumber(item, "to", "Ends at", { unit: "s", hint: String(+(now.stop - now.start).toFixed(2)), least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: until the end.` }),
@@ -287,6 +288,7 @@ function viewClip(item) {
     part("look", "Look", viewLook(() => resolve(`${path}/look`).value, value => write(`${path}/look`, value))),
     viewSteer(steerOfClip(item, path, clip)),
     viewCutoutPart(steerOfClip(item, path, clip)),
+    viewClonePart(item, steerOfClip(item, path, clip)),
     part("layer", "Order", h("div", { class: "acts" }, h("button", { disabled: n <= 0, onclick: () => shiftClip(item, -1) }, icon("back"), "Earlier"), h("button", { disabled: n >= queue.length - 1, onclick: () => shiftClip(item, 1) }, "Later", icon("next")), h("button", { onclick: () => choose(ofScene(item.scene, clip.slot, "layout")) }, `Select its box, ${clip.slot}`), h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete"), h("button", { title: "The scene gets shorter by as much (Shift Del)", onclick: () => closeGap(item) }, icon("close"), "Delete and close the gap"))),
     part("file", "File", fileField(item.id, resolve(`${path}/src`).value, ["video"], value => setAt(`${path}/src`, value, "Change the file"))),
     back(item.scene));

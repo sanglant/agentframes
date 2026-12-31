@@ -414,7 +414,7 @@ fn views(
 }
 
 /// The largest part of a picture with the shape of the box, as near to the focus as its edges allow.
-fn window((w, h): (usize, usize), area: (f32, f32), focus: (f32, f32)) -> (f32, f32, f32, f32) {
+pub(super) fn window((w, h): (usize, usize), area: (f32, f32), focus: (f32, f32)) -> (f32, f32, f32, f32) {
     let (w, h) = (w as f32, h as f32);
     let share = (w / area.0).min(h / area.1);
     let (wide, high) = (area.0 * share, area.1 * share);
@@ -951,7 +951,7 @@ fn has_filter(name: &str) -> bool {
     listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
-fn end_of(media: &Media) -> f64 {
+pub(super) fn end_of(media: &Media) -> f64 {
     let length = match media.constant_fps {
         true => media.frames as f64 / media.fps,
         false if media.video_seconds > 0.0 => media.video_seconds,

@@ -12,6 +12,7 @@ use skia_safe::{Matrix, Rect};
 use crate::draw::turned;
 use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
 use crate::project::check::{Finding, Severity};
+use crate::project::clone::{self, Wish};
 use crate::project::compile::{Moves, Staggered};
 use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
@@ -1361,6 +1362,21 @@ pub struct Velocity {
     pub slow: f64,
     pub every: usize,
     pub frames: pace::Frames,
+}
+
+/// Lays a second take of the same place over a clip or video of a scene, so that the same person is there twice. Where the two
+/// cannot be joined, a finding says why, and nothing is written.
+pub fn clone(dir: &Path, wish: &Wish, author: Author) -> Result<Value> {
+    let store = Store::open(dir)?;
+    let p = store.project()?;
+    let clone::Plan { ops, told: own, notices } = match clone::plan(&p, wish)? {
+        Ok(plan) => plan,
+        Err(finding) => return Ok(json!({ "revision": p.revision(), "written": false, "findings": [finding] })),
+    };
+    let entry = store.edit(&p.revision(), author, ops).map_err(|e| refused_at(&store, e))?;
+    let mut told = after(&store, &entry)?;
+    (told["written"], told["clone"], told["notices"]) = (json!(true), own, json!(notices));
+    Ok(told)
 }
 
 /// The programs that write down speech, whether each is installed, and which one this film uses.

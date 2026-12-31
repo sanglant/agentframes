@@ -6,6 +6,7 @@ pub mod face;
 pub mod flow;
 pub mod matte;
 pub mod motion;
+pub mod takes;
 
 use std::collections::HashMap;
 use std::io::Read;

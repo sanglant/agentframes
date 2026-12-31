@@ -36,8 +36,9 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
    - `camera.rs` moves a whole scene as one group (`camera::under`), but never captions and elements of the film. Punch in, match, J and L cut are no `Join`s: nothing of both pictures is mixed (`TransitionKind::is_cut`).
 5. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
 6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
-7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
-8. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
+7. `project/clone.rs` joins two takes of one place: `vision/takes.rs` measures the shift, the people and the colours of both, `project/seam.rs` looks for the seam, and what comes out is one plain `video` element.
+8. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
+9. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 What differs between Linux and Windows is in `system.rs` and its two files in `system/`: starting programs, paths, replacing files, processes, folders. Elsewhere stands at most a `cfg!(windows)` around a value or a line.
 

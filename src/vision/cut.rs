@@ -16,7 +16,7 @@ const TOGETHER: usize = 12;
 const SIDE: usize = 1300;
 
 thread_local! {
-    static CUTTER: std::cell::RefCell<Cutter> = std::cell::RefCell::new(Cutter::new());
+    pub(super) static CUTTER: std::cell::RefCell<Cutter> = std::cell::RefCell::new(Cutter::new());
 }
 
 /// Which frames of a prepared video, and what they are.

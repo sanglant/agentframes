@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::agents;
 use crate::app;
+use crate::project::clone::{self, Wish};
 use crate::project::film::Export;
 use crate::project::history::Author;
 use crate::project::notes::{self, By};
@@ -339,6 +340,17 @@ fn tools(has_project: bool) -> Vec<Value> {
             false,
         ),
         tool(
+            "clone",
+            "Shows the same person twice: lays a second take from the same tripod over a clip or video of a scene. It measures how the camera, the light and the people of both takes differ and writes a video element above with the place, a mask with a soft edge or a cutout, and the colours that fit. Call it again for a third take. Answers with what was found; if the backgrounds do not fit, a finding says so and nothing is written. Look at `frame` afterwards.",
+            json!({ "scene": { "type": "string" }, "video": { "type": "string", "description": "Id of a clip or of a video element of the scene, which shows the first take" },
+                "src": { "type": "string", "description": "File with the second take, such as assets/second.mp4; the file of the first one without it" },
+                "in": { "type": "number", "description": "Second of that file at which the second take begins; without it 0, or in the same file what follows the first take" },
+                "by": { "type": "string", "enum": ["auto", "mask", "cutout"], "description": "auto, the usual one, takes a mask if a seam fits between the people, and a cutout if they cross" },
+                "output": output }),
+            &["scene", "video"],
+            false,
+        ),
+        tool(
             "transcribe",
             "Writes down what is said in a file, with the time of each word; with `scene`, in the voice of that scene, which then has exact captions and cues. Needs a program that a person installed: `speech_programs` tells which.",
             json!({ "file": { "type": "string" }, "scene": { "type": "string" }, "language": { "type": "string", "description": "Such as pl; the first one of the film without it" },
@@ -486,6 +498,11 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
             let every = arguments["every"].as_u64().unwrap_or(1) as usize;
             let how = app::Velocity { slow: arguments["slow"].as_f64().unwrap_or(0.4), every, frames };
             app::velocity(&dir, given("scene")?, given("video")?, given("track")?, how, output, Author::Agent)?
+        }
+        "clone" => {
+            let given = |key: &str| word(key).with_context(|| format!("`{key}` is missing"));
+            let (scene, video, by) = (given("scene")?, given("video")?, clone::By::named(word("by"))?);
+            app::clone(&dir, &Wish { scene, video, src: word("src"), from: arguments["in"].as_f64(), by, output }, Author::Agent)?
         }
         "transcribe" => app::transcribe(&dir, app::spoken(word("file"), word("scene"))?, word("language"), word("with"), Author::Agent)?,
         "speech_programs" => app::programs(Some(&dir))?,
