@@ -8,6 +8,7 @@ Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out,
 - **One binary for any x86-64 CPU**, on Linux and on Windows. Hot loops choose AVX-512, AVX2 or SSE4.1 at run time through `#[multiversion]`; keep `target-cpu` out of the build flags.
 - **Agents write the film.** The project's JSON is the interface for them; `src/project/guide.md` (`agentframes schema`) explains it and has to stay complete.
 - **The editor is an editing room** with many layers over time, direct work on the picture, and a script view to plan a film first. The user asked for this; a form for texts is not enough.
+- **Nothing is added unchecked.** Before a library, a model, an action or any other file from elsewhere goes in, look at who publishes it, its license, its code or content, its checksum at the source, and known faults (`cargo audit`). Fewer is better; actions are named by commit.
 - **One set of actions.** Whatever the editor can change, MCP and the command line can change too, and the other way round: all three call `src/app.rs`.
 
 ## Setup
