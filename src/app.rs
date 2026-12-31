@@ -21,6 +21,7 @@ use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
 use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
 use crate::project::ops::{apply, Op};
+use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
 use crate::project::{cutting, listen, review, sound, subtitles, Project};
@@ -1051,7 +1052,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         let source = source(laid.placed.id.as_str());
         json!({
             "id": laid.placed.id, "kind": own.kind.name(), "source": source, "from": rounded(begin + from), "to": rounded(begin + to),
-            "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "sound": own.sound,
+            "timed": own.from.is_some() || own.to.is_some(), "text": words(laid.placed), "src": own.src, "in": own.r#in, "speed": own.speed, "sound": own.sound,
             "children": laid.placed.children.len(), "moves": own.motion.len(), "base": laid.moves.state, "tweens": tweens, "inside": inside,
         })
     }
@@ -1069,10 +1070,11 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
             .iter()
             .map(|clip| {
                 let start = *starts.get(clip.slot.as_str()).unwrap_or(&0.0);
-                let end = clip.out.map_or(time.frames as f64 / fps, |out| start + (out - clip.r#in).max(0.0));
+                let speed = Speed::used(&clip.speed);
+                let end = clip.out.map_or(time.frames as f64 / fps, |out| start + pace::takes(speed, clip.r#in, out).max(0.0));
                 starts.insert(&clip.slot, end);
                 json!({ "id": clip.id, "slot": clip.slot, "src": clip.src, "in": clip.r#in, "out": clip.out, "sound": clip.sound, "transition": clip.transition,
-                    "from": rounded(begin + start), "to": rounded(begin + end) })
+                    "from": rounded(begin + start), "to": rounded(begin + end), "pace": pace::told(speed, clip.r#in, end - start) })
             })
             .collect();
         let voice = compiled.voices.iter().find(|voice| voice.scene == scene.id).map(|voice| {
@@ -1112,11 +1114,12 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                     compiled.scenes.iter().find(|time| time.id == *scene).map(|time| time.first as f64 / fps + offset)
                 }
             };
-            let used = track.out.or(seconds).map(|out| (out - track.r#in).max(0.0));
+            let used = track.out.or(seconds).map(|out| pace::takes(Speed::used(&track.speed), track.r#in, out).max(0.0));
+            let paced = used.and_then(|used| pace::told(Speed::used(&track.speed), track.r#in, used));
             let to = from.zip(used).map(|(from, used)| if track.r#loop { length } else { (from + used).min(length) });
             let role = if track.role == Role::Music { "music" } else { "effect" };
             json!({ "id": track.id, "role": role, "src": track.src, "from": from.map(rounded), "to": to.map(rounded), "in": track.r#in, "out": track.out,
-                "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }) })
+                "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }), "pace": paced })
         })
         .collect();
     Ok(json!({

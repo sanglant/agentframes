@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::check::Finding;
-use super::compile::Part;
+use super::compile::{Paced, Part};
 use super::focus::Steer;
 use super::format::{By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template};
 use super::layout::{self, Placed, Rect};
 use super::lines::is_space;
 use super::motion::{self, Moments, Moved};
+use super::pace::{self, Speed};
 use super::read::words_of;
 use super::transition::{without_entrance, without_exit, Join};
 use crate::draw::{load_image, load_svg, Assets, Letter};
@@ -60,6 +61,8 @@ pub struct Wanted {
     pub size: (usize, usize),
     pub focus: (f32, f32),
     pub steer: Option<Steer>,
+    /// How fast it plays, counted from `at` on.
+    pub paced: Option<Paced>,
     pub sound: Option<Sound>,
     /// Its own colours, instead of the film's.
     pub look: Option<Colours>,
@@ -760,7 +763,8 @@ impl<'a> Painter<'a> {
         let has_joins = self.slots[own.id.as_str()]
             .iter()
             .any(|part| Join::of(part.clip.transition.as_ref(), self.moments.fps, &self.template.tokens.colors).is_some());
-        let is_steered = self.slots[own.id.as_str()].iter().any(|part| steer(part, self.moments.fps).is_some());
+        let is_changed = |part: &Part| steer(part, self.moments.fps).is_some() || Speed::used(&part.clip.speed).is_some();
+        let is_steered = self.slots[own.id.as_str()].iter().any(is_changed);
         let is_alone = !self.pass.is_drawn
             && !is_steered
             && !self.has_cover
@@ -797,6 +801,7 @@ impl<'a> Painter<'a> {
                     size: (0, 0),
                     focus: old.clip.focus.point(),
                     steer: steer(old, fps),
+                    paced: paced(old, fps, at),
                     sound: None,
                     look: old.clip.look,
                     is_loose: false,
@@ -817,6 +822,7 @@ impl<'a> Painter<'a> {
                 size: (0, 0),
                 focus: part.clip.focus.point(),
                 steer: steer(part, fps),
+                paced: paced(part, fps, at),
                 sound: part.clip.sound,
                 look: part.clip.look,
                 is_loose: false,
@@ -842,6 +848,7 @@ impl<'a> Painter<'a> {
             return self.lacks(placed, "the video has no size", "give it `w` and `h`");
         }
         let (focus, from) = (own.focus.clone().unwrap_or_default(), own.r#in.unwrap_or_default());
+        let seconds = (window.1 - window.0).min(LONGEST);
         let wanted = Wanted {
             key: String::new(),
             element: placed.id.clone(),
@@ -852,7 +859,8 @@ impl<'a> Painter<'a> {
             frames: 0,
             size: (0, 0),
             focus: focus.point(),
-            steer: Steer::of(&focus, own.stabilize, (from, from + (window.1 - window.0).min(LONGEST))),
+            steer: Steer::of(&focus, own.stabilize, (from, pace::reaches(Speed::used(&own.speed), from, seconds))),
+            paced: Paced::of(&own.speed, from, 0.0, seconds),
             sound: own.sound,
             look: own.look,
             is_loose: own.to.is_none(),
@@ -869,7 +877,7 @@ impl<'a> Painter<'a> {
         let frame = |seconds: f64| (seconds * fps - 1e-6).ceil().max(0.0) as usize;
         let (starts, ends) = (window.0 >= -1e-6, window.1 <= self.moments.end + 1e-6);
         let from_at = |at: f64| {
-            let from = wanted.from + (at - wanted.at);
+            let from = wanted.paced.as_ref().map_or(wanted.from + (at - wanted.at), |paced| paced.file_at(at - wanted.at));
             // Sums of times differ by rounding errors, and a file has nothing before its start.
             if from.abs() < 1e-6 {
                 0.0
@@ -880,7 +888,8 @@ impl<'a> Painter<'a> {
         if wanted.sound.is_some() {
             let (first, end) = (frame(window.0), frame(window.1.min(self.moments.end)));
             let at = first as f64 / fps;
-            let part = Wanted { at, from: from_at(at), frames: end.saturating_sub(first), starts, ends, ..wanted.clone() };
+            let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));
+            let part = Wanted { at, from: from_at(at), paced, frames: end.saturating_sub(first), starts, ends, ..wanted.clone() };
             self.heard.extend((end > first).then_some(part));
         }
         // What lasts to the end of the scene goes on under the next one, with its last frame if there is no more.
@@ -906,7 +915,8 @@ impl<'a> Painter<'a> {
             views: Vec::new(),
         };
         let from = from_at(at);
-        self.wanted.push(Wanted { key, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
+        let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));
+        self.wanted.push(Wanted { key, paced, starts, ends, from, at, frames, size, is_held: wanted.is_held || goes_on, ..wanted });
         self.drawable(placed, node(Shape::Video(reel), placed.rect))
     }
 
@@ -932,7 +942,13 @@ impl<'a> Painter<'a> {
 /// over it.
 fn steer(part: &Part, fps: f64) -> Option<Steer> {
     let from = part.clip.r#in;
-    Steer::of(&part.clip.focus, part.clip.stabilize, (from, from + (part.end as f64 / fps - part.start) + AFTER))
+    let end = pace::reaches(Speed::used(&part.clip.speed), from, part.end as f64 / fps - part.start + AFTER);
+    Steer::of(&part.clip.focus, part.clip.stabilize, (from, end))
+}
+
+/// How fast a clip plays from this second of the scene on.
+fn paced(part: &Part, fps: f64, at: f64) -> Option<Paced> {
+    Paced::of(&part.clip.speed, part.clip.r#in, (at - part.start).max(0.0), part.end as f64 / fps - part.start + AFTER)
 }
 
 impl Piece {

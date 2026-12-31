@@ -5,6 +5,7 @@ use serde_json::{json, Map, Value};
 
 use super::listen::Heard;
 use super::ops::Op;
+use super::pace::{self, Speed};
 use super::voice::plain;
 use super::Project;
 
@@ -39,10 +40,11 @@ pub fn tighten(p: &Project, scene: &str, clip: &str, heard: &Heard, pause: f64, 
     let before: f64 = clips[..at]
         .iter()
         .filter(|other| other["slot"] == old["slot"])
-        .map(|other| other["out"].as_f64().unwrap_or(0.0) - other["in"].as_f64().unwrap_or(0.0))
+        .map(|other| pace::takes(Speed::of(other).as_ref(), other["in"].as_f64().unwrap_or(0.0), other["out"].as_f64().unwrap_or(0.0)))
         .sum();
     // A clip that is open at its end shows until the scene ends.
-    let shown = length.filter(|_| is_last).map_or(heard.seconds, |length| from + (length - before).max(0.0));
+    let speed = Speed::of(old);
+    let shown = length.filter(|_| is_last).map_or(heard.seconds, |length| pace::reaches(speed.as_ref(), from, (length - before).max(0.0)));
     let to = plain("out")?.unwrap_or(shown).min(heard.seconds);
 
     let speech = heard.speech.iter().filter(|(start, end)| *start < to && *end > from);
@@ -60,7 +62,8 @@ pub fn tighten(p: &Project, scene: &str, clip: &str, heard: &Heard, pause: f64, 
     let frame = |t: f64| (((t - from) * fps).round() / fps + from) * 1000.0;
     let kept: Vec<(f64, f64)> =
         kept.iter().map(|(a, b)| (frame(*a).round() / 1000.0, frame(*b).round() / 1000.0)).filter(|(a, b)| b > a).collect();
-    let gone = (to - from) - kept.iter().map(|(a, b)| b - a).sum::<f64>();
+    let played = |a: f64, b: f64| pace::takes(speed.as_ref(), a, b);
+    let gone = played(from, to) - kept.iter().map(|(a, b)| played(*a, *b)).sum::<f64>();
     if gone < 1.0 / fps {
         return Ok((Vec::new(), 0.0));
     }
@@ -95,7 +98,8 @@ pub fn beats(p: &Project, track: &str, heard: &Heard, every: usize, starts: f64,
     let from = own.get("in").and_then(Value::as_f64).unwrap_or(0.0);
     let to = own.get("out").and_then(Value::as_f64).unwrap_or(heard.seconds);
     let beats = heard.beats.iter().filter(|beat| **beat >= from && **beat < to);
-    let times = beats.step_by(every).map(|beat| starts + beat - from).filter(|at| (0.0..length).contains(at));
+    let speed = Speed::of(&Value::Object(own.clone()));
+    let times = beats.step_by(every).map(|beat| starts + pace::takes(speed.as_ref(), from, *beat)).filter(|at| (0.0..length).contains(at));
     let is_other = |marker: &&Value| marker["text"] != BEAT;
     let mut markers: Vec<Value> = p.script["markers"].as_array().into_iter().flatten().filter(is_other).cloned().collect();
     markers.extend(times.map(|at| json!({ "at": (at * 1000.0).round() / 1000.0, "text": BEAT })));

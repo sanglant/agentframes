@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 
 use super::check::Finding;
 use super::focus::{Focus, OnParts, ShotParts, Steady};
+use super::pace::{Point, Speed, SpeedParts};
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::variant::{check_only, Names};
@@ -130,6 +131,9 @@ pub struct Track {
     pub r#in: f64,
     #[serde(default)]
     pub out: Option<f64>,
+    /// How fast it plays; as recorded without it.
+    #[serde(default)]
+    pub speed: Option<Speed>,
     /// In dB, as is `under`: how much the music drops while someone speaks.
     #[serde(default)]
     pub volume: f64,
@@ -507,6 +511,9 @@ pub struct Clip {
     pub r#in: f64,
     #[serde(default)]
     pub out: Option<f64>,
+    /// How fast it plays; as recorded without it.
+    #[serde(default)]
+    pub speed: Option<Speed>,
     /// What stays visible when the picture is cropped.
     #[serde(default)]
     pub focus: Focus,
@@ -815,7 +822,7 @@ impl Kind {
             Kind::Image => &["clip", "src", "field", "outline"],
             Kind::Svg => &["clip", "src", "field"],
             Kind::Clip => &["radius"],
-            Kind::Video => &["src", "field", "in", "focus", "stabilize", "radius", "sound", "look"],
+            Kind::Video => &["src", "field", "in", "speed", "focus", "stabilize", "radius", "sound", "look"],
             Kind::Captions => &["style", "color", "align", "valign", "max_lines", "max_chars", "item"],
             Kind::Repeat => &["item", "items", "where", "gap", "column", "states"],
         };
@@ -907,6 +914,9 @@ pub struct Element {
     /// Seconds of the video's file at its first frame.
     #[serde(default)]
     pub r#in: Option<f64>,
+    /// How fast a video plays; as recorded without it.
+    #[serde(default)]
+    pub speed: Option<Speed>,
     /// What of a video stays visible when it is cropped.
     #[serde(default)]
     pub focus: Option<Focus>,
@@ -1076,7 +1086,7 @@ macro_rules! changeable {
     };
 }
 
-changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in focus stabilize sound look outline field style color align valign
+changeable!(x y w h from to hidden opacity rotation scale origin clip shadow fill stroke radius layers d view line amount count src r#in speed focus stabilize sound look outline field style color align valign
     max_lines max_chars content row column items r#where gap states motion effects blend mask motion_blur);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1563,6 +1573,8 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         LookParts,
         ShotParts,
         OnParts,
+        SpeedParts,
+        Point,
         Rules,
         Format,
         Pads,
@@ -1621,6 +1633,11 @@ pub(super) fn check_template(template: &Template, at: &Spot, found: &mut Vec<Fin
 /// What the types alone do not refuse in a script. A scene's own elements share their ids with its layout.
 pub(super) fn check_script(script: &Script, template: Option<&Template>, names: &Names, at: &Spot, found: &mut Vec<Finding>) {
     check_ids(script.audio.iter().map(|track| &track.id), &at.key("audio"), found);
+    for track in &script.audio {
+        for (message, fix) in track.speed.iter().flat_map(Speed::faults) {
+            found.push(at.key("audio").key(&track.id).key("speed").error("out-of-range", message, Some(fix.into())));
+        }
+    }
     check_shutter(script.motion_blur, at, found);
     let mut over = Vec::new();
     script.elements.iter().for_each(|element| check_element(element, &at.key("elements"), &mut over, found));
@@ -1674,6 +1691,9 @@ fn check_properties(element: &Element, at: &Spot, found: &mut Vec<Finding>) {
     }
     for (message, fix) in element.focus.iter().flat_map(Focus::faults) {
         found.push(at.key("focus").error("out-of-range", message, Some(fix.into())));
+    }
+    for (message, fix) in element.speed.iter().flat_map(Speed::faults) {
+        found.push(at.key("speed").error("out-of-range", message, Some(fix.into())));
     }
     check_motion(&element.motion, &at.key("motion"), found);
     let effects = at.key("effects");

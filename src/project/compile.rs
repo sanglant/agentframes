@@ -10,6 +10,7 @@ use super::layout::{self, Placed, Rect};
 use super::motion::Moments;
 use super::nodes::{covers, Files, Painter, Pass, Shown, Sides, Wanted};
 pub use super::nodes::{Moves, Staggered};
+use super::pace::{self, Pace, Speed};
 use super::transition::{carried, shift, units, Join};
 use super::variant::Output;
 use super::voice::{self, Spoken};
@@ -44,6 +45,7 @@ pub struct Compiled {
 pub struct ClipSound {
     pub src: String,
     pub from: f64,
+    pub paced: Option<Paced>,
     pub at: f64,
     pub seconds: f64,
     pub sound: Sound,
@@ -88,12 +90,40 @@ pub struct ClipJob {
     pub focus: (f32, f32),
     /// How what shows of it changes with time.
     pub steer: Option<Steer>,
+    pub paced: Option<Paced>,
     /// Times count from the first of these frames. It is 1 before the first tween, and empty if it is always 1.
     pub scale: Vec<Tween>,
     /// The clip's own sound; without it the clip is silent.
     pub sound: Option<Sound>,
     /// How its colours are changed.
     pub look: Option<Look>,
+}
+
+/// A video that does not play as fast as it was recorded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paced {
+    pub speed: Speed,
+    /// Counts from the second of the file with which it begins.
+    pub pace: Pace,
+    /// Seconds that have played when this part of it begins, and for how long all of it is prepared.
+    pub played: f64,
+    pub whole: f64,
+}
+
+impl Paced {
+    /// `None` for one that plays as it was recorded.
+    pub fn of(speed: &Option<Speed>, from: f64, played: f64, whole: f64) -> Option<Paced> {
+        Speed::used(speed).map(|speed| Paced { speed: speed.clone(), pace: Pace::new(speed, from), played, whole })
+    }
+
+    /// The same some seconds later.
+    pub fn later(&self, seconds: f64) -> Paced {
+        Paced { played: self.played + seconds, ..self.clone() }
+    }
+
+    pub fn file_at(&self, seconds: f64) -> f64 {
+        self.pace.file_at(self.played + seconds)
+    }
 }
 
 /// A scene of the project in frames of the film.
@@ -334,6 +364,7 @@ impl<'a> Compiler<'a> {
             self.compiled.sounds.extend(heard.sound.map(|sound| ClipSound {
                 src: heard.src,
                 from: heard.from,
+                paced: heard.paced,
                 at: begin + heard.at,
                 seconds: heard.frames as f64 / fps,
                 sound,
@@ -450,6 +481,7 @@ impl<'a> Compiler<'a> {
                 h: wanted.size.1,
                 focus: wanted.focus,
                 steer: wanted.steer,
+                paced: wanted.paced,
                 scale: Vec::new(),
                 sound: wanted.sound,
                 look: self.look(wanted.look),
@@ -497,7 +529,8 @@ impl<'a> Compiler<'a> {
         let mut slots: BTreeMap<&str, Vec<Part>> = BTreeMap::new();
         for (i, clip) in scene.clips.iter().enumerate() {
             let start = ends.get(clip.slot.as_str()).copied().unwrap_or_default();
-            let stop = clip.out.map_or(length.max(start), |out| start + (out - clip.r#in).max(0.0));
+            let speed = Speed::used(&clip.speed);
+            let stop = clip.out.map_or(length.max(start), |out| start + pace::takes(speed, clip.r#in, out).max(0.0));
             if clip.out.is_none() && scene.clips[i + 1..].iter().any(|later| later.slot == clip.slot) {
                 let message = format!("the clip \"{}\" has no `out`, so it leaves no time for the next one in its slot", clip.id);
                 let place = format!("clips/{}", clip.id);
@@ -543,6 +576,7 @@ impl<'a> Compiler<'a> {
             self.compiled.sounds.extend(sound.map(|sound| ClipSound {
                 src: src.clone(),
                 from: r#in + (at - part.start).max(0.0),
+                paced: None,
                 at: time.first.saturating_add(part.first) as f64 / fps,
                 seconds: (part.end - part.first) as f64 / fps,
                 sound,
@@ -603,6 +637,7 @@ impl<'a> Compiler<'a> {
                     // One that is steered is no plain one.
                     focus: focus.point(),
                     steer: None,
+                    paced: None,
                     scale: scale_between(shown, phase, (to - 1) as f64 / fps, fps),
                     sound: *sound,
                     look: self.look(*look),

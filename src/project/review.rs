@@ -9,6 +9,7 @@ use super::check::{merged, rounded, Finding, Severity, Site};
 use super::compile::{Compiled, Moves, Staggered};
 use super::format::{Cue, Kind, Role, Rules, Scene, Script, Template};
 use super::layout::{Placed, Rect};
+use super::pace::{self, Speed};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
 use super::{film, media, sound, subtitles, voice, Project};
@@ -134,7 +135,10 @@ fn pace(script: &Script, rules: &Rules, compiled: &Compiled) -> Vec<Finding> {
             if let Some(at) = at.filter(|at| *at < end) {
                 cuts.push((at, format!("script/scenes/{}/clips/{}", scene.id, clip.id)));
             }
-            starts.insert(&clip.slot, at.unwrap_or(begin) + clip.out.map_or(f64::MAX, |out| out - clip.r#in));
+            starts.insert(
+                &clip.slot,
+                at.unwrap_or(begin) + clip.out.map_or(f64::MAX, |out| pace::takes(Speed::used(&clip.speed), clip.r#in, out)),
+            );
         }
     }
     cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -318,6 +322,7 @@ fn numbers(scene: &Scene, site: Site, found: &mut Vec<Finding>) {
             note(place.clone(), "`out` is not after `in`".into(), "set `out` to a later time, or remove it");
         }
         clip.focus.faults().into_iter().for_each(|(message, fix)| note(place.clone(), message, fix));
+        clip.speed.iter().flat_map(Speed::faults).for_each(|(message, fix)| note(place.clone(), message, fix));
     }
     let pads = scene.voice.iter().flat_map(|voice| [("lead", voice.lead), ("tail", voice.tail)]);
     for (name, seconds) in pads.filter_map(|(name, seconds)| Some((name, seconds?))).filter(|(_, seconds)| *seconds < 0.0) {

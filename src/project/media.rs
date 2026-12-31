@@ -12,9 +12,10 @@ use anyhow::{ensure, Context, Result};
 use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, ImageInfo, SamplingOptions};
 
 use super::check::{rounded, Finding, Severity};
-use super::compile::{ClipJob, Compiled};
+use super::compile::{ClipJob, Compiled, Paced};
 use super::focus::{On, Steer};
 use super::format::Look;
+use super::pace::Frames;
 use super::steer::{self, Move, Pose, Seen};
 use crate::model::{Node, Reel, Tween, VideoLayer, View};
 use crate::system;
@@ -151,9 +152,22 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
             let media = video::probe(&path)?;
             let (views, missed) = self::views(dir, &path, &media, steer, fps, size, f64::from(area.0) / f64::from(area.1))?;
             // The frames of the clip from the one on that shows first here.
-            let skipped = frame_at(job.from, fps).saturating_sub(frame_at(steer.span.0, fps));
-            let shown = views.iter().skip(skipped.min(views.len().saturating_sub(1))).take((seconds * fps).ceil() as usize + 1);
-            anyhow::Ok((shown.copied().collect(), missed))
+            let count = (seconds * fps).ceil() as usize + 1;
+            let begin = frame_at(steer.span.0, fps) as f64;
+            let Some(paced) = &job.paced else {
+                let skipped = (frame_at(job.from, fps) as f64 - begin).max(0.0) as usize;
+                let shown = views.iter().skip(skipped.min(views.len().saturating_sub(1))).take(count);
+                return anyhow::Ok((shown.copied().collect(), missed));
+            };
+            let start = frame_at(paced.played, fps);
+            let view = |n: usize| {
+                let mut second = paced.pace.file_at((start + n) as f64 / fps);
+                if paced.speed.frames == Frames::Sharp && media.fps > 0.0 {
+                    second = (second * media.fps + 1e-3).floor() / media.fps;
+                }
+                view_between(&views, second * fps - begin)
+            };
+            Ok(((0..count).map(view).collect(), missed))
         });
         let (views, missed) = steered.transpose().map_or_else(|e| (Vec::new(), vec![format!("{e:#}")]), Option::unwrap_or_default);
         unseen.extend(missed.into_iter().map(|message| lost(job, message)));
@@ -177,6 +191,14 @@ fn once(found: Vec<Finding>) -> Vec<Finding> {
         }
     }
     all
+}
+
+/// The view between those of two frames.
+fn view_between(views: &[View], at: f64) -> View {
+    let at = at.clamp(0.0, views.len().saturating_sub(1) as f64);
+    let (a, b, share) = (views[at as usize], views[(at as usize + 1).min(views.len() - 1)], at.fract() as f32);
+    let mix = |a: f32, b: f32| a + (b - a) * share;
+    View { x: mix(a.x, b.x), y: mix(a.y, b.y), w: mix(a.w, b.w), h: mix(a.h, b.h), turn: mix(a.turn, b.turn) }
 }
 
 fn frame_at(seconds: f64, fps: f64) -> usize {
@@ -356,10 +378,11 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
         return Err(fault("out-of-range", format!("\"{src}\" cannot start at {} s", job.from), "set `in` to 0 or later"));
     }
     // The end of the clip is rounded up to a whole frame, so less than one may be missing.
-    let missing = job.from + job.frames as f64 / fps - end_of(&media);
+    let left = job.paced.as_ref().map_or(end_of(&media) - job.from, |paced| paced.pace.played_at(end_of(&media)) - paced.played);
+    let missing = job.frames as f64 / fps - left;
     if missing > 1.0 / fps - 1e-6 {
         if job.is_loose || job.is_held {
-            let frames = ((end_of(&media) - job.from) * fps + 1e-6).max(0.0) as usize;
+            let frames = (left * fps + 1e-6).max(0.0) as usize;
             return Ok(Examined { path, media, scales: None, frames });
         }
         return Err(too_short(job, missing));
@@ -391,7 +414,7 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
 /// costs nothing. The layer tells the file, its size and its first frame.
 fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fps: f64) -> Result<Made> {
     // The file may be over where it should go on: then its last frame stands in.
-    let last = ClipJob { from: (end_of(media) - 1.0 / fps).max(0.0), ..job.clone() };
+    let last = ClipJob { from: (end_of(media) - 1.0 / fps).max(0.0), paced: None, ..job.clone() };
     let (job, frames) = if job.is_held && frames == 0 { (&last, 1) } else { (job, frames) };
     let shown = (media.w as f64 * media.sar, media.h as f64);
     let share = (WIDEST / shown.0.max(shown.1)).min(1.0);
@@ -399,6 +422,11 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let size = (even(shown.0), even(shown.1));
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix };
     let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), ..job.clone() };
+    if let Some(paced) = job.paced.as_ref().filter(|_| frames > 0) {
+        let first = frame_at(paced.played, fps);
+        let (made, trouble) = retimed(dir, path, media, &whole, paced, first + frames, fps)?;
+        return Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble });
+    }
     if frames == 0 || !media.alpha && is_ready(media, &whole, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
         return Ok(Made { layer, frames, channels: media.channels, trouble: None });
@@ -411,6 +439,166 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
     let (made, trouble) = convert(dir, path, media, &whole, fps, None)?;
     Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble })
+}
+
+/// A video at other speeds, in the film's rate and from the frames of the source, so that one of 120 a second is slow without
+/// repeating any. All of a clip is prepared together, and every part of it that shows reads the same file.
+fn retimed(
+    dir: &Path,
+    path: &Path,
+    media: &Media,
+    whole: &ClipJob,
+    paced: &Paced,
+    least: usize,
+    fps: f64,
+) -> Result<(String, Option<String>)> {
+    let Paced { speed, pace, .. } = paced;
+    let (w, h) = (whole.w, whole.h);
+    let there = ((pace.played_at(end_of(media)) * fps + 1e-6).max(0.0) as usize).max(1);
+    // In steps, so that a clip can be made a little longer without preparing it again.
+    let step = (PIECE / 4.0 * fps).round().max(1.0) as usize;
+    let count = (frame_at(paced.whole, fps).max(least)).div_ceil(step).saturating_mul(step).min(there).max(least);
+    let rate = if media.fps > 0.0 { media.fps.clamp(1.0, 240.0) } else { fps };
+    let slowest = speed.slowest();
+    let is_flowing = speed.frames == Frames::Flow && rate * slowest < fps * 0.99;
+    // Frames a second that are taken from the source.
+    let taken = if is_flowing { (fps / slowest).min(rate * 8.0).min(480.0).round() } else { rate };
+    let (mut filters, encoding, kind) = match media.alpha {
+        true => (clear(media, (w, h), rate), &CLEAR[..], ".mkv"),
+        false => (filters(media, (w, h), 1, (0.5, 0.5), rate)?, &ENCODING[..], ".mp4"),
+    };
+    if let Some(look) = &whole.look {
+        filters += &format!(",{}", coloured(look));
+    }
+    if is_flowing {
+        if media.alpha {
+            return Err(fault("unsupported", "a see-through video cannot get new frames".into(), "use `\"frames\": \"blend\"`"));
+        }
+        if !has_filter("minterpolate") {
+            let fix = "use `\"frames\": \"blend\"`, or install an ffmpeg with minterpolate";
+            return Err(fault("unsupported", "this ffmpeg cannot make new frames for slow motion".into(), fix));
+        }
+        filters += &format!(",minterpolate=fps={taken}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1");
+    }
+    let clips = dir.join(CLIPS);
+    let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", whole.src))?;
+    let start = pace.file_at(0.0);
+    let what = format!("{RECIPE} {hash} {start} {count} {w}x{h} {fps} {taken} {} {filters}", serde_json::to_string(speed)?);
+    let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
+    let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
+    static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    let turn = MAKING.lock().unwrap().entry(file.clone()).or_default().clone();
+    // Several parts of one clip ask for it at the same time.
+    let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
+    if video::probe(&file).is_ok_and(|made| (made.w, made.h, made.frames) == (w, h, count)) {
+        system::touch(&file);
+        system::touch(&log);
+        return Ok((format!("{CLIPS}/{name}"), trouble(&std::fs::read_to_string(&log).unwrap_or_default())));
+    }
+    std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
+    // On a frame of the source.
+    let first = (start * rate + 1e-3).floor().max(0.0) / rate;
+    let mut input = video::ffmpeg();
+    input.args(clear_decoder(media));
+    input.args(["-noaccurate_seek", "-ss", &format!("{first:.6}"), "-i"]).arg(video::literal(path));
+    let raw = if media.alpha { "yuva420p" } else { "yuv420p" };
+    input.args(["-map", "0:V:0", "-vf", &filters, "-pix_fmt", raw, "-f", "rawvideo", "-"]);
+    let mut encode = video::ffmpeg();
+    encode.args(["-f", "rawvideo", "-pix_fmt", raw, "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
+    encode.args(["-color_range", "tv", "-colorspace", "bt709", "-i", "-"]).args(encoding);
+    let part = part_of(&file, kind);
+    encode.arg(video::literal(&part));
+    let size = w * h * if media.alpha { 5 } else { 3 } / 2;
+    let places: Vec<f64> = (0..=count).map(|n| ((pace.file_at(n as f64 / fps) - first) * taken).max(0.0)).collect();
+    let made = picked(input, encode, size, &places, speed.frames).with_context(|| format!("preparing \"{}\"", whole.src));
+    let kept = made.and_then(|said| {
+        match said.is_empty() {
+            true => drop(std::fs::remove_file(&log)),
+            false => save(&log, &said)?,
+        }
+        system::settle(&part, &file).with_context(|| format!("saving {}", file.display()))
+    });
+    kept.inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    Ok((format!("{CLIPS}/{name}"), trouble(&std::fs::read_to_string(&log).unwrap_or_default())))
+}
+
+/// Writes a frame for every place in the source, which counts its frames: the one that shows there, or the mean of those between this
+/// place and the next one. The last frame of the source stands in for all after it.
+fn picked(mut input: Command, mut encode: Command, size: usize, places: &[f64], frames: Frames) -> Result<String> {
+    let is_mean = frames != Frames::Sharp;
+    input.stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut decoder = Piped::start(input)?;
+    encode.stdin(Stdio::piped());
+    let mut encoder = Piped::start(encode)?;
+    let mut source = decoder.child.stdout.take().context("no pipe from ffmpeg")?;
+    let mut sink = encoder.child.stdin.take().context("no pipe to ffmpeg")?;
+    system::widen(&source);
+    system::widen(&sink);
+    // The two frames read last, and the number of the later one.
+    let (mut before, mut now, mut at) = (vec![0u8; size], vec![0u8; size], 0);
+    if source.read_exact(&mut now).is_err() {
+        drop((source, sink));
+        decoder.finish()?;
+        return Err(anyhow::anyhow!("the file has no picture there"));
+    }
+    before.copy_from_slice(&now);
+    let mut is_over = false;
+    let (mut sums, mut out) = (vec![0u32; if is_mean { size } else { 0 }], vec![0u8; size]);
+    let mut sent = Ok(());
+    for two in places.windows(2) {
+        // Goes on to a frame, unless there is none; `before` is then the one next to it.
+        let mut read = |to: usize, before: &mut Vec<u8>, now: &mut Vec<u8>| {
+            while at < to && !is_over {
+                std::mem::swap(before, now);
+                if source.read_exact(now).is_err() {
+                    now.copy_from_slice(before);
+                    is_over = true;
+                }
+                at += 1;
+            }
+        };
+        let (from, to) = (two[0] + 1e-3, two[1] + 1e-3);
+        let frame = from as usize;
+        let shown: &[u8] = if !is_mean {
+            read(frame, &mut before, &mut now);
+            &now
+        } else if to - from > 1.01 {
+            // It plays fast: all that passes.
+            sums.fill(0);
+            let last = (to.ceil() as usize - 1).max(frame);
+            for n in frame..=last {
+                read(n, &mut before, &mut now);
+                sums.iter_mut().zip(&now).for_each(|(sum, v)| *sum += u32::from(*v));
+            }
+            let count = (last - frame + 1) as u32;
+            out.iter_mut().zip(&sums).for_each(|(o, sum)| *o = ((sum + count / 2) / count) as u8);
+            &out
+        } else if frames == Frames::Flow {
+            // There are frames for every place here, so none has to be mixed.
+            read((from + 0.499) as usize, &mut before, &mut now);
+            &now
+        } else {
+            read(frame + 1, &mut before, &mut now);
+            // The next frame may have been read already for the picture before this one.
+            let share = ((from - (at.max(1) - 1) as f64).clamp(0.0, 1.0) * 256.0).round() as u32;
+            out.iter_mut().zip(before.iter().zip(&now)).for_each(|(o, (a, b))| {
+                *o = ((u32::from(*a) * (256 - share) + u32::from(*b) * share + 128) >> 8) as u8;
+            });
+            &out
+        };
+        sent = sink.write_all(shown);
+        if sent.is_err() {
+            break;
+        }
+    }
+    drop((source, sink));
+    if sent.is_err() {
+        return encoder.finish().and(sent.map(|()| String::new()).context("ffmpeg stopped reading"));
+    }
+    // One that was left before its end complains about that, and is judged by what it gave.
+    let _ = decoder.child.kill();
+    let messages = if is_over { decoder.finish().unwrap_or_default() } else { String::new() };
+    Ok([messages, encoder.finish()?].join("\n").trim().into())
 }
 
 fn end_of(media: &Media) -> f64 {
@@ -643,13 +831,16 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
 }
 
 fn can_tone_map() -> bool {
-    static CAN: OnceLock<bool> = OnceLock::new();
-    *CAN.get_or_init(|| {
+    has_filter("zscale") && has_filter("tonemap")
+}
+
+fn has_filter(name: &str) -> bool {
+    static LISTED: OnceLock<String> = OnceLock::new();
+    let listed = LISTED.get_or_init(|| {
         let listed = system::command("ffmpeg").args(["-hide_banner", "-filters"]).output().map(|out| out.stdout).unwrap_or_default();
-        let listed = String::from_utf8_lossy(&listed);
-        let has = |name| listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
-        has("zscale") && has("tonemap")
-    })
+        String::from_utf8_lossy(&listed).into_owned()
+    });
+    listed.lines().any(|line| line.split_whitespace().nth(1) == Some(name))
 }
 
 /// HDR to BT.709 in limited range, if this ffmpeg can.
