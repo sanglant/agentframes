@@ -259,7 +259,27 @@ pub fn keep(sound: &[f32], places: &[f64], count: usize) -> Vec<f32> {
     }) {
         cut(&sound, plain, into);
     }
+    hush(&mut out, &map, sound.len() / 2);
     out
+}
+
+/// Fades to silence where the map is outside the sound. The windows reach over its ends.
+fn hush(out: &mut [f32], map: &Map, length: usize) {
+    let is_in = |i: usize| (0.0..length as f64).contains(&map.at(i as f64).0);
+    let count = out.len() / 2;
+    // Frames to the nearest one inside, looked for from both sides.
+    let mut far = vec![SOFT; count];
+    let mut last = SOFT;
+    for (i, far) in far.iter_mut().enumerate() {
+        last = if is_in(i) { 0 } else { (last + 1).min(SOFT) };
+        *far = last;
+    }
+    last = SOFT;
+    for (far, s) in far.iter().zip(out.chunks_exact_mut(2)).rev() {
+        last = if *far == 0 { 0 } else { (last + 1).min(SOFT) };
+        let left = 1.0 - last.min(*far) as f32 / SOFT as f32;
+        (s[0], s[1]) = (s[0] * left, s[1] * left);
+    }
 }
 
 /// Whether a step of the output is the input, only moved by some frames.
@@ -272,8 +292,9 @@ enum Plain {
 
 /// The sudden start of a sound.
 struct Strike {
-    /// Frame of the input.
+    /// Frame of the input at which it gets loud, and the first one that can be heard of it.
     at: f64,
+    begins: i64,
     /// How much louder it gets in every band, in nepers of power.
     rise: [f32; BANDS.len()],
 }
@@ -283,6 +304,7 @@ struct Strike {
 struct Pin {
     input: i64,
     output: i64,
+    begins: i64,
     rise: [f32; BANDS.len()],
 }
 
@@ -358,13 +380,14 @@ fn strikes(sound: &[f32]) -> Vec<Strike> {
         for m in near {
             rise.iter_mut().zip(&rises[m]).for_each(|(a, b)| *a = a.max(*b));
         }
-        found.push(Strike { at: attack(sound, (n * LOOK_HOP) as i64, rise[1].max(rise[2]) < RISE), rise });
+        let at = attack(sound, (n * LOOK_HOP) as i64, rise[1].max(rise[2]) < RISE);
+        found.push(Strike { at: at as f64, begins: beginning(sound, at), rise });
     }
     found
 }
 
 /// The frame near `n` at which it gets loud.
-fn attack(sound: &[f32], n: i64, is_low: bool) -> f64 {
+fn attack(sound: &[f32], n: i64, is_low: bool) -> i64 {
     /// It is compared with what was before for so long, a beat of a low voice, and looked for from here to there.
     const PAST: usize = 576;
     const FROM: usize = 384;
@@ -400,7 +423,32 @@ fn attack(sound: &[f32], n: i64, is_low: bool) -> f64 {
     let before = most(&loud[best - PAST..best - width * 2]);
     let edge = before + (loud[best] - before) * 0.15;
     let first = (best - width * 2..best).find(|i| loud[*i] > edge).unwrap_or(best);
-    (start + first as i64) as f64
+    start + first as i64
+}
+
+/// The first frame of the strike that gets loud at `at`. A string that is plucked swells for some milliseconds.
+fn beginning(sound: &[f32], at: i64) -> i64 {
+    /// It is looked for from here on, in power over so many frames, against so many frames before.
+    const FROM: usize = 288;
+    const OVER: usize = 96;
+    const PAST: usize = 576;
+    /// So much louder than before is a beginning.
+    const MORE: f32 = 1.5;
+    let mut around = vec![0.0; (PAST + OVER + FROM) * 2];
+    let start = at - (PAST + OVER + FROM) as i64;
+    cut(sound, start, &mut around);
+    let end = around.len() / 2;
+    let first = |steps: bool| {
+        let power = |i: usize| {
+            let by = |k: usize| around[i * 2 + k] - if steps { around[i * 2 - 2 + k] } else { 0.0 };
+            by(0) * by(0) + by(1) * by(1)
+        };
+        let loud = |i: usize| (i + 1 - OVER..=i).map(power).sum::<f32>();
+        let before = (OVER..PAST + OVER).step_by(4).map(loud).fold(0f32, f32::max);
+        let edge = before * MORE + 1e-9;
+        (PAST + OVER..end).rev().take_while(|i| loud(*i) > edge).last().unwrap_or(end)
+    };
+    start + first(false).min(first(true)) as i64
 }
 
 /// Of two strikes closer than this in the input or the output only the stronger one is held: some window has to hear what lies
@@ -412,14 +460,15 @@ fn pins(strikes: &[Strike], map: &Map, count: usize) -> Vec<Pin> {
     let mut pins: Vec<Pin> = Vec::new();
     for k in 0..count.div_ceil(STEP) + 16 {
         let from = (k * STEP) as f64;
-        let ((a, speed), b) = (map.at(from), map.at(from + STEP as f64 - 1e-6).0);
+        // The end is the same number as the next beginning, or a strike could fall between them.
+        let ((a, speed), b) = (map.at(from), map.at(from + STEP as f64).0);
         if speed < 1e-3 {
             continue;
         }
         let first = strikes.partition_point(|strike| strike.at < a);
-        for strike in strikes[first..].iter().take_while(|strike| strike.at <= b) {
+        for strike in strikes[first..].iter().take_while(|strike| strike.at < b) {
             let output = (from + (strike.at - a) / speed).round() as i64;
-            let pin = Pin { input: strike.at as i64, output, rise: strike.rise };
+            let pin = Pin { input: strike.at as i64, output, begins: strike.begins, rise: strike.rise };
             match pins.last_mut() {
                 Some(last) if (pin.input - last.input).abs() < CLOSE[0] || output - last.output < CLOSE[1] => {
                     if pin.whole() > last.whole() {
@@ -549,8 +598,8 @@ impl Path<'_> {
                     trust = ((alike - ONE_VOICE) / (1.0 - ONE_VOICE)).clamp(0.0, 1.0);
                     at += by;
                     let next = self.pins.partition_point(|pin| pin.output <= t);
-                    if let Some(pin) = self.pins.get(next).filter(|pin| at > pin.input - SOFT && at - by <= pin.input - SOFT) {
-                        at = pin.input - SOFT;
+                    if let Some(pin) = self.pins.get(next).filter(|pin| at > pin.begins - SOFT && at - by <= pin.begins - SOFT) {
+                        at = pin.begins - SOFT;
                     }
                     if let Some(pin) = next.checked_sub(1).map(|n| &self.pins[n]).filter(|pin| at < pin.input + STRUCK) {
                         at = at.max((at - by).min(pin.input + STRUCK));
@@ -724,7 +773,7 @@ impl<'a> Stretch<'a> {
             let is_wrong = |pin: &&Pin| (t + pin.input - middle - pin.output).abs() > OFF;
             let (past, coming) = self.pins.split_at(next);
             let after = past.iter().rev().take_while(is_near).find(is_wrong).map(|pin| pin.input);
-            let until = coming.iter().take_while(is_near).find(is_wrong).map(|pin| pin.input);
+            let until = coming.iter().take_while(is_near).find(is_wrong).map(|pin| pin.begins);
             let window = Window { middle, after, until };
             let is_whole = window.after.is_none() && window.until.is_none();
             let is_same = copied.is_some_and(|last| last.middle + hop == window.middle);
@@ -1270,6 +1319,38 @@ mod tests {
         assert_eq!(heard.len(), wanted.len(), "{heard:?} {wanted:?}");
         for (heard, wanted) in heard.iter().zip(&wanted) {
             assert!((*heard as f64 - wanted).abs() < 0.002 * RATE, "{heard} {wanted}");
+        }
+    }
+
+    #[test]
+    fn a_soft_strike_is_not_heard_before_it_comes() {
+        // It swells for 6 ms, as a drum without a click.
+        let drum = |n: usize| {
+            let t = n as f64 / RATE;
+            (TAU * (50.0 * t + 3.0 * (1.0 - (-t / 0.03).exp()))).sin() * (t / 0.006).min(1.0) * (-t / 0.1).exp()
+        };
+        let every = 30_000;
+        let sound: Vec<f32> = (0..SECOND * 3).flat_map(|n| [drum(n % every) as f32; 2]).collect();
+        for speed in [0.25, 0.5, 0.8] {
+            let count = SECOND * 3;
+            let out = keep(&sound, &steady(speed, count), count);
+            for strike in 1..=(count as f64 * speed) as usize / every {
+                let at = ((strike * every) as f64 / speed) as usize;
+                let early = &out[(at - 1700) * 2..(at - 100) * 2];
+                assert!(early.iter().all(|s| s.abs() < 0.03), "{speed} {strike}");
+            }
+        }
+    }
+
+    #[test]
+    fn outside_the_sound_it_is_silent() {
+        let sound: Vec<f32> = noise(SECOND).collect();
+        let count = SECOND * 2;
+        for speed in [0.4, 1.0, 1.7, 4.0] {
+            let places: Vec<f64> = steady(speed, count).iter().map(|place| place - 0.2 * speed).collect();
+            let out = keep(&sound, &places, count);
+            let (from, to) = ((0.2 * RATE) as usize - 200, ((0.2 + 0.5 / speed) * RATE) as usize + 200);
+            assert!(out[..from * 2].iter().chain(&out[to * 2..]).all(|s| *s == 0.0), "{speed}");
         }
     }
 
