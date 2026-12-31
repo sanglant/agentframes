@@ -35,6 +35,7 @@ async function playDrawn(t, how) {
   render();
   try {
     pump(run);
+    makeCopies();
     run.src = await mixOf(run.out);
     if (S.run !== run) return;
     run.isMute = !run.src;
@@ -83,7 +84,7 @@ async function fetchFrame(run, n) {
   try {
     let file = run.files.get(n);
     if (!file) {
-      const answer = await fetch(`/api/frame?output=${encodeURIComponent(run.out)}&t=${((n + 0.01) / fps()).toFixed(4)}&w=${run.wide}`);
+      const answer = await fetch(`/api/frame?output=${encodeURIComponent(run.out)}&t=${((n + 0.01) / fps()).toFixed(4)}&w=${run.wide}&play=1`);
       if (!answer.ok) throw new Error((await answer.json()).message);
       file = await answer.blob();
       if (run.isLoop && run.revision === revision) run.files.set(n, file);
@@ -234,7 +235,17 @@ function prepare() {
   if (key === restKey) return;
   restKey = key;
   clearTimeout(restTimer);
-  restTimer = setTimeout(() => { if (!S.playing && !S.busy && !errorsIn(S.out).length) mixOf().then(src => { if (src && !S.playing && !S.wantPlay && sound.getAttribute("src") !== src) sound.src = src; }, () => {}); }, 500);
+  restTimer = setTimeout(() => { if (!S.playing && !S.busy && !errorsIn(S.out).length) mixOf().then(src => { if (src && !S.playing && !S.wantPlay && sound.getAttribute("src") !== src) sound.src = src; }, () => {}); makeCopies(); }, 500);
+}
+/** Has the small copies of the videos made from which the film plays, for one film after the other. */
+let copiedKey = null;
+async function makeCopies() {
+  const key = filmKey();
+  if (S.isCopying || key === copiedKey || errorsIn(S.out).length) return;
+  S.isCopying = true;
+  await api(`/api/copies?output=${encodeURIComponent(S.out)}`).then(() => { copiedKey = key; }, () => {});
+  S.isCopying = false;
+  if (filmKey() !== key) makeCopies();
 }
 
 /** Seconds: how long an edit has to be past before a preview is rendered, and how long Play waits for one. */
@@ -248,7 +259,7 @@ function renderAtRest() {
   clearTimeout(atRest);
   const soon = () => {
     if (filmKey() !== key || isCurrent() || errorsIn(S.out).length) return;
-    const isBusy = S.playing || S.wantPlay || S.busy || S.job || waiting.length || S.isLive || S.isDragging || document.hidden;
+    const isBusy = S.playing || S.wantPlay || S.busy || S.job || waiting.length || S.isLive || S.isDragging || S.isCopying || document.hidden;
     if (isBusy) { atRest = setTimeout(soon, 1000); return; }
     startRender({ export: false, output: S.out });
   };

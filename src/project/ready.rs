@@ -9,8 +9,8 @@ use std::time::SystemTime;
 use anyhow::{bail, Result};
 use serde_json::Value;
 
-use super::compile::{ClipJob, Compiled};
-use super::film::{compiled, refused};
+use super::compile::{ClipJob, Compiled, Grade};
+use super::film::{compiled_as, refused};
 use super::review::has_errors;
 use super::variant::Output;
 use super::{media, Project};
@@ -42,6 +42,8 @@ struct Ready {
     dir: PathBuf,
     revision: String,
     output: String,
+    /// Whether its videos are the small copies.
+    is_small: bool,
     /// Every file that the project names, as it was when the film was laid out.
     stamps: Vec<(PathBuf, Stamp)>,
     film: Film,
@@ -71,11 +73,12 @@ fn named(p: &Project) -> Vec<(PathBuf, Stamp)> {
     texts.into_iter().map(|text| p.dir.join(text)).filter_map(|path| stamp(&path).map(|found| (path, Some(found)))).collect()
 }
 
-fn film_of(p: &Project, output: &Output) -> Result<Arc<Ready>> {
+fn film_of(p: &Project, output: &Output, is_small: bool) -> Result<Arc<Ready>> {
     let revision = p.revision();
     // Held while the film is laid out, so that frames asked for at once do not each do it.
     let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let found = kept.iter().position(|r| r.dir == p.dir && r.revision == revision && r.output == output.name);
+    let is_it = |r: &Arc<Ready>| r.dir == p.dir && r.revision == revision && r.output == output.name && r.is_small == is_small;
+    let found = kept.iter().position(is_it);
     if let Some(i) = found {
         let ready = kept.remove(i);
         if is_same(&ready.stamps) {
@@ -84,10 +87,10 @@ fn film_of(p: &Project, output: &Output) -> Result<Arc<Ready>> {
         }
     }
     let stamps = named(p);
-    let (made, found) = compiled(p, output);
+    let (made, found) = compiled_as(p, output, if is_small { Grade::Small } else { Grade::Full });
     let Some(made) = made else { return Err(refused(found)) };
     let (dir, output) = (p.dir.clone(), output.name.clone());
-    let ready = Arc::new(Ready { dir, revision, output, stamps, film: made.film, clips: made.clips, shots: Mutex::default() });
+    let ready = Arc::new(Ready { dir, revision, output, is_small, stamps, film: made.film, clips: made.clips, shots: Mutex::default() });
     if kept.len() >= MOST {
         kept.remove(0);
     }
@@ -96,13 +99,13 @@ fn film_of(p: &Project, output: &Output) -> Result<Arc<Ready>> {
 }
 
 /// The film with only this scene, its clips converted.
-fn prepare(p: &Project, ready: &Ready, (i, keys): &Which) -> Result<(Arc<Shot>, bool)> {
+fn prepare(p: &Project, ready: &Ready, (i, keys): &Which, grade: Grade) -> Result<(Arc<Shot>, bool)> {
     let fps = ready.film.fps;
     let scene = Scene { first: 0, ..ready.film.scenes[*i].clone() };
     let film = Film { scenes: vec![scene], audio: Vec::new(), fonts: ready.film.fonts.clone(), ..ready.film };
     let mut clips: Vec<ClipJob> =
         ready.clips.iter().filter(|job| job.node.as_ref().map_or(job.index == *i, |node| keys.contains(node))).cloned().collect();
-    clips.iter_mut().for_each(|job| job.index = 0);
+    clips.iter_mut().for_each(|job| (job.index, job.grade) = (0, grade));
     let mut only = Compiled {
         film,
         clips,
@@ -122,8 +125,8 @@ fn prepare(p: &Project, ready: &Ready, (i, keys): &Which) -> Result<(Arc<Shot>, 
     Ok((Arc::new(Shot { film: only.film, stamps }), is_whole))
 }
 
-/// The scene at this frame of the film with its clips and checked, and the time in it.
-fn shot_at(p: &Project, ready: &Ready, i: usize, n: f64) -> Result<(Arc<Shot>, f64)> {
+/// The scene at this frame of the film with its clips and checked, and the time in it. Last whether all clips are there.
+fn shot_at(p: &Project, ready: &Ready, i: usize, n: f64, grade: Grade) -> Result<(Arc<Shot>, f64, bool)> {
     let scene = &ready.film.scenes[i];
     let at = (n - scene.first as f64) / ready.film.fps;
     let t = scene.phase + at;
@@ -136,19 +139,27 @@ fn shot_at(p: &Project, ready: &Ready, i: usize, n: f64) -> Result<(Arc<Shot>, f
     let which = (i, keys);
     let known = ready.shots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&which).cloned();
     if let Some(shot) = known.filter(|shot| is_same(&shot.stamps)) {
-        return Ok((shot, at));
+        return Ok((shot, at, true));
     }
-    let (shot, is_whole) = prepare(p, ready, &which)?;
+    let (shot, is_whole) = prepare(p, ready, &which, grade)?;
     // A clip that could not be converted is tried again with the next picture.
     if is_whole {
         ready.shots.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(which, shot.clone());
     }
-    Ok((shot, at))
+    Ok((shot, at, is_whole))
 }
 
-/// The scene at this time, ready to be drawn and checked already, and the time in it.
-pub(super) fn draw<T>(p: &Project, output: &Output, seconds: f64, draw: impl FnOnce(&Film, f64) -> Result<T>) -> Result<T> {
-    let ready = film_of(p, output)?;
+/// Makes the small copies of all videos of the film, one after the other in its order: whoever plays it from the start needs the first
+/// one soon, and not several later. What cannot be converted is told by `check`.
+pub(super) fn make_copies(p: &Project, output: &Output) -> Result<()> {
+    let ready = film_of(p, output, true)?;
+    ready.clips.iter().for_each(|job| drop(media::prepare(&p.dir, job, ready.film.fps)));
+    Ok(())
+}
+
+/// The scene at this time of the film, as `shot_at` tells.
+fn found(p: &Project, output: &Output, seconds: f64, grade: Grade) -> Result<(Arc<Shot>, f64, bool)> {
+    let ready = film_of(p, output, grade == Grade::Small)?;
     let fps = ready.film.fps;
     let frames = ready.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
     let n = (seconds * fps).round();
@@ -158,6 +169,14 @@ pub(super) fn draw<T>(p: &Project, output: &Output, seconds: f64, draw: impl FnO
     let Some(i) = shown.filter(|_| seconds >= 0.0) else {
         bail!("{seconds} s is outside the film, which lasts {:.2} s", frames as f64 / fps)
     };
-    let (shot, at) = shot_at(p, &ready, i, n)?;
+    shot_at(p, &ready, i, n, grade)
+}
+
+/// The scene at this time, ready to be drawn and checked already, and the time in it.
+pub(super) fn draw<T>(p: &Project, output: &Output, seconds: f64, grade: Grade, draw: impl FnOnce(&Film, f64) -> Result<T>) -> Result<T> {
+    let (mut shot, mut at, is_whole) = found(p, output, seconds, grade)?;
+    if grade == Grade::FullIfMade && !is_whole {
+        (shot, at, _) = found(p, output, seconds, Grade::Small)?;
+    }
     draw(&shot.film, at)
 }

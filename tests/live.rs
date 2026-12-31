@@ -162,3 +162,89 @@ fn frames_out_of_order_start_one_program() {
     }
     assert_eq!(STARTED.load(Ordering::SeqCst), 1);
 }
+
+/// Widths and heights of the clips that have been prepared.
+fn copies(dir: &TempDir) -> Vec<(usize, usize)> {
+    let files = std::fs::read_dir(dir.join(".agentframes/cache/clips")).into_iter().flatten().flatten().map(|file| file.path());
+    let videos = files.filter(|file| file.extension().is_some_and(|end| end == "mp4"));
+    let mut sizes: Vec<_> = videos.map(|file| agentframes::video::probe(&file).unwrap()).map(|media| (media.w, media.h)).collect();
+    sizes.sort_unstable();
+    sizes
+}
+
+/// A film as large as `large.mp4`, which its clip fills, with a turned video from the same file over it.
+fn large(dir: &TempDir) {
+    film(dir);
+    let picture = "testsrc2=s=1920x1080:r=30:d=4";
+    let matrix = "scale=out_color_matrix=bt709";
+    let args = ["-f", "lavfi", "-i", picture, "-vf", matrix, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast"];
+    let tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", dir.join("large.mp4").to_str().unwrap()]
+        .map(String::from);
+    ffmpeg(&args.into_iter().chain(tags.iter().map(String::as_str)).collect::<Vec<_>>());
+    for (name, from, to) in [
+        ("script.json", json!({ "w": 640, "h": 360 }), json!({ "w": 1920, "h": 1080 })),
+        ("script.json", json!("a.mp4"), json!("large.mp4")),
+        // With other colours no video can be shown as it is.
+        ("script.json", json!({ "fps": 30 }), json!({ "fps": 30, "look": { "saturation": 1.1 } })),
+        ("template.json", json!("b.mp4"), json!("large.mp4")),
+        ("template.json", json!({ "x": 40, "y": 20, "w": 480, "h": 270 }), json!({ "x": 0, "y": 0, "w": 1920, "h": 1080 })),
+    ] {
+        let inner = |value: &Value| {
+            let text = value.to_string();
+            text.strip_prefix('{').and_then(|text| text.strip_suffix('}')).map_or(text.clone(), String::from)
+        };
+        let text = std::fs::read_to_string(dir.join(name)).unwrap();
+        assert!(text.contains(&inner(&from)), "{from} in {text}");
+        std::fs::write(dir.join(name), text.replace(&inner(&from), &inner(&to))).unwrap();
+    }
+}
+
+/// The exact picture at one second in half the size, and how like it another one is.
+fn like_exact(dir: &TempDir, picture: Vec<u8>) -> f64 {
+    let told = app::frames(dir.path(), None, &[1.0], &dir.join("exact")).unwrap();
+    let (exact, own) = (dir.join("exact.png"), dir.join("own.jpg"));
+    ffmpeg(&["-i", told["frames"][0]["file"].as_str().unwrap(), "-vf", "scale=960:540:flags=area", exact.to_str().unwrap()]);
+    std::fs::write(&own, picture).unwrap();
+    likeness(&exact, &own)
+}
+
+#[test]
+fn playing_reads_small_copies() {
+    let dir = TempDir::new();
+    large(&dir);
+    app::copies(dir.path(), None).unwrap();
+    // One for both places: they show the same seconds of one file.
+    assert_eq!(copies(&dir), [(960, 540)]);
+    let playing = app::playing(dir.path(), None, 1.0, 960).unwrap();
+    // As wide as the film it still plays from them, and nobody waits for larger ones.
+    app::playing(dir.path(), None, 1.0, 1920).unwrap();
+    assert_eq!(copies(&dir), [(960, 540)]);
+    let next = app::playing(dir.path(), None, 1.1, 960).unwrap();
+    let (this, next) = (like_exact(&dir, playing), like_exact(&dir, next));
+    assert!(this > 26.0 && this > next + 4.0, "{this} dB, and {next} dB a moment later");
+}
+
+#[test]
+fn a_picture_at_rest_waits_for_no_full_copy_and_takes_one_that_is_there() {
+    let dir = TempDir::new();
+    large(&dir);
+    let at_rest = || app::draft(dir.path(), None, 1.0, 960, None, false, json!([])).unwrap();
+    let soon = at_rest();
+    assert_eq!(copies(&dir), [(960, 540)]);
+    // The exact picture makes the full copies.
+    like_exact(&dir, soon.clone());
+    assert!(copies(&dir).contains(&(1920, 1080)));
+    let (soon, later) = (like_exact(&dir, soon), like_exact(&dir, at_rest()));
+    assert!(soon > 26.0 && later > soon, "{soon} dB, then {later} dB");
+}
+
+/// A clip that begins between two frames of its file was one frame ahead of the film while it played.
+#[test]
+fn playing_shows_the_frame_of_the_film() {
+    let dir = TempDir::new();
+    large(&dir);
+    let script = std::fs::read_to_string(dir.join("script.json")).unwrap();
+    std::fs::write(dir.join("script.json"), script.replace("\"in\":0.5", "\"in\":0.95")).unwrap();
+    let [before, this, next] = [29.0, 30.0, 31.0].map(|n| like_exact(&dir, app::playing(dir.path(), None, n / 30.0, 960).unwrap()));
+    assert!(this > before && this > next, "{before} dB before, {this} dB, {next} dB after");
+}

@@ -213,6 +213,7 @@ impl Editor {
                 told["src"] = json!(name);
                 told
             }
+            ("GET", "/api/copies") => app::copies(dir, word("output"))?,
             ("GET", "/api/folders") => app::folders(dir, word("path"))?,
             ("POST", "/api/reveal") => self.reveal()?,
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
@@ -230,7 +231,10 @@ impl Editor {
             ("GET", "/api/frame") => {
                 let time = number("t").context("`t` is missing: seconds of the film")?;
                 let width = number("w").unwrap_or(1280.0) as usize;
-                let body = app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, false, json!([]))?;
+                let body = match word("play") {
+                    Some(_) => app::playing(dir, word("output"), time, width)?,
+                    None => app::draft(dir, word("output"), time, width, word("area").map(area).transpose()?, false, json!([]))?,
+                };
                 return Ok(Answer { status: "200 OK", kind: "image/jpeg", body });
             }
             ("POST", "/api/edit") => {

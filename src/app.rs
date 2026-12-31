@@ -952,6 +952,19 @@ pub fn assets(dir: &Path) -> Result<Value> {
     Ok(json!({ "assets": files::list(dir) }))
 }
 
+/// Makes the small copies of the videos from which the film plays, as far as they are not there.
+pub fn copies(dir: &Path, output: Option<&str>) -> Result<Value> {
+    let p = open(dir)?;
+    film::copies(&p, &film::output(&p, output)?)?;
+    Ok(json!({ "revision": p.revision() }))
+}
+
+/// A picture of the film while it plays.
+pub fn playing(dir: &Path, output: Option<&str>, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    let p = open(dir)?;
+    film::playing(&p, &film::output(&p, output)?, seconds, width)
+}
+
 /// The sound of the whole film as it is now, as a path from its folder. None if nothing can be heard.
 pub fn sound(dir: &Path, output: Option<&str>) -> Result<Value> {
     let p = open(dir)?;

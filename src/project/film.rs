@@ -9,7 +9,7 @@ use skia_safe::{
 };
 
 use super::check::Finding;
-use super::compile::{self, Compiled};
+use super::compile::{self, Compiled, Grade};
 use super::review::has_errors;
 use super::variant::{self, Output};
 use super::{media, ready, sound, Project};
@@ -23,6 +23,8 @@ use crate::video::Encoder;
 const LONGEST: f64 = 3600.0;
 /// The widest part of a picture that is drawn for a screen.
 const SCREEN: usize = 3840;
+/// Up to this width a picture looks the same from the small copies.
+const GLANCE: usize = 320;
 const CACHE: &str = ".agentframes/cache";
 /// Unused files of the cache go after this time, and the oldest ones when all are larger than `LARGEST`.
 const UNUSED: Duration = Duration::from_secs(30 * 24 * 3600);
@@ -57,7 +59,11 @@ pub fn output(p: &Project, name: Option<&str>) -> Result<Output> {
 
 /// The film without its clips and sound, unless it is too long to be meant.
 pub fn compiled(p: &Project, output: &Output) -> (Option<Compiled>, Vec<Finding>) {
-    let (compiled, mut found) = compile::compile(p, output);
+    compiled_as(p, output, Grade::Full)
+}
+
+pub(super) fn compiled_as(p: &Project, output: &Output, grade: Grade) -> (Option<Compiled>, Vec<Finding>) {
+    let (compiled, mut found) = compile::compile_as(p, output, grade);
     let Some(film) = compiled else { return (None, found) };
     let seconds = film.scenes.iter().map(|scene| scene.frames as f64).sum::<f64>() / film.film.fps;
     if seconds <= LONGEST {
@@ -123,11 +129,36 @@ pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Resu
 /// pixels of the film) it can be sharper than the film.
 pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Option<[f32; 4]>, is_clear: bool) -> Result<Vec<u8>> {
     let area = area.map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h));
-    let image = ready::draw(p, output, seconds, |film, at| {
+    // Of a part somebody looks at the details.
+    let grade = if area.is_some() {
+        Grade::Full
+    } else if width <= GLANCE {
+        Grade::Small
+    } else {
+        Grade::FullIfMade
+    };
+    let image = ready::draw(p, output, seconds, grade, |film, at| {
         let most = if area.is_some() { SCREEN } else { film.width };
         render::quick(film, &p.dir, at, width.clamp(16, most), area, is_clear)
     })?;
-    let data = if is_clear { png(&image) } else { image.encode(None, EncodedImageFormat::JPEG, 90) };
+    written(&image, is_clear)
+}
+
+/// Like `quick`, while the film plays: from the small copies in any width, because large ones take too long to read.
+pub fn playing(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    let image = ready::draw(p, output, seconds, Grade::Small, |film, at| {
+        render::quick(film, &p.dir, at, width.clamp(16, film.width), None, false)
+    })?;
+    written(&image, false)
+}
+
+/// Makes the small copies of all videos, so that nobody waits for one while the film plays.
+pub fn copies(p: &Project, output: &Output) -> Result<()> {
+    ready::make_copies(p, output)
+}
+
+fn written(image: &Image, is_clear: bool) -> Result<Vec<u8>> {
+    let data = if is_clear { png(image) } else { image.encode(None, EncodedImageFormat::JPEG, 90) };
     let data = data.context("the picture cannot be written")?;
     Ok(data.as_bytes().to_vec())
 }

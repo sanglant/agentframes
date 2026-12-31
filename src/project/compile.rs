@@ -112,6 +112,17 @@ pub struct ClipJob {
     pub sound: Option<Sound>,
     /// How its colours are changed.
     pub look: Option<Look>,
+    pub grade: Grade,
+}
+
+/// Which copy of a video is wanted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Grade {
+    Full,
+    /// Only if it is there: it takes long to make, and somebody waits.
+    FullIfMade,
+    /// For playing in the editor.
+    Small,
 }
 
 /// A video that does not play as fast as it was recorded.
@@ -171,6 +182,11 @@ fn frame_at(seconds: f64, fps: f64) -> usize {
 
 /// A film is there also with findings, unless the files cannot be read or nothing is left to show.
 pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
+    compile_as(p, o, Grade::Full)
+}
+
+/// With small copies every clip is drawn, because the engine copies only pixels of the film's own size.
+pub(super) fn compile_as(p: &Project, o: &Output, grade: Grade) -> (Option<Compiled>, Vec<Finding>) {
     let (script, template) = match p.typed(o) {
         Ok(typed) => typed,
         Err(found) => return (None, found),
@@ -207,7 +223,7 @@ pub fn compile(p: &Project, o: &Output) -> (Option<Compiled>, Vec<Finding>) {
         sounds: Vec::new(),
         cameras: Vec::new(),
     };
-    let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found };
+    let mut compiler = Compiler { dir: &p.dir, cx: &context, files: Files::new(), compiled, found, grade };
     let lengths: Vec<usize> = script.scenes.iter().map(|scene| compiler.frames(scene)).collect();
     let film = lengths.iter().fold(0usize, |sum, frames| sum.saturating_add(*frames)) as f64 / script.fps;
     let mut stages: Vec<Stage> = Vec::new();
@@ -322,6 +338,7 @@ struct Compiler<'a> {
     files: Files,
     compiled: Compiled,
     found: Vec<Finding>,
+    grade: Grade,
 }
 
 impl<'a> Compiler<'a> {
@@ -591,6 +608,7 @@ impl<'a> Compiler<'a> {
             self.compiled.cameras.push(moves.clone());
         }
         let mut painter = Painter::new(self.dir, cx, &moments, slots, &mut self.files, pass);
+        painter.is_small = self.grade == Grade::Small;
         painter.is_moved = !moves.is_empty() || transition.is_some_and(|how| how.kind == TransitionKind::Match);
         painter.has_cover = covers(placed) || covers(over);
         painter.motion_blur = cx.script.motion_blur;
@@ -662,6 +680,7 @@ impl<'a> Compiler<'a> {
                 scale: Vec::new(),
                 sound: wanted.sound,
                 look: self.look(wanted.look),
+                grade: self.grade,
             });
         }
     }
@@ -823,6 +842,7 @@ impl<'a> Compiler<'a> {
                     scale: scale_between(shown, phase, (to - 1) as f64 / fps, fps),
                     sound: *sound,
                     look: self.look(*look),
+                    grade: self.grade,
                 });
             }
             self.compiled.film.scenes.push(model::Scene {

@@ -312,6 +312,8 @@ function finish(result, job) {
   } else {
     for (const film of list(result.films)) S.previews[film.output] = result.revision;
     remember();
+    // It has made the full copies of the videos, and the picture may still show a small one.
+    if (!result.error) { S.picture.key = null; wantPicture(); }
     if (job && result.error && result.error !== "invalid_film") S.playError = result.message;
   }
   render();

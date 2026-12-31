@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use agentframes::model::{Ease, Film, Prop, Scene, Tween, VideoLayer};
 use agentframes::project::check::{Finding, Severity};
-use agentframes::project::compile::{ClipJob, Compiled};
+use agentframes::project::compile::{ClipJob, Compiled, Grade};
 use agentframes::project::format::Sound;
 use agentframes::project::media;
 use agentframes::render::{self, RenderOptions};
@@ -53,6 +53,7 @@ fn job(src: &str, from: f64, frames: usize, (w, h): (usize, usize)) -> ClipJob {
         scale: Vec::new(),
         sound: None,
         look: None,
+        grade: Grade::Full,
     }
 }
 
@@ -604,4 +605,28 @@ fn starts_on_the_picture_shown_at_that_time() {
     about(frames[0][0], 16.0, 1.0);
     about(frames[29][0], 16.0, 1.0);
     about(frames[30][0], 16.0 + 60.0 * 2.0, 1.0);
+}
+
+/// Four requests for the frames of a new clip each converted it, and all four took four times as long.
+#[test]
+fn those_who_want_one_clip_wait_for_one_conversion() {
+    let dir = TempDir::new();
+    source(&dir, "long.mp4", "testsrc2=s=1280x720:r=30:d=4", &[]);
+    let job = job("long.mp4", 0.0, 120, (640, 360));
+    let writers = || {
+        let files = std::fs::read_dir(dir.join(".agentframes/cache/clips")).into_iter().flatten().flatten();
+        files.filter(|file| file.file_name().to_string_lossy().contains(".part.")).count()
+    };
+    let most = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..4).map(|_| scope.spawn(|| media::prepare(dir.path(), &job, 30.0).unwrap().src)).collect();
+        let mut most = 0;
+        while running.iter().any(|one| !one.is_finished()) {
+            most = most.max(writers());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let names: Vec<String> = running.into_iter().map(|one| one.join().unwrap()).collect();
+        assert!(names.iter().all(|name| *name == names[0]), "{names:?}");
+        most
+    });
+    assert_eq!(most, 1);
 }

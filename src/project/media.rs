@@ -13,7 +13,7 @@ use skia_safe::{images, surfaces, AlphaType, ColorType, CubicResampler, Data, Im
 
 use super::camera::Punch;
 use super::check::{rounded, Finding, Severity};
-use super::compile::{ClipJob, Compiled, Paced};
+use super::compile::{ClipJob, Compiled, Grade, Paced};
 use super::cutout::{Cutout, Subject};
 use super::focus::{On, Steer};
 use super::format::Look;
@@ -62,6 +62,13 @@ const ENCODING: [&str; 19] = [
     "-color_trc",
     "bt709",
 ];
+
+/// The shorter side of a small copy, which the editor plays: a camera's file is several times as much work to read.
+const SMALL: usize = 540;
+/// Like `PIECE`: somebody waits for the first one.
+const SMALL_PIECE: f64 = 5.0;
+/// Goes after `ENCODING`, for a copy that is made and read fast.
+const LIGHT: [&str; 8] = ["-preset", "ultrafast", "-tune", "fastdecode", "-crf", "20", "-g", "10"];
 
 /// Why a clip cannot be prepared, as a finding tells it.
 #[derive(Debug)]
@@ -550,10 +557,19 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let (job, frames) = if job.is_held && frames == 0 { (&last, 1) } else { (job, frames) };
     let shown = (media.w as f64 * media.sar, media.h as f64);
     let share = (WIDEST / shown.0.max(shown.1)).min(1.0);
+    let less = SMALL as f64 / (shown.0.min(shown.1) * share);
+    // A cutout takes much longer than the video, so it is made only once, from the large copy.
+    let is_small = job.cutout.is_none() && less <= 0.75;
+    let (share, grade) = match job.grade {
+        Grade::Small if is_small => (share * less, Grade::Small),
+        // As it is, it is small enough.
+        Grade::Small => (share, Grade::Full),
+        grade => (share, grade),
+    };
     let even = |side: f64| ((side * share / 2.0).round() as usize).max(1) * 2;
     let size = (even(shown.0), even(shown.1));
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix };
-    let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), ..job.clone() };
+    let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), grade, ..job.clone() };
     if let Some(paced) = job.paced.as_ref().filter(|_| frames > 0) {
         let first = frame_at(paced.played, fps);
         let (made, trouble) = retimed(dir, path, media, &whole, paced, first + frames, fps)?;
@@ -564,8 +580,9 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
         return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
     }
     // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
-    let begin = ((job.from / PIECE).floor() * PIECE * fps).round() / fps;
-    let end = ((job.from + frames as f64 / fps) / PIECE - 1e-9).ceil() * PIECE;
+    let piece = if grade == Grade::Small { SMALL_PIECE } else { PIECE };
+    let begin = ((job.from / piece).floor() * piece * fps).round() / fps;
+    let end = ((job.from + frames as f64 / fps) / piece - 1e-9).ceil() * piece;
     let first = ((job.from - begin) * fps).round() as usize;
     let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
     let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
@@ -597,8 +614,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
     let hash = blake3::hash(what.as_bytes()).to_hex()[..32].to_string();
     let files = ["cut", "matte"].map(|kind| clips.join(format!("{hash}-{kind}.mp4")));
     let names = ["cut", "matte"].map(|kind| format!("{CLIPS}/{hash}-{kind}.mp4"));
-    static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
-    let turn = MAKING.lock().unwrap().entry(files[0].clone()).or_default().clone();
+    let turn = maker(&files[0]);
     let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
     if !files.iter().all(|file| video::probe(file).is_ok_and(|made| made.frames == end - first)) {
         let part = vision::cut::Part { file: &whole, size, matrix: layer.matrix, fps, first, count: end - first, grow };
@@ -729,18 +745,18 @@ fn retimed(
     let clips = dir.join(CLIPS);
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", whole.src))?;
     let start = pace.file_at(0.0);
-    let what = format!("paced 4 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {rate} {} {filters}", serde_json::to_string(speed)?);
+    let (light, small) = lighter(whole, media);
+    let what = format!("paced 4 {RECIPE} {hash} {start} {count} {w}x{h} {fps} {rate} {} {filters}{small}", serde_json::to_string(speed)?);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let (file, log) = (clips.join(&name), clips.join(&name).with_extension("log"));
-    static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
-    let turn = MAKING.lock().unwrap().entry(file.clone()).or_default().clone();
-    // Several parts of one clip ask for it at the same time.
+    let turn = maker(&file);
     let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
     if video::probe(&file).is_ok_and(|made| (made.w, made.h, made.frames) == (w, h, count)) {
         system::touch(&file);
         system::touch(&log);
         return Ok((format!("{CLIPS}/{name}"), trouble(&std::fs::read_to_string(&log).unwrap_or_default())));
     }
+    ensure!(whole.grade != Grade::FullIfMade, "\"{}\" is not prepared yet", whole.src);
     std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
     // On a frame of the source.
     let first = (start * rate + 1e-3).floor().max(0.0) / rate;
@@ -751,7 +767,7 @@ fn retimed(
     input.args(["-map", "0:V:0", "-vf", &filters, "-pix_fmt", raw, "-f", "rawvideo", "-"]);
     let mut encode = video::ffmpeg();
     encode.args(["-f", "rawvideo", "-pix_fmt", raw, "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
-    encode.args(video::TAGS).args(["-i", "-"]).args(encoding);
+    encode.args(video::TAGS).args(["-i", "-"]).args(encoding).args(light);
     let part = part_of(&file, kind);
     encode.arg(video::literal(&part));
     let size = w * h * if media.alpha { 5 } else { 3 } / 2;
@@ -988,6 +1004,22 @@ fn scale_at(tweens: &[Tween], t: f64) -> f32 {
     tweens.iter().filter(|tween| t >= tween.at).fold(1.0, |_, tween| tween.value(t))
 }
 
+/// Whoever wants to make this file locks this first, and then looks whether another one has made it meanwhile.
+fn maker(file: &Path) -> Arc<Mutex<()>> {
+    static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+    MAKING.lock().unwrap().entry(file.to_path_buf()).or_default().clone()
+}
+
+/// What makes the encoding of a small copy another one, and what tells its name from that of a large one.
+fn lighter(job: &ClipJob, media: &Media) -> (&'static [&'static str], &'static str) {
+    match job.grade {
+        // `CLEAR` is another encoder.
+        Grade::Small if media.alpha => (&[], " small"),
+        Grade::Small => (&LIGHT, " small"),
+        _ => (&[], ""),
+    }
+}
+
 /// A part file of its own for every writer, so several processes can make the same result.
 pub(crate) fn part_of(file: &Path, extension: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1035,7 +1067,8 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
         filters += &format!(",{}", coloured(look));
     }
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
-    let what = format!("{RECIPE} {hash} {} {} {}x{} {scales:?} {filters}", job.from, job.frames, job.w, job.h);
+    let (light, small) = lighter(job, media);
+    let what = format!("{RECIPE} {hash} {} {} {}x{} {scales:?} {filters}{small}", job.from, job.frames, job.w, job.h);
     let name = format!("{}{kind}", &blake3::hash(what.as_bytes()).to_hex()[..32]);
     let file = clips.join(&name);
     let frames_in = |file: &Path| {
@@ -1043,7 +1076,10 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
         made.map_or(0, |made| made.frames)
     };
     let log = file.with_extension("log");
+    let turn = maker(&file);
+    let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
     if frames_in(&file) != job.frames {
+        ensure!(job.grade != Grade::FullIfMade, "\"{}\" is not prepared yet", job.src);
         std::fs::create_dir_all(&clips).with_context(|| clips.display().to_string())?;
         let part = part_of(&file, kind);
         let mut input = video::ffmpeg();
@@ -1052,7 +1088,7 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
         input.args(["-map", "0:V:0", "-frames:v", &job.frames.to_string(), "-vf"]);
         let made = match scales {
             None => {
-                input.arg(filters).args(encoding).arg(video::literal(&part));
+                input.arg(filters).args(encoding).args(light).arg(video::literal(&part));
                 run(input)
             }
             Some(scales) => {

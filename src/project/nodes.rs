@@ -285,6 +285,8 @@ pub struct Painter<'a> {
     pub motion_blur: Option<f64>,
     /// Whether a camera moves the whole scene, so that no pixel can be copied.
     pub is_moved: bool,
+    /// Whether the videos are small copies, whose pixels cannot be copied either.
+    pub is_small: bool,
     /// Something blurs what lies below, so that must not be copied in afterwards.
     pub has_cover: bool,
     pub shown: Option<Shown>,
@@ -334,6 +336,7 @@ impl<'a> Painter<'a> {
             pass,
             motion_blur: None,
             is_moved: false,
+            is_small: false,
             has_cover: false,
             shown: None,
             wanted,
@@ -414,6 +417,7 @@ impl<'a> Painter<'a> {
         }
         let more: Vec<_> = given.turns.into_iter().filter(|(part, ..)| !turns.iter().any(|(own, ..)| own == part)).collect();
         turns.extend(more);
+        let mut is_plain = false;
         if own.kind == Kind::Clip {
             if !self.slots.contains_key(own.id.as_str()) {
                 return Sides::default();
@@ -422,7 +426,8 @@ impl<'a> Painter<'a> {
                 self.note(placed, "invalid-value", "the clip element has no size".into(), "give it `w` and `h`");
                 return Sides::default();
             }
-            if self.is_plain(placed, item, state, &tweens) {
+            is_plain = self.is_plain(placed, item, state, &tweens);
+            if is_plain && !self.is_small {
                 let Rect { x, y, w, h } = placed.rect;
                 let [x, y, w, h] = [x, y, w, h].map(|n| n as usize);
                 self.shown = Some(Shown { element: placed.id.clone(), slot: own.id.clone(), x, y, w, h, scale: state.scale, tweens });
@@ -444,7 +449,13 @@ impl<'a> Painter<'a> {
 
         let first = self.side();
         let mut content = Sides::default();
+        let before = self.wanted.len();
         content[first] = self.body(placed, of_box, window);
+        if is_plain {
+            // The film copies this clip, and between two frames of the file it shows the earlier one, as `media::rate` does.
+            let fps = self.moments.fps;
+            self.wanted[before..].iter_mut().for_each(|wanted| wanted.from = ((wanted.from + 1e-3) * fps).floor() / fps);
+        }
         for node in content[first].iter_mut().filter(|node| node.tweens.is_empty()) {
             if own.kind != Kind::Text {
                 (node.base, node.tweens) = (form, of_shape.clone());

@@ -39,3 +39,7 @@ windows-sys = { version = "0.101", features = [
 [profile.release]
 opt-level = 3
 debug = 1
+
+# Without it the loops over pixels are so slow that `cargo test` takes more than ten minutes. The checks of a debug build stay.
+[profile.dev.package.agentframes]
+opt-level = 2
