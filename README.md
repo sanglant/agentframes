@@ -22,6 +22,16 @@ npm install -g --install-links github:sanglant/agentframes    # or: cargo instal
 
 npm needs `--install-links` here: without it npm 10 links to a folder that it then deletes.
 
+To update an installation made with npm, build the package in a clone of this repository and install the file. The npm command above fails when AgentFrames is already installed, and npm 10 then removes the old version too.
+
+```bash
+git clone https://github.com/sanglant/agentframes && cd agentframes    # or `git pull` in the clone you have
+npm pack                                      # builds the program and prints the name of the file
+npm install -g ./agentframes-0.1.0.tgz
+```
+
+Agents that were open keep the old version until they are started again.
+
 On Windows use the program for Windows and not the one for Linux inside WSL. In WSL every look at a film under `/mnt/c` is slow, and Claude Code has a login of its own there, apart from the one in Windows. Before an update close the editor and the agents that use it, because Windows does not replace a program that runs. If PowerShell refuses to run scripts, call `agentframes.cmd`.
 
 Then, in any folder:
