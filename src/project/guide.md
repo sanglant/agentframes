@@ -184,6 +184,8 @@ For an edit to music, let `velocity` write the points: slow on every beat, fast 
 
 - Put text or another picture between the whole video and the same video with a `cutout` above it, and somebody stands before the text.
 - `outline`, `glow` and a shadow follow the edge.
+- `"cutout": {"on": {"since": 2.7}}` keeps what was not there yet at second 2.7 of the file: a hand that comes into the picture or passes right before the camera, a cat, a car. Take the last second before it comes, in the same shot and with everything else in its place. The camera may move and the light may change. `{"since": 5.1, "box": [0, 0.45, 0.6, 0.55]}` counts only what comes into that part of the picture, where somebody else in it moves too.
+- To give only that thing an effect, put it over the whole video as a second `video` with the same `src` and `speed`, and let it show just for the moment, with `from` and `to`; `in` is then the second of the file that shows at `from`.
 - It is good for people and for compact things that stand out. Single hairs, wheels with spokes and people who touch each other come out badly: look at the frames. Each second takes some seconds to prepare, once.
 
 ### On a surface in a video
@@ -206,7 +208,16 @@ For an edit to music, let `velocity` write the points: slow on every beat, fast 
 - `x` and `y` do not count, but motion does: it happens on the surface, in pixels of the element. Effects and `mask` work as anywhere. With `"blend": "multiply"` the light and the shadows of the surface stay visible.
 - It lies on the picture of the video and below what comes above that. If somebody walks past in front, put the same video with a `cutout` of them above it.
 - It moves, zooms and fades with its clip, under transitions too, and it is cut where the clip ends. After the surface has been hidden for a moment, it shows again when that is seen again; `surface-lost` tells for how long it is gone.
-- The surface is found by what is on it and by its edges. Glass, water, and a wall without edges or pattern give nothing to go by.
+- The surface is found by what is on it and by its edges. Glass, water, and a wall without edges or pattern give nothing to go by: let the element hang in the room instead.
+
+### In the room of a video
+
+`"pin"` without `corners` lets an element hang in the room that a recording shows, as if it had been there when the camera passed: `{ "video": "room", "at": 0.7 }`, with `clip` or `video` as above.
+
+- At second `at` of the file it stands where its own `x` and `y` put it, and from there it goes along with the background: it moves, turns and changes its size with the camera. `frame` at that second shows its place.
+- `"by": [x, y, w, h]` is the part of the picture at `at` to go by, in shares of its width and height. Give it where a person or something else that moves fills much of the picture: take the wall, the ceiling or the furniture near the element, with clear edges in it.
+- What covers the camera for a moment, such as a hand, does no harm: afterwards it is where it was. After a cut it shows nothing, and `surface-lost` tells so.
+- To let people stand before it, put the same video with a `cutout` of them above it.
 
 ### A camera over the scene
 
@@ -289,11 +300,44 @@ For a morph give an element the same id in both scenes, also in different layout
 
 `{"id": "music", "src": "assets/track.mp3", "role": "music", "at": 0, "in": 1.9, "loop": true, "volume": 0, "under": -10, "fade_in": 0.08, "fade_out": 0.8}`
 
-- `role` is `music` or `effect`. Music goes down by `under` dB while someone speaks and comes back in longer pauses. An effect keeps the level of its file.
+- `src` is a file, or `synth` has notes, see below. `role` is `music` or `effect`. Music goes down by `under` dB while someone speaks and comes back in longer pauses. An effect keeps the level of its file.
 - `at` is seconds of the film or `{"scene": "bye", "offset": 0.2}`, which moves with the scene. `in` and `out` are seconds of the file.
 - An effect that goes on after its scene is told as `sound-over-cut`: `"carry": true` lets it, `"carry": false` ends it with the scene.
 - `listen` tells where a file is silent, where the main part of music begins, and its beat. `beats` puts markers on the beat; begin scenes and clips there.
 - With a `master`, speech is brought to -15 LUFS and music to -20 before `volume`, and the whole film to the master's level.
+
+### Sounds and music made here
+
+A track can have `synth` in place of `src`: notes that are made into sound, for a film without bought music or recorded effects.
+
+```json
+{ "id": "beat", "role": "music", "synth": { "bpm": 140, "zero": 4, "length": 12, "parts": [
+  { "sound": "kick", "notes": "x..x..x...x.....", "repeat": 4 },
+  { "sound": "bass", "notes": "A1 - - . . . A1>E1 - - . G1 - - - . .", "repeat": 4, "duck": 1 },
+  { "sound": "cowbell", "at": -8, "notes": "A4 . . A4 . . C5 . B4 . G4 . E4 . G4 .", "repeat": 2, "low_pass": [900, 4000] },
+  { "sound": "riser", "at": -4, "length": 4 }
+] } }
+```
+
+| Property | Meaning |
+|---|---|
+| `bpm`, `zero`, `length` | Beats a minute, 60 without it, so that a beat is a second; the second of the sound at which beat 0 lies; seconds in all |
+| `sound` | One of the table below |
+| `at` | Beat at which the part begins, also below 0 |
+| `notes` | One after the other, `step` beats each (0.25): `x` plays, `X` louder, `.` rests, `-` holds the note before it, `|` means nothing. With a pitch: `A4`, `F#3`, `Bb2`, `A4!` louder, `A1>E1` slides. Without `notes` it sounds once |
+| `repeat` | How often the notes play in all |
+| `length` | Beats for which each note sounds |
+| `volume`, `pan` | In dB; from -1 to 1 |
+| `low_pass`, `high_pass` | Hz, or `[from, to]`, which opens or closes over the part |
+| `echo`, `duck` | 0 to 1: how much comes back from the sides; how much it makes room for each `kick` |
+
+| Sound | What it is |
+|---|---|
+{sounds}
+
+- To let a beat fall on a cut or a movement, put `zero` on that second and choose the `bpm` so that a whole number of beats lies between two of them: 60 x beats / seconds.
+- A single effect needs no beats: `{"at": 3.2, "role": "effect", "synth": {"parts": [{"sound": "sweep"}]}}`.
+- Nobody has heard it yet when you have written it: say so, and let the person judge.
 
 ## Notes
 
@@ -381,7 +425,9 @@ Captions in a box, centred at the bottom. `captions` has no `row` or `column`; t
 
 Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge": "kept"`: use it on a picture that fills the film, or its edges become see-through. What wraps or bends the picture (`tile`, `corner-pin`, `sphere`, `cylinder`) takes only what lies in the element's box, so put a glow or shadow after it.
 
-Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake` or `rgb-shake` with a track that takes `strength` or `amount` down to 0.
+Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake`, `rgb-shake` or `glitch` with a track that takes `strength` or `amount` down to 0. A `glitch` in short moments says more than one that goes on; `[[0, 1, "none"], [0.3, 1, "none"], [0.3, 0, "none"]]` switches it on for 0.3 s.
+
+`confetti` is drawn over the element: put it on an empty `rect` that fills the film, and let `start` be the second of the scene at which it goes off.
 
 `effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
 
@@ -433,7 +479,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `match-lost` | Warning: a `match` cut found no face, or no video on one side, and is a plain cut. Mark the thing with `old` and `new` |
 | `cut-without-sound` | Warning: a `j-cut` or `l-cut` has no sound that could be heard early or late. Give the clip `sound`, and let the new one begin later in its file with `in`, or the old one end earlier with `out` |
 | `focus-lost` | Warning: the face or thing of a `focus` is not seen for a while, or not at all. `look` at that second, mark it where it is clear, or limit the focus with `from` and `to` |
-| `surface-lost` | Warning: the surface of a `pin` is not seen for a while, or its corners cannot be used, and the element shows nothing then. Mark the corners where the whole surface is seen and sharp, or show the element only while it is |
+| `surface-lost` | Warning: the surface of a `pin` is not seen for a while, or its corners cannot be used, or the room cannot be followed, and the element shows nothing then. Mark the corners where the whole surface is seen and sharp, give `by` for the room, or show the element only while it is |
 | `clip-damaged` | Warning: look at the clip, and replace the file if it looks broken |
 | `length-below-voice` | Use `"voice"` as the length. Only a warning while the voice is planned |
 | `motion-overlap` | Two motions change one property at once: join them |

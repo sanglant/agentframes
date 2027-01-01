@@ -200,7 +200,7 @@ function check(label, isOn, set, about) {
 const colorField = (item, prop, label, usual) => colorButton(label, colorHow(item, prop, { get: () => read(item, prop), make: value => writes(item, { [prop]: value }), style: usual, usual: usual ? "As the style" : undefined }));
 
 function viewElement(item) {
-  const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), isPinned = isObject(read(item, "pin")), isFree = box?.free !== false;
+  const kind = read(item, "kind"), { base, over } = homeOf(item), layout = over && pick(sceneOf(item.scene).layout), now = timesOfItem(item), box = boxForPick(), ownPin = read(item, "pin"), isHung = isObject(ownPin) && !ownPin.corners, isPinned = isObject(ownPin) && !isHung, isFree = box?.free !== false;
   const about = `${KIND_NAME[kind] ?? kind}, ${item.source === "film" ? "over the whole film" : over ? `from the layout “${layout}”` : `only in scene ${item.scene}`}`, src = read(item, "src"), set = (values, label = "Change") => act(() => writes(item, values), label);
   const words = kind === "text" && wordsOf(item), stack = stackOf(item), i = stack.indexOf(item.id), isText = kind === "text" || kind === "captions", sizes = ["fill", "hug"], unitOf = item.source === "film" ? "Seconds of the film" : "Seconds of the scene";
   const corner = kind === "image" || kind === "svg" || kind === "group" ? "clip" : ["rect", "video", "clip", "cover"].includes(kind) ? "radius" : null, style = read(item, "style"), styleColor = pick(S.film.template.tokens?.text?.[style]?.color);
@@ -217,6 +217,7 @@ function viewElement(item) {
     part("place", "Place and size", [
       !isFree && h("p", { key: "fixed", class: "soft" }, `${parentOf(box).id} places it. `, h("button", { class: "link", onclick: () => choose(itemOfBox(parentOf(box)), { isKept: true }) }, `Select ${parentOf(box).id}`)),
       isPinned && h("p", { key: "laid", class: "soft" }, "It lies on a surface in the video, see below."),
+      isHung && h("p", { key: "hung", class: "soft" }, "It hangs in the room of the video: this is its place at the second of its pin, see below."),
       h("div", { key: "numbers", class: "pair" }, isFree && !isPinned && !S.anim && elementNumber(item, "x", "X", { hint: "0", isOptional: true }), isFree && !isPinned && !S.anim && elementNumber(item, "y", "Y", { hint: "0", isOptional: true }),
         elementNumber(item, "w", "Width", { words: sizes, hint: box ? String(Math.round(box.w)) : "", isOptional: true }), elementNumber(item, "h", "Height", { words: sizes, hint: box ? String(Math.round(box.h)) : "", isOptional: true }),
         !S.anim && elementNumber(item, "rotation", "Rotation", { unit: "°", hint: "0", isOptional: true }),
@@ -308,7 +309,7 @@ function viewTrack(item) {
       role === "effect" && check("Goes on after its scene", track.carry === true, isOn => setAt(`${path}/carry`, isOn, "Change whether it goes on"))]),
     viewSpeed(item),
     part("fade", "Fades", h("div", { class: "pair" }, plainNumber(`${path}/fade_in`, "Fade in", { unit: "s", hint: "0.08", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/fade_out`, "Fade out", { unit: "s", hint: "0.8", least: 0, isOptional: true, step: 0.1 }))),
-    part("file", "File", fileField(item.id, resolve(`${path}/src`).value, ["sound"], value => setAt(`${path}/src`, value, "Change the file"))), h("div", { class: "acts" }, h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete")));
+    isObject(resolve(`${path}/synth`).value) ? part("file", "Notes", h("p", { class: "soft" }, "This sound is written as notes in the film and made here. Your agent can change it: leave a note on this track.")) : part("file", "File", fileField(item.id, resolve(`${path}/src`).value, ["sound"], value => setAt(`${path}/src`, value, "Change the file"))), h("div", { class: "acts" }, h("button", { onclick: () => deleteItem(item) }, icon("bin"), "Delete")));
 }
 
 function viewVoice(item) {

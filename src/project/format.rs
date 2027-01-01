@@ -13,6 +13,7 @@ use super::pace::{Point, Speed, SpeedParts};
 use super::pin::Pin;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
+use super::synth::Score;
 use super::variant::{check_only, Names};
 use crate::model::{self, Amount, Blend, Ease, Fill, Font, Line, Linear, MaskBy, Prop, Radial, Shadow, Stencil, Stroke};
 use crate::{color, effects, passage, stencil};
@@ -126,7 +127,12 @@ impl Master {
 #[serde(deny_unknown_fields)]
 pub struct Track {
     pub id: String,
+    /// A file, or what `synth` became.
+    #[serde(default)]
     pub src: String,
+    /// The notes of a sound that is made here, in place of a file.
+    #[serde(default)]
+    pub synth: Option<Score>,
     pub role: Role,
     #[serde(default)]
     pub at: TrackAt,
@@ -732,7 +738,12 @@ impl<'de> Deserialize<'de> for Transition {
         let (old, new) = if kind == TransitionKind::Match { (area("old")?, area("new")?) } else { (None, None) };
         let on = match map.remove("on").filter(|_| kind == TransitionKind::Cutout) {
             None | Some(Value::Null) => None,
-            Some(value) => Some(Subject::read(value).map_err(D::Error::custom)?),
+            Some(value) => match Subject::read(value).map_err(D::Error::custom)? {
+                Subject::New(..) => {
+                    return Err(D::Error::custom("`on` of a transition is \"person\" or {\"box\": [x, y, w, h], \"at\": second}"))
+                }
+                on => Some(on),
+            },
         };
         // The direction of a shader is one of its own values.
         if !matches!(kind, TransitionKind::Passage(_)) {
@@ -1800,6 +1811,14 @@ pub(super) fn check_template(template: &Template, at: &Spot, found: &mut Vec<Fin
 pub(super) fn check_script(script: &Script, template: Option<&Template>, names: &Names, at: &Spot, found: &mut Vec<Finding>) {
     check_ids(script.audio.iter().map(|track| &track.id), &at.key("audio"), found);
     for track in &script.audio {
+        let own = at.key("audio").key(&track.id);
+        if track.src.is_empty() == track.synth.is_none() {
+            let message = "a track needs either a file as `src` or notes as `synth`".into();
+            found.push(own.error("invalid-value", message, Some("give it one of the two".into())));
+        }
+        for (message, fix) in track.synth.iter().flat_map(Score::faults) {
+            found.push(own.key("synth").error("out-of-range", message, Some(fix)));
+        }
         for (message, fix) in track.speed.iter().flat_map(Speed::faults) {
             found.push(at.key("audio").key(&track.id).key("speed").error("out-of-range", message, Some(fix.into())));
         }

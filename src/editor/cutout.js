@@ -13,19 +13,20 @@ const GROW = { name: "grow", takes: "number", usual: 0, least: -50, most: 50, so
 
 /** The controls, for a clip, a video and a picture. `how` is what a focus has too. */
 function viewCutoutPart(how, isImage) {
-  const { path } = how.cutout, own = cutoutOf(how.cutout.shown()), isThing = isObject(own?.on), kind = S.thingWant === path || S.marking?.key === path ? "thing" : !own ? "off" : isThing ? "thing" : "person";
+  const { path } = how.cutout, own = cutoutOf(how.cutout.shown()), isNew = isObject(own?.on) && own.on.since != null, isThing = isObject(own?.on) && !isNew, kind = S.thingWant === path || S.marking?.key === path ? "thing" : !own ? "off" : isNew ? "new" : isThing ? "thing" : "person", now = isImage ? 0 : ms(fileTime(how));
   const send = (change, label = "Change the cutout", base) => sendSteer({ ...how.cutout, ops: () => how.cutout.ops(change(cutoutOf(how.cutout.get()))) }, value => change(cutoutOf(value)), label, base);
   const put = on => now => cutoutFrom({ on, grow: now?.grow ?? 0 });
-  const setKind = kind => { S.marking = null; S.thingWant = kind === "thing" ? path : null; if (kind !== "thing") send(kind === "off" ? () => undefined : put("person"), kind === "off" ? "Show the background again" : "Take the background away"); render(); };
+  const setKind = kind => { S.marking = null; S.thingWant = kind === "thing" ? path : null; if (kind !== "thing") send(kind === "off" ? () => undefined : put(kind === "new" ? { since: now } : "person"), kind === "off" ? "Show the background again" : "Take the background away"); render(); };
   return part("cutout", "Cutout", [
-    switchField("What stays", kind, [["off", "Everything", "With its background"], ["person", "Person", "Whoever shows their face most; without a face, all who are seen"], ["thing", "Thing", "Something you mark"]], setKind),
+    switchField("What stays", kind, [["off", "Everything", "With its background"], ["person", "Person", "Whoever shows their face most; without a face, all who are seen"], ["thing", "Thing", "Something you mark"], !isImage && ["new", "What is new", "What was not there yet at the moment under the playhead, such as a hand that comes into the picture"]].filter(Boolean), setKind),
+    isNew && kind === "new" && h("p", { key: "since", class: "soft" }, `What was not there yet at ${+own.on.since.toFixed(2)} s of the file. `, Math.abs(own.on.since - now) > 0.6 / fps() && h("button", { class: "link", title: "Compare with the moment under the playhead instead", onclick: () => send(put({ ...own.on, since: now })) }, "Compare with this moment")),
     kind === "thing" && h("div", { key: "frame", class: "f" }, viewStage({ key: path, id: "cutout-stage", label: "Box around the thing that stays", src: how.src, t: isImage ? 0 : fileTime(how), kind, on: isThing ? own.on : { box: null }, isWanted: !isThing, hasSecond: !isImage, goTo: goToSecond(how),
       live: on => how.cutout.ops(put(on)(cutoutOf(how.cutout.get()))), end: (on, base) => { S.thingWant = null; return send(put(on), "Mark what stays", base); } })),
     own && numberControl(GROW, { key: `${path}#grow`, path: () => `${path}#grow`, get: () => cutoutOf(how.cutout.shown())?.grow ?? 0, ops: (_, grow) => how.cutout.ops(cutoutFrom({ ...(cutoutOf(how.cutout.get()) ?? { on: "person" }), grow: grow ?? 0 })) }),
     own && viewFaults(({ message, code }) => code === "cutout-lost" && message.startsWith(`${how.told}: `)),
     own && S.picture.slow ? h("p", { key: "slow", class: "lookingat soft", role: "status" }, h("progress", { "aria-hidden": "true" }), "Cutting it out…")
       : own && !isImage && h("p", { key: "about", class: "soft" }, "What lies below it is seen around it. Every second takes some seconds to prepare, and again when its speed changes.")],
-  own && h("span", { class: "soft" }, isThing ? "a thing" : "a person"));
+  own && h("span", { class: "soft" }, isNew ? "what is new" : isThing ? "a thing" : "a person"));
 }
 
 // ---------- What a transition holds on to: the same thing on both sides of a match, and who comes first in a cutout

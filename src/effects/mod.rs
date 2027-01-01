@@ -3,8 +3,10 @@
 
 mod blur;
 mod color;
+mod confetti;
 mod distort;
 mod drawn;
+mod glitch;
 pub(crate) mod motion;
 mod noise;
 pub(crate) mod rows;
@@ -101,13 +103,29 @@ pub fn never(_: &Given) -> bool {
 
 /// Every effect, by section.
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    [color::EFFECTS, blur::EFFECTS, transform::EFFECTS, distort::EFFECTS, noise::EFFECTS, motion::EFFECTS, screen::EFFECTS, drawn::EFFECTS]
-        .into_iter()
-        .flatten()
+    [
+        color::EFFECTS,
+        blur::EFFECTS,
+        transform::EFFECTS,
+        distort::EFFECTS,
+        noise::EFFECTS,
+        motion::EFFECTS,
+        glitch::EFFECTS,
+        confetti::EFFECTS,
+        screen::EFFECTS,
+        drawn::EFFECTS,
+    ]
+    .into_iter()
+    .flatten()
 }
 
 pub fn named(name: &str) -> Option<&'static Spec> {
     all().find(|spec| spec.name == name)
+}
+
+/// Whether an effect paints something of its own, so that an empty element shows it too.
+pub fn paints_alone(name: &str) -> bool {
+    confetti::EFFECTS.iter().any(|spec| spec.name == name)
 }
 
 /// The values of one moment: those of the film, and the usual ones for the rest.
@@ -171,6 +189,10 @@ impl Given {
 
     pub fn is(&self, name: &str, word: &str) -> bool {
         self.words[name] == word
+    }
+
+    pub fn word(&self, name: &str) -> &str {
+        &self.words[name]
     }
 
     pub fn color(&self, name: &str) -> Color {

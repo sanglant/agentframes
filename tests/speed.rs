@@ -174,6 +174,26 @@ fn what_stands_between_two_frames() {
 }
 
 /// A transition draws the clip before on, and cuts a scene into two for the engine; an element of the film shows in all of them.
+/// A phone writes 29.8 frames a second. Where its recording plays as fast as it was made, its own frames show and no mixtures.
+#[test]
+fn a_rate_beside_that_of_the_film() {
+    let dir = TempDir::new();
+    numbered(&dir);
+    let [from, to] = ["numbered.mp4", "phone.mp4"].map(|name| dir.join(name));
+    common::ffmpeg(&["-itsscale", "1.0067", "-i", from.to_str().unwrap(), "-c", "copy", "-an", to.to_str().unwrap()]);
+    let speed =
+        json!({ "rate": [{ "at": 1.2, "rate": 1, "ease": "none" }, { "at": 1.3, "rate": 0.25, "ease": "none" }], "frames": "flow" });
+    let (pictures, found) = export(&one_clip(&dir, 1.4, json!({ "src": "phone.mp4", "speed": speed })));
+    assert_eq!((pictures.len(), found), (42, vec![]));
+    for (n, picture) in pictures[..36].iter().enumerate() {
+        // A frame that comes up to a millisecond late for its picture is taken all the same.
+        let (number, at) = (picture.number(), n as f64 / 1.0067);
+        assert!(number == at.floor() as usize || number == (at + 0.035).floor() as usize, "frame {n}: {number} instead of {at:.2}");
+        let wanted = Picture::plain(W, BAND, GREY).numbered(number).blocks();
+        assert!(picture.blocks().iter().zip(wanted).all(|(a, b)| (a - b).abs() < 0.03), "frame {n} is mixed");
+    }
+}
+
 #[test]
 fn it_goes_on_over_cuts() {
     let dir = TempDir::new();

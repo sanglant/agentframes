@@ -641,7 +641,7 @@ impl<'a> Painter<'a> {
             Kind::Group | Kind::Repeat | Kind::Captions => return Vec::new(),
             Kind::Clip => return self.clips(placed, window),
             Kind::Video => return self.video(placed, window),
-            Kind::Rect if own.fill.is_none() && own.stroke.is_none() && shadow.is_none() => return Vec::new(),
+            Kind::Rect if own.fill.is_none() && own.stroke.is_none() && shadow.is_none() && !draws(own) => return Vec::new(),
             Kind::Rect => Shape::Rect {
                 fill: own.fill.clone().unwrap_or_else(clear),
                 radius: own.radius.unwrap_or_default(),
@@ -1416,4 +1416,8 @@ fn changes_clip(parent: &Placed, child: &Placed, clip: &Placed) -> bool {
         || own.scale.is_some_and(|n| n != 1.0)
         || casts && is_bare
         || cut.is_some_and(|radius| radius > 0.0 || !is_inside)
+}
+/// Whether an effect paints something where the element itself shows nothing.
+fn draws(own: &super::format::Element) -> bool {
+    own.effects.iter().any(|effect| effect.on && crate::effects::paints_alone(&effect.kind))
 }

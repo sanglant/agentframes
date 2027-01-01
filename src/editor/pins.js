@@ -1,7 +1,8 @@
 "use strict";
 
 // ---------- On a surface: an element that lies on a billboard, a screen or a wall in a video, and goes along with it in perspective.
-// Its corners are marked once, in a frame of the file; the program follows them from there.
+// Its corners are marked once, in a frame of the file; the program follows them from there. Without corners it hangs in the room
+// where it stands itself, and goes along with the background.
 
 Object.assign(S, {
   /** A video that was chosen and has no corners yet: the element, and the video as `clip/id` or `video/id`. */
@@ -41,22 +42,25 @@ function viewPinPart(item) {
   const send = (change, label, base) => sendSteer({ ...prop, ops: () => prop.ops(change(prop.get())) }, change, label, base);
   const choose = on => {
     S.pinWant = on && on !== (written && nameOn(written)) ? { item: name, on } : null;
-    if (!on && pin) send(() => undefined, "Take it off the surface");
+    if (!on && pin) send(() => undefined, "Take it out of the video");
     render();
   };
-  const kind = read(item, "kind"), usual = kind === "text" ? "contain" : "fill", told = item.source === "film" ? `script/elements/${item.id}` : `script/scenes/${item.scene}/elements/${item.id}`, isLaid = pin && !wanted;
-  return part("pin", "On a surface", [
+  const kind = read(item, "kind"), usual = kind === "text" ? "contain" : "fill", told = item.source === "film" ? `script/elements/${item.id}` : `script/scenes/${item.scene}/elements/${item.id}`, isLaid = pin && !wanted, isHung = isLaid && !pin.corners, t = how && ms(fileTime(how));
+  const hang = () => { S.pinWant = null; send(() => ({ [target.key]: target.id, ...(isHung && pin.by && { by: pin.by }), at: t }), "Hang it in the room"); };
+  return part("pin", "In a video", [
     choiceField("Lies on", target ? nameOn(target) : "", [["", "Nothing"], ...targets.map(on => [nameOn(on), `${on.key === "clip" ? "Clip" : "Video"} ${on.id}`])], choose),
-    how && viewPinStage(item, name, how, isLaid ? pin : null, (corners, at, base) => {
+    how && switchField("How", isHung ? "room" : "surface", [["surface", "On a surface", "It lies on something flat and takes its perspective"], ["room", "In the room", "It hangs where it stands now, and goes along with the background while the camera moves"]], way => { if (way === "room") return hang(); S.pinWant = { item: name, on: nameOn(target) }; render(); }),
+    isHung && h("p", { key: "hung", class: "soft" }, `It stands in its own place at ${+pin.at.toFixed(2)} s of the file, and goes along with the room from there. `, Math.abs(pin.at - t) > 0.6 / fps() && h("button", { class: "link", title: "It stands in its own place at the moment under the playhead instead", onclick: hang }, "Hang it here instead")),
+    how && !isHung && viewPinStage(item, name, how, isLaid ? pin : null, (corners, at, base) => {
       S.pinWant = null;
-      const { clip, video, ...rest } = pin ?? {};
-      return send(now => ({ ...rest, ...(isLaid && isObject(now) && now), [target.key]: target.id, corners, at }), "Mark the surface", base);
+      const { clip, video, by, ...rest } = pin ?? {};
+      return send(now => ({ ...rest, ...(isLaid && !isHung && isObject(now) && now), [target.key]: target.id, corners, at }), "Mark the surface", base);
     }),
-    isLaid && switchField("Shape", pin.fit ?? usual, [["fill", "Covers it", "Stretched until it covers the whole surface"], ["contain", "Keeps its shape", "As large as fits, without being stretched"]], fit => send(now => { const { fit: _, ...rest } = now; return fit === usual ? rest : { ...rest, fit }; }, "Change how it lies there")),
-    isLaid && h("div", { key: "size", class: "sizeline" }, shareSlider(`${prop.path}#size`, "Size", { value: pin.size, start: 1, look: () => prop.get()?.size, ops: size => { const { size: _, ...rest } = prop.get(); return prop.ops(size == null || size === 1 ? rest : { ...rest, size }); }, usual: undefined, text: size => `${percent(size ?? 1)}%`, about: "How much of the surface it takes. Double click for all of it." })),
-    isLaid && typedFault(`${prop.path}#size`),
+    isLaid && !isHung && switchField("Shape", pin.fit ?? usual, [["fill", "Covers it", "Stretched until it covers the whole surface"], ["contain", "Keeps its shape", "As large as fits, without being stretched"]], fit => send(now => { const { fit: _, ...rest } = now; return fit === usual ? rest : { ...rest, fit }; }, "Change how it lies there")),
+    isLaid && !isHung && h("div", { key: "size", class: "sizeline" }, shareSlider(`${prop.path}#size`, "Size", { value: pin.size, start: 1, look: () => prop.get()?.size, ops: size => { const { size: _, ...rest } = prop.get(); return prop.ops(size == null || size === 1 ? rest : { ...rest, size }); }, usual: undefined, text: size => `${percent(size ?? 1)}%`, about: "How much of the surface it takes. Double click for all of it." })),
+    isLaid && !isHung && typedFault(`${prop.path}#size`),
     pin && viewFaults(({ message, code }) => code === "surface-lost" && message.startsWith(`${told}: `)),
-    isLooking() && pin && h("p", { key: "looking", class: "lookingat soft", role: "status" }, h("progress", { "aria-hidden": "true" }), "Following the surface…")],
+    isLooking() && pin && h("p", { key: "looking", class: "lookingat soft", role: "status" }, h("progress", { "aria-hidden": "true" }), isHung ? "Following the room…" : "Following the surface…")],
   target && h("span", { class: "soft" }, target.id));
 }
 

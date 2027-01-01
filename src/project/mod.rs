@@ -35,6 +35,7 @@ pub mod speech;
 mod steer;
 mod stretch;
 pub mod subtitles;
+pub mod synth;
 mod text;
 mod transition;
 pub mod variant;
@@ -138,6 +139,12 @@ impl Project {
         match (script, template) {
             (Some(mut script), Some(template)) if found.is_empty() => {
                 script.scenes.retain(|s| output.includes(s.only.iter().map(String::as_str)));
+                for track in &mut script.audio {
+                    let Some(score) = &track.synth else { continue };
+                    let at = script_at.key("audio").key(&track.id).key("synth");
+                    let fix = || Some("check that the project folder can be written to, and that ffmpeg is installed".into());
+                    track.src = synth::made(&self.dir, score).map_err(|e| vec![at.error("invalid-value", format!("{e:#}"), fix())])?;
+                }
                 Ok((script, template))
             }
             _ => Err(found),

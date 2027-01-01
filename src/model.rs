@@ -576,7 +576,7 @@ impl Blend {
     ];
 }
 
-/// Something that lies on a flat surface in a video and goes along with it in perspective.
+/// Something that lies on a flat surface in a video and goes along with it in perspective, or that hangs in its room.
 #[derive(Deserialize, Serialize, Clone)]
 pub struct Pin {
     pub node: Node,
@@ -594,7 +594,12 @@ pub struct Pin {
 /// Where a surface was marked, and how something lies on it.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct Mark {
-    pub corners: [[f64; 2]; 4],
+    /// Without them it hangs in the room where it stands itself, and goes along with the background.
+    #[serde(default)]
+    pub corners: Option<[[f64; 2]; 4]>,
+    /// The part of the background to go by, in shares of the picture: x, y, width and height.
+    #[serde(default)]
+    pub by: Option<[f64; 4]>,
     /// Second of the file.
     pub at: f64,
     /// Whether what lies there is stretched until it covers the surface, or keeps its proportions.

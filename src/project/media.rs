@@ -262,14 +262,37 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
     once(found)
 }
 
+/// The rate at which a file is read that plays at another speed. Phones record 29.8 frames a second, and not evenly. Such a file
+/// is taken in the film's own rate: otherwise new pictures would be made between its frames even where it plays as it was
+/// recorded, and what is pinned to it, which is measured in that rate, would be a part of a frame off.
+fn own_rate(media: &Media, fps: f64) -> f64 {
+    if media.fps <= 0.0 || (media.fps / fps - 1.0).abs() < 0.03 {
+        fps
+    } else {
+        media.fps.clamp(1.0, 240.0)
+    }
+}
+
 /// The second of the file from which the picture comes that is seen in this frame of a clip with a speed.
 fn shown_at(paced: &Paced, media: &Media, n: usize, fps: f64) -> f64 {
     let second = paced.pace.file_at((frame_at(paced.played, fps) + n) as f64 / fps);
-    if paced.speed.frames == Frames::Sharp && media.fps > 0.0 {
-        (second * media.fps + 1e-3).floor() / media.fps
+    if paced.speed.frames == Frames::Sharp {
+        let rate = own_rate(media, fps);
+        (second * rate + 1e-3).floor() / rate
     } else {
         second
     }
+}
+
+/// What a video shows at a second of its file, in pixels of its picture. What a cut does to it does not count.
+fn seen_at(dir: &Path, job: &ClipJob, path: &Path, media: &Media, second: f64, size: (usize, usize), fps: f64) -> Result<View> {
+    let area = (job.rect.w, job.rect.h);
+    if let Some(steer) = &job.steer {
+        let (views, _) = views(dir, path, media, steer, fps, size, f64::from(area.0) / f64::from(area.1))?;
+        return Ok(view_between(&views, second * fps - frame_at(steer.span.0, fps) as f64));
+    }
+    let (x, y, w, h) = window(size, area, job.focus);
+    Ok(View { x: x + w / 2.0, y: y + h / 2.0, w, h, turn: 0.0 })
 }
 
 /// Where something that is pinned lies: the box that covers the surface, where that is in every frame, and what was not found.
@@ -298,8 +321,15 @@ fn laid(dir: &Path, job: &ClipJob, at: f64, frames: usize, pin: &Pin, fps: f64) 
     let first = places.iter().copied().fold(last, f64::min) as usize;
     let count = places.iter().copied().fold(0.0, f64::max) as usize + 2 - first;
     let stretch = vision::Stretch { dir, file: &path, media: &media, hash: &hash, fps, first, count };
-    let seen = vision::surface(&stretch, mark.corners, marked)?;
-    let shown = pin::shown(&seen, fps);
+    let picture = (media.w as f64 * media.sar, media.h as f64);
+    let shown = match mark.corners {
+        Some(corners) => pin::shown(&vision::surface(&stretch, corners, marked)?, fps),
+        None => {
+            let size = (picture.0.round() as usize, media.h);
+            let corners = pin::hung(pin.area, job.rect, &seen_at(dir, job, &path, &media, mark.at, size, fps)?, size);
+            pin::carried(&corners, &vision::room(&stretch, marked, mark.by)?, picture.0 / picture.1)
+        }
+    };
     ensure!(!shown.is_empty(), "no picture could be read from {} s on", first as f64 / fps);
     let spot = |place: &f64| {
         let n = (*place as usize - first).min(shown.len() - 1);
@@ -314,15 +344,18 @@ fn laid(dir: &Path, job: &ClipJob, at: f64, frames: usize, pin: &Pin, fps: f64) 
     let missed = gone.first().zip(gone.last()).map(|(from, to)| {
         let [from, to] = [from, to].map(|n| rounded((places[*n] / fps * 10.0).round() / 10.0));
         let seconds = rounded((gone.len() as f64 / fps * 10.0).round() / 10.0);
-        format!("the surface is not seen for {seconds} s between {from} s and {to} s of \"{}\", so nothing shows there", job.src)
+        let what = if mark.corners.is_some() { "surface is not seen" } else { "background cannot be followed" };
+        format!("the {what} for {seconds} s between {from} s and {to} s of \"{}\", so nothing shows there", job.src)
     });
-    let picture = (media.w as f64 * media.sar, media.h as f64);
     Ok(Laid { area: pin::area(mark, pin.area, picture), spots, missed })
 }
 
 fn unpinned(job: &ClipJob, pin: &Pin, message: String) -> Option<Finding> {
-    let Mark { path, element, .. } = pin.mark.as_ref()?;
-    let fix = "mark the corners at a moment in which the whole surface is seen and sharp, or show the element only while it is, with `from` and `to`";
+    let Mark { path, element, corners, .. } = pin.mark.as_ref()?;
+    let fix = match corners {
+        Some(_) => "mark the corners at a moment in which the whole surface is seen and sharp, or show the element only while it is, with `from` and `to`",
+        None => "give the pin a part of the background with clear edges as `by`, and an `at` in the same shot, or show the element only in this shot",
+    };
     let scene = path.starts_with("script/scenes/").then(|| job.scene.clone());
     let finding = Finding::error("surface-lost", path, format!("{path}: {message}"), Some(fix.into()));
     Some(Finding { severity: Severity::Warning, scene, element: Some(element.clone()), ..finding })
@@ -720,10 +753,11 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
         let count = (to + 1 - from.min(to)).max(1);
         let stretch = vision::Stretch { dir, file: path, media, hash: &source, fps, first: from, count };
         let what = match cutout.on {
-            Subject::Person => vision::What::Face(None),
-            Subject::Thing(area, at) => vision::What::Thing(area, frame_at(at, fps).min(last)),
+            Subject::Person => Some(vision::What::Face(None)),
+            Subject::Thing(area, at) => Some(vision::What::Thing(area, frame_at(at, fps).min(last))),
+            Subject::New(..) => None,
         };
-        let (_, mut places) = vision::look(&stretch, &[what])?;
+        let (_, mut places) = what.map_or_else(|| Ok(Default::default()), |what| vision::look(&stretch, &[what]))?;
         let places = places.pop().unwrap_or_default();
         // Without a face the whole picture is searched for people, which is less sure.
         let has_places = matches!(cutout.on, Subject::Thing(..)) || places.iter().any(|place| place.is_seen);
@@ -739,7 +773,7 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
                 }
                 // From the hair to the hips, as far as the picture goes. The network takes the lower corners of the box for a part
                 // of the person: they are the shoulders if these are seen, and beside a face alone they would be the background.
-                Subject::Person => {
+                _ => {
                     let (top, low) = ((y - 1.3 * h).max(0.0), (y + 4.0 * h).min(high));
                     let wide = (1.2 + 2.2 * (((low - y) / h - 1.0) / 1.5).clamp(0.0, 1.0)) * h;
                     [x - wide / 2.0, top, wide, low - top]
@@ -750,8 +784,17 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
             is_there.then_some([left / wide, top / high, w / wide, h / high])
         };
         let parts = files.each_ref().map(|file| part_of(file, ".mp4"));
-        let area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Sync)> = if has_places { Some(&area) } else { None };
-        let made = vision::cut::video(&part, area, [&parts[0], &parts[1]]).with_context(|| format!("cutting out of \"{}\"", job.src));
+        let ways = match cutout.on {
+            Subject::New(since, _) => vision::room(&stretch, frame_at(since, fps).min(last), None)?,
+            _ => Vec::new(),
+        };
+        let way = |n: usize| ways.get(frame_at(second(first + n), fps).saturating_sub(from)).or(ways.last()).copied().flatten();
+        let keep = match cutout.on {
+            Subject::New(since, area) => vision::cut::Keep::New(vision::cut::old(&stretch, frame_at(since, fps).min(last))?, area, &way),
+            _ if has_places => vision::cut::Keep::Thing(&area),
+            _ => vision::cut::Keep::People,
+        };
+        let made = vision::cut::video(&part, &keep, [&parts[0], &parts[1]]).with_context(|| format!("cutting out of \"{}\"", job.src));
         let kept = made.and_then(|has_any| {
             if !has_any {
                 save(&nothing_left(&files[1]), "")?;
@@ -789,6 +832,7 @@ pub(super) fn cut_picture(dir: &Path, src: &str, cutout: &Cutout) -> Result<Stri
     let bgr: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
     let picture = vision::matte::Picture { w, h, bgr: &bgr };
     let area = match cutout.on {
+        Subject::New(..) => anyhow::bail!("a picture has no moment before, so nothing in it is new; draw a `box` around the thing"),
         Subject::Person => None,
         Subject::Thing([x, y, wide, high], _) => Some([x * w as f64, y * h as f64, wide * w as f64, high * h as f64].map(|v| v as f32)),
     };
@@ -827,7 +871,7 @@ fn retimed(
     // In steps, so that a clip can be made a little longer without preparing it again.
     let step = (PIECE / 4.0 * fps).round().max(1.0) as usize;
     let count = (frame_at(paced.whole, fps).max(least)).div_ceil(step).saturating_mul(step).min(there).max(least);
-    let rate = if media.fps > 0.0 { media.fps.clamp(1.0, 240.0) } else { fps };
+    let rate = own_rate(media, fps);
     let is_flowing = speed.frames == Frames::Flow && rate * speed.slowest() < fps * 0.99;
     let (mut filters, encoding, kind) = match media.alpha {
         true => (clear(media, (w, h), rate), &CLEAR[..], ".mkv"),

@@ -4,8 +4,10 @@
 pub mod cut;
 pub mod face;
 pub mod flow;
+mod fresh;
 pub mod matte;
 pub mod motion;
+mod room;
 pub mod surface;
 
 use std::collections::HashMap;
@@ -402,6 +404,30 @@ fn thing(at: &Stretch, (first, end): (usize, usize), area: [f64; 4], n: usize) -
     before.reverse();
     before.extend(after);
     Ok(before)
+}
+
+// ---------- The background
+
+/// The move of the background from frame `n` to every frame, with its way in shares of the picture's height. None where nobody can
+/// know, as on the other side of a cut. `area` (x, y, width and height, in shares of frame `n`) is the part of it to go by.
+pub fn room(at: &Stretch, n: usize, area: Option<[f64; 4]>) -> Result<Vec<Step>> {
+    let end = at.first + at.count;
+    let per = (STEP * at.fps).round().max(1.0) as usize;
+    let (first, end) = (at.first.min(n) / per * per, end.max(n + 1).div_ceil(per) * per);
+    let found = kept(at, (first, end), &format!("room 1 {n} {area:?}"), || {
+        let known = remembered(at, (first, end))?.map(|all| (all, first));
+        let pictures = |range: std::ops::Range<usize>| -> Result<Vec<Pyramid>> {
+            let some = Greys::open(at, known.as_ref(), first + range.start, range.len())?.some(range.len());
+            ensure!(!some.is_empty() || range.start > n - first, "the file has no picture at {} s", (first + range.start) as f64 / at.fps);
+            Ok(some.into_iter().map(|(pyramid, _)| pyramid).collect())
+        };
+        let (w, h) = small(at.media);
+        let (w, h) = (w as f64, h as f64);
+        let area = area.map(|[x, y, wide, tall]| [x * w, y * h, wide * w, tall * h]);
+        let moves = room::room(end - first, n - first, area, TOGETHER, pictures, |pairs, work| at_once(pairs, work))?;
+        Ok(moves.into_iter().map(|move_| move_.map(|[a, b, x, y]| [a, b, x / h, y / h])).collect())
+    })?;
+    Ok(cut_out(&found, at.first - first, at.count))
 }
 
 // ---------- A flat surface

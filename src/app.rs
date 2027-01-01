@@ -548,11 +548,13 @@ pub fn guide() -> String {
     }
     let effects: Vec<String> = sections.into_iter().map(|(section, all)| format!("- {section}: {}", listed(&json!(all)))).collect();
     let eases: Vec<String> = crate::ease::told().as_array().into_iter().flatten().map(|family| listed(&family["eases"])).collect();
+    let sounds: Vec<String> = crate::project::synth::SOUNDS.iter().map(|sound| format!("| `{}` | {} |", sound.name, sound.about)).collect();
     GUIDE
         .replace("{effects}", &effects.join("\n"))
         .replace("{transitions}", &listed(&crate::passage::told()))
         .replace("{eases}", &eases.join(", "))
         .replace("{masks}", &listed(&crate::stencil::told()))
+        .replace("{sounds}", &sounds.join("\n"))
         .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
 }
 
@@ -1152,7 +1154,7 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
             let paced = used.and_then(|used| pace::told(Speed::used(&track.speed), track.r#in, used));
             let to = from.zip(used).map(|(from, used)| if track.r#loop { length } else { (from + used).min(length) });
             let role = if track.role == Role::Music { "music" } else { "effect" };
-            json!({ "id": track.id, "role": role, "src": track.src, "from": from.map(rounded), "to": to.map(rounded), "in": track.r#in, "out": track.out,
+            json!({ "id": track.id, "role": role, "src": track.src, "synth": track.synth.is_some(), "from": from.map(rounded), "to": to.map(rounded), "in": track.r#in, "out": track.out,
                 "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }), "pace": paced })
         })
         .collect();

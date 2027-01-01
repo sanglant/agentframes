@@ -160,7 +160,7 @@ impl Pyramid {
         Pyramid { levels: Arc::new(levels) }
     }
 
-    fn size(&self) -> [usize; 2] {
+    pub(super) fn size(&self) -> [usize; 2] {
         [self.levels[0].w, self.levels[0].h]
     }
 
@@ -338,14 +338,14 @@ pub fn camera(before: &Pyramid, after: &Pyramid) -> (Shift, f32) {
 
 /// The move as the levels from the smallest copy to `finest` show it.
 fn camera_at(before: &Pyramid, after: &Pyramid, starts: &[[f32; 2]], finest: usize) -> Option<(Exact, f64)> {
-    let mut points = good_points(before, finest, SLOPE, 1.0);
+    let mut points = good_points(before, finest, SLOPE, 1.0, 0.001);
     let sharp = points.len();
     if finest == 0 && before.levels.len() > 2 {
         // Behind something sharp there is often a background out of focus. Without points there, the camera would seem to move
         // with the thing in front.
         let [w, h] = before.size();
         let near = w.max(h) as f32 / ALONG as f32 * 0.9;
-        for soft in good_points(before, 2, SOFT, 0.5) {
+        for soft in good_points(before, 2, SOFT, 0.5, 0.001) {
             if points[..sharp].iter().all(|point| (point.at[0] - soft.at[0]).abs().max((point.at[1] - soft.at[1]).abs()) > near) {
                 points.push(soft);
             }
@@ -383,9 +383,44 @@ fn camera_at(before: &Pyramid, after: &Pyramid, starts: &[[f32; 2]], finest: usi
     (near >= 6 && sure > least && found.is_finite()).then_some((found, sure * wide))
 }
 
-/// Corners and spots, at most one in each field of a grid (Shi-Tomasi).
+/// The move of what hangs still in the room, from one frame to another that may be much later, and how sure it is. Only clear
+/// corners and edges count: in the smooth parts of a dark recording the encoder leaves noise that stands still while the camera
+/// moves. `area` (x, y, width and height in `before`) leaves out everything else, such as a person who fills the picture.
+pub(super) fn background(before: &Pyramid, after: &Pyramid, area: Option<[f64; 4]>) -> (Shift, f32) {
+    const NOTHING: (Shift, f32) = (Shift::IDENTITY, 0.0);
+    let is_in = |point: &Point| {
+        area.is_none_or(|[x, y, w, h]| {
+            let [px, py] = point.at.map(f64::from);
+            px >= x && py >= y && px <= x + w && py <= y + h
+        })
+    };
+    let points: Vec<Point> = good_points(before, 0, SLOPE, 1.0, 0.02).into_iter().filter(is_in).collect();
+    if points.len() < 8 {
+        return NOTHING;
+    }
+    let mut pairs = Vec::with_capacity(points.len());
+    let gone = follow(before, after, &points, &wide_moves(before, after), &mut pairs);
+    if pairs.len() < 8 {
+        return NOTHING;
+    }
+    let [w, h] = before.size();
+    let long = w.max(h) as f64;
+    let Some(mut common) = common_move(&pairs, long, 1.0) else { return NOTHING };
+    let mut most = points.len() - gone;
+    if let Some((back, rest)) = area.is_none().then(|| behind(&pairs, &common, long)).flatten() {
+        (common, most) = (back, rest);
+    }
+    let Common { shift, near, .. } = common;
+    let sure = ((near as f64 / most as f64 - 0.15) / 0.35).clamp(0.0, 1.0) * (near as f64 / 16.0).min(1.0);
+    if near < 8 || !shift.is_finite() || !(0.5..2.0).contains(&shift.scale()) {
+        return NOTHING;
+    }
+    (shift.into(), sure as f32)
+}
+
+/// Corners and spots, at most one in each field of a grid (Shi-Tomasi). `share` of the clearest one is what each needs at least.
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn good_points(frame: &Pyramid, finest: usize, slope: f32, edges: f32) -> Vec<Point> {
+fn good_points(frame: &Pyramid, finest: usize, slope: f32, edges: f32, share: f32) -> Vec<Point> {
     const AROUND: usize = 3;
     let at = finest.max(usize::from(frame.levels.len() > 2));
     let level = &frame.levels[at];
@@ -447,7 +482,7 @@ fn good_points(frame: &Pyramid, finest: usize, slope: f32, edges: f32) -> Vec<Po
         }
     }
     let top = best.iter().fold(0.0f32, |top, point| top.max(point.0));
-    let least = (slope * STEP * STEP * (tall * tall) as f32).max(top * 0.001);
+    let least = (slope * STEP * STEP * (tall * tall) as f32).max(top * share);
     let (size, between) = ((1 << at) as f32, (1 << finest) as f32 * 0.5);
     // Between the pixels of the finest level, where the middle of a window of 16 lies.
     let place = |x: usize, y: usize| [x as f32 * size + between, y as f32 * size + between];

@@ -79,6 +79,44 @@ fn a_thing_in_a_video_stays_alone() {
     }
 }
 
+/// The ball comes before the wall after a moment, and the camera makes the picture darker for it.
+#[test]
+fn what_was_not_there_before_stays_alone() {
+    let dir = TempDir::new();
+    let at = |n: usize| (n as f64 * 9.0 - 120.0, 90.0);
+    record(&dir.join("comes.mp4"), 45, None, |n| {
+        let mut picture = if n < 10 { Picture::plain(W, H, WALL) } else { ball_at_the_edge(at(n), 40.0) };
+        let light = 1.0 - 0.3 * (n as f64 / 45.0);
+        picture.rgb.iter_mut().for_each(|v| *v = (f64::from(*v) * light).round() as u8);
+        picture
+    });
+    let elements = json!([
+        whole("back", "rect", json!({ "fill": "#1ec81e" })),
+        whole("v", "video", json!({ "src": "comes.mp4", "cutout": { "on": { "since": 0.2 } } }))
+    ]);
+    let scenes = json!([{ "id": "a", "layout": "main", "length": 1.5 }]);
+    let (pictures, found) = export(&project(&dir, (W, H), elements, json!({ "fps": 10, "scenes": scenes })));
+    assert_eq!((pictures.len(), found), (15, vec![]));
+    for (n, picture) in pictures.iter().enumerate() {
+        let (mut lost, mut left) = (0, 0);
+        for i in (0..W * H).step_by(3) {
+            let (x, y) = (i % W, i / W);
+            let middle = at(n * 3);
+            let far = if n * 3 < 10 { 999.0 } else { (x as f64 + 0.5 - middle.0).hypot(y as f64 + 0.5 - middle.1) };
+            let [r, g, _] = picture.pixel(x, y);
+            let is_green = g > 150 && r < 80;
+            lost += usize::from(far < 35.0 && is_green);
+            left += usize::from(far > 46.0 && !is_green);
+        }
+        assert!(lost < 30 && left < 60, "frame {n}: {lost} points of the ball are gone, {left} of the wall are left");
+    }
+}
+
+/// As `ball`, which may lie partly outside of the picture.
+fn ball_at_the_edge((x, y): (f64, f64), radius: f64) -> Picture {
+    Picture::plain(W, H, WALL).disc((x, y), radius, [190, 40, 40])
+}
+
 /// The same between two clips of a scene, where the ball comes before the wall behind it.
 #[test]
 fn a_thing_in_a_clip_comes_first() {

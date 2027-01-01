@@ -182,3 +182,28 @@ fn made_once() {
     assert_ne!(mix(&film(-3.0)).0.unwrap(), first);
     assert_eq!(mix(&project(&dir, json!({ "scenes": [scene("a", json!(1))] }))).0, None);
 }
+
+#[test]
+fn a_track_that_is_written_as_notes() {
+    let dir = TempDir::new();
+    // Beat 0 lies at 1 s, so the blows are at 0.5, 1 and 2 s of the track, which begins at 0.25 s.
+    let synth = json!({ "bpm": 120, "zero": 1, "length": 3, "parts": [{ "sound": "kick", "at": -1, "step": 1, "notes": "xx.x" }] });
+    let track = |synth: Value| json!({ "id": "beat", "role": "effect", "at": 0.25, "synth": synth });
+    let film = |audio: Value| project(&dir, json!({ "master": null, "scenes": [scene("a", json!(4))], "audio": [audio] }));
+    let [left, right] = heard(&film(track(synth.clone())));
+    for at in [0.75, 1.25, 2.25] {
+        assert!(level(&left, at, at + 0.1) > -20.0 && level(&right, at - 0.06, at - 0.01) < -60.0, "{at}");
+    }
+    // A track has one of the two, and a fault in the notes names its place.
+    let told = |audio: Value| {
+        let p = film(audio);
+        let found = p.typed(&variant::outputs(&p.script).unwrap()[0]).err().unwrap_or_default();
+        found.into_iter().map(|finding| (finding.code, finding.path)).collect::<Vec<_>>()
+    };
+    let mut both = track(synth);
+    both["src"] = json!("a.wav");
+    assert_eq!(told(both), [("invalid-value", "script/audio/beat".to_string())]);
+    assert_eq!(told(json!({ "id": "beat", "role": "effect" })), [("invalid-value", "script/audio/beat".to_string())]);
+    let wrong = json!({ "parts": [{ "sound": "gong" }] });
+    assert_eq!(told(track(wrong)), [("out-of-range", "script/audio/beat/synth".to_string())]);
+}

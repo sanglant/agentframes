@@ -7,7 +7,7 @@ use std::process::Stdio;
 use anyhow::{ensure, Context, Result};
 
 use super::matte::{calmed, cleaned, refined, Cutter, Picture};
-use super::{at_once, Colour, Frames};
+use super::{at_once, fresh, Colour, Frames, Stretch};
 use crate::system;
 use crate::video::{self, Matrix};
 
@@ -31,9 +31,28 @@ pub struct Part<'a> {
     pub grow: f64,
 }
 
-/// Writes the part twice: with clean edges, and as light where something stays. `area` tells where the thing is in a frame, in
-/// shares of the picture, or `None` where it is not seen; without `area` people stay. Returns whether anything did.
-pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Sync)>, to: [&Path; 2]) -> Result<bool> {
+/// What stays of a video.
+pub enum Keep<'a> {
+    People,
+    /// The thing in this area of a frame, in shares of the picture, or nothing where it is not seen.
+    Thing(&'a (dyn Fn(usize) -> Option<[f64; 4]> + Sync)),
+    /// What an older picture does not show. The function tells how the room has moved since then, with the way in shares of the height.
+    /// Only what lies in the area counts, if there is one, in shares of the picture.
+    New(Old, Option<[f64; 4]>, &'a (dyn Fn(usize) -> Option<[f64; 4]> + Sync)),
+}
+
+/// A small copy of a frame that was there before.
+pub struct Old(Colour);
+
+/// The frame `n` of a file, to compare later ones with.
+pub fn old(at: &Stretch, n: usize) -> Result<Old> {
+    let mut some = Frames::open(at, n, 1)?.some(1);
+    let frame = some.pop().with_context(|| format!("the file has no picture at {} s", n as f64 / at.fps))?;
+    Ok(Old(frame.at_most(fresh::SIDE)))
+}
+
+/// Writes the part twice: with clean edges, and as light where something stays. Returns whether anything did.
+pub fn video(part: &Part, keep: &Keep, to: [&Path; 2]) -> Result<bool> {
     let (w, h) = part.size;
     let mut frames = Frames::prepared(part.file, part.size, part.matrix, part.fps, part.first, part.count)?;
     let open = |out: &Path, format: &str| -> Result<std::process::Child> {
@@ -59,14 +78,21 @@ pub fn video(part: &Part, area: Option<&(dyn Fn(usize) -> Option<[f64; 4]> + Syn
         }
         let jobs: Vec<(usize, &Colour)> = some.iter().enumerate().map(|(i, frame)| (n + i, frame)).collect();
         let mut looked = at_once(&jobs, |(n, frame)| {
-            let small = frame.at_most(SIDE);
-            let matte = match area.map(|area| area(*n)) {
-                Some(None) => vec![0; small.w * small.h],
-                Some(Some([x, y, w, h])) => {
-                    let (sw, sh) = (small.w as f64, small.h as f64);
-                    cut(&small, Some([x * sw, y * sh, w * sw, h * sh].map(|v| v as f32)))
+            let small = frame.at_most(if matches!(keep, Keep::New(..)) { fresh::SIDE } else { SIDE });
+            let matte = match keep {
+                Keep::People => cut(&small, None),
+                Keep::Thing(area) => match area(*n) {
+                    None => vec![0; small.w * small.h],
+                    Some([x, y, w, h]) => {
+                        let (sw, sh) = (small.w as f64, small.h as f64);
+                        cut(&small, Some([x * sw, y * sh, w * sw, h * sh].map(|v| v as f32)))
+                    }
+                },
+                Keep::New(Old(old), area, way) => {
+                    let [a, b, x, y] = way(*n).unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                    let high = small.h as f64;
+                    fresh::fresh(&old.sized(small.w, small.h), &small, [a, b, x * high, y * high], *area)
                 }
-                None => cut(&small, None),
             };
             (small, matte)
         });
@@ -142,6 +168,30 @@ pub fn grown(matte: &mut [u8], w: usize, h: usize, by: f64) {
 impl Colour {
     pub(super) fn picture(&self) -> Picture<'_> {
         Picture { w: self.w, h: self.h, bgr: &self.bgr }
+    }
+
+    /// The same picture in another size that is not much larger or smaller.
+    fn sized(&self, w: usize, h: usize) -> Colour {
+        if (self.w, self.h) == (w, h) {
+            return Colour { w, h, bgr: self.bgr.clone() };
+        }
+        let mut bgr = Vec::with_capacity(w * h * 3);
+        let place = |at: usize, to: usize, from: usize| ((at as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, from as f32 - 1.0);
+        for y in 0..h {
+            let fy = place(y, h, self.h);
+            for x in 0..w {
+                let fx = place(x, w, self.w);
+                let (left, top) = (fx as usize, fy as usize);
+                let (right, low) = ((left + 1).min(self.w - 1), (top + 1).min(self.h - 1));
+                let (u, v) = (fx - left as f32, fy - top as f32);
+                for c in 0..3 {
+                    let at = |x: usize, y: usize| f32::from(self.bgr[(y * self.w + x) * 3 + c]);
+                    let (above, below) = (at(left, top) * (1.0 - u) + at(right, top) * u, at(left, low) * (1.0 - u) + at(right, low) * u);
+                    bgr.push((above * (1.0 - v) + below * v).round() as u8);
+                }
+            }
+        }
+        Colour { w, h, bgr }
     }
 
     /// Halved until no side is longer than this.

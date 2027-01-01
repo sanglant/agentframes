@@ -233,6 +233,8 @@ function isThere(item) {
   return !!elementOf(item);
 }
 
-const assetOf = src => S.assets?.find(asset => asset.src === src);
+/** What is known about a file. A sound that was made from notes is no file of the project, but the timeline tells its length. */
+const assetOf = src => S.assets?.find(asset => asset.src === src) ?? madeOf(src);
+const madeOf = src => { const bar = S.line?.audio?.find(bar => bar.synth && bar.src === src); return bar && { src, kind: "sound", seconds: bar.seconds, bytes: 0 }; };
 /** Seconds a video or sound can still play from this moment of its file on. */
 const leftIn = (src, from = 0, speed) => assetOf(src)?.seconds != null ? lastsFor(speed, from, assetOf(src).seconds) : Infinity;

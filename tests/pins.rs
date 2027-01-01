@@ -294,3 +294,84 @@ fn what_moves_is_painted_as_large_as_what_rests() {
         assert!(likeness > 60.0, "at {time} s: {likeness:.1} dB");
     }
 }
+
+/// A wall with two marks that a camera in the hand goes along, and for some frames a palm right before it.
+fn room_filmed(dir: &TempDir) {
+    static MADE: LazyLock<PathBuf> = LazyLock::new(|| {
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("pins-room.mp4");
+        // Pictures of all sizes on it, so that no part looks like another one.
+        let chance = |n: u64| {
+            (n.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 40) as f64 / (1u64 << 24) as f64
+        };
+        let pictures: Vec<[f64; 5]> = (0..90u64)
+            .map(|i| {
+                let one = |k: u64| chance(i * 8 + k + 1);
+                [one(0) * 760.0 - 60.0, one(1) * 480.0 - 60.0, 14.0 + 70.0 * one(2), 14.0 + 50.0 * one(3), 40.0 + 170.0 * one(4)]
+            })
+            .collect();
+        record(&file, 75, None, |n| {
+            let (place, is_hidden) = (wall(n as f64 / 30.0), (30..36).contains(&n));
+            let look = |x: f64, y: f64| -> [f64; 3] {
+                if is_hidden {
+                    return [240.0, 225.0, 225.0];
+                }
+                let (u, v) = (x - place.0, y - place.1);
+                match [(200.0, 120.0, RED), (420.0, 200.0, BLUE)].into_iter().find(|(x, y, _)| (u - x).hypot(v - y) < ROUND) {
+                    Some((.., color)) => color.map(f64::from),
+                    None => {
+                        let on = pictures.iter().rev().find(|[x, y, w, h, _]| u >= *x && v >= *y && u < x + w && v < y + h);
+                        [on.map_or(110.0, |picture| picture[4]); 3]
+                    }
+                }
+            };
+            let mut rgb = Vec::with_capacity(W * H * 3);
+            for i in 0..W * H {
+                let (x, y) = ((i % W) as f64, (i / W) as f64);
+                let four = [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].map(|(a, b)| look(x + a, y + b));
+                rgb.extend((0..3).map(|c| (four.iter().map(|look| look[c]).sum::<f64>() / 4.0).round() as u8));
+            }
+            Picture { w: W, h: H, rgb }
+        });
+        file
+    });
+    std::fs::copy(&*MADE, dir.join("board.mp4")).unwrap();
+}
+
+/// How far the wall has gone.
+fn wall(t: f64) -> (f64, f64) {
+    (20.0 * t + 4.0 * (t * 9.0).sin(), 6.0 * (t * 5.0).cos() - 8.0 * t)
+}
+
+#[test]
+fn without_corners_it_hangs_in_the_room() {
+    let dir = TempDir::new();
+    room_filmed(&dir);
+    let at = wall(0.5);
+    let hanging = |more: Value| {
+        // Over the filmed marks as they are at second 0.5.
+        let dot = |id: &str, x: f64, y: f64, fill: &str| json!({ "id": id, "kind": "ellipse", "x": x, "y": y, "w": 2.0 * ROUND, "h": 2.0 * ROUND, "fill": fill });
+        let children = json!([dot("one", 0.0, 0.0, "#00ff00"), dot("two", 220.0, 80.0, "#ff00ff")]);
+        let mut pin = json!({ "clip": "c", "at": 0.5 });
+        pin.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "id": "marks", "kind": "group", "x": 180.0 + at.0, "y": 100.0 + at.1, "w": 260, "h": 120, "children": children, "pin": pin })
+    };
+    let scenes = json!({ "scenes": [{ "id": "a", "layout": "main", "length": 2.5, "clips": [clip(json!({}))] }] });
+    for more in [json!({}), json!({ "by": [0.1, 0.1, 0.8, 0.8] })] {
+        let film = with(project(&dir, (W, H), screen(W, H, json!({})), scenes.clone()), hanging(more));
+        let (frames, found) = export(&film);
+        assert_eq!(told(&found), []);
+        for (n, frame) in frames.iter().enumerate().filter(|(n, _)| !(29..37).contains(n)) {
+            let now = wall(n as f64 / 30.0);
+            near(frame.mark(GREEN), (200.0 + now.0, 120.0 + now.1), 1.5, &format!("frame {n}"));
+            near(frame.mark(MAGENTA), (420.0 + now.0, 200.0 + now.1), 1.5, &format!("frame {n}"));
+        }
+        // It may be a little off, but it does not tremble.
+        let off = |n: usize| {
+            let (at, now) = (frames[n].mark(GREEN), wall(n as f64 / 30.0));
+            (at.0 - now.0, at.1 - now.1)
+        };
+        for n in (1..29).chain(38..frames.len()) {
+            near(off(n), off(n - 1), 0.7, &format!("frame {n} after the one before"));
+        }
+    }
+}

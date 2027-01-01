@@ -1,12 +1,13 @@
 //! An element that lies on a flat surface in a video, such as a billboard, a screen or a wall, and goes along with it in perspective.
+//! Without a surface it hangs in the room that the video shows, and goes along with the background.
 
 use serde::{Deserialize, Serialize};
 
 use super::format::Kind;
 use super::layout::Rect;
-use crate::model::Mark;
+use crate::model::{Mark, View};
 use crate::plane::{is_flat, proportions, Quad};
-use crate::vision::Spot;
+use crate::vision::{Spot, Step};
 
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -17,9 +18,14 @@ pub struct Pin {
     #[serde(default)]
     pub video: Option<String>,
     /// Those of the surface, in shares of the picture: top left, top right, bottom right, bottom left.
-    pub corners: Quad,
-    /// The second of the file at which they are there.
+    /// Without them it hangs in the room.
+    #[serde(default)]
+    pub corners: Option<Quad>,
+    /// The second of the file at which they are there, or at which the element hangs where it stands itself.
     pub at: f64,
+    /// The part of the room to go by at that second, in shares of the picture: x, y, width and height.
+    #[serde(default)]
+    pub by: Option<[f64; 4]>,
     /// Without it a text keeps its proportions, and everything else covers the surface.
     #[serde(default)]
     pub fit: Option<Fit>,
@@ -50,10 +56,11 @@ impl Pin {
             let fix = "give `clip` the id of a clip of the scene, or `video` that of a video element";
             faults.push(("a pin needs either `clip` or `video`".into(), fix));
         }
-        if !self.corners.iter().flatten().all(|n| (-1.0..=2.0).contains(n)) {
+        let corners = self.corners.unwrap_or([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        if !corners.iter().flatten().all(|n| (-1.0..=2.0).contains(n)) {
             faults
                 .push(("a corner of the pin is far outside the picture".into(), "use shares of the width and height, 0 to 1 inside of it"));
-        } else if !is_flat(&self.corners) {
+        } else if !is_flat(&corners) {
             let fix = "write them as [x, y] in the order top left, top right, bottom right, bottom left, as the surface itself has them";
             faults.push(("the `corners` of the pin are none of a flat surface".into(), fix));
         }
@@ -63,25 +70,60 @@ impl Pin {
         if !(self.size > 0.0 && self.size <= 4.0) {
             faults.push(("`size` of the pin must be above 0 and at most 4".into(), "1 is as large as the surface"));
         }
+        if self.corners.is_none() && (self.fit.is_some() || self.size != 1.0) {
+            let fix = "give the element itself another `w`, `h` or `scale`, or mark the `corners` of a surface";
+            faults.push(("`fit` and `size` of the pin need a surface".into(), fix));
+        }
+        if let Some([x, y, w, h]) = self.by {
+            if self.corners.is_some() {
+                let fix = "leave `by` out, or leave `corners` out and let the element hang in the room";
+                faults.push(("what lies on a surface goes by that, and not by a part of the room".into(), fix));
+            } else if !(x >= 0.0 && y >= 0.0 && w >= 0.05 && h >= 0.05 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6) {
+                let fix = "write it as [x, y, w, h], in shares of the width and height, around a part of the background with clear edges";
+                faults.push(("`by` of the pin reaches out of the picture or is too small".into(), fix));
+            }
+        }
         faults
     }
 
     pub(super) fn mark(&self, kind: Kind, element: &str, path: String) -> Mark {
         let usual = if matches!(kind, Kind::Text | Kind::Captions) { Fit::Contain } else { Fit::Fill };
         let is_stretched = self.fit.unwrap_or(usual) == Fit::Fill;
-        Mark { corners: self.corners, at: self.at, is_stretched, size: self.size, element: element.into(), path }
+        Mark { corners: self.corners, by: self.by, at: self.at, is_stretched, size: self.size, element: element.into(), path }
     }
 }
 
 /// The box that covers the surface if the element's own one lies in its middle. `picture` is the size of the video.
-pub(super) fn area(mark: &Mark, [x, y, w, h]: [f32; 4], picture: (f64, f64)) -> [f32; 4] {
+pub(super) fn area(mark: &Mark, own: [f32; 4], picture: (f64, f64)) -> [f32; 4] {
+    let (Some(corners), [x, y, w, h]) = (&mark.corners, own) else { return own };
     let (mut wide, mut high) = (f64::from(w) / mark.size, f64::from(h) / mark.size);
     if !mark.is_stretched {
-        let share = proportions(&mark.corners.map(|[x, y]| [x * picture.0, y * picture.1]), picture);
+        let share = proportions(&corners.map(|[x, y]| [x * picture.0, y * picture.1]), picture);
         (wide, high) = (wide.max(high * share), high.max(wide / share));
     }
     let (wide, high) = (wide as f32, high as f32);
     [x + (w - wide) / 2.0, y + (h - high) / 2.0, wide, high]
+}
+
+/// Where the corners of a box of the film are in the picture of a video that shows this view in its own box, in shares of the picture.
+pub(super) fn hung([x, y, w, h]: [f32; 4], on: Rect, view: &View, (wide, high): (usize, usize)) -> Quad {
+    let (sin, cos) = f64::from(view.turn).to_radians().sin_cos();
+    let k = f64::from(view.w) / f64::from(on.w);
+    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| {
+        let (dx, dy) = (f64::from(x - on.x - on.w / 2.0) * k, f64::from(y - on.y - on.h / 2.0) * k);
+        [(f64::from(view.x) + dx * cos - dy * sin) / wide as f64, (f64::from(view.y) + dx * sin + dy * cos) / high as f64]
+    })
+}
+
+/// Where those corners go with the background. `aspect` is the width of the picture over its height.
+pub(super) fn carried(corners: &Quad, steps: &[Step], aspect: f64) -> Vec<Option<Quad>> {
+    let along = |[a, b, x, y]: [f64; 4]| {
+        corners.map(|[cx, cy]| {
+            let cx = cx * aspect;
+            [(a * cx - b * cy + x) / aspect, b * cx + a * cy + y]
+        })
+    };
+    steps.iter().map(|step| step.map(along)).collect()
 }
 
 /// Where the surface shows something. What leaves the picture stays on it until it is gone; behind something that passes it is hidden
@@ -126,6 +168,7 @@ mod tests {
     #[test]
     fn what_makes_no_sense() {
         assert!(read(json!({ "clip": "c1", "corners": CORNERS, "at": 1 })).faults().is_empty());
+        assert!(read(json!({ "clip": "c1", "at": 1, "by": [0, 0, 1, 0.5] })).faults().is_empty());
         let [a, b, c, d] = CORNERS;
         for wrong in [
             json!({ "corners": CORNERS, "at": 1 }),
@@ -135,6 +178,9 @@ mod tests {
             json!({ "clip": "c1", "corners": [[-3, 0], b, c, d], "at": 1 }),
             json!({ "clip": "c1", "corners": CORNERS, "at": -1 }),
             json!({ "clip": "c1", "corners": CORNERS, "at": 1, "size": 0 }),
+            json!({ "clip": "c1", "corners": CORNERS, "at": 1, "by": [0, 0, 1, 0.5] }),
+            json!({ "clip": "c1", "at": 1, "by": [0.5, 0, 1, 0.5] }),
+            json!({ "clip": "c1", "at": 1, "size": 0.5 }),
         ] {
             assert_eq!(read(wrong.clone()).faults().len(), 1, "{wrong}");
         }

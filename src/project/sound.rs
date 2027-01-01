@@ -17,7 +17,7 @@ use super::{stretch, Project};
 use crate::system;
 use crate::video::{self, literal};
 
-const SOUND: &str = ".agentframes/cache/sound";
+pub(super) const SOUND: &str = ".agentframes/cache/sound";
 /// Goes into every key: raise it when the same film would sound different.
 const RECIPE: u32 = 4;
 const RATE: f64 = 48000.0;
@@ -227,7 +227,8 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec
                     );
                 }
             }
-            if track.r#in == 0.0 {
+            // In what was written here, nothing is there by mistake.
+            if track.r#in == 0.0 && track.synth.is_none() {
                 if let Ok(heard) = heard(&p.dir, &piece.src) {
                     let start = heard.start();
                     if let Some(main) = heard.build_up().filter(|_| track.role == Role::Music) {
@@ -546,7 +547,7 @@ pub fn cut(mix: &Path, (start, seconds): (f64, f64), to: &Path) -> Result<()> {
     pipe(c, &[]).map(drop)
 }
 
-fn save(file: &Path, sound: &[f32]) -> Result<()> {
+pub(super) fn save(file: &Path, sound: &[f32]) -> Result<()> {
     let folder = file.parent().context("a file has a folder")?;
     std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
     let part = part_of(file, ".wav");

@@ -1,5 +1,5 @@
 ---
-refs: ["src/vision/mod.rs", "src/vision/motion.rs", "src/vision/face.rs", "src/vision/surface.rs", "src/project/steer.rs", "src/project/pin.rs", "src/project/media.rs#views", "src/draw.rs#lay"]
+refs: ["src/vision/mod.rs", "src/vision/motion.rs", "src/vision/face.rs", "src/vision/surface.rs", "src/vision/room.rs", "src/vision/fresh.rs", "src/project/steer.rs", "src/project/pin.rs", "src/project/media.rs#views", "src/draw.rs#lay"]
 tags: []
 ---
 
@@ -28,6 +28,11 @@ Scope: How faces, things and flat surfaces are followed and a camera is stabiliz
 - Its corners are kept in shares of the recording and mapped at the moment of drawing (`draw::on_video`), so one way of following serves every crop and size.
 - It is painted flat and then read in perspective by our own loops (`draw::lay`), instead of giving Skia a canvas in perspective: effects, shadows, blurs and kept pictures all ask the canvas for one scale, which there is none of in perspective. Its size goes in steps of √2: what rests is painted once, and letters, which are set on whole pixels, do not tremble while the camera comes closer.
 
+- What hangs in the room (`pin` without `corners`, `vision/room.rs`) goes by two measurements: the step from frame to frame, and every frame against the marked one. Steps alone drift and are lost where a hand covers the camera; comparisons alone pull at the element, because near and far things move apart when the camera goes anywhere. So a comparison counts as 25 times less exact (`LOOK_OFF`) and only keeps the steps from drifting.
+- The room is followed by clear edges alone (`motion::background`). In the smooth parts of a dark phone recording the encoder leaves noise that stands still while the camera moves, and points there say that nothing moved.
+- It becomes corners of the element's own box, so drawing, cuts and transitions are those of a surface (`pin::hung`, `pin::carried`).
+- A cutout of what is new (`{"since": second}`, `vision/fresh.rs`) compares with an older frame that is moved along with the room. The networks of the other cutouts do not know a hand right before the lens, and a box around a hand gives the whole person. The gain of the light is the one that most pixels agree on, not the median: a light hand fills the picture while the camera makes all the rest darker.
+
 ## Gotchas
 
 - A surface seen from one side only does not tell its proportions for sure (`plane::proportions`): a wide board close by looks as a narrow one farther away through another lens. In a strong perspective in both directions they are exact.
@@ -36,7 +41,7 @@ Scope: How faces, things and flat surfaces are followed and a camera is stabiliz
 - `vision::camera` counts a frame without a known move as a cut only if the pictures differ. A black picture that goes on, or somebody before an empty wall, says nothing about the camera.
 - Several places may want different frames of one video at once (`live::frame`). A reader that somebody waits for must not make room for another one: on a slow computer they replaced each other until the memory was full.
 
-- What is found belongs to frames that count from the start of the file in the film's rate, taken by the same filter as the prepared clip (`media::rate`). The pieces of a reel begin on such a frame. One frame off makes a lock shake.
+- What is found belongs to frames that count from the start of the file in the film's rate, taken by the same filter as the prepared clip (`media::rate`). The pieces of a reel begin on such a frame. One frame off makes a lock shake. A file with about the film's rate (phones: 29.8 frames a second, unevenly) is therefore read in the film's own rate also when it plays at another speed (`media::own_rate`).
 - A lock whose thing comes near the edge of the recording has to go closer, or it would show nothing there; its size is constant only as far as every frame has room. `edges: "mirror"` keeps the size.
 - YuNet finds faces from about 10 to 300 pixels high. They are looked for at half of 960 pixels, and at all of it where there is none.
 - Skia takes about eight times as long to read a turned video frame as `effects::window`; it stays only for boxes that are turned themselves.
