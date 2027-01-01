@@ -12,6 +12,8 @@ use crate::model::{Film, Node, Reel, Scene, VideoLayer};
 use crate::tiles::Tiles;
 use crate::video::{Decoder, Player};
 
+pub mod hdr;
+
 /// BGRA pixels that are repainted only where the layers changed.
 struct Plate<'a> {
     nodes: &'a [Node],
@@ -44,11 +46,12 @@ fn paint(px: &mut [u8], w: usize, h: usize, ctm: &Matrix, area: IRect, clear: bo
 impl<'a> Plate<'a> {
     fn new(nodes: &'a [Node], w: usize, h: usize, ctm: Matrix, assets: &Assets) -> Self {
         let split = nodes.iter().position(|n| !n.is_static()).unwrap_or(nodes.len());
-        let still = assets.shared.plates.get(format!("{w} {}", serde_json::to_string(&nodes[..split]).unwrap()), || {
-            let mut still = vec![0; w * h * 4];
-            paint(&mut still, w, h, &ctm, IRect::from_wh(w as i32, h as i32), true, assets, &nodes[..split], 0.0);
-            still
-        });
+        let still =
+            assets.shared.plates.get(format!("{w} {} {}", assets.light.get(), serde_json::to_string(&nodes[..split]).unwrap()), || {
+                let mut still = vec![0; w * h * 4];
+                paint(&mut still, w, h, &ctm, IRect::from_wh(w as i32, h as i32), true, assets, &nodes[..split], 0.0);
+                still
+            });
         Plate { nodes, px: still.to_vec(), still, moving: &nodes[split..], w, h, ctm }
     }
 
@@ -116,6 +119,8 @@ pub fn quick(
             matrix: v.matrix,
             plays: None,
             views: Vec::new(),
+            look: None,
+            light: None,
             raw: v.raw.clone(),
         }
     });
@@ -179,6 +184,7 @@ impl Playing<'_> {
         if !self.reel.shows(t) {
             self.player = None;
             assets.reels.borrow_mut().remove(&key);
+            assets.rests.borrow_mut().remove(&key);
             return Ok(());
         }
         let frame = self.reel.frame(t, fps);
@@ -193,10 +199,24 @@ impl Playing<'_> {
             none => none.insert(Player::open(&self.file, self.reel, frame, fps)?),
         };
         self.last = frame;
-        let image = player.frame().with_context(|| self.reel.src.clone())?;
+        let (image, rest) = player.frame(self.reel).with_context(|| self.reel.src.clone())?;
+        assets.rests.borrow_mut().extend(rest.map(|rest| (key.clone(), rest)));
         assets.reels.borrow_mut().insert(key, image);
         Ok(())
     }
+}
+
+/// The moving pictures of a scene. The same one twice at one time is read once.
+fn playing<'a>(scene: &'a Scene, base: &Path) -> Vec<Playing<'a>> {
+    let mut reels: Vec<Playing> = Vec::new();
+    for node in scene.under.iter().chain(&scene.over) {
+        node.reels(&mut |reel| {
+            if !reels.iter().any(|playing| playing.reel == reel) {
+                reels.push(Playing { reel, file: base.join(&reel.src), player: None, last: 0 });
+            }
+        });
+    }
+    reels
 }
 
 pub struct SceneRenderer<'a> {
@@ -243,15 +263,6 @@ impl<'a> SceneRenderer<'a> {
             anyhow::Ok((decoder, Tiles::new(v.w, v.h, TILE), Upscaler::new(scale)))
         };
         let video = scene.video.as_ref().map(open).transpose()?;
-        let mut reels: Vec<Playing> = Vec::new();
-        for node in scene.under.iter().chain(&scene.over) {
-            node.reels(&mut |reel| {
-                // The same picture twice at one time is read once.
-                if !reels.iter().any(|playing| playing.reel == reel) {
-                    reels.push(Playing { reel, file: base.join(&reel.src), player: None, last: 0 });
-                }
-            });
-        }
         Ok(SceneRenderer {
             scene,
             fps: film.fps,
@@ -266,7 +277,7 @@ impl<'a> SceneRenderer<'a> {
             out: vec![0; w * h * 3 / 2],
             changed: Tiles::new(w, h, TILE),
             video,
-            reels,
+            reels: playing(scene, base),
             before: None,
             painted_px: 0,
         })

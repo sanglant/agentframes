@@ -11,7 +11,7 @@ use anyhow::{bail, ensure, Context, Result};
 use skia_safe::{Image, Rect};
 
 use crate::draw::{Assets, Shared, LARGEST};
-use crate::frame::{self, SceneRenderer};
+use crate::frame::{self, hdr, SceneRenderer};
 use crate::model::{self, Film, Font, Scene};
 use crate::project::media::part_of;
 use crate::system;
@@ -137,19 +137,40 @@ pub fn render(film: &Film, base: &Path, out: &Path, o: &RenderOptions) -> Result
     render_telling(film, base, out, o, &|_| ())
 }
 
+/// How many pieces are made at the same time. Each one of an HDR film in 4K takes about 2 GB, more than twice as much as others.
+fn jobs_for(encoder: &Encoder, film: &Film, scale: usize, cores: usize) -> usize {
+    let is_large = film.width * film.height * scale * scale > 2560 * 1440;
+    let most = if !encoder.is_hdr() {
+        cores * 3 / 4
+    } else if is_large {
+        (cores / 2).min(4)
+    } else {
+        cores / 2
+    };
+    most.max(1)
+}
+
 /// Renders like `render`, and tells every time how many more frames are done.
 pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, done: &(dyn Fn(usize) + Sync)) -> Result<RenderReport> {
     let begin = Instant::now();
     ensure!(o.scale > 0 && o.jobs != Some(0) && o.threads != Some(0) && o.chunk != Some(0), "scale, jobs, threads and chunk start at 1");
     let encoder = Encoder::parse(&o.encoder)?;
     checked(film, base)?;
+    let flat;
+    let film = if encoder.is_hdr() {
+        flat = hdr::flat(film)?;
+        &flat
+    } else {
+        film
+    };
     let scale = o.scale;
     let fits = |side: usize| side.checked_mul(scale).is_some_and(|s| s <= LARGEST as usize);
     ensure!(fits(film.width) && fits(film.height), "at --scale {scale} the picture is larger than {LARGEST} pixels on a side");
     keeps_sources(film, base, out)?;
     // Three chunks for four hardware threads, each encoding on two: measured fastest on 16 threads.
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let (jobs, threads, longest) = (o.jobs.unwrap_or((cores * 3 / 4).max(1)), o.threads.unwrap_or(2), o.chunk.unwrap_or(100));
+    let (jobs, threads, longest) =
+        (o.jobs.unwrap_or(jobs_for(&encoder, film, scale, cores)), o.threads.unwrap_or(2), o.chunk.unwrap_or(100));
     let work = Work::new(o.cache.as_deref())?;
 
     let digests = model::asset_digests(film, base, o.cache.as_deref())?;
@@ -180,6 +201,17 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
     let draw = |chunk: &Chunk, part: &Path| -> Result<u64> {
         let scene = &film.scenes[chunk.scene];
         let mut sink = encoder.open(part, film.width * scale, film.height * scale, film.fps, threads)?;
+        if encoder.is_hdr() {
+            let mut renderer = hdr::HdrRenderer::new(film, scene, base, scale, &shared)?;
+            for f in chunk.frames.clone() {
+                ensure!(!failure.happened(), "stopped");
+                renderer.advance(f)?;
+                sink.write(renderer.pixels())?;
+                done(1);
+            }
+            sink.finish()?;
+            return Ok(renderer.painted_px);
+        }
         let mut renderer = SceneRenderer::new(film, scene, base, scale, chunk.frames.clone(), &shared)?;
         for f in chunk.frames.clone() {
             ensure!(!failure.happened(), "stopped");

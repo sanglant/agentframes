@@ -355,6 +355,8 @@ pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path)
     std::fs::write(png, data.as_bytes()).with_context(|| png.display().to_string())
 }
 
+/// The encoder that makes a film an HDR one.
+pub const HDR: &str = "x265";
 /// The encoder of what is only looked at in the editor.
 pub const PREVIEW: &str = "x264-preview";
 
@@ -377,6 +379,19 @@ pub struct Exported {
     pub surround: Option<PathBuf>,
 }
 
+impl Export {
+    /// The encoder for what was asked. That an encoder makes HDR is all that tells an HDR film from others.
+    pub fn encoder(asked: Option<&str>, is_hdr: bool) -> Result<String> {
+        let Some(asked) = asked else { return Ok(if is_hdr { HDR } else { "x264-quick" }.into()) };
+        ensure!(!is_hdr || Encoder::parse(asked)?.is_hdr(), "HDR has an encoder of its own; leave out the encoder {asked}");
+        Ok(asked.into())
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        Encoder::parse(&self.encoder).is_ok_and(|encoder| encoder.is_hdr())
+    }
+}
+
 impl Default for Export {
     fn default() -> Self {
         Export { encoder: "x264-quick".into(), scale: 1, fps: None, name: None, surround: false }
@@ -397,13 +412,20 @@ pub fn export(
 /// The same, with all that was made.
 pub fn exported(p: &Project, output: &Output, out: &Path, how: &Export, done: &(dyn Fn(usize) + Sync)) -> Result<Exported> {
     // Before clips and sounds are prepared for nothing.
-    Encoder::parse(&how.encoder)?;
+    let (encoder, is_hdr) = (Encoder::parse(&how.encoder)?, how.is_hdr());
+    ensure!(!is_hdr || encoder.works(), "HDR needs an ffmpeg with libx265 for 10 bits; install a full build of ffmpeg");
     let mut found = super::review::check(p, std::slice::from_ref(output));
     if has_errors(&found) {
         return Err(refused(found));
     }
-    let (compiled, _) = compiled(p, output);
-    let mut compiled = compiled.map(Arc::unwrap_or_clone).ok_or_else(|| anyhow!("the film changed while it was read"))?;
+    let compiled = if is_hdr { compiled_as(p, output, Grade::Hdr).0 } else { compiled(p, output).0.map(Arc::unwrap_or_clone) };
+    let mut compiled = compiled.ok_or_else(|| anyhow!("the film changed while it was read"))?;
+    if is_hdr {
+        found.extend(media::unlit(&p.dir, &compiled));
+        if has_errors(&found) {
+            return Err(refused(found));
+        }
+    }
     let (script, _) = p.typed(output).map_err(refused)?;
     // The preview is rendered again and again, and what it prepares shows in the editor.
     if how.encoder != PREVIEW {

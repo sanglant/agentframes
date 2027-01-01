@@ -23,7 +23,7 @@ node export-linkedin.mjs           # writes film.json; needs the binary to measu
 ./target/release/agentframes render film.json -o out/film.mp4 --scale 2 --encoder x264-quick
 ```
 
-Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick` (the fast one), `vaapi`, `lossless` (reference for quality), `null` (times the drawing alone). `--cache DIR` draws only those chunks again in which a change can be seen.
+Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick` (the fast one), `vaapi`, `x265` (makes an HDR film; `x265-lossless` to judge one), `lossless` (reference for quality), `null` (times the drawing alone). `--cache DIR` draws only those chunks again in which a change can be seen.
 
 ## From project to film
 
@@ -58,7 +58,9 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets 
 3. `frame.rs` keeps two plates, `under` and `over` the recording, and repaints only the boxes whose nodes changed. Blending happens in YUV; the recording never passes through RGB.
 4. `video.rs` runs `ffmpeg` processes for decoding, encoding, audio and joining. `tiles.rs` tracks the changed squares.
 
-5. `effects/` and `passage.rs` are tables: one entry holds the name, values, limits and code of an effect or a shader transition (`stencil.rs` is the table of the masks, `outline.rs` has the outlines that masks and transitions share), and the format, checks, guide, `agentframes effects`, MCP and the editor read them. A new one is one entry; `tests/everything.rs` then compares its picture in the editor, the export and 4K. `ease.rs` is the same for eases. `cargo run --release --example sheet -- out.png [name …]` draws them, `--example times` measures them.
+5. An HDR film goes another way from step 2 on: `frame/hdr.rs` draws every clip, once as always and once for the light of HDR clips, and `hdr.rs` makes HLG of both. See `docs/knowledge/hdr.md`.
+
+6. `effects/` and `passage.rs` are tables: one entry holds the name, values, limits and code of an effect or a shader transition (`stencil.rs` is the table of the masks, `outline.rs` has the outlines that masks and transitions share), and the format, checks, guide, `agentframes effects`, MCP and the editor read them. A new one is one entry; `tests/everything.rs` then compares its picture in the editor, the export and 4K. `ease.rs` is the same for eases. `cargo run --release --example sheet -- out.png [name …]` draws them, `--example times` measures them.
 
 `model.rs` is the film format. `export-linkedin.mjs` writes one directly, without a project.
 

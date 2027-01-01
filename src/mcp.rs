@@ -415,6 +415,7 @@ fn tools(has_project: bool) -> Vec<Value> {
                 "fps": { "type": "number", "description": "Frames per second, such as 60; those of the film without it" },
                 "scale": { "type": "integer", "minimum": 1, "description": "2 turns 1920x1080 into 4K" },
                 "encoder": { "type": "string", "enum": if cfg!(windows) { json!(["x264-quick", "x264", "lossless"]) } else { json!(["x264-quick", "x264", "vaapi", "lossless"]) } },
+                "hdr": { "type": "boolean", "description": "Writes `<name>-hdr.mp4` instead: HEVC in HLG, in which HDR clips of a phone keep their bright parts. For YouTube and phones, and only worth it if `get` tells `hdr` of the output. Takes longer" },
                 "surround": { "type": "boolean", "description": "Also writes `<name>-5.1.mp4`, the same picture with sound for six speakers: only for YouTube, Vimeo and televisions" },
             }),
             &[],
@@ -585,7 +586,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         }
         "render" => {
             let scale = arguments["scale"].as_u64().unwrap_or(1) as usize;
-            let encoder = word("encoder").unwrap_or("x264-quick").into();
+            let encoder = Export::encoder(word("encoder"), arguments["hdr"] == true)?;
             let how = Export {
                 encoder,
                 scale,

@@ -291,7 +291,7 @@ pub struct Painter<'a> {
     pub motion_blur: Option<f64>,
     /// Whether a camera moves the whole scene, so that no pixel can be copied.
     pub is_moved: bool,
-    /// Whether the videos are small copies, whose pixels cannot be copied either.
+    /// Whether the videos are small copies, whose pixels cannot be copied either, or the film is HDR, where no clip is.
     pub is_small: bool,
     /// Something blurs what lies below, so that must not be copied in afterwards.
     pub has_cover: bool,
@@ -1215,6 +1215,8 @@ impl<'a> Painter<'a> {
             matrix: Matrix::Bt709,
             plays: None,
             views: Vec::new(),
+            look: None,
+            light: None,
             raw: None,
         };
         let from = from_at(at);

@@ -24,6 +24,8 @@ pub struct Part<'a> {
     pub file: &'a Path,
     pub size: (usize, usize),
     pub matrix: Matrix,
+    /// What is still to be done to the colours of an HDR clip.
+    pub look: Option<crate::hdr::Look>,
     pub fps: f64,
     pub first: usize,
     pub count: usize,
@@ -44,9 +46,9 @@ pub enum Keep<'a> {
 /// A small copy of a frame that was there before.
 pub struct Old(Colour);
 
-/// The frame `n` of a file, to compare later ones with.
-pub fn old(at: &Stretch, n: usize) -> Result<Old> {
-    let mut some = Frames::open(at, n, 1)?.some(1);
+/// The frame `n` of a file, to compare those of a part with.
+pub fn old(at: &Stretch, n: usize, part: &Part) -> Result<Old> {
+    let mut some = Frames::opened(at, n, 1, part.matrix.is_hdr().then_some((part.matrix, part.look)))?.some(1);
     let frame = some.pop().with_context(|| format!("the file has no picture at {} s", n as f64 / at.fps))?;
     Ok(Old(frame.at_most(fresh::SIDE)))
 }
@@ -54,7 +56,7 @@ pub fn old(at: &Stretch, n: usize) -> Result<Old> {
 /// Writes the part twice: with clean edges, and as light where something stays. Returns whether anything did.
 pub fn video(part: &Part, keep: &Keep, to: [&Path; 2]) -> Result<bool> {
     let (w, h) = part.size;
-    let mut frames = Frames::prepared(part.file, part.size, part.matrix, part.fps, part.first, part.count)?;
+    let mut frames = Frames::prepared(part.file, part.size, (part.matrix, part.look), part.fps, part.first, part.count)?;
     let open = |out: &Path, format: &str| -> Result<std::process::Child> {
         let mut c = video::ffmpeg();
         c.args(["-f", "rawvideo", "-pix_fmt", format, "-s", &format!("{w}x{h}"), "-r", &part.fps.to_string(), "-i", "-"]);

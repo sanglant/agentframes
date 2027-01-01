@@ -127,6 +127,8 @@ pub enum Grade {
     FullIfMade,
     /// None if it can be helped: an export reads the file itself, which is the same work once instead of twice.
     Direct,
+    /// The same for an HDR film: HDR clips keep their light.
+    Hdr,
     /// For playing in the editor.
     Small,
 }
@@ -613,7 +615,7 @@ impl<'a> Compiler<'a> {
             self.compiled.cameras.push(moves.clone());
         }
         let mut painter = Painter::new(self.dir, cx, &moments, slots, &mut self.files, pass);
-        painter.is_small = self.grade == Grade::Small;
+        painter.is_small = matches!(self.grade, Grade::Small | Grade::Hdr);
         painter.is_moved = !moves.is_empty() || transition.is_some_and(|how| how.kind == TransitionKind::Match);
         painter.has_cover = covers(placed) || covers(over);
         painter.motion_blur = cx.script.motion_blur;

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
+use crate::hdr;
 use crate::live;
 use crate::model::{Film, Raw, Reel, VideoLayer};
 use crate::project::media::part_of;
@@ -44,6 +45,15 @@ pub enum Matrix {
     #[default]
     Bt601,
     Bt709,
+    /// BT.2020 with the light of HDR, in HLG or PQ. Only an HDR film reads a clip like this.
+    Hlg,
+    Pq,
+}
+
+impl Matrix {
+    pub fn is_hdr(self) -> bool {
+        matches!(self, Matrix::Hlg | Matrix::Pq)
+    }
 }
 
 /// What ffprobe says about a file. A file without a picture has `w == 0`.
@@ -61,6 +71,8 @@ pub struct Media {
     pub color_space: String,
     pub primaries: String,
     pub transfer: String,
+    /// Profile of Dolby Vision, and what its picture is without it: 0 if nothing that others can show.
+    pub dolby: Option<[u64; 2]>,
     pub full_range: bool,
     pub pix_fmt: String,
     /// Width of a pixel over its height, as decoded.
@@ -159,6 +171,7 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
         color_space: String::new(),
         primaries: String::new(),
         transfer: String::new(),
+        dolby: None,
         full_range: false,
         pix_fmt: String::new(),
         sar: 1.0,
@@ -175,6 +188,11 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
     if let Some(s) = of("video").find(|s| s["disposition"]["attached_pic"] != 1) {
         let turned = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["rotation"].as_i64());
         media.rotation = turned.unwrap_or_else(|| number(&s["tags"]["rotate"]) as i64) as i32;
+        media.dolby = s["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|d| Some([d["dv_profile"].as_u64()?, d["dv_bl_signal_compatibility_id"].as_u64().unwrap_or(0)]));
         // Its lines begin with their number and a colon.
         let matrix = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["displaymatrix"].as_str()).unwrap_or("");
         let matrix: Vec<f64> = matrix.split_whitespace().filter_map(|word| word.parse().ok()).collect();
@@ -241,6 +259,22 @@ pub fn middle(side: &str, pix_fmt: &str) -> String {
 pub const TAGS: [&str; 8] = ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
 /// The same at the end of a chain of filters.
 pub const TAGGED: &str = "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
+
+/// What a file of this matrix says about itself.
+pub fn tags(matrix: Matrix) -> [&'static str; 8] {
+    let transfer = match matrix {
+        Matrix::Hlg => "arib-std-b67",
+        Matrix::Pq => "smpte2084",
+        _ => return TAGS,
+    };
+    ["-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", transfer]
+}
+
+/// The filters from a copy of an HDR clip to what `hdr::split` reads.
+pub fn to_light(from: &str) -> String {
+    let place = middle("in", from);
+    format!("scale=in_color_matrix=bt2020:out_color_matrix=bt2020:in_range=tv:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int{place},format=yuv444p10le")
+}
 
 /// The filters from limited-range YUV to pixels.
 pub fn to_rgb(matrix: Matrix, from: &str, to: &str) -> String {
@@ -377,7 +411,7 @@ impl Decoder {
     pub fn frame(&self) -> &[u8] {
         match self.matrix {
             Matrix::Bt601 => &self.frame,
-            Matrix::Bt709 => &self.raw,
+            _ => &self.raw,
         }
     }
 }
@@ -393,10 +427,12 @@ pub struct Player {
 impl Player {
     pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
         let (child, pipe) = match &reel.raw {
+            Some(raw) if reel.matrix.is_hdr() => start_raw(src, raw, first, None, fps, "")?,
             Some(raw) => start_raw(src, raw, first, None, fps, &format!(",{}", to_rgb(Matrix::Bt709, "yuv420p", "bgra")))?,
             None => Self::start(src, reel.matrix, first, fps, false)?,
         };
-        Ok(Player { child, pipe, size: reel.size, pixels: vec![0; reel.size.0 * reel.size.1 * 4] })
+        let bytes = if reel.matrix.is_hdr() { 6 } else { 4 };
+        Ok(Player { child, pipe, size: reel.size, pixels: vec![0; reel.size.0 * reel.size.1 * bytes] })
     }
 
     /// One frame, which may still be in memory.
@@ -412,7 +448,10 @@ impl Player {
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
         c.args(["-threads", "1"]).arg("-i").arg(src);
-        c.args(["-vf", &to_rgb(matrix, &glance(src)?.pix_fmt, "bgra"), "-f", "rawvideo", "-"]);
+        let format = glance(src)?.pix_fmt;
+        // Single pictures are those of an SDR film.
+        let filters = if matrix.is_hdr() && !is_live { to_light(&format) } else { to_rgb(matrix, &format, "bgra") };
+        c.args(["-vf", &filters, "-f", "rawvideo", "-"]);
         if is_live {
             c.stderr(Stdio::null());
         }
@@ -422,9 +461,14 @@ impl Player {
         Ok((child, pipe))
     }
 
-    pub fn frame(&mut self) -> Result<Image> {
+    /// The next frame, and for an HDR clip its light.
+    pub fn frame(&mut self, reel: &Reel) -> Result<(Image, Option<Image>)> {
         self.pipe.read_exact(&mut self.pixels).context(ENDED)?;
-        picture(&self.pixels, self.size)
+        if !reel.matrix.is_hdr() {
+            return Ok((picture(&self.pixels, self.size)?, None));
+        }
+        let [own, light] = hdr::split(&self.pixels, self.size, reel.matrix, reel.look).context("a frame cannot be drawn")?;
+        Ok((own, Some(light)))
     }
 }
 
@@ -485,6 +529,10 @@ pub enum Encoder {
     Lossless,
     /// Throws the frames away, to time the drawing alone.
     Null,
+    /// HEVC in 10 bits, which makes the film an HDR one. Without loss only to judge it.
+    Hdr {
+        is_lossless: bool,
+    },
 }
 
 pub struct Sink {
@@ -504,11 +552,26 @@ impl Encoder {
             "vaapi" => Encoder::Vaapi,
             "lossless" => Encoder::Lossless,
             "null" => Encoder::Null,
+            "x265" => Encoder::Hdr { is_lossless: false },
+            "x265-lossless" => Encoder::Hdr { is_lossless: true },
             _ => match name.strip_prefix("x264-") {
                 Some(preset) => Encoder::X264(preset.into()),
                 None => bail!("unknown encoder {name}"),
             },
         })
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        matches!(self, Encoder::Hdr { .. })
+    }
+
+    /// Whether the installed ffmpeg can encode like this: a build without the encoder, or with one for 8 bits alone, is found before
+    /// anything is prepared.
+    pub fn works(&self) -> bool {
+        let mut c = ffmpeg();
+        c.args(["-f", "lavfi", "-i", "color=s=64x64:r=30:d=0.1,format=yuv420p10le"]).args(self.args());
+        c.args(["-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.status().is_ok_and(|status| status.success())
     }
 
     pub fn id(&self) -> String {
@@ -560,6 +623,12 @@ impl Encoder {
             Encoder::Vaapi => vec!["-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "16", "-bf", "0"],
             Encoder::Lossless => vec!["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0"],
             Encoder::Null => vec!["-c:v", "libx264", "-preset", "ultrafast", "-crf", "51"],
+            // Apple's players open HEVC only with this tag.
+            Encoder::Hdr { is_lossless } => {
+                let more = if *is_lossless { "lossless=1" } else { "open-gop=0" };
+                let quality = ["-preset", "ultrafast", "-crf", "16", "-bf", "0", "-x265-params", more];
+                [&["-c:v", "libx265", "-tag:v", "hvc1", "-pix_fmt", "yuv420p10le"][..], &quality].concat()
+            }
         }
     }
 
@@ -568,9 +637,16 @@ impl Encoder {
         if let Encoder::Vaapi = self {
             c.args(["-vaapi_device", "/dev/dri/renderD128"]);
         }
-        c.args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
-        c.args(TAGS).args(["-i", "-"]);
-        c.args(self.args()).args(["-threads", &threads.to_string()]).args(TAGS).arg(out);
+        let (format, tags) = if self.is_hdr() { ("yuv420p10le", tags(Matrix::Hlg)) } else { ("yuv420p", TAGS) };
+        c.args(["-f", "rawvideo", "-pix_fmt", format, "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
+        c.args(tags).args(["-i", "-"]);
+        c.args(self.args()).args(["-threads", &threads.to_string()]).args(tags);
+        if let Encoder::Hdr { is_lossless } = self {
+            // Every chunk starts anew, and it takes no more threads than it is given.
+            let lossless = if *is_lossless { ":lossless=1" } else { "" };
+            c.args(["-x265-params", &format!("log-level=error:open-gop=0:frame-threads=1:pools={threads}{lossless}")]);
+        }
+        c.arg(out);
         // Keep the 12 MB frame buffers instead of returning them to the kernel after each frame.
         c.env("MALLOC_MMAP_THRESHOLD_", "1000000000").env("MALLOC_TRIM_THRESHOLD_", "1000000000");
         let mut child = c.stdin(Stdio::piped()).spawn().context("ffmpeg")?;

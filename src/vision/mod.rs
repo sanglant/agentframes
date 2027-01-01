@@ -19,6 +19,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::hdr;
 use crate::live::Kept;
 use crate::plane::Quad;
 use crate::system;
@@ -158,10 +159,14 @@ where
 
 // ---------- Frames
 
+/// How the values of an HDR clip are read, and what is still to be done to its colours. `None` for every other.
+type Light = Option<(Matrix, Option<hdr::Look>)>;
+
 struct Frames {
     child: Child,
     pipe: ChildStdout,
     size: (usize, usize),
+    light: Light,
 }
 
 /// The size at which a video is looked at.
@@ -174,33 +179,49 @@ fn small(media: &Media) -> (usize, usize) {
 
 impl Frames {
     fn open(at: &Stretch, first: usize, count: usize) -> Result<Frames> {
+        Frames::opened(at, first, count, None)
+    }
+
+    /// Of an HDR clip with its `light` as an SDR film shows it, and else as the file has it.
+    fn opened(at: &Stretch, first: usize, count: usize, light: Light) -> Result<Frames> {
         let size = small(at.media);
         let mut c = video::ffmpeg();
         c.args(crate::project::media::reading(at.media));
         c.args(["-noaccurate_seek", "-ss", &format!("{:.6}", first as f64 / at.fps), "-i"]).arg(video::literal(at.file));
         let rate = crate::project::media::rate(at.fps);
         let (before, place) = crate::project::media::colours_of(at.media);
-        let filters = format!("{rate},{before}scale={}:{}:flags=area{place},format=bgr24", size.0, size.1);
+        let filters = match light {
+            Some(_) => crate::project::media::bright(at.media, size, at.fps)?,
+            None => format!("{rate},{before}scale={}:{}:flags=area{place},format=bgr24", size.0, size.1),
+        };
         c.args(["-map", "0:V:0", "-frames:v", &count.to_string(), "-vf", &filters, "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         system::widen(&pipe);
-        Ok(Frames { child, pipe, size })
+        Ok(Frames { child, pipe, size, light })
     }
 
     /// The frames of a video that was prepared for the film, as they are shown.
-    fn prepared(file: &Path, size: (usize, usize), matrix: Matrix, fps: f64, first: usize, count: usize) -> Result<Frames> {
+    fn prepared(
+        file: &Path,
+        size: (usize, usize),
+        (matrix, look): (Matrix, Option<hdr::Look>),
+        fps: f64,
+        first: usize,
+        count: usize,
+    ) -> Result<Frames> {
         let mut c = video::ffmpeg();
         if first > 0 {
             // A quarter frame early, so rounding never skips the wanted frame.
             c.arg("-ss").arg(format!("{:.6}", (first as f64 - 0.25) / fps));
         }
-        let filter = video::to_rgb(matrix, &video::glance(file)?.pix_fmt, "bgr24");
+        let format = video::glance(file)?.pix_fmt;
+        let filter = if matrix.is_hdr() { video::to_light(&format) } else { video::to_rgb(matrix, &format, "bgr24") };
         c.arg("-i").arg(file).args(["-frames:v", &count.to_string(), "-vf", &filter, "-f", "rawvideo", "-"]);
         let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("ffmpeg")?;
         let pipe = child.stdout.take().context("no pipe from ffmpeg")?;
         system::widen(&pipe);
-        Ok(Frames { child, pipe, size })
+        Ok(Frames { child, pipe, size, light: matrix.is_hdr().then_some((matrix, look)) })
     }
 
     /// Up to so many frames; fewer at the end of the file.
@@ -208,9 +229,14 @@ impl Frames {
         let (w, h) = self.size;
         let mut all = Vec::new();
         while all.len() < most {
-            let mut bgr = vec![0; w * h * 3];
+            let mut bgr = vec![0; w * h * if self.light.is_some() { 6 } else { 3 }];
             if self.pipe.read_exact(&mut bgr).is_err() {
                 break;
+            }
+            if let Some((matrix, look)) = self.light {
+                let Some(picture) = hdr::picture(&bgr, self.size, matrix, look) else { break };
+                let Some(pixels) = picture.peek_pixels() else { break };
+                bgr = pixels.bytes().unwrap_or_default().chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
             }
             all.push(Colour { w, h, bgr });
         }

@@ -111,6 +111,8 @@ struct Made {
     trouble: Option<String>,
     /// Its background was taken away, and nothing was left.
     is_bare: bool,
+    /// The whole video with its light, if this was cut out of an HDR clip.
+    light: Option<VideoLayer>,
 }
 
 /// A layer the engine accepts that shows the job's part of the clip. Paths start at the project folder `dir`.
@@ -201,7 +203,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
         Node::each_video(&mut scene.over, &mut put);
     }
     let mut show = |reel: &mut Reel, area: (f32, f32)| {
-        let Some((Made { layer, frames, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
+        let Some((Made { layer, frames, light, .. }, job)) = reels.get(reel.src.as_str()).filter(|(made, _)| made.frames > 0) else {
             return false;
         };
         let size = (layer.w, layer.h);
@@ -254,7 +256,7 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
             };
             (0..count).map(view).collect()
         };
-        *reel = Reel {
+        let of = |layer: &VideoLayer, views: Vec<View>, light: Option<Box<Reel>>| Reel {
             src: layer.src.clone(),
             at: reel.at,
             seconds,
@@ -264,8 +266,12 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
             matrix: layer.matrix,
             plays,
             views,
+            look: job.look.filter(|_| layer.matrix.is_hdr()).map(engine_look),
+            light,
             raw: layer.raw.clone(),
         };
+        let light = light.as_ref().map(|light| Box::new(of(light, views.clone(), None)));
+        *reel = of(layer, views, light);
         true
     };
     for scene in &mut compiled.film.scenes {
@@ -577,7 +583,7 @@ fn window((w, h): (usize, usize), area: (f32, f32), focus: (f32, f32)) -> (f32, 
 /// time is not read again.
 pub(super) fn complaints(dir: &Path, compiled: &Compiled) -> Vec<Finding> {
     let mut found = Vec::new();
-    for job in compiled.clips.iter().filter(|job| job.grade == Grade::Direct) {
+    for job in compiled.clips.iter().filter(|job| matches!(job.grade, Grade::Direct | Grade::Hdr)) {
         let path = dir.join(&job.src);
         let clips = dir.join(CLIPS);
         let Ok(hash) = content_hash(&clips, &path) else { continue };
@@ -699,20 +705,21 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
         let is_bare = nothing_left(&dir.join(&matte)).is_file();
         let src = if job.is_matte { matte } else { colour };
         let first = made.layer.first - first.parse::<usize>().unwrap_or_default();
-        return Ok(Made { layer: VideoLayer { src, first, matrix: Matrix::Bt709, ..made.layer }, is_bare, ..made });
+        let light = Some(made.layer.clone()).filter(|layer| layer.matrix.is_hdr() && !job.is_matte);
+        return Ok(Made { layer: VideoLayer { src, first, matrix: Matrix::Bt709, ..made.layer }, is_bare, light, ..made });
     }
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix, raw: None };
     if scales.is_none() && is_ready(&media, job, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false, light: None });
     }
     if job.grade == Grade::Direct && scales.is_none() && !media.alpha {
         let raw = Some(Box::new(raw(dir, &path, &media, job, fps)?));
         let layer = VideoLayer { raw, ..layer(job.src.clone(), 0, Matrix::Bt709) };
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false, light: None });
     }
     let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref())?;
-    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
+    Ok(Made { layer: layer(made, 0, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false, light: None })
 }
 
 /// A video for `Shape::Video`. It is converted in long pieces and in its own shape, so that cutting, moving and resizing it
@@ -736,21 +743,23 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     let size = (even(shown.0), even(shown.1));
     let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix, raw: None };
     let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), grade, ..job.clone() };
+    let light = light_of(media, grade);
+    let matrix = light.unwrap_or(Matrix::Bt709);
     if let Some(paced) = job.paced.as_ref().filter(|_| frames > 0) {
         let first = frame_at(paced.played, fps);
         let (made, trouble) = retimed(dir, path, media, &whole, paced, first + frames, fps)?;
-        return Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false });
+        return Ok(Made { layer: layer(made, first, matrix), frames, channels: media.channels, trouble, is_bare: false, light: None });
     }
     if frames == 0 || !media.alpha && is_ready(media, &whole, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false, light: None });
     }
     // A cutout is made from the frames of a copy.
-    if grade == Grade::Direct && !media.alpha && job.cutout.is_none() {
+    if matches!(grade, Grade::Direct | Grade::Hdr) && !media.alpha && job.cutout.is_none() {
         let whole = ClipJob { from: (job.from * fps).round() / fps, ..whole };
         let raw = Some(Box::new(raw(dir, path, media, &whole, fps)?));
-        let layer = VideoLayer { raw, ..layer(job.src.clone(), 0, Matrix::Bt709) };
-        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+        let layer = VideoLayer { raw, ..layer(job.src.clone(), 0, matrix) };
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false, light: None });
     }
     // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
     let in_pieces = |piece: f64, grade: Grade| {
@@ -761,9 +770,9 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
         let whole = ClipJob { from: begin, frames: there.max(first + frames), grade, ..whole.clone() };
         convert(dir, path, media, &whole, fps, None).map(|(made, trouble)| (made, first, trouble))
     };
-    let known = if grade == Grade::Small { None } else { in_pieces(LONG_PIECE, Grade::FullIfMade).ok() };
+    let known = if grade == Grade::Small || light.is_some() { None } else { in_pieces(LONG_PIECE, Grade::FullIfMade).ok() };
     let (made, first, trouble) = known.map_or_else(|| in_pieces(PIECE, grade), Ok)?;
-    Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
+    Ok(Made { layer: layer(made, first, matrix), frames, channels: media.channels, trouble, is_bare: false, light: None })
 }
 
 /// The frames that a job shows, without their background: the file with the picture, that with what stays, and the frame of the
@@ -786,14 +795,17 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
     };
     let source = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
     let prepared = if layer.src == job.src { source.clone() } else { layer.src.clone() };
+    // The copy of an HDR clip has no look yet.
+    let look = job.look.filter(|_| layer.matrix.is_hdr()).map(engine_look);
     let what = format!("cut 6 {prepared} {first} {end} {grow:.2} {}", serde_json::to_string(cutout)?);
+    let what = what + &look.map_or(String::new(), |look| format!(" {look:?}"));
     let hash = blake3::hash(what.as_bytes()).to_hex()[..32].to_string();
     let files = ["cut", "matte"].map(|kind| clips.join(format!("{hash}-{kind}.mp4")));
     let names = ["cut", "matte"].map(|kind| format!("{CLIPS}/{hash}-{kind}.mp4"));
     let turn = maker(&files[0]);
     let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
     if !files.iter().all(|file| video::probe(file).is_ok_and(|made| made.frames == end - first)) {
-        let part = vision::cut::Part { file: &whole, size, matrix: layer.matrix, fps, first, count: end - first, grow };
+        let part = vision::cut::Part { file: &whole, size, matrix: layer.matrix, look, fps, first, count: end - first, grow };
         let last = frame_at(end_of(media), fps).saturating_sub(1);
         let (from, to) = (frame_at(second(first), fps), frame_at(second(end), fps).min(last));
         let count = (to + 1 - from.min(to)).max(1);
@@ -836,7 +848,9 @@ fn cut_out(dir: &Path, path: &Path, media: &Media, job: &ClipJob, cutout: &Cutou
         };
         let way = |n: usize| ways.get(frame_at(second(first + n), fps).saturating_sub(from)).or(ways.last()).copied().flatten();
         let keep = match cutout.on {
-            Subject::New(since, area) => vision::cut::Keep::New(vision::cut::old(&stretch, frame_at(since, fps).min(last))?, area, &way),
+            Subject::New(since, area) => {
+                vision::cut::Keep::New(vision::cut::old(&stretch, frame_at(since, fps).min(last), &part)?, area, &way)
+            }
             _ if has_places => vision::cut::Keep::Thing(&area),
             _ => vision::cut::Keep::People,
         };
@@ -921,9 +935,10 @@ fn retimed(
     let is_flowing = speed.frames == Frames::Flow && rate * speed.slowest() < fps * 0.99;
     let (mut filters, encoding, kind) = match media.alpha {
         true => (clear(media, (w, h), rate), &CLEAR[..], ".mkv"),
-        false => (filters(media, (w, h), 1, (0.5, 0.5), rate)?, &ENCODING[..], ".mp4"),
+        false => (copied(media, (w, h), whole.grade, rate)?, &ENCODING[..], ".mp4"),
     };
-    if let Some(look) = &whole.look {
+    let light_of = light_of(media, whole.grade);
+    if let Some(look) = whole.look.as_ref().filter(|_| light_of.is_none()) {
         filters += &format!(",{}", coloured(look));
     }
     if is_flowing && media.alpha {
@@ -954,7 +969,8 @@ fn retimed(
     input.args(["-map", "0:V:0", "-vf", &filters, "-pix_fmt", raw, "-f", "rawvideo", "-"]);
     let mut encode = video::ffmpeg();
     encode.args(["-f", "rawvideo", "-pix_fmt", raw, "-s", &format!("{w}x{h}"), "-r", &fps.to_string()]);
-    encode.args(video::TAGS).args(["-i", "-"]).args(encoding).args(light);
+    let tags = video::tags(light_of.unwrap_or_default());
+    encode.args(tags).args(["-i", "-"]).args(encoding).args(light).args(light_of.map(video::tags).into_iter().flatten());
     let part = part_of(&file, kind);
     encode.arg(video::literal(&part));
     let size = w * h * if media.alpha { 5 } else { 3 } / 2;
@@ -1242,8 +1258,12 @@ pub(crate) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
 /// What makes the frames of a job from the file itself, the same as `convert` writes.
 fn raw(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64) -> Result<Raw> {
     let hash = content_hash(&dir.join(CLIPS), path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
-    let mut filters = filters(media, (job.w, job.h), 1, job.focus, fps)?;
-    if let Some(look) = &job.look {
+    let light = light_of(media, job.grade);
+    let mut filters = match light {
+        Some(_) => bright(media, (job.w, job.h), fps)?,
+        None => filters(media, (job.w, job.h), 1, job.focus, fps)?,
+    };
+    if let Some(look) = job.look.as_ref().filter(|_| light.is_none()) {
         filters += &format!(",{}", coloured(look));
     }
     // The frames count from where the clip begins, on a frame of the film.
@@ -1256,12 +1276,16 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
     let close = scales.is_some_and(|scales| scales.iter().any(|&scale| scale >= CLOSE));
     // A whole number, so that a zoom at rest puts every pixel where the clip without a zoom has it.
     let times = if close && cover(media, (job.w, job.h)) < 1.0 { 2 } else { 1 };
-    let mut filters = filters(media, (job.w, job.h), times, job.focus, fps)?;
+    let light_of = light_of(media, job.grade);
+    let mut filters = match light_of {
+        Some(_) => copied(media, (job.w, job.h), job.grade, fps)?,
+        None => filters(media, (job.w, job.h), times, job.focus, fps)?,
+    };
     let (encoding, kind) = if media.alpha { (&CLEAR[..], ".mkv") } else { (&ENCODING[..], ".mp4") };
     if media.alpha {
         filters = clear(media, (job.w, job.h), fps);
     }
-    if let Some(look) = &job.look {
+    if let Some(look) = job.look.as_ref().filter(|_| light_of.is_none()) {
         filters += &format!(",{}", coloured(look));
     }
     let hash = content_hash(&clips, path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
@@ -1286,7 +1310,8 @@ fn convert(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64, scal
         input.args(["-map", "0:V:0", "-frames:v", &job.frames.to_string(), "-vf"]);
         let made = match scales {
             None => {
-                input.arg(filters).args(encoding).args(light).arg(video::literal(&part));
+                let tags = light_of.map(video::tags).into_iter().flatten();
+                input.arg(filters).args(encoding).args(light).args(tags).arg(video::literal(&part));
                 run(input)
             }
             Some(scales) => {
@@ -1474,6 +1499,94 @@ fn filters(media: &Media, (w, h): (usize, usize), times: usize, focus: (f32, f32
     });
     chain.push(video::TAGGED.into());
     Ok(chain.join(","))
+}
+
+/// How the values of this source are to be read for an HDR film, if it has light that such a film can show. One with transparency is
+/// taken for graphics.
+fn light_of(media: &Media, grade: Grade) -> Option<Matrix> {
+    let is_kept = grade == Grade::Hdr && !media.alpha;
+    match media.transfer.as_str() {
+        "arib-std-b67" if is_kept => Some(Matrix::Hlg),
+        "smpte2084" if is_kept => Some(Matrix::Pq),
+        _ => None,
+    }
+}
+
+/// Whether one of the clips holds light that only an HDR film can show.
+pub fn has_light(dir: &Path, compiled: &Compiled) -> bool {
+    let files: std::collections::BTreeSet<&str> = compiled.clips.iter().map(|job| job.src.as_str()).collect();
+    let files: Vec<&str> = files.into_iter().collect();
+    each(&files, |src| video::glance(&dir.join(src))).iter().flatten().any(|media| light_of(media, Grade::Hdr).is_some())
+}
+
+/// What an HDR film cannot show of its clips, or shows in another way than somebody may expect.
+pub fn unlit(dir: &Path, compiled: &Compiled) -> Vec<Finding> {
+    let mut found = Vec::new();
+    let mut has_any = false;
+    for job in compiled.clips.iter().filter(|job| !job.is_matte) {
+        let Ok(media) = video::probe(&dir.join(&job.src)) else { continue };
+        has_any |= light_of(&media, Grade::Hdr).is_some();
+        let is_wide = media.primaries == "bt2020" || media.color_space.starts_with("bt2020");
+        let is_open = matches!(media.transfer.as_str(), "" | "bt2020-10" | "bt2020-12");
+        let is_unclear = is_open && (is_wide || media.codec == "hevc" && media.pix_fmt.contains("p10"));
+        let (code, severity, message, fix) = match media.dolby {
+            Some([5, _]) => (
+                "unsupported",
+                Severity::Error,
+                "is Dolby Vision in a form (profile 5) that only its own players can show",
+                "export it from the phone or the program it comes from as HLG or HDR10",
+            ),
+            _ if is_hdr(&media) && media.alpha => (
+                "hdr-held",
+                Severity::Warning,
+                "can be seen through, so its bright parts go only as far as white",
+                "nothing has to be done, unless its light matters: then use it without transparency",
+            ),
+            _ if is_unclear => (
+                "hdr-unclear",
+                Severity::Warning,
+                "does not say whether it is HDR, so it is shown as SDR",
+                "if it is HLG: ffmpeg -i in.mp4 -c copy -tag:v hvc1 -bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=18:matrix_coefficients=9 out.mp4; 16 in place of 18 for PQ",
+            ),
+            _ => continue,
+        };
+        let finding = Finding::error(code, &job.path, format!("{}: \"{}\" {message}", job.path, job.src), Some(fix.into()));
+        let scene = job.path.starts_with("script/scenes/").then(|| job.scene.clone());
+        found.push(Finding { severity, scene, element: Some(job.element.clone()), ..finding });
+    }
+    if !has_any {
+        let message = "script: no clip of this film is HDR, so the HDR film shows nothing more than the usual one".to_string();
+        let finding =
+            Finding::error("hdr-idle", "script", message, Some("export it without `hdr`, which is faster and plays everywhere".into()));
+        found.push(Finding { severity: Severity::Warning, ..finding });
+    }
+    once(found)
+}
+
+/// The filters from an HDR source to a picture of this size that `hdr::split` reads: BT.2020 in limited range with 10 bits, in the
+/// film's rate and with a colour for every pixel.
+pub(crate) fn bright(media: &Media, (w, h): (usize, usize), fps: f64) -> Result<String> {
+    if !matches!(media.color_space.as_str(), "" | "bt2020nc" | "gbr") {
+        let message = format!("the colour matrix {} is not supported with HDR", media.color_space);
+        return Err(fault("unsupported", message, "convert the clip to HLG with the matrix bt2020nc"));
+    }
+    let (before, place) = colours_of(media);
+    let range = if media.full_range { "pc" } else { "tv" };
+    let matrix = format!("in_color_matrix=bt2020:out_color_matrix=bt2020:in_range={range}:out_range=tv");
+    Ok(format!("{},{before}scale={w}:{h}:{SCALER}:{matrix}{place},format=yuv444p10le", rate(fps)))
+}
+
+/// The filters to a copy of a whole video. That of an HDR clip has 8 bits: the last `scale` spreads what gets lost over the pixels
+/// beside each other, which it only does if it leaves the size alone.
+fn copied(media: &Media, size: (usize, usize), grade: Grade, fps: f64) -> Result<String> {
+    let Some(matrix) = light_of(media, grade) else { return filters(media, size, 1, (0.5, 0.5), fps) };
+    let [_, range, _, space, _, primaries, _, transfer] = video::tags(matrix);
+    let tags = format!("setparams=range={range}:colorspace={space}:color_primaries={primaries}:color_trc={transfer}");
+    Ok(format!("{},scale=flags=bicubic{},format=yuv420p,{tags}", bright(media, size, fps)?, video::middle("out", "yuv420p")))
+}
+
+fn engine_look(look: Look) -> crate::hdr::Look {
+    [look.contrast, look.saturation, look.brightness, look.warmth].map(|n| n as f32)
 }
 
 fn can_tone_map() -> bool {

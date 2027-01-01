@@ -493,7 +493,10 @@ impl Editor {
             fps: asked["fps"].as_f64(),
             name: text("name").filter(|_| is_export),
             surround: is_export && asked["surround"] == true,
-            encoder: text("encoder").unwrap_or_else(|| if is_export { Export::default().encoder } else { PREVIEW.into() }),
+            encoder: match text("encoder") {
+                None if !is_export => PREVIEW.into(),
+                encoder => Export::encoder(encoder.as_deref(), is_export && asked["hdr"] == true)?,
+            },
         };
         let into = if is_export { app::place(&self.dir, &text("folder").unwrap_or_else(|| "out".into())) } else { self.dir.join(PREVIEWS) };
         {

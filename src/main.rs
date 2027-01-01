@@ -41,7 +41,7 @@ agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--wit
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png
-agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E] [--surround]
+agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E] [--surround] [--hdr]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes notes <project> [--wait [--seconds N]]
 agentframes note <project> <text> [--scene SCENE] [--element ID | --clip ID] [--at SECONDS] [--to SECONDS]
@@ -100,7 +100,7 @@ const COMMANDS: &[&str] = &[
 const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` and then a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
-const FLAGS: &[&str] = &["--wait", "--open", "--user", "--replace", "--surround"];
+const FLAGS: &[&str] = &["--wait", "--open", "--user", "--replace", "--surround", "--hdr"];
 
 /// Used wrongly, as opposed to refused.
 #[derive(Debug)]
@@ -199,9 +199,20 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "edit" => &["--base"],
         "check" | "timeline" => &["--output"],
         "frame" => &["--output", "--at", "-o", "--sheet"],
-        "render" => {
-            &["--output", "-o", "--name", "--fps", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache", "--surround"]
-        }
+        "render" => &[
+            "--output",
+            "-o",
+            "--name",
+            "--fps",
+            "--scale",
+            "--encoder",
+            "--jobs",
+            "--threads",
+            "--chunk",
+            "--cache",
+            "--surround",
+            "--hdr",
+        ],
         "history" => &["--since", "--undo", "--show"],
         "add-language" => &["--from"],
         "add-format" => &["--from", "--size", "--platform"],
@@ -385,7 +396,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         }
         "render" => {
             let how = Export {
-                encoder: args.get("--encoder").unwrap_or("x264-quick").into(),
+                encoder: Export::encoder(args.get("--encoder"), args.get("--hdr").is_some())?,
                 scale: args.number("--scale")?.unwrap_or(1),
                 fps: args.number("--fps")?,
                 name: args.get("--name").map(String::from),
@@ -643,6 +654,9 @@ fn engine_render(args: &Args) -> Result<()> {
     let Some(out) = args.get("-o") else { return usage("-o out.mp4 is missing") };
     if args.get("--surround").is_some() {
         return usage("--surround needs the folder of a project: a film of the engine has only its finished sound");
+    }
+    if args.get("--hdr").is_some() {
+        return usage("--hdr needs the folder of a project");
     }
     let options = RenderOptions {
         encoder: args.get("--encoder").unwrap_or("x264").into(),

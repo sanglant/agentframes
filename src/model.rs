@@ -264,6 +264,12 @@ pub struct Reel {
     /// place of `crop`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<View>,
+    /// How the colours of an HDR clip are changed. Others have that done by ffmpeg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::hdr::Look>,
+    /// Of one that was cut out of an HDR clip: the whole clip, which still has the light.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<Box<Reel>>,
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Box<Raw>>,
 }
@@ -982,6 +988,7 @@ impl Node {
     pub fn reels<'a>(&'a self, f: &mut dyn FnMut(&'a Reel)) {
         if let Shape::Video(reel) = &self.shape {
             f(reel);
+            reel.light.iter().for_each(|light| f(light));
         }
         self.inside().for_each(|node| node.reels(f));
     }
@@ -989,6 +996,9 @@ impl Node {
     fn sources<'a>(&'a self, into: &mut Vec<&'a str>) {
         if let Shape::Image { src, .. } | Shape::Svg { src } | Shape::Video(Reel { src, .. }) = &self.shape {
             into.push(src);
+        }
+        if let Shape::Video(Reel { light: Some(light), .. }) = &self.shape {
+            into.push(&light.src);
         }
         self.inside().for_each(|node| node.sources(into));
     }

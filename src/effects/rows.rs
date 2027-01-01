@@ -201,7 +201,7 @@ fn interleaved_gradient_noise(rounds: &mut [f32], y: usize) {
 }
 
 #[multiversion(targets("x86_64+avx512f+avx512bw+avx512vl+avx2", "x86_64+avx2", "x86_64+sse4.1"))]
-fn split(from: &[u8], row: &mut [Points]) {
+pub(crate) fn split(from: &[u8], row: &mut [Points]) {
     for (bytes, points) in from.chunks(LANES * 4).zip(row) {
         let mut block = [0; LANES * 4];
         match bytes.first_chunk() {

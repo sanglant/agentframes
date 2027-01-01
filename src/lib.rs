@@ -5,6 +5,7 @@ pub mod draw;
 pub mod ease;
 pub mod effects;
 pub mod frame;
+pub mod hdr;
 pub mod live;
 pub mod mcp;
 pub mod model;

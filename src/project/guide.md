@@ -342,6 +342,8 @@ For a morph give an element the same id in both scenes, also in different layout
 
 A treated sound is brought to the same loudness as before, so more bass does not make it louder but fuller. You cannot hear what you wrote: say what you changed, and let the person judge with the button Listen.
 
+**HDR**: `render` with `hdr` (`--hdr`) writes `<name>-hdr.mp4`: HEVC in HLG, in which clips that a phone recorded in HDR keep their bright parts. It is worth it only if `get` tells `hdr` of the output. Texts, graphics and other clips look as in the usual film, whose white is as bright as paper (203 nits); HDR clips are clearly brighter beside them than in the preview, which stays SDR. So give texts over bright clips a dark panel or an outline. It takes longer, for films without much HDR several times. Offer it for YouTube and for phones with an HDR screen, and export the usual film too: TikTok and others may show HDR badly.
+
 **5.1**: `render` with `surround` (`--surround`) writes a second film, `<name>-5.1.mp4`, with the same picture and sound for six speakers: speech in the middle, music in front and its width also behind, places and rooms around. Write `behind` only for what should surround somebody, such as rain, a crowd or wind, with 0.3 to 0.6. Folded into two sides it is the stereo mix again. Offer it only for YouTube, Vimeo and televisions: on a phone it is no better, and TikTok, Instagram, LinkedIn and X take stereo. Advise a first upload that is not public, because some report 5.1 on YouTube that plays too quietly.
 
 ### Sounds and music made here
@@ -572,6 +574,9 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `timings-missing` | Warning: captions and spoken cues are spread evenly over the audio; add `timings` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
 | `slow-start` | Warning: the file begins with silence or a long build-up; set `in` to the second it names |
+| `hdr-idle` | Warning: an HDR film was asked for, but no clip of it is HDR. Export it without `hdr` |
+| `hdr-held` | Warning: an HDR clip with transparency goes only as far as white |
+| `hdr-unclear` | Warning: a clip may be HDR but does not say so, and is shown as SDR. If it is HDR, mend the file as the message says |
 | `surround-silent` | Warning: the film has no sound, so there is none with 5.1 |
 | `surround-front` | Warning: with 5.1 nearly nothing is heard from behind. Give ambience or an effect `behind`, or a sound some `room`; or leave 5.1 out |
 | `surround-folded` | Warning: a source with more than two channels was folded into two and placed anew |

@@ -26,7 +26,7 @@ use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::standing::{self, laid, Laid};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, library, listen, review, skills, sound, styles, subtitles, surround, Project};
+use crate::project::{cutting, library, listen, media, review, skills, sound, styles, subtitles, surround, Project};
 use crate::stencil;
 use crate::system;
 use crate::video;
@@ -151,6 +151,9 @@ fn outline(p: &Project) -> Result<Value> {
             let film = &compiled.film;
             let frames: usize = film.scenes.iter().map(|scene| scene.frames).sum();
             (told["w"], told["h"], told["seconds"]) = (json!(film.width), json!(film.height), json!(rounded(frames as f64 / film.fps)));
+            if media::has_light(&p.dir, &compiled) {
+                told["hdr"] = json!(true);
+            }
             for time in &compiled.scenes {
                 let Some(scene) = scenes.iter_mut().find(|scene| scene["id"] == time.id) else { continue };
                 let times = scene.entry("times").or_insert_with(|| json!({}));
@@ -416,6 +419,7 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
         }
         None => fps.map_or_else(|| output.name.clone(), |fps| format!("{}-{fps}fps", output.name)),
     };
+    let name = if how.is_hdr() { name + "-hdr" } else { name };
     let file = into.join(format!("{name}.mp4"));
     let own: Vec<PathBuf> = [Some(file.clone()), how.surround.then(|| surround::beside(&file))]
         .into_iter()

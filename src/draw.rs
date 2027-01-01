@@ -17,8 +17,10 @@ use skia_safe::{
     Path as SkPath, PathMeasure, Point, RRect, Rect, RoundOut, SamplingOptions, TileMode, Typeface,
 };
 
+use crate::effects::light::{apart, followed, lowered, under, unlit, Under};
 use crate::effects::rows::{self, Beyond, Reader};
 use crate::effects::{self, Field};
+use crate::hdr::NONE;
 use crate::live::Kept;
 use crate::model::{
     Again, Blend, Ease, Effect, Fill, Font, Line, MaskBy, Node, Part, Pin, Reel, Shadow, Shape, Span, State, Stroke, Tip, View,
@@ -78,6 +80,9 @@ pub struct Assets<'s> {
     moment: RefCell<(f64, HashMap<String, Option<Image>>)>,
     /// The time of the frame while something is painted at several times for it.
     frame: Cell<Option<f64>>,
+    /// HDR: paints the light plate.
+    pub light: Cell<bool>,
+    pub rests: RefCell<HashMap<String, Image>>,
     /// Frames a second of the film.
     pub fps: f64,
 }
@@ -181,7 +186,8 @@ fn filled(fill: &Fill, area: Rect) -> Paint {
 pub fn reel_key(reel: &Reel) -> String {
     let key = format!("{} {}@{}", reel.src, reel.first, reel.at);
     // Of a file that is read itself, several parts show in several looks. Of copies, each is a file of its own.
-    reel.raw.as_ref().map_or(key.clone(), |raw| format!("{key} {} {}", raw.from, raw.filters))
+    let key = reel.raw.as_ref().map_or(key.clone(), |raw| format!("{key} {} {}", raw.from, raw.filters));
+    reel.look.map_or(key.clone(), |look| format!("{key} {look:?}"))
 }
 
 /// How letters are set. Without a `part` all of them show.
@@ -236,6 +242,8 @@ impl<'s> Assets<'s> {
             done: Default::default(),
             moment: Default::default(),
             frame: Cell::new(None),
+            light: Cell::new(false),
+            rests: Default::default(),
             fps,
         })
     }
@@ -308,7 +316,10 @@ impl<'s> Assets<'s> {
     }
 
     /// A finished picture that is made once: for good, or if it has a `t` for this moment.
-    fn finished(&self, key: String, t: Option<f64>, make: impl FnOnce() -> Option<Image>) -> Option<Image> {
+    fn finished(&self, mut key: String, t: Option<f64>, make: impl FnOnce() -> Option<Image>) -> Option<Image> {
+        if self.light.get() {
+            key.insert_str(0, "light ");
+        }
         let known = match t {
             None => self.done.borrow().get(&key).cloned(),
             Some(t) => {
@@ -706,10 +717,31 @@ fn affect(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     let key = format!("{} {}", easel.key(), serde_json::to_string(&look).expect("nodes are plain data"));
     let made = assets.finished(key, Some(t).filter(|_| !is_still), || {
         let field = easel.field(Rect::from_xywh(node.x, node.y, node.w, node.h), clock);
-        let mut image = easel.paint(|canvas| cut(canvas, assets, node, s, t))?;
+        let paint = || easel.paint(|canvas| cut(canvas, assets, node, s, t));
+        let mut image = paint()?;
+        // The light follows what becomes of the picture, which goes through the same effects beside it.
+        let mut picture = if assets.light.replace(false) {
+            let picture = paint();
+            assets.light.set(true);
+            picture
+        } else {
+            None
+        };
         for effect in &node.effects {
             let Some(spec) = effects::named(&effect.kind) else { continue };
-            image = (spec.run)(&image, &field, &effect.given(clock)).unwrap_or(image);
+            let given = effect.given(clock);
+            let run = |image: &Image| (spec.run)(image, &field, &given);
+            let Some(before) = &picture else {
+                image = run(&image).unwrap_or(image);
+                continue;
+            };
+            let after = run(before).unwrap_or_else(|| before.clone());
+            let light = match under(spec) {
+                // At an edge it may read colours where there are none.
+                Under::Moved => unlit(&image).and_then(|plain| apart(&run(&image)?, &run(&plain)?, false)),
+                how => followed(&image, before, &after, how == Under::Grey),
+            };
+            (image, picture) = (light.unwrap_or(image), Some(after));
         }
         Some(image)
     });
@@ -724,7 +756,15 @@ fn pass(canvas: &Canvas, assets: &Assets, how: &Effect, sides: [&[Node]; 2], are
     let [before, after] = sides.map(|nodes| easel.paint(|canvas| nodes.iter().for_each(|node| draw(canvas, assets, node, t))));
     let Some((before, after)) = before.zip(after) else { return };
     let field = easel.field(area, t);
-    if let Some(image) = (spec.run)(&before, &after, share, &field, &how.values_at(spec.params, t)) {
+    let given = how.values_at(spec.params, t);
+    let run = |before: &Image, after: &Image| (spec.run)(before, after, share, &field, &given);
+    let image = if assets.light.get() {
+        let run = |before: &Image, after: &Image| run(&lowered(before)?, &lowered(after)?);
+        unlit(&before).zip(unlit(&after)).and_then(|(one, other)| apart(&run(&before, &after)?, &run(&one, &other)?, true))
+    } else {
+        run(&before, &after)
+    };
+    if let Some(image) = image {
         easel.put(canvas, &image);
     }
 }
@@ -808,7 +848,75 @@ fn mode(blend: Blend) -> BlendMode {
     }
 }
 
+/// Whether the light plate has to look into the node. Masks count as shapes only.
+fn is_lit(assets: &Assets, node: &Node) -> bool {
+    match &node.shape {
+        Shape::Cover { .. } => true,
+        Shape::Video(reel) if has_rest(assets, reel) => true,
+        Shape::Group { children } => children.iter().any(|child| is_lit(assets, child)),
+        Shape::Passage { before, after, .. } => before.iter().chain(after).any(|child| is_lit(assets, child)),
+        _ => node.pins.iter().any(|pin| is_lit(assets, &pin.node)),
+    }
+}
+
+/// Leaves only the shape, in the level of no light.
+fn grey() -> Option<skia_safe::ColorFilter> {
+    color_filters::blend(Color::from_rgb(NONE, NONE, NONE), BlendMode::SrcIn)
+}
+
+/// The light of a video that shows now. That of one that was cut out is the light of the whole video under the same mask.
+fn has_rest(assets: &Assets, reel: &Reel) -> bool {
+    assets.rests.borrow().contains_key(&reel_key(reel.light.as_deref().unwrap_or(reel)))
+}
+
+/// On the light plate `work` leaves only its shape, in the level of no light.
+fn shaded(canvas: &Canvas, assets: &Assets, filter: Option<skia_safe::ColorFilter>, room: Option<Rect>, work: impl FnOnce(&Canvas)) {
+    if !assets.light.get() {
+        return work(canvas);
+    }
+    let mut paint = Paint::default();
+    paint.set_color_filter(filter.or_else(grey));
+    let mut layer = SaveLayerRec::default().paint(&paint);
+    if let Some(room) = &room {
+        layer = layer.bounds(room);
+    }
+    let depth = canvas.save_layer(&layer);
+    assets.light.set(false);
+    work(canvas);
+    assets.light.set(true);
+    canvas.restore_to_count(depth);
+}
+
 pub fn draw(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
+    if assets.light.get() {
+        let room = Some(bounds(node, t, &Matrix::default()));
+        match blend_of(node) {
+            None if is_lit(assets, node) => {}
+            None => return shaded(canvas, assets, None, room, |c| draw(c, assets, node, t)),
+            Some(Blend::Multiply | Blend::ColorBurn | Blend::Darken) => {
+                // As much light goes as the picture gets darker.
+                let z = f32::from(NONE) / 255.0;
+                #[rustfmt::skip]
+                let m = [0.0,0.0,0.0,0.0,z, 0.0,0.0,0.0,0.0,z, 0.0,0.0,0.0,0.0,z, -0.2126,-0.7152,-0.0722,0.0,1.0];
+                return shaded(canvas, assets, Some(color_filters::matrix_row_major(&m, None)), room, |c| {
+                    c.clear(Color::WHITE);
+                    draw(c, assets, node, t);
+                });
+            }
+            Some(Blend::Color | Blend::Saturation | Blend::Hue) => {
+                // The picture gets other colours, so the light loses its own.
+                let mut paint = Paint::default();
+                paint.set_color_filter(grey()).set_blend_mode(BlendMode::Color);
+                let depth = canvas.save_layer(&SaveLayerRec::default().paint(&paint));
+                assets.light.set(false);
+                draw(canvas, assets, &Node { blend: None, ..node.clone() }, t);
+                assets.light.set(true);
+                canvas.restore_to_count(depth);
+                return;
+            }
+            Some(_) => return,
+        }
+    }
     let exposure = Exposure::of(node, t).filter(|_| assets.frame.get().is_none());
     if let Some(exposure) = exposure {
         assets.frame.set(Some(t));
@@ -857,9 +965,12 @@ fn layer(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
     if let (Some(d), Shape::Group { children }) = (&node.drop, &node.shape) {
         let content = all_of(children, t, is_exposed);
         if !content.is_empty() {
-            if let Some((image, area)) = cast(d, content, device_scale(canvas), |c| children.iter().for_each(|n| draw(c, assets, n, t))) {
-                put(canvas, &image, area);
-            }
+            shaded(canvas, assets, None, None, |canvas| {
+                if let Some((image, area)) = cast(d, content, device_scale(canvas), |c| children.iter().for_each(|n| draw(c, assets, n, t)))
+                {
+                    put(canvas, &image, area);
+                }
+            });
         }
     }
     if node.effects.is_empty() {
@@ -920,7 +1031,9 @@ fn uncovered(canvas: &Canvas, assets: &Assets, node: &Node, s: &State, t: f64) {
             keep.set_color_filter(luma_color_filter::new());
         }
         canvas.save_layer(&SaveLayerRec::default().bounds(room).paint(&keep));
+        let was = assets.light.replace(false);
         draw(canvas, assets, &mask.node, t);
+        assets.light.set(was);
     }
     canvas.restore_to_count(depth);
 }
@@ -1282,8 +1395,11 @@ fn resting(canvas: &Canvas, assets: &Assets, src: &str, r: Rect, shown: Rect, pa
 
 /// The frame of a video that shows at this moment.
 fn filmed(canvas: &Canvas, assets: &Assets, reel: &Reel, r: Rect, t: f64) {
-    let reels = assets.reels.borrow();
-    let Some(image) = reels.get(&reel_key(reel)) else { return };
+    let (reels, rests) = (assets.reels.borrow(), assets.rests.borrow());
+    let light = || rests.get(&reel_key(reel.light.as_deref().unwrap_or(reel)));
+    let Some(image) = Some(()).filter(|()| assets.light.get()).and_then(|()| light()).or_else(|| reels.get(&reel_key(reel))) else {
+        return;
+    };
     let m = canvas.local_to_device_as_3x3();
     // The picture is that of a whole frame, also while it is painted at several times.
     if let Some(view) = reel.view(assets.frame.get().unwrap_or(t), assets.fps) {
@@ -1394,7 +1510,7 @@ fn lay(canvas: &Canvas, assets: &Assets, pin: &Pin, reel: &Reel, r: Rect, t: f64
     };
     let Some(image) = rows::written([part.width(), part.height()], false, |y, row| reader.row(y, row, place)) else { return };
     let mut paint = Paint::default();
-    paint.set_blend_mode(blend_of(&pin.node).map_or(BlendMode::SrcOver, mode));
+    paint.set_blend_mode(blend_of(&pin.node).filter(|_| !assets.light.get()).map_or(BlendMode::SrcOver, mode));
     canvas.save();
     canvas.clip_rect(r, None, true);
     canvas.reset_matrix();
@@ -1408,7 +1524,9 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
         Shape::Group { children } => {
             for c in children {
                 match &c.shape {
-                    Shape::Image { src, outline: None } if node.clip.is_some() && c.is_static() && c.base == State::default() => {
+                    Shape::Image { src, outline: None }
+                        if !assets.light.get() && node.clip.is_some() && c.is_static() && c.base == State::default() =>
+                    {
                         picture(canvas, assets, src, Rect::from_xywh(c.x, c.y, c.w, c.h), r)
                     }
                     _ => draw(canvas, assets, c, t),
@@ -1520,7 +1638,11 @@ fn shape(canvas: &Canvas, assets: &Assets, node: &Node, t: f64) {
             None => picture(canvas, assets, src, r, r),
         },
         Shape::Video(reel) if reel.shows(t) => {
-            filmed(canvas, assets, reel, r, t);
+            if has_rest(assets, reel) {
+                filmed(canvas, assets, reel, r, t);
+            } else {
+                shaded(canvas, assets, None, Some(r), |canvas| filmed(canvas, assets, reel, r, t));
+            }
             node.pins.iter().for_each(|pin| lay(canvas, assets, pin, reel, r, t));
         }
         Shape::Video(_) => {}

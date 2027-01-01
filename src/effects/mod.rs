@@ -7,6 +7,7 @@ mod confetti;
 mod distort;
 mod drawn;
 mod glitch;
+pub(crate) mod light;
 pub(crate) mod motion;
 mod noise;
 pub(crate) mod rows;
