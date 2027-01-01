@@ -235,6 +235,8 @@ fn mcp() {
             "styles",
             "apply_style",
             "save_style",
+            "templates",
+            "save_template",
             "open",
             "notes",
             "answer_note",

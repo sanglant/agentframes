@@ -13,8 +13,10 @@ use agentframes::{agents, app, mcp, server, system};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 
-const USAGE: &str = "agentframes [folder] [--port N]          opens the film in this folder, or begins one there
-agentframes new <folder>
+const USAGE: &str = "agentframes [folder] [--port N] [--template NAME]   opens the film in this folder, or begins one there
+agentframes new <folder> [--template NAME]
+agentframes templates                        your templates: films from which others begin
+agentframes save-template <project> <name> [--about TEXT] [--scenes a,b] [--replace]
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
@@ -32,6 +34,7 @@ agentframes apply-style <project> <name>
 agentframes save-style <project> <name> [--about TEXT] [--output NAME] [--replace]
 agentframes listen <project> <file>
 agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]
+agentframes look <project> <video> --times 1,2.5 | --from S --to S [--every S] [--area x,y,w,h] -o FILE.jpg
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
 agentframes beats <project> <track> [--every 4] [--output NAME]
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow] [--output NAME]
@@ -40,7 +43,7 @@ agentframes effects [word]                   effects, transitions, masks, eases 
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
-agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png
+agentframes frame <project> [--output NAME|all] [--at 1,2.5 | --from S --to S [--every S]] --sheet FILE.png
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E] [--surround] [--hdr]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes notes <project> [--wait [--seconds N]]
@@ -49,7 +52,7 @@ agentframes note <project> --remove ID
 agentframes answer <project> <id> <text> [--open]
 agentframes open <project> [--port N]
 agentframes mcp [project]
-agentframes schema
+agentframes schema [part ...]                 how to write a film: all of it, or parts such as Motion
 Add --json for an answer that a program can read. `agentframes schema` explains how to write a film.
 
 For the engine's own film.json:
@@ -73,6 +76,8 @@ const COMMANDS: &[&str] = &[
     "styles",
     "apply-style",
     "save-style",
+    "templates",
+    "save-template",
     "listen",
     "look",
     "tighten",
@@ -190,15 +195,16 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     if ["effects", "schema", "get", "history", "help"].contains(&command) {
         system::end_quietly();
     }
-    let is_folder = command.is_empty() || command == "--port" || !COMMANDS.contains(&command) && Path::new(command).is_dir();
+    let is_folder =
+        command.is_empty() || command == "--port" || command == "--template" || !COMMANDS.contains(&command) && Path::new(command).is_dir();
     if is_folder {
         let first = (!command.is_empty()).then(|| command.to_string());
-        return begin(&Args::parse(first.into_iter().chain(rest), &["--port"])?).map(|()| true);
+        return begin(&Args::parse(first.into_iter().chain(rest), &["--port", "--template"])?).map(|()| true);
     }
     let known: &[&str] = match command {
         "edit" => &["--base"],
         "check" | "timeline" => &["--output"],
-        "frame" => &["--output", "--at", "-o", "--sheet"],
+        "frame" => &["--output", "--at", "--from", "--to", "--every", "-o", "--sheet"],
         "render" => &[
             "--output",
             "-o",
@@ -220,7 +226,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "note" => &["--scene", "--element", "--clip", "--at", "--to", "--remove"],
         "answer" => &["--open"],
         "open" => &["--port"],
-        "look" => &["--at", "--area", "-o"],
+        "look" => &["--at", "--times", "--from", "--to", "--every", "--area", "-o"],
         "tighten" => &["--pause"],
         "beats" => &["--every", "--output"],
         "velocity" => &["--track", "--slow", "--every", "--frames", "--output"],
@@ -228,8 +234,10 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "import" => &["--user"],
         "suggest" => &["--scene", "--at", "--role"],
         "save-style" => &["--about", "--output", "--replace"],
-        "new" | "get" | "assets" | "describe" | "settle" | "platforms" | "styles" | "skills" | "apply-style" | "listen" | "speech"
-        | "effects" | "mcp" | "schema" | "measure" => &[],
+        "new" => &["--template"],
+        "save-template" => &["--about", "--scenes", "--replace"],
+        "get" | "templates" | "assets" | "describe" | "settle" | "platforms" | "styles" | "skills" | "apply-style" | "listen"
+        | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -244,7 +252,8 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "frame" if is_film => return engine_frame(&args).map(|()| true).map_err(|e| anyhow!("{e:#}")),
         "measure" => return measure(&args).map(|()| true),
         "schema" => {
-            print!("{}", app::guide());
+            let parts: Vec<&str> = args.plain.iter().map(String::as_str).collect();
+            print!("{}", if parts.is_empty() { app::guide() } else { app::guide_to(&parts)? });
             return Ok(true);
         }
         "speech" => {
@@ -277,6 +286,16 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             }
             return Ok(true);
         }
+        "templates" => {
+            args.only(0)?;
+            let told = app::templates();
+            if args.json {
+                println!("{told:#}");
+            } else {
+                templates(&told);
+            }
+            return Ok(true);
+        }
         "platforms" => {
             args.only(0)?;
             let told = app::platforms();
@@ -299,12 +318,23 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let output = args.get("--output");
     args.only(match command {
         "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" | "apply-style"
-        | "save-style" => 2,
+        | "save-style" | "save-template" => 2,
         "describe" | "suggest" | "settle" | "skills" | "tighten" | "answer" | "velocity" => 3,
         _ => 1,
     })?;
     let told = match command {
-        "new" => app::create(dir)?,
+        "new" => app::create_from(dir, args.get("--template"))?,
+        "save-template" => {
+            let scenes: Vec<String> =
+                args.get("--scenes").into_iter().flat_map(|all| all.split(',')).map(|one| one.trim().into()).collect();
+            app::save_template(
+                dir,
+                args.nth(1, "the name of the template")?,
+                args.get("--about"),
+                &scenes,
+                args.get("--replace").is_some(),
+            )?
+        }
         "get" => app::get(dir, args.plain.get(1).map(String::as_str))?,
         "edit" => {
             let Some(base) = args.get("--base") else { return usage("--base is missing: the revision that `get` showed") };
@@ -348,6 +378,13 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             let (file, at) = (args.nth(1, "the file")?, args.number("--at")?.unwrap_or(0.0));
             let part = args.get("--area").map(|area| serde_json::from_str::<[f64; 4]>(&format!("[{area}]")));
             let Ok(part) = part.transpose() else { return usage("--area is x,y,w,h in shares of the picture, such as 0.3,0.2,0.1,0.1") };
+            let moments = app::Moments { times: times(&args, "--times")?.unwrap_or_default(), ..stretch(&args)? };
+            if moments.are_several() {
+                let Some(out) = args.get("-o") else { return usage("-o is missing: the picture to write") };
+                std::fs::write(out, app::looked_through(dir, file, &moments, part)?).with_context(|| out.to_string())?;
+                println!("{}", if args.json { json!({ "picture": out }).to_string() } else { out.into() });
+                return Ok(true);
+            }
             let (mut told, picture) = app::looked(dir, file, at, 1920, part)?;
             if let Some(out) = args.get("-o") {
                 std::fs::write(out, picture).with_context(|| out.to_string())?;
@@ -386,8 +423,10 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         }
         "timeline" => app::timeline(dir, output)?,
         "frame" => {
-            let read = |time: &str| time.trim().parse::<f64>().or_else(|_| usage(format!("\"{time}\" is not a time in seconds")));
-            let times = args.get("--at").map(|times| times.split(',').map(read).collect::<Result<Vec<_>>>()).transpose()?;
+            let times = match stretch(&args)? {
+                moments if moments.are_several() => app::times(dir, output.filter(|name| *name != "all"), &moments)?,
+                _ => times(&args, "--at")?,
+            };
             match (args.get("--sheet"), times) {
                 (Some(file), times) => app::sheet(dir, output, times.as_deref(), Path::new(file))?,
                 (None, Some(times)) => app::frames(dir, output, &times, &args.get("-o").map_or_else(|| dir.join("out"), PathBuf::from))?,
@@ -460,7 +499,13 @@ fn begin(args: &Args) -> Result<()> {
         let answer = system::command(program).arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         ensure!(answer.is_ok(), "{program} is missing; AgentFrames needs FFmpeg, for example `{INSTALL}");
     }
-    if !app::has_film(dir) {
+    if app::has_film(dir) {
+        ensure!(
+            args.get("--template").is_none(),
+            "there is a film in {} already; `agentframes new <folder> --template` begins another",
+            dir.display()
+        );
+    } else {
         let whole = system::full(dir).with_context(|| dir.display().to_string())?;
         if !app::is_empty(dir) {
             ensure!(
@@ -475,10 +520,20 @@ fn begin(args: &Args) -> Result<()> {
                 return Ok(());
             }
         }
-        app::begin(dir)?;
+        app::begin(dir, args.get("--template"))?;
         println!("A new film: script.json, template.json and assets/ in {}", whole.display());
     }
     server::serve(dir, args.number("--port")?)
+}
+
+/// Seconds after an option, such as `1,2.5`.
+fn times(args: &Args, option: &str) -> Result<Option<Vec<f64>>> {
+    let read = |time: &str| time.trim().parse::<f64>().or_else(|_| usage(format!("\"{time}\" is not a time in seconds")));
+    args.get(option).map(|times| times.split(',').map(read).collect()).transpose()
+}
+
+fn stretch(args: &Args) -> Result<app::Moments> {
+    Ok(app::Moments { from: args.number("--from")?, to: args.number("--to")?, every: args.number("--every")?, ..app::Moments::default() })
 }
 
 fn operations(file: &str) -> Result<Value> {
@@ -515,6 +570,7 @@ fn show(command: &str, told: &Value) {
             println!("Yours lie in {}", word(&told["folder"]));
         }
         "save-style" => println!("the style {} is in your library", word(&told["name"])),
+        "save-template" => println!("the template {} is in your library: {}", word(&told["name"]), word(&told["folder"])),
         "suggest" => println!("{} is {}", word(&told["id"]), word(&told["state"])),
         "notes" if told["waiting"] == true => println!("nothing was sent yet"),
         "notes" => print!("{}", agents::request(told, false)),
@@ -605,6 +661,16 @@ fn styles(told: &Value) {
         let colors: Vec<String> =
             style["colors"].as_object().into_iter().flatten().map(|(name, color)| format!("{name} {}", word(color))).collect();
         println!("{}: {}\n    {}", word(&style["name"]), word(about), colors.join(", "));
+    }
+    println!("They lie in {}", word(&told["folder"]));
+}
+
+fn templates(told: &Value) {
+    let word = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let all = |value: &Value| value.as_array().into_iter().flatten().map(word).collect::<Vec<_>>().join(", ");
+    for one in told["templates"].as_array().into_iter().flatten() {
+        let about = if one["trouble"].is_string() { &one["trouble"] } else { &one["about"] };
+        println!("{}: {}\n    {}; layouts {}", word(&one["name"]), word(about), all(&one["formats"]), all(&one["layouts"]));
     }
     println!("They lie in {}", word(&told["folder"]));
 }

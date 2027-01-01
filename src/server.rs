@@ -252,6 +252,12 @@ impl Editor {
             ("GET", "/api/effects") => app::effects(None),
             ("GET", "/api/platforms") => app::platforms(),
             ("GET", "/api/styles") => app::styles(),
+            ("GET", "/api/templates") => app::templates(),
+            ("POST", "/api/template") => {
+                let body = body()?;
+                let name = body["name"].as_str().context("`name` is missing")?;
+                app::save_template(dir, name, body["about"].as_str(), &[], body["replace"] == true)?
+            }
             ("GET", "/api/skills") => app::skills(dir, true)?,
             ("GET", "/api/skill") => app::skill(dir, word("name").context("`name` is missing")?, word("file"), true)?,
             ("POST", "/api/skill") => {

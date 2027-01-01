@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod app;
+pub mod brief;
 pub mod color;
 pub mod draw;
 pub mod ease;

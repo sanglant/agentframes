@@ -41,6 +41,19 @@ pub fn fault(name: &str) -> Option<String> {
     })
 }
 
+/// Whether the person can keep something here under this name, as a style or a template, on every system.
+pub(super) fn is_title(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 100 && !name.contains('/') && !name.starts_with('.') && system::is_name_in_windows(name)
+}
+
+/// The names of what the person keeps in a folder, in order. `of` tells the name of an entry that is such a thing.
+pub(super) fn titles(folder: &Path, of: impl Fn(String) -> Option<String>) -> Vec<String> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok());
+    let mut names: Vec<String> = entries.filter_map(of).collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
 /// Where the file is that a film names, in its own folder or in the library.
 pub fn path(dir: &Path, text: &str) -> Result<PathBuf> {
     let Some(name) = name(text) else { return Ok(dir.join(text)) };

@@ -41,9 +41,9 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
 7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do. `project/skills.rs` finds the skills that a film names, and asks the person about those that came with it.
 8. `project/library.rs` finds the person's own files for all films (`user:whoosh.mp3`), in `AGENTFRAMES_HOME` or beside the speech programs; `about.rs` reads what is written about a file in `<file>.md`, and `notes.rs` keeps what an agent suggests of them.
-   `styles.rs` keeps the look and sound of a film there for others.
+   `styles.rs` keeps the look and sound of a film there for others, `templates.rs` whole films from which others begin.
 9. `platform.rs` is the table of what TikTok, Reels and Shorts lay over a film; `project/standing.rs` tells where elements stand at a moment and finds those that would be covered.
-10. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
+10. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. `brief.rs` shortens what agents get over MCP, see `docs/knowledge/agents/answers.md`. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 
 What differs between Linux and Windows is in `system.rs` and its two files in `system/`: starting programs, paths, replacing files, processes, folders. Elsewhere stands at most a `cfg!(windows)` around a value or a line.
 

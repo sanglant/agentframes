@@ -229,6 +229,71 @@ fn ask(path: &Path, counts: bool) -> Result<Media> {
     Ok(media)
 }
 
+/// Which frame of a file shows at a second, and how to get exactly that one.
+pub struct Clock {
+    /// When each frame begins, where a rate does not tell it.
+    starts: Option<Arc<Vec<f64>>>,
+    fps: f64,
+    /// When the last picture is over. The sound may go on.
+    pub end: f64,
+}
+
+impl Clock {
+    pub fn of(path: &Path, media: &Media) -> Result<Clock> {
+        let fps = if media.fps > 0.0 { media.fps } else { 30.0 };
+        // MKV and WebM do not tell how long the pictures last.
+        if media.constant_fps && media.video_seconds > 0.0 && media.video_start.abs() * fps < 0.5 {
+            return Ok(Clock { starts: None, fps, end: media.video_seconds });
+        }
+        static KNOWN: crate::live::Kept<Arc<Vec<f64>>> = crate::live::Kept::new(16 << 20);
+        let starts = KNOWN.get(path, "", || {
+            let entries = ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0"];
+            let out = system::command("ffprobe").args(entries).arg(path).output().context("ffprobe")?;
+            ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+            let text = String::from_utf8_lossy(&out.stdout);
+            // A frame with a D is cut away at the start and never seen.
+            let frames = text.lines().filter_map(|line| line.split_once(',')).filter(|(_, flags)| !flags.contains('D'));
+            let mut starts: Vec<f64> = frames.filter_map(|(time, _)| time.parse().ok()).collect();
+            starts.sort_by(f64::total_cmp);
+            let first = starts.first().copied().unwrap_or(0.0);
+            starts.iter_mut().for_each(|time| *time += media.video_start - first);
+            let bytes = starts.len() * 8;
+            Ok((Arc::new(starts), bytes))
+        })?;
+        match starts.last() {
+            Some(last) => Ok(Clock { end: last + 1.0 / fps, starts: Some(starts), fps }),
+            None => Ok(Clock { starts: None, fps, end: media.seconds }),
+        }
+    }
+
+    /// The steps in which times are counted: frames, or milliseconds where frames have no rate.
+    pub fn rate(&self) -> f64 {
+        if self.starts.is_some() {
+            1000.0
+        } else {
+            self.fps
+        }
+    }
+
+    /// The number of the frame at this second. After the end it is the last one.
+    pub fn frame(&self, seconds: f64) -> usize {
+        match &self.starts {
+            // Times are often rounded to milliseconds.
+            Some(starts) => starts.partition_point(|start| *start <= seconds + 1e-3).saturating_sub(1),
+            None => ((seconds * self.fps).round().max(0.0) as usize).min(((self.end * self.fps).round() as usize).saturating_sub(1)),
+        }
+    }
+
+    /// The time to give to ffmpeg for a frame. It takes the first one that does not begin before it, so this lies between two.
+    pub fn seek(&self, frame: usize) -> f64 {
+        match &self.starts {
+            _ if frame == 0 => 0.0,
+            Some(starts) => ((starts[frame - 1] + starts[frame]) / 2.0).max(0.0),
+            None => (frame as f64 - 0.5) / self.fps,
+        }
+    }
+}
+
 /// How many pixels beside and below each other share a colour.
 pub fn shared(pix_fmt: &str) -> (usize, usize) {
     let is = |names: &[&str]| names.iter().any(|name| pix_fmt.contains(name));

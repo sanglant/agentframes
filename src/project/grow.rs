@@ -51,7 +51,7 @@ pub fn language(p: &Project, name: &str, from: Option<&str>) -> Result<Vec<Op>> 
 }
 
 /// The voice as a plan: its text, without the recording and what belongs to it.
-fn planned(voice: &Value) -> Value {
+pub(super) fn planned(voice: &Value) -> Value {
     let Some(text) = voice.get("text").or_else(|| voice.get("made_from")) else { return voice.clone() };
     let kept = ["lead", "tail"].into_iter().filter_map(|key| Some((key.to_string(), voice.get(key)?.clone())));
     Value::Object([("text".to_string(), text.clone())].into_iter().chain(kept).collect())

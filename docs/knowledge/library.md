@@ -1,5 +1,5 @@
 ---
-refs: ["src/project/library.rs", "src/project/about.rs", "src/project/notes.rs#Suggestion", "src/app.rs#settle_suggestion", "src/editor/library.js", "tests/library.rs"]
+refs: ["src/project/library.rs", "src/project/templates.rs", "src/project/about.rs", "src/project/notes.rs#Suggestion", "src/app.rs#settle_suggestion", "src/editor/library.js", "tests/library.rs"]
 tags: []
 ---
 
@@ -15,6 +15,10 @@ Scope: How a film uses files that do not lie in its folder, what is written abou
 - A missing effect is only a warning, so that a film renders on a computer without the bought sounds.
 - A suggestion is no note. An open note by the agent counts as a question to the person, and a note that is done disappears. That a suggestion was added is not stored: it counts while the film has the element or track that came of it, so undo needs to know nothing.
 - Names follow the rules of Windows on every system (`library::fault`), because the film can be opened there.
+
+- A template is a film in a folder and no format of its own, so everything that works on a film works on it. It is made and checked in a folder beside its place and then renamed, so a film with errors never replaces a good one. The one before goes to `templates/.before` and is never deleted by the program: people work in a template as in a film, and its history and files may be nowhere else.
+- A template takes only files that the film names and that lie in the film. Files of the library stay there, and one outside of both is refused, or the next film would miss it.
+- Elements with `from` or `to` and effects at a second are left out of a template: with other scenes they would lie over another moment.
 
 ## Gotchas
 

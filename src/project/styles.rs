@@ -25,18 +25,12 @@ pub fn folder() -> PathBuf {
 }
 
 fn file(name: &str) -> Result<PathBuf> {
-    let is_fine =
-        !name.trim().is_empty() && name.len() <= 100 && !name.contains('/') && system::is_name_in_windows(&format!("{name}.json"));
-    ensure!(is_fine && !name.starts_with('.'), "\"{name}\" cannot be the name of a style");
+    ensure!(library::is_title(name) && system::is_name_in_windows(&format!("{name}.json")), "\"{name}\" cannot be the name of a style");
     Ok(folder().join(format!("{name}.json")))
 }
 
 fn names() -> Vec<String> {
-    let entries = std::fs::read_dir(folder()).into_iter().flatten().flatten().filter_map(|entry| entry.file_name().into_string().ok());
-    let mut names: Vec<String> =
-        entries.filter_map(|name| name.strip_suffix(".json").map(String::from)).filter(|name| file(name).is_ok()).collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    names
+    library::titles(&folder(), |name| name.strip_suffix(".json").map(String::from).filter(|name| file(name).is_ok()))
 }
 
 pub fn read(name: &str) -> Result<Map<String, Value>> {

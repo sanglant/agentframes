@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::agents;
-use crate::app;
+use crate::app::{self, Moments};
+use crate::brief;
 use crate::platform;
 use crate::project::film::Export;
 use crate::project::history::Author;
@@ -21,12 +22,14 @@ use crate::system::{self, Ends, Group};
 
 /// Newest first. A client that asks for another one gets the first and decides.
 const VERSIONS: [&str; 4] = ["2025-06-18", "2025-03-26", "2024-11-05", "2025-11-25"];
-/// Wide enough to judge a picture, small enough for a model to take.
-const WIDTH: usize = 1280;
+/// Longer side of a picture of the film: enough to judge it, and a part can be asked for larger.
+const LONGEST: usize = 960;
+/// The same for a frame of a file, in which places are read from a scale.
+const MEASURED: usize = 1280;
 /// As many notes come with a picture. For more the agent can ask for a `frame`.
 const PICTURES: usize = 6;
 
-const INSTRUCTIONS: &str = "AgentFrames makes videos from two JSON files: a script (scenes, texts, clips, voice, music) and a template (colours, layouts, motion). Read `guide` once before you write or change a film. Then: `get` for the outline and its revision, `edit` with operations for that revision, `check` for problems, `frame` to look at the result, `render` for the MP4. A person may have the same film open in the editor and sees your changes at once; on a conflict read the value again and decide. They can also write notes to you there: `open` opens the editor, `notes` reads or waits for notes, `answer_note` answers them.";
+const INSTRUCTIONS: &str = "AgentFrames makes videos from two JSON files: a script (scenes, texts, clips, voice, music) and a template (colours, layouts, motion). Read `guide` once before you write or change a film; it names the parts to ask for when you need them. Then: `get` for the outline and its revision, `edit` with operations for that revision, which also tells what is wrong and with `show` how it looks, `frame` to look at more, `render` for the MP4. Answers are short and name what tells more; ask for several things in one call (`paths`, `topics`, `names`, `times`), not in several. `templates` are films of the person from which a new one can begin. Every tool takes `project`, the folder of the film; without it, it is the one the server was started with. A person may have the same film open in the editor and sees your changes at once; on a conflict read the value again and decide. They can also write notes to you there: `open` opens the editor, `notes` reads or waits for notes, `answer_note` answers them.";
 
 /// Everything that lasts longer than one message.
 #[derive(Default)]
@@ -35,6 +38,8 @@ struct Session {
     client: String,
     /// Waits for notes that have not been answered, by their message, and whether the client gave up.
     waits: BTreeMap<String, Arc<AtomicBool>>,
+    /// The findings that the agent has read, by film.
+    read: BTreeMap<PathBuf, Vec<Value>>,
     /// The editors that were opened from here, one for each film. They end with this process.
     editors: Vec<(Child, Group)>,
 }
@@ -99,7 +104,7 @@ impl Session {
             }
             _ => {}
         }
-        answer(project, message)
+        answer(project, message, &mut self.read)
     }
 
     /// Waits beside the other messages, because a person may take long to write.
@@ -184,8 +189,9 @@ fn with_pictures(dir: &Path, mut told: Value) -> Vec<Value> {
     let mut content = vec![text(&told)];
     for (time, output, ids) in moments.iter().take(PICTURES) {
         // A film with errors has no pictures; the notes are worth reading all the same.
-        if let Ok(picture) = app::picture(dir, *output, Some(*time), WIDTH) {
-            content.push(json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" }));
+        let moment = Moments { at: Some(*time), ..Moments::default() };
+        if let Ok(picture) = app::picture(dir, *output, &moment, LONGEST, None) {
+            content.push(image(&picture));
             content.push(text(&json!(format!("The picture above is {time} s of the film, for {}.", ids.join(", ")))));
         }
     }
@@ -193,7 +199,7 @@ fn with_pictures(dir: &Path, mut told: Value) -> Vec<Value> {
 }
 
 /// The answer to one message that needs nothing but itself.
-fn answer(project: Option<&Path>, message: &Value) -> Option<Value> {
+fn answer(project: Option<&Path>, message: &Value, read: &mut BTreeMap<PathBuf, Vec<Value>>) -> Option<Value> {
     let id = message.get("id")?;
     let method = message["method"].as_str()?;
     let params = &message["params"];
@@ -215,11 +221,15 @@ fn answer(project: Option<&Path>, message: &Value) -> Option<Value> {
             if !tools(true).iter().any(|tool| tool["name"] == name) {
                 return Some(problem(id, -32602, &format!("there is no tool \"{name}\"")));
             }
-            result(call(project, name, &params["arguments"]))
+            result(call(project, name, &params["arguments"], read))
         }
         _ => return Some(problem(id, -32601, &format!("there is no method \"{method}\""))),
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn image(jpeg: &[u8]) -> Value {
+    json!({ "type": "image", "data": base64(jpeg), "mimeType": "image/jpeg" })
 }
 
 fn text(told: &Value) -> Value {
@@ -227,12 +237,22 @@ fn text(told: &Value) -> Value {
 }
 
 fn tools(has_project: bool) -> Vec<Value> {
-    let folder = json!({ "type": "string", "description": "Folder of the film. Without it, the one the server was started with." });
+    // Said once in the instructions, and not with every tool.
+    let folder = json!({ "type": "string" });
+    let numbers = |description: &str| json!({ "type": "array", "items": { "type": "number" }, "description": description });
+    let names = |description: &str| json!({ "type": "array", "items": { "type": "string" }, "description": description });
+    let moments = |mut properties: Value| {
+        properties["times"] = numbers("Several seconds, shown in one picture, with `at` if that is given");
+        properties["from"] = json!({ "type": "number", "description": "With `to` and `every`: a stretch, shown in one picture" });
+        properties["to"] = json!({ "type": "number" });
+        properties["every"] = json!({ "type": "number", "description": "Seconds from one to the next, down to single frames; 12 moments without it, 64 at most" });
+        properties
+    };
     let output = json!({ "type": "string", "description": "Name of an output such as \"en-wide\"" });
     let tool = |name: &str, description: &str, properties: Value, required: &[&str], is_read_only: bool| {
         let mut properties = properties;
         let mut required: Vec<&str> = required.to_vec();
-        if !["guide", "effects", "platforms", "styles"].contains(&name) {
+        if !["guide", "effects", "platforms", "styles", "templates"].contains(&name) {
             properties["project"] = folder.clone();
             if !has_project || name == "new" {
                 required.push("project");
@@ -257,19 +277,32 @@ fn tools(has_project: bool) -> Vec<Value> {
         },
     });
     vec![
-        tool("guide", "How to write a film: both files, all elements, operations and findings. Read it before the first edit.", json!({}), &[], true),
-        tool("new", "Makes a small film to start from in a new or empty folder.", json!({}), &[], false),
+        tool(
+            "guide",
+            "How to write a film: what every film needs, and the names of the other parts. Read it before the first edit. With `topics`, those parts.",
+            json!({ "topics": names("Such as [\"Motion\", \"Transitions\"]; [\"all\"] is everything, which is long") }),
+            &[],
+            true,
+        ),
+        tool(
+            "new",
+            "Makes a film to start from in a new or empty folder: a small one, or with `template` one that looks like the person's others.",
+            json!({ "template": { "type": "string", "description": "As `templates` names it" } }),
+            &[],
+            false,
+        ),
         tool(
             "get",
-            "The outline of the film with its revision, scenes and times; or, with a path, one value in full.",
-            json!({ "path": { "type": "string", "description": "Such as script/scenes/intro" } }),
+            "The outline of the film with its revision, scenes and times; or, with a path or several, values in full.",
+            json!({ "path": { "type": "string", "description": "Such as script/scenes/intro" }, "paths": names("Several at once") }),
             &[],
             true,
         ),
         tool(
             "edit",
-            "Changes the film. Answers with the new revision and everything that is wrong with the film afterwards, or with a conflict if someone else changed the same values.",
-            json!({ "base": { "type": "string", "description": "The revision your operations were made for" }, "ops": ops }),
+            "Changes the film. Answers with the new revision, all errors, the warnings you have not read yet, and what the program added to your operations; or with a conflict if someone else changed the same values.",
+            json!({ "base": { "type": "string", "description": "The revision your operations were made for" }, "ops": ops,
+                "show": numbers("Seconds of the film to see afterwards, in one picture, instead of calling `frame`"), "output": output }),
             &["base", "ops"],
             false,
         ),
@@ -342,10 +375,10 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "look",
-            "A frame of a video or picture as it was recorded, with a scale of shares along its edges, and the boxes of the faces in it: what a `focus` that follows a face, a `box` around any other thing, and the `corners` of a surface for a `pin` are written from.",
-            json!({ "file": { "type": "string", "description": "Path in the film's folder, such as assets/talk.mp4" },
+            "With `times` or a stretch: these moments of a video file in one picture, to find your way in a recording or to go through a film that was rendered, such as out/en-wide.mp4. Else a frame of a video or picture as it was recorded, with a scale of shares along its edges, and the boxes of the faces in it: what a `focus` that follows a face, a `box` around any other thing, and the `corners` of a surface for a `pin` are written from.",
+            moments(json!({ "file": { "type": "string", "description": "Path in the film's folder, such as assets/talk.mp4" },
                 "at": { "type": "number", "description": "Second of the file; 0 without it" },
-                "area": { "type": "array", "items": { "type": "number" }, "description": "Only this part, enlarged and with a finer scale: [x, y, w, h] in shares of the picture. Look at each corner of a surface like this" } }),
+                "area": numbers("Only this part, enlarged and with a finer scale: [x, y, w, h] in shares of the picture. Look at each corner of a surface like this") })),
             &["file"],
             true,
         ),
@@ -393,15 +426,17 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "timeline",
-            "Everything over time in seconds of the film: scenes with their elements, clips and voices, the film's own elements, and sound.",
-            json!({ "output": output }),
+            "Everything over time in seconds of the film: scenes with their elements, clips and voices, the film's own elements, and sound, a line for each. With `scene`, one in full with all motion. What is not told is empty or false.",
+            json!({ "output": output, "scene": { "type": "string" } }),
             &[],
             true,
         ),
         tool(
             "frame",
-            "A picture of the film at a time in seconds, or one of every scene without a time.",
-            json!({ "output": output, "at": { "type": "number", "description": "Seconds from the start of the film" } }),
+            "The film at a time in seconds; or several moments in one picture, each with its second and frame, which costs as much as one or two: every scene without a time, `times`, or a stretch to see a motion or a cut frame by frame. Look at a detail with `area`.",
+            moments(json!({ "output": output, "at": { "type": "number", "description": "One moment, exactly as it will be exported" },
+                "area": numbers("Only this part, larger: [x, y, w, h] in shares of the picture"),
+                "size": { "type": "integer", "minimum": 64, "maximum": 1920, "description": "Longer side of the picture of one moment in pixels; 960 without it" } })),
             &[],
             true,
         ),
@@ -437,8 +472,8 @@ fn tools(has_project: bool) -> Vec<Value> {
         ),
         tool(
             "effects",
-            "Every effect, transition, mask, ease and blend mode that a film can use, with what each takes, its usual values and limits; or those that fit a word such as \"blur\" or \"noise\".",
-            json!({ "word": { "type": "string" } }),
+            "Every effect, transition, mask, ease and blend mode that a film can use, by name and what it is. With `names`, what these take, with usual values and limits; with `word`, the same of all that fit one such as \"blur\" or \"noise\".",
+            json!({ "names": names("Such as [\"glow\", \"crossfade\"]"), "word": { "type": "string" } }),
             &[],
             true,
         ),
@@ -469,6 +504,16 @@ fn tools(has_project: bool) -> Vec<Value> {
             "Keeps how this film looks and sounds in the person's library, for their other films. Only if they ask for it.",
             json!({ "name": { "type": "string" }, "about": { "type": "string", "description": "What it is like and for what films, in a sentence" }, "output": output,
                 "replace": { "type": "boolean", "description": "In place of the style of this name" } }),
+            &["name"],
+            false,
+        ),
+        tool("templates", "The person's templates: films from which `new` can begin, each with its layouts, formats and colours. Look here before you begin a film for a brand or a series.", json!({}), &[], true),
+        tool(
+            "save_template",
+            "Keeps this film as a template in the person's library: its look, layouts, logo and music, and some scenes as examples. Left out are the brief, notes, recorded voices, and what is timed to seconds of this film, which `left_out` names. Only if they ask for it.",
+            json!({ "name": { "type": "string" }, "about": { "type": "string", "description": "For what films it is, in a sentence" },
+                "scenes": names("Ids of the scenes that every new film begins with, such as its intro and outro; with their clips. Without it the first one of each layout, without clips"),
+                "replace": { "type": "boolean", "description": "In place of the template of this name, which is kept in the folder that `before` tells" } }),
             &["name"],
             false,
         ),
@@ -515,11 +560,24 @@ fn tools(has_project: bool) -> Vec<Value> {
     ]
 }
 
-fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Value>> {
+fn call(project: Option<&Path>, name: &str, arguments: &Value, read: &mut BTreeMap<PathBuf, Vec<Value>>) -> Result<Vec<Value>> {
     let word = |key: &str| arguments[key].as_str();
     match name {
-        "guide" => return Ok(vec![text(&json!(app::guide()))]),
-        "effects" => return Ok(vec![text(&app::effects(word("word")))]),
+        "guide" => {
+            let topics = listed(&arguments["topics"]);
+            let topics: Vec<&str> = topics.iter().map(String::as_str).collect();
+            let told = if topics.is_empty() { brief::first_guide(&app::guide()) } else { app::guide_to(&topics)? };
+            return Ok(vec![text(&json!(told))]);
+        }
+        "effects" => {
+            let told = match (listed(&arguments["names"]), word("word")) {
+                (names, _) if !names.is_empty() => brief::of_names(app::effects(None), &names)?,
+                (_, None) => brief::names(&app::effects(None)),
+                (_, word) => app::effects(word),
+            };
+            return Ok(vec![text(&told)]);
+        }
+        "templates" => return Ok(vec![text(&app::templates())]),
         "platforms" => return Ok(vec![text(&app::platforms())]),
         "styles" => return Ok(vec![text(&app::styles())]),
         _ => {}
@@ -527,8 +585,15 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
     let dir = folder(project, arguments)?;
     let output = word("output");
     let told = match name {
-        "new" => app::create(&dir)?,
-        "get" => app::get(&dir, word("path"))?,
+        "new" => app::create_from(&dir, word("template"))?,
+        "get" => match listed(&arguments["paths"]) {
+            paths if paths.is_empty() => app::get(&dir, word("path"))?,
+            paths => app::values(&dir, &paths.into_iter().chain(word("path").map(String::from)).collect::<Vec<_>>())?,
+        },
+        "save_template" => {
+            let name = word("name").context("`name` is missing")?;
+            app::save_template(&dir, name, word("about"), &listed(&arguments["scenes"]), arguments["replace"] == true)?
+        }
         "edit" => app::edit(&dir, word("base").context("`base` is missing")?, arguments["ops"].clone(), Author::Agent)?,
         "check" => app::check(&dir, output)?,
         "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?), arguments["user"] == true)?,
@@ -556,11 +621,12 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         }
         "listen" => app::listen(&dir, word("file").context("`file` is missing")?)?,
         "look" => {
-            let part = Some(&arguments["area"]).filter(|area| !area.is_null()).map(|area| serde_json::from_value::<[f64; 4]>(area.clone()));
-            let part = part.transpose().context("`area` is [x, y, w, h] in shares of the picture")?;
-            let at = arguments["at"].as_f64().unwrap_or(0.0);
-            let (told, picture) = app::looked(&dir, word("file").context("`file` is missing")?, at, WIDTH, part)?;
-            return Ok(vec![text(&told), json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" })]);
+            let (file, part, moments) = (word("file").context("`file` is missing")?, area(arguments)?, moments(arguments)?);
+            if moments.are_several() {
+                return Ok(vec![image(&app::looked_through(&dir, file, &moments, part)?)]);
+            }
+            let (told, picture) = app::looked(&dir, file, moments.at.unwrap_or(0.0), MEASURED, part)?;
+            return Ok(vec![text(&told), image(&picture)]);
         }
         "tighten" => {
             let (scene, clip) = (word("scene").context("`scene` is missing")?, word("clip").context("`clip` is missing")?);
@@ -579,10 +645,10 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         }
         "transcribe" => app::transcribe(&dir, app::spoken(word("file"), word("scene"))?, word("language"), word("with"), Author::Agent)?,
         "speech_programs" => app::programs(Some(&dir))?,
-        "timeline" => app::timeline(&dir, output)?,
+        "timeline" => brief::timeline(app::timeline(&dir, output)?, word("scene"))?,
         "frame" => {
-            let picture = app::picture(&dir, output, arguments["at"].as_f64(), WIDTH)?;
-            return Ok(vec![json!({ "type": "image", "data": base64(&picture), "mimeType": "image/jpeg" })]);
+            let longest = arguments["size"].as_u64().map_or(LONGEST, |size| size.clamp(64, 1920) as usize);
+            return Ok(vec![image(&app::picture(&dir, output, &moments(arguments)?, longest, area(arguments)?)?)]);
         }
         "render" => {
             let scale = arguments["scale"].as_u64().unwrap_or(1) as usize;
@@ -612,7 +678,39 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "remove_note" => app::remove_notes(&dir, &[word("id").context("`id` is missing")?.into()])?,
         _ => unreachable!("every tool is handled"),
     };
-    Ok(vec![text(&told)])
+    let read = read.entry(dir.clone()).or_default();
+    let told = if name == "check" { brief::check(told, read) } else { brief::change(told, &arguments["ops"], read) };
+    let mut content = vec![text(&told)];
+    if name == "edit" && !arguments["show"].is_null() {
+        let shown = Moments { times: numbers(&arguments["show"], "show")?, ..Moments::default() };
+        // The change is made, so a picture that fails must not look like a failed edit.
+        content.push(match app::picture(&dir, output, &shown, LONGEST, None) {
+            Ok(picture) => image(&picture),
+            Err(e) => text(&json!(format!("The change is made, but there is no picture: {e:#}"))),
+        });
+    }
+    Ok(content)
+}
+
+fn numbers(value: &Value, name: &str) -> Result<Vec<f64>> {
+    let all = if value.is_null() { Some(Vec::new()) } else { serde_json::from_value(value.clone()).ok() };
+    all.with_context(|| format!("`{name}` is a list of seconds, such as [1, 2.5]"))
+}
+
+fn moments(arguments: &Value) -> Result<Moments> {
+    let number = |key: &str| arguments[key].as_f64();
+    Ok(Moments {
+        at: number("at"),
+        times: numbers(&arguments["times"], "times")?,
+        from: number("from"),
+        to: number("to"),
+        every: number("every"),
+    })
+}
+
+fn area(arguments: &Value) -> Result<Option<[f64; 4]>> {
+    let area = Some(&arguments["area"]).filter(|area| !area.is_null()).map(|area| serde_json::from_value(area.clone()));
+    area.transpose().context("`area` is [x, y, w, h] in shares of the picture")
 }
 
 fn listed(value: &Value) -> Vec<String> {

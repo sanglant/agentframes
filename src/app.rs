@@ -10,6 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use skia_safe::{Matrix, Rect};
 
+use crate::brief;
 use crate::model::{Again, Blend, Ease, Turn, Tween};
 use crate::platform::{self, Platform};
 use crate::project::check::{Finding, Severity};
@@ -26,7 +27,7 @@ use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::standing::{self, laid, Laid};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, library, listen, media, review, skills, sound, styles, subtitles, surround, Project};
+use crate::project::{cutting, library, listen, media, review, skills, sound, styles, subtitles, surround, templates, Project};
 use crate::stencil;
 use crate::system;
 use crate::video;
@@ -37,6 +38,9 @@ const GUIDE: &str = include_str!("project/guide.md");
 pub const RECENT: usize = 50;
 const STARTER: [(&str, &str); 2] =
     [("script.json", include_str!("project/starter/script.json")), ("template.json", include_str!("project/starter/template.json"))];
+
+/// What git leaves out of a film.
+const UNTRACKED: &[u8] = b".agentframes/\nout/\n";
 
 fn open(dir: &Path) -> Result<Project> {
     Ok(history::read(dir)?.0)
@@ -86,8 +90,13 @@ pub fn failure(e: &anyhow::Error) -> Value {
 
 /// Makes a small film to start from in an empty or new folder.
 pub fn create(dir: &Path) -> Result<Value> {
+    create_from(dir, None)
+}
+
+/// The same from a template of the person's library.
+pub fn create_from(dir: &Path, template: Option<&str>) -> Result<Value> {
     ensure!(is_empty(dir), "{}: the folder is not empty", dir.display());
-    begin(dir)
+    begin(dir, template)
 }
 
 /// Whether nothing lies in a folder, apart from what git and other tools keep there.
@@ -100,17 +109,22 @@ pub fn has_film(dir: &Path) -> bool {
     dir.join("script.json").is_file() && dir.join("template.json").is_file()
 }
 
-/// Makes the small film in a folder that may hold other files, none of which it touches.
-pub fn begin(dir: &Path) -> Result<Value> {
+/// Makes the small film, or one from a template, in a folder that may hold other files, none of which it touches.
+pub fn begin(dir: &Path, template: Option<&str>) -> Result<Value> {
     for name in ["script.json", "template.json"] {
         ensure!(!dir.join(name).exists(), "{}: there is a {name} already", dir.display());
+    }
+    if let Some(name) = template {
+        templates::begin(name, dir)?;
+        if !dir.join(".gitignore").exists() {
+            std::fs::write(dir.join(".gitignore"), UNTRACKED).with_context(|| dir.display().to_string())?;
+        }
+        return get(dir, None);
     }
     std::fs::create_dir_all(dir.join("assets")).with_context(|| dir.display().to_string())?;
     let license = include_bytes!("../tests/fixtures/fonts/OFL.txt");
     let files = STARTER.iter().map(|(name, text)| (*name, text.as_bytes()));
-    for (name, content) in
-        files.chain([("assets/Jost.ttf", JOST), ("assets/Jost-OFL.txt", license), (".gitignore", b".agentframes/\nout/\n")])
-    {
+    for (name, content) in files.chain([("assets/Jost.ttf", JOST), ("assets/Jost-OFL.txt", license), (".gitignore", UNTRACKED)]) {
         let file = dir.join(name);
         if !file.exists() {
             std::fs::write(&file, content).with_context(|| file.display().to_string())?;
@@ -126,6 +140,13 @@ pub fn get(dir: &Path, path: Option<&str>) -> Result<Value> {
         Some(path) => Ok(json!({ "revision": p.revision(), "path": path, "value": p.value(path)? })),
         None => outline(&p),
     }
+}
+
+/// Several values of one revision.
+pub fn values(dir: &Path, paths: &[String]) -> Result<Value> {
+    let p = open(dir)?;
+    let values = paths.iter().map(|path| Ok((path.clone(), p.value(path)?))).collect::<Result<Map<_, _>>>()?;
+    Ok(json!({ "revision": p.revision(), "values": values }))
 }
 
 /// All of the film that the editor shows, of one revision.
@@ -333,20 +354,69 @@ pub fn sheet(dir: &Path, output: Option<&str>, times: Option<&[f64]>, png: &Path
     Ok(json!({ "revision": p.revision(), "output": names.join(", "), "file": png }))
 }
 
-/// The picture at a time, or the contact sheet, as a JPEG for a reader that takes no files.
-pub fn picture(dir: &Path, output: Option<&str>, time: Option<f64>, width: usize) -> Result<Vec<u8>> {
+/// Which moments somebody wants to see: one, these, or a stretch with a step.
+#[derive(Default, Clone)]
+pub struct Moments {
+    pub at: Option<f64>,
+    pub times: Vec<f64>,
+    pub from: Option<f64>,
+    pub to: Option<f64>,
+    /// Seconds from one to the next. Without it there are `SPREAD` of them.
+    pub every: Option<f64>,
+}
+
+/// How many moments of a stretch are shown unless a step is given.
+const SPREAD: usize = 12;
+
+impl Moments {
+    pub fn are_several(&self) -> bool {
+        !self.times.is_empty() || self.from.is_some() || self.to.is_some() || self.every.is_some()
+    }
+
+    /// The times on the frames of something that lasts this long; none if nothing was asked for.
+    pub fn times(&self, seconds: f64, fps: f64) -> Result<Option<Vec<f64>>> {
+        if !self.times.is_empty() {
+            return Ok(Some(self.at.into_iter().chain(self.times.iter().copied()).collect()));
+        }
+        if !self.are_several() {
+            return Ok(self.at.map(|at| vec![at]));
+        }
+        let fps = if fps > 0.0 { fps } else { 30.0 };
+        let (from, to) = (self.from.unwrap_or(0.0), self.to.unwrap_or(seconds).min(seconds));
+        ensure!(
+            from >= 0.0 && from < seconds && to >= from,
+            "`from` and `to` have to lie in the {seconds:.2} s that there are, `from` first"
+        );
+        let frame = |time: f64| (time * fps).round() as u64;
+        let (first, last) = (frame(from), frame(to).min(frame(seconds).saturating_sub(1)).max(frame(from)));
+        let step = match self.every {
+            Some(every) => {
+                ensure!(every > 0.0, "`every` is a number of seconds above 0");
+                (every * fps).max(1.0)
+            }
+            None => ((last - first) as f64 / (SPREAD - 1) as f64).max(1.0),
+        };
+        let count = ((last - first) as f64 / step + 1e-3) as usize + 1;
+        ensure!(
+            count <= film::MOMENTS,
+            "that would be {count} moments, and one picture shows {}; take a longer `every` or a shorter stretch",
+            film::MOMENTS
+        );
+        let all: Vec<u64> = (0..count).map(|i| first + (i as f64 * step).round() as u64).collect();
+        Ok(Some(all.into_iter().map(|n| n.min(last) as f64 / fps).collect()))
+    }
+}
+
+/// The picture at a time as a JPEG, with its longer side at most this long, for a reader that takes no files; or several moments in
+/// one, or the middle of every scene if none is asked for. Of an `area` (x, y, w, h in shares) only that is shown.
+pub fn picture(dir: &Path, output: Option<&str>, moments: &Moments, longest: usize, area: Option<[f64; 4]>) -> Result<Vec<u8>> {
     let p = open(dir)?;
     let output = film::output(&p, output)?;
-    let Some(time) = time else {
-        let folder = p.dir.join(".agentframes/cache/frames");
-        std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
-        let png = folder.join(format!("sheet-{}.png", std::process::id()));
-        let drawn =
-            film::sheet(&p, std::slice::from_ref(&output), None, &png).and_then(|()| std::fs::read(&png).context("the contact sheet"));
-        let _ = std::fs::remove_file(&png);
-        return film::jpeg(&drawn?, width);
-    };
-    film::picture(&p, &output, time, width)
+    let (seconds, fps) = lasts(&p, &output)?;
+    match moments.times(seconds, fps)?.as_deref() {
+        Some([time]) => film::picture(&p, &output, *time, longest, area),
+        times => film::film_moments(&p, &output, times, area),
+    }
 }
 
 /// How far a render is, in frames of all its outputs.
@@ -593,6 +663,16 @@ pub fn guide() -> String {
         .replace("{masks}", &listed(&crate::stencil::told()))
         .replace("{sounds}", &sounds.join("\n"))
         .replace("{blends}", &listed(&json!(Blend::ALL.map(|blend| json!({ "name": blend })))))
+}
+
+/// The titles of the parts of the guide.
+pub fn topics() -> Vec<String> {
+    brief::topics(&guide())
+}
+
+/// These parts of the guide.
+pub fn guide_to(topics: &[&str]) -> Result<String> {
+    brief::guide_to(&guide(), topics)
 }
 
 /// Every effect, transition, mask, ease and way to blend, or those whose names contain a word: what each does and takes.
@@ -1063,6 +1143,17 @@ pub fn apply_style(dir: &Path, name: &str, author: Author) -> Result<Value> {
 /// The operations of a style, to see and hear the film with it before anything is changed.
 pub fn try_style(dir: &Path, name: &str) -> Result<Value> {
     Ok(json!({ "ops": styles::ops(&open(dir)?, name, true)? }))
+}
+
+// ---------- Templates
+
+pub fn templates() -> Value {
+    json!({ "templates": templates::list(), "folder": templates::folder() })
+}
+
+/// Keeps the film as a template, from which others begin: with these scenes, or the first one of every layout.
+pub fn save_template(dir: &Path, name: &str, about: Option<&str>, scenes: &[String], may_replace: bool) -> Result<Value> {
+    templates::save(&open(dir)?, name.trim(), about, scenes, may_replace)
 }
 
 // ---------- Suggestions: files that an agent thinks would fit
@@ -1572,23 +1663,65 @@ pub fn look(dir: &Path, src: &str, seconds: f64) -> Result<Value> {
     let path = source(dir, src)?;
     let media = video::glance(&path)?;
     ensure!(media.w > 0, "\"{src}\" has no picture");
-    let faces = vision::faces_at(&path, &media, seconds)?;
+    let frame = frame_at(&path, &media, seconds)?;
+    let faces = vision::faces_at(&path, &media, frame.map_or(seconds, |(_, seek)| seek))?;
     let told: Vec<Value> = faces.iter().map(|[x, y, w, h, sure]| json!({ "box": [x, y, w, h], "sure": rounded(*sure) })).collect();
-    Ok(json!({ "src": src, "at": seconds, "size": [(media.w as f64 * media.sar).round(), media.h], "faces": told }))
+    Ok(
+        json!({ "src": src, "at": seconds, "frame": frame.map(|(n, _)| n), "size": [(media.w as f64 * media.sar).round(), media.h], "faces": told }),
+    )
+}
+
+/// The number of the frame that a video shows at a second, and where to seek for it. A picture has none.
+fn frame_at(path: &Path, media: &video::Media, seconds: f64) -> Result<Option<(usize, f64)>> {
+    if files::kind_of(path) != Some("video") {
+        return Ok(None);
+    }
+    let clock = video::Clock::of(path, media)?;
+    let end = media.seconds.max(clock.end);
+    ensure!(seconds <= end + 1e-3, "there is no picture at {seconds} s, the file lasts {end:.2} s");
+    let n = clock.frame(seconds);
+    Ok(Some((n, clock.seek(n))))
 }
 
 /// The same as a picture, with a scale at its edges. Of a part, given as x, y, width and height in shares, it shows only that.
-pub fn looked(dir: &Path, src: &str, seconds: f64, width: usize, part: Option<[f64; 4]>) -> Result<(Value, Vec<u8>)> {
+pub fn looked(dir: &Path, src: &str, seconds: f64, longest: usize, part: Option<[f64; 4]>) -> Result<(Value, Vec<u8>)> {
     let mut told = look(dir, src, seconds)?;
     let boxes: Vec<[f64; 4]> =
         told["faces"].as_array().into_iter().flatten().filter_map(|face| serde_json::from_value(face["box"].clone()).ok()).collect();
     if let Some(part) = part {
         told["area"] = json!(part);
     }
+    let [w, h] = [0, 1].map(|i| told["size"][i].as_f64().unwrap_or(1.0).max(1.0));
     // For a part all pixels of the recording count.
-    let width = if part.is_some() { 1920 } else { width };
-    let picture = film::measured(&thumb(dir, src, seconds, width)?, &boxes, part)?;
+    let width = if part.is_some() { 1920 } else { (longest as f64 * (w / h).min(1.0)).round() as usize };
+    let path = source(dir, src)?;
+    let seek = frame_at(&path, &video::glance(&path)?, seconds)?.map_or(seconds, |(_, seek)| seek);
+    let picture = film::measured(&files::thumb(&path, seek, width)?, &boxes, part)?;
     Ok((told, picture))
+}
+
+/// The times of these moments in an output of the film.
+pub fn times(dir: &Path, output: Option<&str>, moments: &Moments) -> Result<Option<Vec<f64>>> {
+    let p = open(dir)?;
+    let (seconds, fps) = lasts(&p, &film::output(&p, output)?)?;
+    moments.times(seconds, fps)
+}
+
+/// Seconds of an output, and its frames in each.
+fn lasts(p: &Project, output: &Output) -> Result<(f64, f64)> {
+    let (made, found) = film::compiled(p, output);
+    let film = &made.ok_or(Refused(found))?.film;
+    Ok((film.scenes.iter().map(|scene| scene.frames).sum::<usize>() as f64 / film.fps, film.fps))
+}
+
+/// Several moments of a video in one picture, such as of a recording or of a film that was rendered.
+pub fn looked_through(dir: &Path, src: &str, moments: &Moments, area: Option<[f64; 4]>) -> Result<Vec<u8>> {
+    let path = source(dir, src)?;
+    let media = video::glance(&path)?;
+    ensure!(files::kind_of(&path) == Some("video") && media.w > 0, "\"{src}\" is no video, so it has no moments");
+    let clock = video::Clock::of(&path, &media)?;
+    let times = moments.times(clock.end, clock.rate())?.context("which moments? `times`, or `from`, `to` and `every`")?;
+    film::file_moments(&path, &times, area)
 }
 
 pub fn peaks(dir: &Path, src: &str, count: usize) -> Result<Value> {

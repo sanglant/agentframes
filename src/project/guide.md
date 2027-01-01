@@ -4,12 +4,13 @@ A film is a folder with two JSON files. `script.json` says what the film tells: 
 
 ## The loop
 
-1. `new` makes a small film that renders. Or write both files yourself.
-2. `get` shows an outline with the `revision`, all scenes with their times, and the layouts with their element ids. `get` with a path shows one value in full.
-3. `edit` applies operations made for that revision. The answer has the new revision and all findings.
+1. `new` makes a small film that renders, with `template` (`--template`) one that looks like the person's others, see Templates. Or write both files yourself.
+2. `get` shows an outline with the `revision`, all scenes with their times, and the layouts with their element ids. `get` with a path shows one value in full, over MCP with `paths` several.
+3. `edit` applies operations made for that revision. The answer has the new revision and all findings; over MCP it leaves out warnings that you have read already and counts them as `known_warnings`, and `show` adds a picture of these seconds.
 4. `check` lists what is wrong. Errors stop a render; warnings do not.
    An answer with errors means that the change was made and the film cannot be rendered until they are corrected. `slipped` names what has a time of the film, such as an element of `script/elements` or an effect, and lies over another moment than before, because a scene got another length or place; `keep` is the time that puts it back.
-5. `frame` draws pictures at given times, `--sheet` one per scene, or the times of `--at` together in one picture. Look at them: a film without findings can still look bad.
+5. `frame` draws the film at a time. Several moments come in one picture, which costs you hardly more than one: every scene, chosen `times`, or a stretch with `from`, `to` and `every` (on the command line with `--sheet`). Each tells its second and its frame. Look at them: a film without findings can still look bad.
+   To judge a motion or a cut, take a stretch in steps of one or two frames, `every` 0.033 in a film with 30 a second; for a detail, one moment with `area`. `look` does the same with a video file: a recording before you cut it, or a rendered film such as `out/en-wide.mp4`.
 6. `render` writes `out/<output>.mp4`, beside it the spoken lines as `.srt` and the chapters as `.chapters.txt`. After a change it draws only what changed.
 
 A person may have the same film open in the editor. If someone changed a value after your revision, `edit` answers with a conflict and the present value: read it, decide, and send the edit again with the new revision. Do not write the files directly while the film is open elsewhere; such a change is recorded, but it cannot be checked first. They can also write to you there, see Notes.
@@ -17,8 +18,10 @@ A person may have the same film open in the editor. If someone changed a value a
 ## Commands
 
 ```
-agentframes [folder] [--port N]              opens the film of this folder in the editor, or begins one
-agentframes new <folder>
+agentframes [folder] [--port N] [--template NAME]  opens the film of this folder in the editor, or begins one
+agentframes new <folder> [--template NAME]
+agentframes templates                         the person's templates: films from which others begin
+agentframes save-template <project> <name> [--about TEXT] [--scenes a,b] [--replace]
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
@@ -36,6 +39,7 @@ agentframes apply-style <project> <name>      gives the film a style in one chan
 agentframes save-style <project> <name> [--about TEXT] [--output NAME] [--replace]
 agentframes listen <project> <file>           silence, main part, speech and beat of a sound
 agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]  a frame of a video, or a part of it, with a scale, and its faces
+agentframes look <project> <video> --times 1,2.5 | --from S --to S [--every S] -o FILE.jpg   moments of a video in one picture
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
 agentframes beats <project> <track> [--every 4] [--output NAME]       markers on the beat
 agentframes velocity <project> <scene> <clip or video> --track ID [--slow 0.4] [--every 1] [--frames sharp|blend|flow]  speed ramps on the beat
@@ -44,7 +48,7 @@ agentframes effects [word]                   effects, transitions, eases and ble
 agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--with tinyasr|whisper|kirinki]
 agentframes timeline <project> [--output NAME]  everything over time
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
-agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png      several times in one picture
+agentframes frame <project> [--output NAME|all] [--at 1,2.5 | --from S --to S [--every S]] --sheet FILE.png      several times in one picture
 agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes notes <project> [--wait [--seconds N]]                    what the person wants, or waits until they send it
@@ -53,7 +57,7 @@ agentframes note <project> <text> [--scene SCENE] [--element ID | --clip ID] [--
 agentframes note <project> --remove ID
 agentframes open <project> [--port N]        the editor in the browser
 agentframes mcp [project]                    the same actions as MCP tools
-agentframes schema                           this text
+agentframes schema [part ...]                this text, or parts of it such as Motion
 ```
 
 With `--json` the answer is one JSON value. Exit code 0 is done, 1 refused or errors found, 2 wrong usage. `--scale 2` renders 1920x1080 in 4K, `--fps 60` with more frames a second than the film's own: nothing moves in time, motion only gets smoother, and a recording gains only if it has the frames. Encoders: `x264-quick` (the usual one), `x264` (smaller files, slower), `vaapi` (only on Linux), `lossless`.
@@ -412,6 +416,12 @@ A film can name skills: texts that tell you how the person wants you to work, su
 ## Styles
 
 The person can keep how a film looks and sounds as a style and use it in others: `styles` lists them with what each is for. When you begin a film, look there first, and ask which one they want if several fit. `apply-style` copies its colours, fonts, text styles, presets, `rules`, `look`, `sound` and `master` into the film. What has the same name is replaced, the rest of the film stays; then look at every scene, because other colours and sizes may not fit. The film does not follow the style later. Save one only if the person asks.
+
+## Templates
+
+A template is a whole film in the person's library from which others begin, for a brand or a series that should always look alike: layouts, colours, fonts, motions, `rules`, sound, formats and languages, what lies over the whole film such as a logo, its music, and some scenes as examples. `templates` lists them. When you begin a film, look there first, and ask which one they want if several fit. Then `new` with `template`, fill the fields of its scenes, and add scenes with its layouts rather than new layouts. What a layout cannot show belongs into `overrides` of that scene, so that the film stays like the others.
+
+`save-template` makes one from a film; only if the person asks. It keeps the first scene of each layout without its clips, or the `scenes` you name with them, such as the intro and the outro. What belongs to one film alone is left out: the brief, notes, markers, recordings of voices (their texts stay as plans), elements with `from` or `to`, sounds at a second of the film, and in scenes without clips what was pinned to one. The answer names them as `left_out`: tell the person, for captions may be among them, and a new film then has to make its own. The new film is a copy and does not follow the template later. To change a template, open its folder like a film, where every change counts at once; or save over it with `replace`, which keeps its choice of scenes unless you name others. The one before is not deleted, `before` tells where it is. For a film that is there already, use a style.
 
 ## Notes
 

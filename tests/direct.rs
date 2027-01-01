@@ -43,7 +43,7 @@ fn the_same_frames_as_from_a_copy() {
     // Also where a chunk of the render begins.
     for n in [0, 1, 2, 49, 50, 51, 69, 70, 71, 99, 100, 101, 139, 140, 141, 208, 209] {
         let file = dir.join("one.jpg");
-        std::fs::write(&file, film::picture(&p, output, (n as f64 + 0.01) / 30.0, W).unwrap()).unwrap();
+        std::fs::write(&file, film::picture(&p, output, (n as f64 + 0.01) / 30.0, W, None).unwrap()).unwrap();
         let (copied, read) = (Picture::read(&file, (W, H)), &pictures[n]);
         let apart = copied.rgb.iter().zip(&read.rgb).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / copied.rgb.len() as f64;
         assert!(apart < 4.0, "frame {n} is {apart:.1} levels apart");

@@ -84,7 +84,7 @@ fn a_video_over_two_scenes() {
         &variant::outputs(&json!({"languages": ["en"], "outputs": ["en-wide"], "formats": [{"name": "wide", "w": 320, "h": 180}]}))
             .unwrap()[0];
     for rest in [json!({}), json!({"in": 1, "x": 0, "y": 0, "w": 320, "h": 180, "opacity": 0.5, "rotation": 180})] {
-        film::picture(&video(rest), output, 0.8, 320).unwrap();
+        film::picture(&video(rest), output, 0.8, 320, None).unwrap();
         assert_eq!(converted(&dir), 1);
     }
 }

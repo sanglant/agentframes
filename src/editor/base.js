@@ -78,7 +78,7 @@ const S = {
   /** The camera on the picture, `null` while all of it fits, and where the pointer is. */
   cam: null, over: null, space: null, isAlt: false,
   zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, w: 1000 },
-  assets: null, lacking: [], unusable: [], unlisted: 0, libraryAt: null, isOwnShelf: false, hearing: null, platforms: undefined, zonesOn: false, zonesOver: null, isOverZone: false, skills: undefined, skillOpen: null, skillSeen: null, styles: undefined, styleSaves: 0, newStyle: null, styleTried: null, trialSound: null, soundOfFilm: "speech", suggestions: [], imports: [], carry: null, isDropping: false,
+  assets: null, lacking: [], unusable: [], unlisted: 0, libraryAt: null, isOwnShelf: false, hearing: null, platforms: undefined, zonesOn: false, zonesOver: null, isOverZone: false, skills: undefined, skillOpen: null, skillSeen: null, styles: undefined, styleSaves: 0, newStyle: null, templates: undefined, newTemplate: null, styleTried: null, trialSound: null, soundOfFilm: "speech", suggestions: [], imports: [], carry: null, isDropping: false,
   drafts: new Map(), clash: null, busy: 0, own: new Set(), fresh: new Map(), blocked: new Set(),
   playing: false, wantPlay: false, loop: null, hold: false, previews: {}, playError: null,
   job: null, exportOf: "", scale: 1, exported: null, exportError: null, copied: false,

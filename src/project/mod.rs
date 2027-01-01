@@ -45,6 +45,7 @@ pub mod styles;
 pub mod subtitles;
 pub mod surround;
 pub mod synth;
+pub mod templates;
 mod text;
 pub mod tone;
 mod transition;

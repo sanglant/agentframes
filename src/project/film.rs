@@ -127,14 +127,18 @@ fn scene_at(p: &Project, output: &Output, seconds: f64) -> Result<(Film, f64)> {
     Ok((compiled.film, at))
 }
 
-/// The picture at this time as a JPEG, at most this wide: small enough to send.
-pub fn picture(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
+/// The picture at this time as a JPEG, or this part of it, with its longer side at most this long: small enough to send.
+pub fn picture(p: &Project, output: &Output, seconds: f64, longest: usize, part: Option<[f64; 4]>) -> Result<Vec<u8>> {
     let (film, at) = scene_at(p, output, seconds)?;
     let (w, h) = (film.width, film.height);
     let yuv = render::shot(&film, &p.dir, at)?;
     let info = ImageInfo::new((w as i32, h as i32), ColorType::BGRA8888, AlphaType::Opaque, None);
     let pixels = Data::new_copy(&to_rgb(&yuv, w, h));
-    smaller(images::raster_from_data(&info, pixels, w * 4).context("the picture cannot be drawn")?, width)
+    let image = images::raster_from_data(&info, pixels, w * 4).context("the picture cannot be drawn")?;
+    let own = part_of(&image, part)?;
+    // A small part is enlarged a little, and no more: there is nothing else to see in it.
+    let share = (longest as f32 / own.width().max(own.height())).min(if part.is_some() { 2.0 } else { 1.0 });
+    drawn(&image, own, share)
 }
 
 /// Like `picture`, but drawn at once in this width, for somebody who works on the film and waits for it. Of an `area` (x, y, w, h in
@@ -205,18 +209,27 @@ fn to_rgb(yuv: &[u8], w: usize, h: usize) -> Vec<u8> {
     pixels
 }
 
-/// A picture file as a JPEG, at most this wide.
-pub fn jpeg(file: &[u8], width: usize) -> Result<Vec<u8>> {
-    smaller(Image::from_encoded(Data::new_copy(file)).context("the picture cannot be read")?, width)
+/// A part of a picture as x, y, width and height in shares of it, or the whole.
+fn shares(part: Option<[f64; 4]>) -> Result<[f32; 4]> {
+    let [x, y, w, h] = part.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let is_inside = x >= 0.0 && y >= 0.0 && w >= 0.001 && h >= 0.001 && x + w <= 1.0 + 1e-6 && y + h <= 1.0 + 1e-6;
+    ensure!(is_inside, "the area is [x, y, w, h] in shares of the picture's width and height, and has to lie inside of it");
+    Ok([x, y, w, h].map(|n| n as f32))
 }
 
-fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
-    let share = (width as f32 / image.width() as f32).min(1.0);
-    let size = ((image.width() as f32 * share).round() as i32, (image.height() as f32 * share).round() as i32);
+fn part_of(image: &Image, part: Option<[f64; 4]>) -> Result<Rect> {
+    let ([x, y, w, h], wide, high) = (shares(part)?, image.width() as f32, image.height() as f32);
+    Ok(Rect::from_xywh(x * wide, y * high, w * wide, h * high))
+}
+
+/// A part of a picture as a JPEG, this many times as large.
+fn drawn(image: &Image, own: Rect, share: f32) -> Result<Vec<u8>> {
+    let size = ((own.width() * share).round().max(1.0) as i32, (own.height() * share).round().max(1.0) as i32);
     let mut surface = surfaces::raster_n32_premul(size).context("the picture is too large")?;
     let smooth = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
     let area = Rect::from_wh(size.0 as f32, size.1 as f32);
-    surface.canvas().draw_image_rect_with_sampling_options(image, None, area, smooth, &Paint::default());
+    let own = (&own, skia_safe::canvas::SrcRectConstraint::Strict);
+    surface.canvas().draw_image_rect_with_sampling_options(image, Some(own), area, smooth, &Paint::default());
     let data = surface.image_snapshot().encode(None, EncodedImageFormat::JPEG, 88).context("the picture cannot be written")?;
     Ok(data.as_bytes().to_vec())
 }
@@ -226,16 +239,8 @@ fn smaller(image: Image, width: usize) -> Result<Vec<u8>> {
 /// that, as large, with lines at finer steps.
 pub fn measured(picture: &[u8], areas: &[[f64; 4]], part: Option<[f64; 4]>) -> Result<Vec<u8>> {
     let image = Image::from_encoded(Data::new_copy(picture)).context("the picture cannot be read")?;
-    let [left, top, wide, high] = part.unwrap_or([0.0, 0.0, 1.0, 1.0]);
-    let is_inside = left >= 0.0 && top >= 0.0 && wide >= 0.001 && high >= 0.001 && left + wide <= 1.0 + 1e-6 && top + high <= 1.0 + 1e-6;
-    ensure!(is_inside, "the area is [x, y, w, h] in shares of the picture's width and height, and has to lie inside of it");
-    let [left, top, wide, high] = [left, top, wide, high].map(|n| n as f32);
-    let own = Rect::from_xywh(
-        left * image.width() as f32,
-        top * image.height() as f32,
-        wide * image.width() as f32,
-        high * image.height() as f32,
-    );
+    let own = part_of(&image, part)?;
+    let [left, top, wide, high] = shares(part)?;
     // As wide or as high as the whole one, whichever comes first.
     let k = (image.width() as f32 / own.width()).min(image.height() as f32 / own.height());
     let (w, h) = ((own.width() * k).round().max(1.0), (own.height() * k).round().max(1.0));
@@ -306,6 +311,131 @@ pub fn measured(picture: &[u8], areas: &[[f64; 4]], part: Option<[f64; 4]>) -> R
     Ok(data.as_bytes().to_vec())
 }
 
+/// The font and the paint of what is written below pictures.
+fn labels(size: f32) -> Result<(Font, Paint)> {
+    let face = FontMgr::new().new_from_data(Data::new_copy(JOST), None).context("the font of the labels")?;
+    let mut white = Paint::default();
+    white.set_color(Color::WHITE).set_anti_alias(true);
+    Ok((Font::new(face, size), white))
+}
+
+/// Longer side and number of pixels up to which models see a picture as it is; they make a larger one smaller, and it costs more.
+const SEEN: (f32, f32) = (1568.0, 1_150_000.0);
+/// As many moments fit into one picture and can still be told apart.
+pub const MOMENTS: usize = 64;
+/// As many are drawn at once; each may need an ffmpeg of its own.
+const AT_ONCE: usize = 4;
+
+/// Several moments in one picture, in the order of reading, each with its words below it. `shot` makes the JPEG of one that is so many
+/// pixels wide, and `shape` is the height of all over their width.
+fn moments(words: &[String], shape: f32, most: f32, shot: &(dyn Fn(usize, usize) -> Result<Vec<u8>> + Sync)) -> Result<Vec<u8>> {
+    let count = words.len();
+    ensure!((1..=MOMENTS).contains(&count), "one picture shows 1 to {MOMENTS} moments, not {count}; take fewer, or a longer `every`");
+    let (gap, label) = (6.0f32, 20.0f32);
+    let rows = |across: usize| count.div_ceil(across) as f32;
+    // As wide as it can be with so many beside each other.
+    let width = |across: usize| {
+        let (columns, rows) = (across as f32, rows(across));
+        let mut w = most.min((SEEN.0 - gap) / columns - gap).min(((SEEN.0 - gap) / rows - gap - label) / shape);
+        while w > 16.0 && (columns * (w + gap) + gap) * (rows * (w * shape + label + gap) + gap) > SEEN.1 {
+            w -= 1.0;
+        }
+        w.floor()
+    };
+    let across = (1..=count).max_by(|a, b| width(*a).total_cmp(&width(*b))).unwrap_or(1);
+    let w = width(across).max(16.0);
+    let h = (w * shape).round();
+    let size = ((across as f32 * (w + gap) + gap) as i32, (rows(across) * (h + label + gap) + gap) as i32);
+    let mut surface = surfaces::raster_n32_premul(size).context("the picture is too large")?;
+    let canvas = surface.canvas();
+    canvas.clear(Color::from_rgb(24, 26, 31));
+    let (font, white) = labels(14.0)?;
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let made = std::sync::Mutex::new(vec![None; count]);
+    std::thread::scope(|scope| {
+        for _ in 0..AT_ONCE.min(count) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= count {
+                    break;
+                }
+                let picture = shot(i, w as usize).map_err(|e| format!("{e:#}"));
+                let is_bad = picture.is_err();
+                made.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[i] = Some(picture);
+                if is_bad {
+                    next.store(count, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let made = made.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(Err(e)) = made.iter().flatten().find(|picture| picture.is_err()) {
+        bail!("{e}");
+    }
+    for (i, (picture, words)) in made.into_iter().zip(words).enumerate() {
+        let picture = picture.and_then(Result::ok).context("a moment was not drawn")?;
+        let image = Image::from_encoded(Data::new_copy(&picture)).context("the picture cannot be read")?;
+        let (x, y) = (gap + (i % across) as f32 * (w + gap), gap + (i / across) as f32 * (h + label + gap));
+        let smooth = SamplingOptions::new(skia_safe::FilterMode::Linear, skia_safe::MipmapMode::Linear);
+        canvas.draw_image_rect_with_sampling_options(image, None, Rect::from_xywh(x, y, w, h), smooth, &Paint::default());
+        // A narrow picture has room for the time only.
+        let words = if font.measure_str(words, None).0 <= w { words } else { words.split("  ").next().unwrap_or(words) };
+        canvas.draw_str(words, (x + 1.0, y + h + 15.0), &font, &white);
+    }
+    let data = surface.image_snapshot().encode(None, EncodedImageFormat::JPEG, 88).context("the picture cannot be written")?;
+    Ok(data.as_bytes().to_vec())
+}
+
+/// Several moments of a film in one picture, or the middle of every scene, drawn as the editor does it. Each tells its second, frame
+/// and scene.
+pub fn film_moments(p: &Project, output: &Output, times: Option<&[f64]>, part: Option<[f64; 4]>) -> Result<Vec<u8>> {
+    let (made, found) = compiled(p, output);
+    let Some(made) = made else { return Err(refused(found)) };
+    let (fps, w, h) = (made.film.fps, made.film.width as f32, made.film.height as f32);
+    let middles = || made.scenes.iter().map(|scene| (scene.first + scene.frames / 2) as f64 / fps).collect();
+    let times = times.map_or_else(middles, <[f64]>::to_vec);
+    let end = made.scenes.last().map_or(0, |last| last.first + last.frames) as f64 / fps;
+    if let Some(time) = times.iter().find(|time| !(0.0..=end + 1e-6).contains(*time)) {
+        bail!("{time} s is outside the film, which lasts {end:.2} s");
+    }
+    let words: Vec<String> = times
+        .iter()
+        .map(|time| {
+            // Its very end shows the last frame.
+            let n = ((time * fps).round() as usize).min(((end * fps).round() as usize).saturating_sub(1));
+            let scene = made.scenes.iter().rev().find(|scene| n >= scene.first).map_or("", |scene| &scene.id);
+            format!("{time:.2} s  #{n}  {scene}")
+        })
+        .collect();
+    let [x, y, wide, high] = shares(part)?;
+    let area = part.map(|_| [x * w, y * h, wide * w, high * h]);
+    moments(&words, high * h / (wide * w), wide * w * if part.is_some() { 2.0 } else { 1.0 }, &|i, width| {
+        quick(p, output, times[i], width, area, false)
+    })
+}
+
+/// Several moments of a video file in one picture, each with its second and frame.
+pub fn file_moments(path: &Path, times: &[f64], part: Option<[f64; 4]>) -> Result<Vec<u8>> {
+    let media = crate::video::glance(path)?;
+    let clock = crate::video::Clock::of(path, &media)?;
+    let end = media.seconds.max(clock.end);
+    if let Some(time) = times.iter().find(|time| !(0.0..=end + 1e-3).contains(*time)) {
+        bail!("{time} s is outside the file, which lasts {end:.2} s");
+    }
+    let frames: Vec<usize> = times.iter().map(|time| clock.frame(*time)).collect();
+    let words: Vec<String> = times.iter().zip(&frames).map(|(time, n)| format!("{time:.3} s  #{n}")).collect();
+    let (w, h) = ((media.w as f64 * media.sar) as f32, media.h as f32);
+    let [_, _, wide, high] = shares(part)?;
+    moments(&words, high * h / (wide * w), wide * w * if part.is_some() { 2.0 } else { 1.0 }, &|i, width| {
+        let picture = super::files::thumb(path, clock.seek(frames[i]), if part.is_some() { 1920 } else { width.next_multiple_of(2) })?;
+        let Some(part) = part else { return Ok(picture) };
+        let image = Image::from_encoded(Data::new_copy(&picture)).context("the picture cannot be read")?;
+        let own = part_of(&image, Some(part))?;
+        drawn(&image, own, width as f32 / own.width())
+    })
+}
+
 /// One picture per scene, at its middle, with its id and time.
 pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path) -> Result<()> {
     let mut shown: Vec<(&Output, f64, String)> = Vec::new();
@@ -332,10 +462,7 @@ pub fn sheet(p: &Project, outputs: &[Output], times: Option<&[f64]>, png: &Path)
     let mut surface = surfaces::raster_n32_premul(sheet).context("the contact sheet is too large")?;
     let canvas = surface.canvas();
     canvas.clear(Color::from_rgb(24, 26, 31));
-    let face = FontMgr::new().new_from_data(Data::new_copy(JOST), None).context("the font of the labels")?;
-    let font = Font::new(face, 20.0);
-    let mut white = Paint::default();
-    white.set_color(Color::WHITE).set_anti_alias(true);
+    let (font, white) = labels(20.0)?;
     let folder = p.dir.join(CACHE).join("frames");
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     let part = media::part_of(&folder.join("sheet"), ".png");

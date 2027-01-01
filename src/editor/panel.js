@@ -340,6 +340,7 @@ function viewStyles() {
   const { colors = {}, text = {}, fonts = {} } = S.film.template.tokens || {};
   return h("div", { class: "body" },
     viewMyStyles(),
+    viewTemplates(),
     h("p", { class: "soft" }, "What follows belongs to the whole film and changes every scene that uses it."),
     h("section", { key: "film-look" }, h("h3", { class: "title" }, "All videos"), viewLook(() => resolve("script/look").value, value => write("script/look", value), true)),
     viewFilmSound(),
