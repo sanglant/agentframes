@@ -22,6 +22,7 @@ Scope: How a film becomes an HDR one, and why it is drawn twice.
 
 - The last `scale` of a copy keeps the size: only then does ffmpeg spread over the pixels what gets lost from 10 to 8 bits (`media::copied`).
 - `scale` calls the matrix `bt2020`, the tags call it `bt2020nc`. Version 7 refuses the other name.
+- The tags have to stand before the input too (`Encoder::open`), or versions from 7 on write a file that does not say it is HDR.
 - HDR has no `zscale` in its way: it works out each channel alone, which makes strong colours wrong, and in 6.1.1 it hangs when it refuses a colour.
 - `exp2` and `log2` stand in `hdr.rs` once more, faster. Those in `rows.rs` must not change: their last digit is in every film.
 - x265 takes about 1 GB for a piece in 4K, more than twice as much as x264, so fewer pieces are made at once (`render::jobs_for`).

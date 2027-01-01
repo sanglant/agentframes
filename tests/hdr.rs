@@ -64,7 +64,10 @@ fn written(dir: &TempDir, name: &str, frames: &[u8], matrix: video::Matrix) {
     let places = video::middle("out", "yuv420p10le");
     let filter = format!("scale=flags=bicubic{places},format=yuv420p10le");
     let size = format!("{W}x{H}");
-    let mut args = vec!["-f", "rawvideo", "-pix_fmt", "yuv444p10le", "-s", &size, "-r", "30", "-i", raw.to_str().unwrap(), "-vf", &filter];
+    let mut args = vec!["-f", "rawvideo", "-pix_fmt", "yuv444p10le", "-s", &size, "-r", "30"];
+    // Newer versions write only what the input has said already.
+    args.extend(video::tags(matrix));
+    args.extend(["-i", raw.to_str().unwrap(), "-vf", &filter]);
     args.extend(["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error:qp=2", "-tag:v", "hvc1"]);
     args.extend(video::tags(matrix));
     ffmpeg(&[&args[..], &[out.to_str().unwrap()]].concat());
@@ -348,14 +351,14 @@ fn pq_looks_and_turned_clips() {
 }
 
 #[test]
-fn everybody_can_export_it_and_is_told_what_is_unclear() {
+fn everybody_can_export_it() {
     if !can() {
         return;
     }
     let dir = TempDir::new();
     clip(&dir, "sun.mp4");
     let element = json!([{ "id": "s", "kind": "clip", "x": 0, "y": 0, "w": W, "h": H }]);
-    film(&dir, element.clone(), json!([{ "id": "c", "slot": "s", "src": "sun.mp4" }]));
+    film(&dir, element, json!([{ "id": "c", "slot": "s", "src": "sun.mp4" }]));
     assert_eq!(app::get(dir.path(), None).unwrap()["outputs"][0]["hdr"], true);
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_agentframes"))
         .args(["render", dir.path().to_str().unwrap(), "--hdr", "--surround", "--json"])
@@ -366,8 +369,16 @@ fn everybody_can_export_it_and_is_told_what_is_unclear() {
     // The usual film lies beside it and is another one.
     app::render(dir.path(), None, None, &Export::default(), &|_| ()).unwrap();
     assert!(dir.join("out/en-wide.mp4").is_file() && dir.join("out/en-wide-hdr.mp4").is_file());
+}
 
-    // The same picture, but the file does not say what it is.
+#[test]
+fn a_clip_that_does_not_say_what_it_is() {
+    if !can() {
+        return;
+    }
+    let dir = TempDir::new();
+    clip(&dir, "sun.mp4");
+    let element = json!([{ "id": "s", "kind": "clip", "x": 0, "y": 0, "w": W, "h": H }]);
     let (from, to) = (dir.join("sun.mp4"), dir.join("dull.mp4"));
     let forget = "hevc_metadata=transfer_characteristics=2";
     let more = ["-color_trc", "unknown"];
