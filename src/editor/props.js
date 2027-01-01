@@ -72,15 +72,15 @@ function pasteLook(isMove) {
 
 const HEARD = [["", "Off"], ["plain", "As recorded"], ["speech", "Speech"], ["ambience", "Ambience"], ["background", "Background"]];
 const HEARD_ABOUT = { speech: "As loud as a voice; music goes down under it.", ambience: "Water, a market: heard, but below speech.", background: "Barely there." };
-const soundOf = value => value == null ? { role: "", volume: 0 } : typeof value === "number" ? { role: "plain", volume: value } : typeof value === "string" ? { role: value, volume: 0 } : { role: value.role ?? "plain", volume: value.volume ?? 0 };
-const soundFrom = (role, volume) => !role ? undefined : role === "plain" ? volume : volume ? { role, volume } : role;
+const soundOf = value => value == null ? { role: "", volume: 0 } : typeof value === "number" ? { role: "plain", volume: value } : typeof value === "string" ? { role: value, volume: 0 } : { role: value.role ?? "plain", volume: value.volume ?? 0, treat: value.treat };
+const soundFrom = (role, volume, treat) => !role ? undefined : treat ? { ...(role !== "plain" && { role }), volume, treat } : role === "plain" ? volume : volume ? { role, volume } : role;
 /** For drawing the wave: how loud it is about. */
 const loudness = value => { const { role, volume } = soundOf(value); return volume + ({ ambience: -9, background: -18 }[role] ?? 0); };
 function viewSound(key, get, make, src) {
-  const asset = assetOf(src), { role, volume } = soundOf(get()), set = value => act(() => make(value), "Change the sound");
+  const asset = assetOf(src), { role, volume, treat } = soundOf(get()), set = value => act(() => make(value), "Change the sound");
   if (asset && !asset.has_sound) return h("p", { key: "mute", class: "soft" }, "This file has no sound.");
-  return h("div", { key: "sound", class: "pair" }, choiceField("Sound", role, HEARD, value => set(soundFrom(value, volume))),
-    role && numberField("Volume", { path: `${key}#volume`, value: volume, look: () => soundOf(get()).volume, ops: value => make(soundFrom(soundOf(get()).role, value ?? 0)), unit: "dB", hint: "0", isOptional: true }), HEARD_ABOUT[role] && h("p", { class: "soft wide" }, HEARD_ABOUT[role]));
+  return h("div", { key: "sound", class: "pair" }, choiceField("Sound", role, HEARD, value => set(soundFrom(value, volume, treat))),
+    role && numberField("Volume", { path: `${key}#volume`, value: volume, look: () => soundOf(get()).volume, ops: value => make(soundFrom(soundOf(get()).role, value ?? 0, soundOf(get()).treat)), unit: "dB", hint: "0", isOptional: true }), HEARD_ABOUT[role] && h("p", { class: "soft wide" }, HEARD_ABOUT[role]));
 }
 
 // ---------- Colours of videos

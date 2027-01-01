@@ -396,7 +396,7 @@ fn full_script() {
     assert_eq!(script.fps, 30000.0 / 1001.0);
     let song = &script.audio[0];
     assert!(matches!(&song.at, TrackAt::Scene { scene, offset } if scene == "outro" && *offset == -0.5));
-    assert_eq!((song.r#in, song.out, song.volume, song.under, song.fade_in, song.fade_out), (1.9, None, 0.0, -10.0, 0.08, 0.8));
+    assert_eq!((song.r#in, song.out, song.volume, song.under, song.fade_in, song.fade_out), (1.9, None, 0.0, None, 0.08, 0.8));
     assert!(song.r#loop && !script.audio[1].r#loop);
     let scene = &script.scenes[0];
     assert!(matches!(scene.length, Length::Voice));

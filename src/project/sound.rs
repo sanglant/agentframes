@@ -8,15 +8,16 @@ use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 
-use super::check::{Finding, Severity};
+use super::check::{rounded, Finding, Severity};
 use super::compile::{Compiled, Paced};
-use super::format::{Master, Role, Script, SoundRole, Track, TrackAt};
+use super::format::{Level, Master, Role, Script, SoundDefaults, SoundRole, Track, TrackAt};
 use super::library;
 use super::listen::{self, heard};
 use super::media::{content_hash, each, part_of, CLIPS};
 use super::mixer::{self, taped, Around, Care, Line, Tape};
 pub use super::mixer::{Blocks, Rough, LONG};
 use super::pace::{self, Pitch, Speed};
+use super::tone::Treat;
 use super::{stretch, Project};
 use crate::system;
 use crate::video::{self, literal};
@@ -72,6 +73,10 @@ struct Piece {
     fade_in: f64,
     fade_out: f64,
     role: Part,
+    treat: Treat,
+    level: Level,
+    /// The second of the film at which it ends at the latest.
+    until: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,8 +95,14 @@ enum Part {
 /// The mix as a WAV file, by its path from the project folder, or none if the film is silent. Tracks that cannot be used give
 /// findings, which name no output.
 pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<String>, Vec<Finding>)> {
-    let (made, found) = mixed(p, script, compiled)?;
+    let (made, mut found) = mixed(p, script, compiled)?;
     let Some((name, blocks)) = made else { return Ok((None, found)) };
+    if let Some((lufs, master)) = blocks.lufs.zip(script.master).filter(|(lufs, master)| (lufs - master.lufs).abs() > 0.5) {
+        let message = format!("script/master: the film is at {lufs:.1} LUFS instead of {}, because its peaks are held", master.lufs);
+        let fix = "even it out with `compress` in `master`, or let it be quieter";
+        let finding = Finding::error("loudness-missed", "script/master", message, Some(fix.into()));
+        found.push(Finding { severity: Severity::Warning, ..finding });
+    }
     let file = p.dir.join(&name);
     if file.metadata().is_ok_and(|data| data.len() == blocks.size()) {
         system::touch(&file);
@@ -151,7 +162,8 @@ pub fn rough(p: &Project, script: &Script, compiled: &Compiled, second: f64) -> 
         let start = |piece: &Piece| (piece.at * RATE).round() as usize;
         let is_near = |piece: &Piece, more: f64| {
             let is_loop = matches!(piece.role, Part::Music { is_loop: true, .. });
-            piece.at < to + more && (is_loop || piece.at + piece.seconds > from - more)
+            let tail = piece.treat.room().map_or(0.0, |room| room.tail() as f64 / RATE);
+            piece.at < to + more && (is_loop || piece.at + piece.seconds + tail > from - more)
         };
         let heard: Vec<&Piece> = pieces.iter().filter(|piece| is_near(piece, 0.0) && start(piece) < total && piece.seconds > 0.0).collect();
         let lines = each(&heard, |piece| line(&dir, piece, start(piece), total, master, Care::Rough));
@@ -216,11 +228,15 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled, care: Care) -> (Vec
         fade_in: EDGE,
         fade_out: EDGE,
         role,
+        treat: Treat::default(),
+        level: Level::File,
+        until: f64::INFINITY,
     };
     for voice in &compiled.voices {
         let Some(audio) = voice.spoken.audio.clone() else { continue };
+        let own = script.scenes.iter().find(|scene| scene.id == voice.scene).and_then(|scene| Some(scene.voice.as_ref()?.treat));
         let piece = plain(audio, voice.spoken.from, voice.spoken.seconds, voice.at, 0.0, Part::Voice);
-        pieces.push(Piece { fade_in: 0.0, fade_out: 0.0, ..piece });
+        pieces.push(Piece { fade_in: 0.0, fade_out: 0.0, treat: own.unwrap_or_default().or(script.sound.speech), ..piece });
     }
     for sound in &compiled.sounds {
         // What is wrong with the file is told when the video itself is prepared.
@@ -234,7 +250,8 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled, care: Care) -> (Vec
             // Where only the scene changes, the sound goes on.
             let edge = |is_there: bool| if is_there { EDGE } else { 0.0 };
             let (fade_in, fade_out) = (sound.fades.0.unwrap_or(edge(sound.starts)), sound.fades.1.unwrap_or(edge(sound.ends)));
-            pieces.push(Piece { fade_in, fade_out, paced: sound.paced.clone(), ..piece });
+            let usual = sound.sound.role.map_or(Treat::default(), |role| script.sound.of(role));
+            pieces.push(Piece { fade_in, fade_out, paced: sound.paced.clone(), treat: sound.sound.treat.or(usual), ..piece });
         }
     }
     let scenes = p.script["scenes"].as_array();
@@ -247,18 +264,23 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled, care: Care) -> (Vec
         let warn = |code, message: String, fix: &str| {
             found.borrow_mut().push(Finding { severity: Severity::Warning, ..finding(code, message, fix) });
         };
-        let at = match &track.at {
-            TrackAt::Seconds(at) => *at,
-            TrackAt::Scene { scene, offset } => match compiled.scenes.iter().find(|time| time.id == *scene) {
-                Some(time) => time.first as f64 / script.fps + offset,
-                // The scene may only be missing from this output, and the track goes with it.
-                None if is_scene(scene) => continue,
-                None => {
+        // The scene may only be missing from this output, and the track goes with it.
+        let moment = |at: &TrackAt| match at {
+            TrackAt::Seconds(at) => Some(*at),
+            TrackAt::Scene { scene, offset } => {
+                let time = compiled.scenes.iter().find(|time| time.id == *scene);
+                if time.is_none() && !is_scene(scene) {
                     note("unknown-reference", format!("there is no scene \"{scene}\""), "use the id of a scene");
-                    continue;
                 }
-            },
+                time.map(|time| time.first as f64 / script.fps + offset)
+            }
         };
+        let Some(at) = moment(&track.at) else { continue };
+        let until = track.until.as_ref().and_then(moment).unwrap_or(f64::INFINITY);
+        if until <= at.max(0.0) {
+            note("out-of-range", format!("`until` is at {} s, but it begins at {} s", rounded(until), rounded(at)), "let it end later");
+            continue;
+        }
         let src = p.dir.join(&track.src);
         if !src.is_file() {
             let message = format!("there is no file \"{}\"", track.src);
@@ -280,7 +302,11 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled, care: Care) -> (Vec
         };
         let faults = faults(track, seconds);
         if faults.is_empty() {
-            let mut piece = piece(track, src, seconds, at);
+            let mut piece = piece(track, src, seconds, at, &script.sound);
+            piece.until = until;
+            if !track.r#loop {
+                piece.seconds = piece.seconds.min(until - piece.at);
+            }
             // An effect belongs to the scene in which it starts.
             let scene = compiled.scenes.iter().find(|time| at < (time.first + time.frames) as f64 / script.fps - 1e-6);
             let end = scene.map_or(f64::MAX, |time| (time.first + time.frames) as f64 / script.fps);
@@ -330,16 +356,22 @@ fn faults(track: &Track, seconds: f64) -> Vec<(String, &'static str)> {
     if track.fade_in < 0.0 || track.fade_out < 0.0 {
         faults.push(("a fade cannot be shorter than 0 s".into(), "set the fade to 0 or more"));
     }
-    if track.under > 0.0 {
+    if track.under.is_some_and(|under| under > 0.0) {
         faults.push(("`under` would make the music louder while someone speaks".into(), "set `under` to 0 or below"));
     }
     faults
 }
 
-fn piece(track: &Track, src: PathBuf, seconds: f64, at: f64) -> Piece {
-    let role = match track.role {
-        Role::Music => Part::Music { under: track.under, is_loop: track.r#loop },
-        Role::Effect => Part::Plain,
+/// Decibels by which music goes down while someone speaks, unless the film says otherwise.
+pub const UNDER: f64 = -10.0;
+
+fn piece(track: &Track, src: PathBuf, seconds: f64, at: f64, usual: &SoundDefaults) -> Piece {
+    let (role, treat) = match track.role {
+        Role::Music => {
+            let under = track.under.or(usual.under).unwrap_or(UNDER);
+            (Part::Music { under, is_loop: track.r#loop }, track.treat.or(usual.music))
+        }
+        Role::Effect => (Part::Plain, track.treat),
     };
     let out = track.out.unwrap_or(seconds).min(seconds);
     // What would play before the film starts is skipped.
@@ -350,7 +382,7 @@ fn piece(track: &Track, src: PathBuf, seconds: f64, at: f64) -> Piece {
     let from = pace::reaches(speed, track.r#in, skipped);
     let seconds = (pace::takes(speed, track.r#in, out) - skipped).max(0.0);
     let (volume, fade_in, fade_out) = (track.volume, track.fade_in, track.fade_out);
-    Piece { src, from, seconds, paced, at, volume, fade_in, fade_out, role }
+    Piece { src, from, seconds, paced, at, volume, fade_in, fade_out, role, treat, level: track.level, until: f64::INFINITY }
 }
 
 /// How many dB something goes down while someone speaks.
@@ -369,7 +401,8 @@ pub(super) fn amplitude(db: f64) -> f32 {
 /// A piece as the mixer takes it, in the room that is left for it.
 fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Master>, care: Care) -> Result<Line> {
     let hash = content_hash(&dir.join(CLIPS), &piece.src).with_context(|| piece.src.display().to_string())?;
-    let room = total - start;
+    let end = (piece.until * RATE).round().min(total as f64) as usize;
+    let room = end.saturating_sub(start);
     let tape = match &piece.paced {
         None => Tape::open(dir, &piece.src, &hash, (piece.from, piece.seconds), care)?,
         Some(Paced { speed, played, .. }) => {
@@ -378,8 +411,13 @@ fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Ma
         }
     };
     let tape = if let Part::Music { is_loop: true, .. } = piece.role { tape.looped(dir, room, care)? } else { tape.cut(room) };
+    let tape = match piece.treat.own() {
+        Some(treat) => tape.treated(dir, treat, care)?,
+        None => tape,
+    };
     // Without a master level nobody asked for other levels than those of the files.
     let level = match piece.role {
+        _ if piece.level == Level::Even => tape.evened(dir)?,
         _ if master.is_none() => 0.0,
         Part::Music { .. } => tape.loudness(dir, care)?.map_or(0.0, |lufs| MUSIC - lufs),
         Part::Clip(role) => {
@@ -396,7 +434,9 @@ fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Ma
     // The usual fade out is longer than many effects.
     let fades = [piece.fade_in, piece.fade_out].map(|seconds| ((seconds * RATE) as usize).min(tape.count() / 2));
     let (gain, under, is_voice) = (level + piece.volume, lowered(piece.role), piece.role == Part::Voice);
-    Ok(Line { tape, start, gain, fades, under, is_voice })
+    // Only music makes room for speech, and everything else would hide it less than it hides itself.
+    let under_tone = piece.treat.under_tone.filter(|_| matches!(piece.role, Part::Music { .. })).unwrap_or(0.0);
+    Ok(Line { tape, start, gain, fades, under, under_tone, room: piece.treat.room(), is_voice })
 }
 
 /// When someone speaks, for the music below it.

@@ -14,6 +14,7 @@ use super::pin::Pin;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
 use super::speech::Program;
 use super::synth::Score;
+use super::tone::{Room, RoomParts, Tone, ToneParts, Treat, TreatParts};
 use super::variant::{check_only, Names};
 use crate::model::{self, Amount, Blend, Ease, Fill, Font, Line, Linear, MaskBy, Prop, Radial, Shadow, Stencil, Stroke};
 use crate::{color, effects, passage, stencil};
@@ -32,7 +33,7 @@ macro_rules! loose {
     };
 }
 
-loose!(Length, Field, Cue, TrackAt, Size, Pad, Items, Anchor, Scalar, Keyframe, Sound, Look, Repeat, Stagger);
+loose!(Length, Field, Cue, TrackAt, Size, Pad, Items, Anchor, Scalar, Keyframe, Sound, Look, Repeat, Stagger, Treat, Tone, Room);
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +55,9 @@ pub struct Script {
     pub voice: Pads,
     #[serde(default)]
     pub audio: Vec<Track>,
+    /// How speech and music are treated unless one of them says otherwise.
+    #[serde(default)]
+    pub sound: SoundDefaults,
     /// `null` leaves the sum of all sound as it is.
     #[serde(default = "Master::standard")]
     pub master: Option<Master>,
@@ -103,17 +107,49 @@ impl Default for Pads {
     }
 }
 
-/// Loudness of the finished sound, in LUFS and dBTP.
+/// Loudness of the finished sound, in LUFS and dBTP, and what is done to all of it before.
 #[derive(Deserialize, Clone, Copy, Debug)]
 #[serde(deny_unknown_fields, default)]
 pub struct Master {
     pub lufs: f64,
     pub peak: f64,
+    pub tone: Option<Tone>,
+    /// 0 to 1.
+    pub compress: Option<f64>,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default)]
+#[serde(deny_unknown_fields, default)]
+pub struct SoundDefaults {
+    /// For voices, and for clips in which someone speaks.
+    pub speech: Treat,
+    pub music: Treat,
+    /// What a track of music has as its `under` unless it says so itself.
+    pub under: Option<f64>,
+}
+
+impl SoundDefaults {
+    pub fn of(&self, role: SoundRole) -> Treat {
+        if role == SoundRole::Speech {
+            self.speech
+        } else {
+            Treat::default()
+        }
+    }
+}
+
+/// How loud an effect is: as its file, or even with all others.
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    File,
+    Even,
 }
 
 impl Default for Master {
     fn default() -> Self {
-        Master { lufs: -14.0, peak: -1.0 }
+        Master { lufs: -14.0, peak: -1.0, tone: None, compress: None }
     }
 }
 
@@ -146,21 +182,24 @@ pub struct Track {
     /// In dB, as is `under`: how much the music drops while someone speaks.
     #[serde(default)]
     pub volume: f64,
-    #[serde(default = "under")]
-    pub under: f64,
+    #[serde(default)]
+    pub under: Option<f64>,
     #[serde(default = "fade_in")]
     pub fade_in: f64,
     #[serde(default = "fade_out")]
     pub fade_out: f64,
     #[serde(default)]
     pub r#loop: bool,
+    /// The moment of the film at which it ends, also if it would play again.
+    #[serde(default)]
+    pub until: Option<TrackAt>,
+    #[serde(default)]
+    pub level: Level,
+    #[serde(default)]
+    pub treat: Treat,
     /// Whether an effect may go on after the scene in which it starts; without an answer it does, and that is told.
     #[serde(default)]
     pub carry: Option<bool>,
-}
-
-fn under() -> f64 {
-    -10.0
 }
 
 fn fade_in() -> f64 {
@@ -252,12 +291,13 @@ impl Count {
 }
 
 /// The own sound of a clip or video: how loud, and what it is to the film.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Sound {
     /// In dB, on top of the level that its role gives it.
     pub volume: f64,
     /// Without a role it plays as it was recorded.
     pub role: Option<SoundRole>,
+    pub treat: Treat,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,29 +312,35 @@ pub enum SoundRole {
 }
 
 impl<'de> Loose<'de> for Sound {
-    const EXPECTS: &'static str = "a volume in dB, \"speech\", \"ambience\", \"background\" or {\"role\": one of them, \"volume\": dB}";
+    const EXPECTS: &'static str =
+        "a volume in dB, \"speech\", \"ambience\", \"background\" or {\"role\": one of them, \"volume\": dB, \"treat\": {…}}";
 
     fn number(n: f64) -> Option<Self> {
-        Some(Sound { volume: n, role: None })
+        Some(Sound { volume: n, ..Sound::default() })
     }
 
     fn text(s: &str) -> Option<Self> {
         let role = serde_json::from_value(json!(s)).ok()?;
-        Some(Sound { volume: 0.0, role: Some(role) })
+        Some(Sound { role: Some(role), ..Sound::default() })
     }
 
     fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let SoundParts { role, volume } = SoundParts::deserialize(d)?;
-        Ok(Sound { volume, role })
+        let SoundParts { role, volume, treat } = SoundParts::deserialize(d)?;
+        Ok(Sound { volume, role, treat })
     }
 }
 
 impl Serialize for Sound {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        match self.role {
-            None => s.serialize_f64(self.volume),
-            Some(role) => json!({ "role": role, "volume": self.volume }).serialize(s),
+        if self.role.is_none() && self.treat == Treat::default() {
+            return s.serialize_f64(self.volume);
         }
+        let mut told = json!({ "volume": self.volume });
+        self.role.iter().for_each(|role| told["role"] = json!(role));
+        if self.treat != Treat::default() {
+            told["treat"] = json!(self.treat);
+        }
+        told.serialize(s)
     }
 }
 
@@ -305,6 +351,8 @@ struct SoundParts {
     role: Option<SoundRole>,
     #[serde(default)]
     volume: f64,
+    #[serde(default)]
+    treat: Treat,
 }
 
 /// How the colours of footage are changed.
@@ -570,6 +618,8 @@ pub struct Voice {
     /// Caption lines corrected by hand.
     #[serde(default)]
     pub captions: Option<Vec<String>>,
+    #[serde(default)]
+    pub treat: Treat,
 }
 
 /// An element only this scene has, directly above the element `after`, or on top.
@@ -1743,6 +1793,10 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
         Count,
         Line,
         SoundParts,
+        SoundDefaults,
+        TreatParts,
+        ToneParts,
+        RoomParts,
         LookParts,
         ShotParts,
         OnParts,

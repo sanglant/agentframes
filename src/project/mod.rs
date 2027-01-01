@@ -42,6 +42,7 @@ mod stretch;
 pub mod subtitles;
 pub mod synth;
 mod text;
+pub mod tone;
 mod transition;
 pub mod variant;
 pub mod voice;

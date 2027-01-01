@@ -1176,8 +1176,9 @@ type Roughs = Mutex<VecDeque<(PathBuf, String, Arc<sound::Rough>)>>;
 static ROUGHS: Roughs = Mutex::new(VecDeque::new());
 
 /// The sound of the film to be heard at once from a second on, while `sound` still works. It begins at the second `from` of the film.
-pub fn sound_now(dir: &Path, output: Option<&str>, second: f64) -> Result<Value> {
-    let p = open(dir)?;
+/// `ops` are changes that are not kept, so that a slider can be heard while it moves.
+pub fn sound_now(dir: &Path, output: Option<&str>, second: f64, ops: Value) -> Result<Value> {
+    let p = drafted(dir, ops)?;
     let output = film::output(&p, output)?;
     let revision = p.revision();
     let key = blake3::hash(format!("{revision} {}", output.name).as_bytes()).to_hex()[..32].to_string();
@@ -1379,15 +1380,17 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
         .iter()
         .map(|track| {
             let seconds = video::glance(&p.dir.join(&track.src)).map(|media| media.seconds).ok();
-            let from = match &track.at {
+            let moment = |at: &TrackAt| match at {
                 TrackAt::Seconds(at) => Some(*at),
                 TrackAt::Scene { scene, offset } => {
                     compiled.scenes.iter().find(|time| time.id == *scene).map(|time| time.first as f64 / fps + offset)
                 }
             };
+            let from = moment(&track.at);
+            let last = track.until.as_ref().and_then(moment).unwrap_or(length).min(length);
             let used = track.out.or(seconds).map(|out| pace::takes(Speed::used(&track.speed), track.r#in, out).max(0.0));
             let paced = used.and_then(|used| pace::told(Speed::used(&track.speed), track.r#in, used));
-            let to = from.zip(used).map(|(from, used)| if track.r#loop { length } else { (from + used).min(length) });
+            let to = from.zip(used).map(|(from, used)| if track.r#loop { last } else { (from + used).min(last) });
             let role = if track.role == Role::Music { "music" } else { "effect" };
             json!({ "id": track.id, "role": role, "src": track.src, "synth": track.synth.is_some(), "from": from.map(rounded), "to": to.map(rounded), "in": track.r#in, "out": track.out,
                 "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }), "pace": paced })

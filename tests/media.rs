@@ -238,14 +238,17 @@ fn silent_clip() {
     let silent = job("mute.mp4", 0.0, 30, (160, 90));
     prepared(&dir, &silent, 30.0);
     assert_eq!(filled(&dir, &silent).1, []);
-    let loud = ClipJob { sound: Some(Sound { volume: -6.0, role: None }), ..silent };
+    let loud = ClipJob { sound: Some(Sound { volume: -6.0, ..Sound::default() }), ..silent };
     let finding = refused(&dir, &loud, "clip-without-sound");
     assert!(finding.message.contains("mute.mp4"), "{}", finding.message);
     // The picture is there all the same.
     assert!(filled(&dir, &loud).0.scenes[0].video.is_some());
     let talking = dir.join("talking.mp4");
     ffmpeg(&["-i", dir.join("mute.mp4").to_str().unwrap(), "-f", "lavfi", "-i", "sine=d=1", "-c:v", "copy", talking.to_str().unwrap()]);
-    assert_eq!(filled(&dir, &ClipJob { sound: Some(Sound { volume: -6.0, role: None }), ..job("talking.mp4", 0.0, 30, (320, 180)) }).1, []);
+    assert_eq!(
+        filled(&dir, &ClipJob { sound: Some(Sound { volume: -6.0, ..Sound::default() }), ..job("talking.mp4", 0.0, 30, (320, 180)) }).1,
+        []
+    );
 }
 
 #[test]

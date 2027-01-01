@@ -235,6 +235,7 @@ function viewElement(item) {
     canBePinned(item) && viewPinPart(item),
     viewEffects(item),
     kind === "video" && part("sound", "Sound", viewSound(`${base}/sound`, () => read(item, "sound"), value => writes(item, { sound: value }), src)),
+    kind === "video" && soundOf(read(item, "sound")).role && part("treat", "Tone and room", viewClipTreat(`${base}/sound`, () => read(item, "sound"), value => writes(item, { sound: value }), spanOf(item))),
     part("time", "Time", h("div", { class: "pair" }, elementNumber(item, "from", "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: from the beginning.` }), elementNumber(item, "to", "Ends at", { unit: "s", hint: String(+(now.stop - now.start).toFixed(2)), least: 0, isOptional: true, step: 0.1, title: `${unitOf}. Empty: until the end.` }),
         kind === "video" && elementNumber(item, "in", "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }))),
     part("motion", "Motion", [h("div", { key: "ways", class: "pair" }, motionFields(item, "in"), motionFields(item, "out")), hasParts(item) && h("button", { key: "parts", onclick: e => openEntrances(item, e.currentTarget.getBoundingClientRect()) }, icon("stagger"), hasParts(item) === "text" ? "Letters, words or lines…" : "One after the other…"), !S.anim && !pickedKeys().size && [viewMoveHint(item), viewPathShapes(item)], viewMoveList(item), viewCameraHint(item)]),
@@ -287,6 +288,7 @@ function viewClip(item) {
       asset?.has_sound && h("div", { key: "pauses", class: "acts" }, h("button", { title: "Finds where nobody speaks and takes it out", onclick: e => askPauses(item, e.currentTarget.getBoundingClientRect()) }, icon("split"), "Cut pauses…"))]),
     viewSpeed(item),
     part("sound", "Sound", viewSound(`${path}/sound`, () => resolve(`${path}/sound`).value, value => write(`${path}/sound`, value), clip.src)),
+    soundOf(resolve(`${path}/sound`).value).role && part("treat", "Tone and room", viewClipTreat(`${path}/sound`, () => resolve(`${path}/sound`).value, value => write(`${path}/sound`, value), bar)),
     part("look", "Look", viewLook(() => resolve(`${path}/look`).value, value => write(`${path}/look`, value))),
     viewSteer(steerOfClip(item, path, clip)),
     viewCutoutPart(steerOfClip(item, path, clip)),
@@ -300,7 +302,9 @@ function viewTrack(item) {
   const anchor = next => act(() => { const from = bar?.from ?? 0; return [{ op: "set", path: `${path}/at`, value: next ? { scene: next, offset: ms(from - (timesOf(next)?.start ?? 0)) } : ms(from) }]; }, "Change the start");
   return h("div", { key: barKey(item), class: "body tight" }, viewTitle("sound", item.id, `${role === "music" ? "Music" : "Effect"}, ${bar?.seconds ? lasting(bar.seconds) : "length unknown"}`, path),
     part("sound", "Sound", h("div", { class: "pair" }, plainNumber(`${path}/volume`, "Volume", { unit: "dB", hint: "0", isOptional: true }), choiceField("Role", role, [["music", "Music"], ["effect", "Effect"]], value => setAt(`${path}/role`, value, "Change the role")),
-      role === "music" && plainNumber(`${path}/under`, "While someone speaks", { unit: "dB", hint: "-10", isOptional: true }))),
+      role === "music" && plainNumber(`${path}/under`, "While someone speaks", { unit: "dB", hint: String(filmSound().under ?? -10), isOptional: true })),
+      role === "effect" && check("As loud as other effects", track.level === "even", isOn => setAt(`${path}/level`, isOn ? "even" : undefined, "Change the level"), "whatever its file is")),
+    part("treat", "Tone and room", viewTrackTreat(path, track, bar, role)),
     role === "music" && part("beats", "Beat", viewBeatPart(item, track, bar)),
     part("time", "Time", [h("div", { key: "numbers", class: "pair" }, isObject(start) ? plainNumber(`${path}/at/offset`, "After the scene starts", { unit: "s", hint: "0", isOptional: true, step: 0.1 }) : plainNumber(`${path}/at`, "Starts at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }),
         choiceField("Moves with", scene, [["", "The film"], ...scenes().map(scene => [scene.id, scene.id])], anchor),
@@ -317,6 +321,7 @@ function viewVoice(item) {
   return h("div", { key: barKey(item), class: "body tight" }, viewTitle("voice", "Voice", `Narration of scene ${item.scene}`),
     h("section", { key: "say" }, h("div", { class: "f" }, h("label", { for: "v-say" }, "What is said"), h("textarea", say.own), underField(`${base}/voice/text`, null, say.draft, "v-say")),
       viewVoiceStates(scene)),
+    voice.src && part("treat", "Tone and room", viewVoiceTreat(item.scene)),
     h("section", { key: "file" }, choiceField("Recording", voice.src, [["", "Not recorded yet"], ...sounds.map(asset => [asset.src, fileName(asset.src)])], value => value ? setVoice(item.scene, assetOf(value)) : act(() => ["src", "made_from", "timings"].filter(key => voice[key] !== undefined).map(key => ({ op: "remove", path: `${resolve(`${base}/voice`).path}/${key}` })), "Remove the recording"))),
     part("words", "Word times", viewSpeech(item)),
     h("section", { key: "pads" }, h("div", { class: "pair" }, plainNumber(`${base}/voice/lead`, "Silence before", { unit: "s", hint: String(pads.lead ?? 0.5), least: 0, isOptional: true, step: 0.1 }), plainNumber(`${base}/voice/tail`, "Silence after", { unit: "s", hint: String(pads.tail ?? 0.7), least: 0, isOptional: true, step: 0.1 })),
@@ -336,6 +341,7 @@ function viewStyles() {
   return h("div", { class: "body" },
     h("p", { class: "soft" }, "These belong to the template and change every scene that uses them."),
     h("section", { key: "film-look" }, h("h3", { class: "title" }, "All videos"), viewLook(() => resolve("script/look").value, value => write("script/look", value), true)),
+    viewFilmSound(),
     viewFilmBlur(),
     h("section", null, h("h3", { class: "title" }, "Colours"), Object.keys(colors).map(name => {
       const path = `template/tokens/colors/${name}`, spot = resolve(path), draft = S.drafts.get(spot.path), id = `c-${name}`, value = String(draft ? draft.raw : spot.value ?? "");

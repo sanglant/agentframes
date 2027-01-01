@@ -26,7 +26,7 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "treat.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
     "speed.js" "focus.js" "cutout.js" "pins.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
@@ -226,14 +226,19 @@ impl Editor {
             }
             ("GET", "/api/sound") => {
                 let mut told = match number("now") {
-                    Some(second) => app::sound_now(dir, word("output"), second)?,
+                    Some(second) => app::sound_now(dir, word("output"), second, json!([]))?,
                     None => match self.later(request, app::sound)? {
                         Some(told) => told,
                         None => return Ok(json_answer("200 OK", &json!({ "working": true }))),
                     },
                 };
-                let name = told["src"].as_str().and_then(|src| src.rsplit('/').next()).map(|name| format!("/films/sound/{name}"));
-                told["src"] = json!(name);
+                heard_at(&mut told);
+                told
+            }
+            ("POST", "/api/sound") => {
+                let body = body()?;
+                let mut told = app::sound_now(dir, body["output"].as_str(), body["now"].as_f64().unwrap_or(0.0), body["ops"].clone())?;
+                heard_at(&mut told);
                 told
             }
             ("GET", "/api/copies") => {
@@ -572,6 +577,12 @@ impl Editor {
             Found::Rough(rough, block) => rough.send(block, first, size, stream),
         }
     }
+}
+
+/// Puts the address of a sound in place of its name in the cache.
+fn heard_at(told: &mut Value) {
+    let name = told["src"].as_str().and_then(|src| src.rsplit('/').next()).map(|name| format!("/films/sound/{name}"));
+    told["src"] = json!(name);
 }
 
 fn names(ids: &[Value]) -> Vec<String> {

@@ -307,8 +307,31 @@ For a morph give an element the same id in both scenes, also in different layout
 - `at` is seconds of the film or `{"scene": "bye", "offset": 0.2}`, which moves with the scene. `in` and `out` are seconds of the file.
 - An effect needs `"fade_in": 0`, or the usual 0.08 s take the attack off a hit or a pop. End it with a short `fade_out`, such as 0.05.
 - An effect that goes on after its scene is told as `sound-over-cut`: `"carry": true` lets it, `"carry": false` ends it with the scene.
+- `until` ends a track at a moment of the film, of the same form as `at`, also one with `loop`: `"until": {"scene": "joke", "offset": 2.1}` stops the music before a punchline.
+- `"level": "even"` on an effect makes its loudest moment as loud as that of every other even effect, a little below speech, whatever its file is; `volume` comes on top. Use it for hits, pops and whooshes from different files.
 - `listen` tells where a file is silent, where the main part of music begins, and its beat. `beats` puts markers on the beat; begin scenes and clips there.
 - With a `master`, speech is brought to -15 LUFS and music to -20 before `volume`, and the whole film to the master's level.
+
+### Tone, evenness and room
+
+`treat` changes a sound beside its volume. A track, a `voice`, and the `sound` of a clip or video can have it, the last as `"sound": {"role": "speech", "treat": {…}}`:
+
+```json
+"treat": { "tone": "clear-voice", "compress": 0.3, "room": { "size": 0.4, "amount": 0.15 }, "width": 1.2, "pan": -0.2, "channels": "left" }
+```
+
+| Property | Meaning |
+|---|---|
+| `tone` | A light equalizer: `none`, `clear-voice`, `warm`, `deep`, `bright`, `phone`, or `{"low": 3, "mid": -2, "presence": 1, "high": 1, "low_cut": 30, "high_cut": 16000}` with -12 to 12 dB around 100, 1000, 3500 and above 8000 Hz. What lies below `low_cut` and above `high_cut` goes |
+| `compress` | 0 to 1: loud parts get quieter and quiet ones louder. 0.3 helps most speech |
+| `room` | How much of a room is heard around it, 0 to 1, or `{"size": 0.4, "amount": 0.15}`. Little goes a long way: 0.1 to 0.2 |
+| `width`, `pan` | 0 is the same on both sides, 1 as recorded, up to 2; from -1, left, to 1, right |
+| `channels` | `stereo`, `left` or `right` (only that side, on both: for a microphone on one side), `swap`, `mono` |
+| `under_tone` | Only for music: dB by which just the tones of speech go down while someone speaks, such as -8. The music keeps its bass, so `under` can be smaller |
+
+`sound` of the script has the usual values for a whole film: `{"speech": {"tone": "clear-voice", "compress": 0.3}, "music": {"under_tone": -8}, "under": -5}`. `speech` is for voices and for clips whose sound is `speech`, `under` for all music. What a sound says itself counts more; `"tone": "none"` and `"compress": 0` take the usual ones away. `master` takes `tone` and `compress` for everything together, and the film still has its loudness.
+
+A treated sound is brought to the same loudness as before, so more bass does not make it louder but fuller. You cannot hear what you wrote: say what you changed, and let the person judge with the button Listen.
 
 ### Sounds and music made here
 
@@ -527,6 +550,7 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `timings-missing` | Warning: captions and spoken cues are spread evenly over the audio; add `timings` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
 | `slow-start` | Warning: the file begins with silence or a long build-up; set `in` to the second it names |
+| `loudness-missed` | Warning: the peaks of the film keep it from getting as loud as `master` says. Give `master` some `compress`, or a lower `lufs` |
 | `sound-over-cut` | Warning: an effect is still heard in the next scene; set `carry` |
 | `shot-too-long`, `shot-too-short`, `too-many-effects` | Warning: outside the template's `rules` |
 | `chapters-unusable` | Warning: give the first scene a `chapter`, and have at least 3 of 10 s or more |

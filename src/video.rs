@@ -623,7 +623,7 @@ pub fn mix_audio(film: &Film, base: &Path, out: &Path) -> Result<()> {
         graph += &format!("{inputs}amix=inputs={}:normalize=0,apad,atrim=end={seconds}", film.audio.len());
     }
     let part = part_of(out, ".m4a");
-    c.args(["-filter_complex", &graph, "-c:a", "aac", "-b:a", "192k"]).arg(&part);
+    c.args(["-filter_complex", &graph, "-c:a", "aac", "-b:a", "320k"]).arg(&part);
     run(c, "audio mix").inspect_err(|_| drop(std::fs::remove_file(&part)))?;
     system::settle(&part, out)?;
     Ok(())
