@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use agentframes::project::film::Export;
 use agentframes::project::history::Author;
+use agentframes::project::library;
 use agentframes::project::notes::By;
 use agentframes::render::{self, RenderOptions};
 use agentframes::{agents, app, mcp, server, system};
@@ -17,10 +18,13 @@ agentframes new <folder>
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
-agentframes import <project> <file>
+agentframes import <project> <file> [--user]   into the film's assets, or into your library for all films
 agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
 agentframes assets <project>
+agentframes describe <project> <file> [text|-]
+agentframes suggest <project> <file> <why> [--scene SCENE] [--at SECONDS] [--role effect|music]
+agentframes settle <project> <id> add|dismiss|wait
 agentframes listen <project> <file>
 agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
@@ -57,6 +61,9 @@ const COMMANDS: &[&str] = &[
     "add-language",
     "add-format",
     "assets",
+    "describe",
+    "suggest",
+    "settle",
     "listen",
     "look",
     "tighten",
@@ -83,7 +90,7 @@ const COMMANDS: &[&str] = &[
 const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` and then a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
-const FLAGS: &[&str] = &["--wait", "--open"];
+const FLAGS: &[&str] = &["--wait", "--open", "--user"];
 
 /// Used wrongly, as opposed to refused.
 #[derive(Debug)]
@@ -160,7 +167,7 @@ fn main() {
             if json && !is_usage {
                 println!("{:#}", app::failure(&e));
             } else {
-                eprintln!("error: {e:#}");
+                eprintln!("error: {}", library::shown(&format!("{e:#}")));
             }
             std::process::exit(if is_usage { 2 } else { 1 });
         }
@@ -195,7 +202,9 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "beats" => &["--every", "--output"],
         "velocity" => &["--track", "--slow", "--every", "--frames", "--output"],
         "transcribe" => &["--scene", "--language", "--with"],
-        "new" | "get" | "import" | "assets" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
+        "import" => &["--user"],
+        "suggest" => &["--scene", "--at", "--role"],
+        "new" | "get" | "assets" | "describe" | "settle" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -245,7 +254,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let output = args.get("--output");
     args.only(match command {
         "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" => 2,
-        "tighten" | "answer" | "velocity" => 3,
+        "describe" | "suggest" | "settle" | "tighten" | "answer" | "velocity" => 3,
         _ => 1,
     })?;
     let told = match command {
@@ -256,8 +265,28 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             app::edit(dir, base, operations(args.nth(1, "the file with the operations, or -")?)?, Author::Agent)?
         }
         "check" => app::check(dir, output)?,
-        "import" => app::import(dir, Path::new(args.nth(1, "the file")?))?,
+        "import" => app::import(dir, Path::new(args.nth(1, "the file")?), args.get("--user").is_some())?,
         "assets" => app::assets(dir)?,
+        "describe" => {
+            let text = match args.plain.get(2).map(String::as_str) {
+                Some("-") => {
+                    let mut text = String::new();
+                    std::io::stdin().read_to_string(&mut text).context("the description")?;
+                    Some(text)
+                }
+                text => text.map(String::from),
+            };
+            app::describe(dir, args.nth(1, "the file")?, text.as_deref())?
+        }
+        "suggest" => {
+            let mut what = json!({ "src": args.nth(1, "the file")?, "text": args.nth(2, "the reason")? });
+            for (option, key) in [("--scene", "scene"), ("--role", "role")] {
+                args.get(option).into_iter().for_each(|value| what[key] = json!(value));
+            }
+            args.number::<f64>("--at")?.into_iter().for_each(|at| what["from"] = json!(at));
+            app::suggest(dir, &what)?
+        }
+        "settle" => app::settle_suggestion(dir, args.nth(1, "the id")?, args.nth(2, "add, dismiss or wait")?, Author::Agent)?,
         "listen" => app::listen(dir, args.nth(1, "the file")?)?,
         "look" => {
             let (file, at) = (args.nth(1, "the file")?, args.number("--at")?.unwrap_or(0.0));
@@ -410,6 +439,8 @@ fn show(command: &str, told: &Value) {
         "new" => println!("{} is ready. Look at it with `agentframes open`, or change it with `agentframes edit`.", word(&told["dir"])),
         "edit" | "add-language" | "add-format" => println!("revision {}", word(&told["revision"])),
         "import" => println!("{}", word(&told["src"])),
+        "describe" => println!("{}", told["text"].as_str().unwrap_or("there is no description yet").trim_end()),
+        "suggest" => println!("{} is {}", word(&told["id"]), word(&told["state"])),
         "notes" if told["waiting"] == true => println!("nothing was sent yet"),
         "notes" => print!("{}", agents::request(told, false)),
         "note" if told.get("removed").is_some() => println!("removed"),

@@ -78,7 +78,7 @@ const S = {
   /** The camera on the picture, `null` while all of it fits, and where the pointer is. */
   cam: null, over: null, space: null, isAlt: false,
   zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, w: 1000 },
-  assets: null, imports: [], carry: null, isDropping: false,
+  assets: null, lacking: [], unusable: [], libraryAt: null, isOwnShelf: false, hearing: null, suggestions: [], imports: [], carry: null, isDropping: false,
   drafts: new Map(), clash: null, busy: 0, own: new Set(), fresh: new Map(), blocked: new Set(),
   playing: false, wantPlay: false, loop: null, hold: false, previews: {}, playError: null,
   job: null, exportOf: "", scale: 1, exported: null, exportError: null, copied: false,
@@ -104,7 +104,7 @@ const quoted = (text, longest = 60) => `“${text.length > longest ? text.slice(
 const clamp = (value, least, most) => Math.min(Math.max(value, least), Math.max(least, most));
 const ms = seconds => Math.round(seconds * 1000) / 1000;
 const px = value => Math.round(value * 10) / 10;
-const fileName = src => String(src ?? "").split("/").pop();
+const fileName = src => String(src ?? "").replace(/^user:/, "").split("/").pop();
 /** A path of this computer, which has `\\` on Windows and is otherwise compared and cut as text. */
 const slashed = path => /^([A-Za-z]:|\\\\)/.test(path ?? "") ? path.replaceAll("\\", "/") : path;
 const nameOf = name => name[0].toUpperCase() + name.slice(1).replace(/[_-]/g, " ");

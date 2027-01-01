@@ -1,5 +1,6 @@
 use serde::Serialize;
 
+use super::library;
 use super::read::suggestion;
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,7 @@ impl Finding {
         let after = |keys: &[&str]| path.split('/').skip_while(|step| !keys.contains(step)).nth(1).map(String::from);
         let scene = if path.starts_with("script/") { after(&["scenes"]) } else { None };
         let element = after(&["elements", "overrides"]);
+        let message = library::shown(&message);
         Finding { code, severity: Severity::Error, path: path.into(), outputs: Vec::new(), scene, element, time: None, message, fix }
     }
 }

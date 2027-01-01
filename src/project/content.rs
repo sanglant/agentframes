@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use super::check::{Finding, Severity, Site};
 use super::format::{Case, Element, Extra, Field, Items, Kind, Overrides, Scene, TextStyle};
 use super::layout::Context;
+use super::library;
 use super::lines::{cleaned, Broken};
 use super::voice;
 use crate::model::{Amount, Fill, Span};
@@ -190,6 +191,16 @@ impl<'a> Builder<'a> {
             Kind::Image | Kind::Svg | Kind::Video => {
                 if let Some(field) = &element.field {
                     element.src = Some(self.field(field, &id, around)?.to_string());
+                }
+                // Here and not earlier: states, overrides and fields can all name a file.
+                if let Some(src) = &mut element.src {
+                    match library::placed(src) {
+                        Ok(path) => *src = path,
+                        Err(e) => {
+                            self.note("invalid-value", Some(&id), format!("{e:#}"), "correct the name".into());
+                            return None;
+                        }
+                    }
                 }
             }
             Kind::Repeat => children = self.repeated(&element, &id, around),

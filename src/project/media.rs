@@ -17,6 +17,7 @@ use super::compile::{ClipJob, Compiled, Grade, Paced};
 use super::cutout::{Cutout, Subject};
 use super::focus::{On, Steer};
 use super::format::Look;
+use super::library;
 use super::nodes::Matched;
 use super::pace::Frames;
 use super::pin;
@@ -651,8 +652,7 @@ fn examine(dir: &Path, job: &ClipJob, fps: f64) -> Result<Examined> {
     let path = dir.join(&job.src);
     let src = &job.src;
     if !path.is_file() {
-        let fix = "correct the path, which starts at the project folder";
-        return Err(fault("missing-file", format!("there is no file \"{src}\""), fix));
+        return Err(fault("missing-file", format!("there is no file \"{src}\""), &library::missing(src)));
     }
     let media = video::probe(&path).with_context(|| format!("\"{src}\" cannot be read"))?;
     let refused = |why: &str, fix: &str| Err(fault("unsupported", format!("\"{src}\" {why}"), fix));

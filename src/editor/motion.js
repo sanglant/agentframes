@@ -574,6 +574,7 @@ function viewPop() {
   if (kind === "join") return viewJoinPop();
   if (kind === "scene") return [h("header", { key: "head", class: "pophead" }, h("b", null, S.pop.after ? `New scene after ${S.pop.after}` : "The first scene"), iconButton("x", "Close", { onclick: closePop })), h("ul", { key: "list", class: "layouts" }, viewSceneKinds(S.pop.after))];
   if (kind === "drop") return viewDropPop();
+  if (kind === "about") return viewAboutPop();
   if (kind === "output") return viewOutputPop();
   if (kind === "menu") return viewMenu();
   if (kind === "note") return viewNotePop();

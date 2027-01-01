@@ -10,6 +10,7 @@ use super::cutout::{Cutout, Subject};
 use super::focus::Steer;
 use super::format::{name_colors, Clip, Element, Kind, Length, Look, Pads, Scene, Script, Sound, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
+use super::library;
 use super::motion::Moments;
 use super::nodes::{covers, subject, Entry, Files, Matched, Painter, Pass, Shown, Sides, Wanted};
 pub use super::nodes::{Moves, Staggered};
@@ -273,8 +274,7 @@ fn film_faults(dir: &Path, script: &Script, template: &Template, o: &Output, (w,
         let Err(e) = load_face(dir, font) else { continue };
         let path = format!("template/tokens/fonts/{name}");
         if !dir.join(font.src()).is_file() {
-            let fix = "correct the path, which starts at the project folder";
-            note("missing-file", path, format!("there is no file \"{}\"", font.src()), fix.into());
+            note("missing-file", path, format!("there is no file \"{}\"", font.src()), library::missing(font.src()));
         } else if load_face(dir, &Font::File(font.src().into())).is_err() {
             note("not-a-font", path, format!("{e:#}"), "use a TTF or OTF file".into());
         } else {
@@ -302,10 +302,10 @@ fn voices(dir: &Path, scenes: &[Scene], o: &Output) -> (BTreeMap<String, Spoken>
         };
         let missing = [voice.src.as_ref(), voice.timings.as_ref()].into_iter().flatten().find(|file| !dir.join(file).is_file());
         let (code, message, fix) = match missing {
-            Some(file) => ("missing-file", format!("there is no file \"{file}\""), "correct the path, which starts at the project folder"),
-            None => ("invalid-value", format!("{e:#}"), "use an ElevenLabs file with timestamps, or a sound file with `timings`"),
+            Some(file) => ("missing-file", format!("there is no file \"{file}\""), library::missing(file)),
+            None => ("invalid-value", format!("{e:#}"), "use an ElevenLabs file with timestamps, or a sound file with `timings`".into()),
         };
-        found.push(Site { output: &o.name, scene: id }.error(code, "voice", None, message, fix.into()));
+        found.push(Site { output: &o.name, scene: id }.error(code, "voice", None, message, fix));
     }
     (spoken, found)
 }

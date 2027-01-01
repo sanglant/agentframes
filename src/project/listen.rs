@@ -11,7 +11,7 @@ use crate::system;
 
 const FOLDER: &str = ".agentframes/cache/listen";
 /// Goes into every key: raise it when the same file would be heard differently.
-const RECIPE: u32 = 1;
+const RECIPE: u32 = 2;
 pub const RATE: usize = 48000;
 /// Decibels below its loud parts at which a sound counts as silent.
 const QUIET: f32 = 40.0;
@@ -30,6 +30,8 @@ pub struct Heard {
     pub last: f64,
     /// Where the main part of a piece of music begins.
     pub main: f64,
+    /// The loudest moment, which for a hit or a whoosh is what one hears it for.
+    pub loudest: f64,
     /// The stretches in which someone speaks, if this is speech.
     pub speech: Vec<(f64, f64)>,
     /// Seconds of the beats, if this is music.
@@ -158,6 +160,7 @@ fn told(sums: &Sums, sound: &[f32]) -> Heard {
         first: at(first),
         last: (at(last) + 0.02).min(seconds),
         main: main_part(sums, at(first)),
+        loudest: at(loudest(sums)),
         speech: speech(&levels),
         beats,
     }
@@ -168,6 +171,16 @@ fn levels(sums: &Sums, long: usize, step: usize) -> Vec<f32> {
     let level = |from: usize| (10.0 * ((sums.at(from + long) - sums.at(from)) / (long * HOP) as f64 + 1e-10).log10()) as f32;
     let count = sums.count.saturating_sub(long * HOP / 2).div_ceil(HOP);
     (0..count).step_by(step).map(level).collect()
+}
+
+/// The step in the middle of the loudest 50 ms, or the first of them if the sound begins with it.
+fn loudest(sums: &Sums) -> usize {
+    let wide = levels(sums, 5, 1);
+    let most = wide.iter().copied().fold(f32::MIN, f32::max);
+    let from = wide.iter().position(|level| *level == most).unwrap_or(0);
+    // A hit is at its loudest at once; what swells is so in the middle.
+    let fine = levels(sums, 1, 1);
+    (from..(from + 5).min(fine.len())).find(|i| fine[*i] > most).unwrap_or(from)
 }
 
 fn percentile(values: &[f32], share: f64) -> f32 {

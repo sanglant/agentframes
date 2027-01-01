@@ -26,7 +26,7 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
     "speed.js" "focus.js" "cutout.js" "pins.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
@@ -178,7 +178,7 @@ impl Editor {
         let name = request.query.get("name").context("`name` is missing")?;
         let length = request.length as u64;
         let mut content = content.take(length);
-        let told = app::receive(&self.dir, name, &mut content)?;
+        let told = app::receive(&self.dir, name, &mut content, request.query.contains_key("user"))?;
         ensure!(content.limit() == 0, "the file did not arrive whole");
         Ok(json_answer("200 OK", &told))
     }
@@ -206,6 +206,18 @@ impl Editor {
             ("GET", "/api/boxes") => app::boxes(dir, word("output"), number("t").context("`t` is missing: seconds of the film")?)?,
             ("GET", "/api/timeline") => app::timeline(dir, word("output"))?,
             ("GET", "/api/assets") => app::assets(dir)?,
+            ("GET", "/api/describe") => app::describe(dir, word("src").context("`src` is missing")?, None)?,
+            ("POST", "/api/describe") => {
+                let body = body()?;
+                let text = body["text"].as_str().context("`text` is missing")?;
+                app::describe(dir, body["src"].as_str().context("`src` is missing")?, Some(text))?
+            }
+            ("POST", "/api/library") => app::show_library()?,
+            ("POST", "/api/suggestion") => {
+                let body = body()?;
+                let word = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                app::settle_suggestion(dir, word("id")?, word("do")?, Author::Editor)?
+            }
             ("GET", "/api/peaks") => app::peaks(dir, word("src").context("`src` is missing")?, number("n").unwrap_or(1000.0) as usize)?,
             ("GET", "/api/font") => {
                 let body = app::font(dir, word("name").or(word("src")).context("`name` is missing")?)?;
@@ -363,7 +375,7 @@ impl Editor {
         let run = self.runs.lock().unwrap().clone();
         let changes = app::changes_since(&self.dir)?.map(|changes| changes.len());
         let agent = json!({ "targets": targets, "usual": usual, "changes": changes, "letter": letter, "run": run });
-        Ok(json!({ "notes": app::plain_notes(&self.dir)?, "agent": agent }))
+        Ok(json!({ "notes": app::plain_notes(&self.dir)?, "suggestions": app::suggestions(&self.dir)?, "agent": agent }))
     }
 
     /// Differs whenever `notes` would answer something else. A change of the film can take a note its scene.
@@ -491,10 +503,13 @@ impl Editor {
     /// `preview/<output>.mp4` or `out/<output>.mp4`, whole or in part, as a player asks for it.
     fn film(&self, stream: &mut &TcpStream, name: &str, range: Option<&str>) -> Result<()> {
         let (folder, file) = name.split_once('/').unwrap_or_default();
+        // A sound to be listened to by itself, from the film's folder or the library.
+        let asset = (folder == "asset").then(|| app::sound_file(&self.dir, file).ok()).flatten();
         let folder = match folder {
             "preview" => PREVIEWS,
             "out" => "out",
             "sound" => SOUNDS,
+            "asset" if asset.is_some() => "",
             _ => return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))),
         };
         let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']) && system::is_file_name(file);
@@ -512,10 +527,10 @@ impl Editor {
                 .flatten()
         };
         let open = || {
-            std::fs::File::open(self.dir.join(folder).join(file))
+            std::fs::File::open(asset.as_ref().map_or_else(|| self.dir.join(folder).join(file), |(path, _)| path.clone()))
                 .and_then(|file| Ok(Found::File(file.try_clone()?, file.metadata()?.len())))
         };
-        let found = is_plain.then(|| open().map_or_else(blocks, Some)).flatten();
+        let found = (is_plain || asset.is_some()).then(|| open().map_or_else(blocks, Some)).flatten();
         let Some(found) = found else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
         let length = match &found {
             Found::File(_, length) => *length,
@@ -536,7 +551,11 @@ impl Editor {
             );
             return Ok(stream.write_all(head.as_bytes())?);
         }
-        let kind = if name.ends_with(".wav") { "audio/wav" } else { "video/mp4" };
+        let kind = match &asset {
+            Some((_, kind)) => kind,
+            None if name.ends_with(".wav") => "audio/wav",
+            None => "video/mp4",
+        };
         let status = if asked.is_some() { "206 Partial Content" } else { "200 OK" };
         let size = last - first + 1;
         let head = format!(

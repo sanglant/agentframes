@@ -10,6 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::library;
 use super::listen;
 use super::media::{content_hash, part_of, CLIPS};
 use crate::system;
@@ -94,7 +95,7 @@ impl Program {
     /// Where its files are looked for.
     pub fn folder(self) -> PathBuf {
         let given = std::env::var_os("AGENTFRAMES_SPEECH").map(PathBuf::from);
-        given.unwrap_or_else(|| system::data_folder().join("agentframes").join("speech")).join(self.key())
+        given.unwrap_or_else(|| library::home().join("speech")).join(self.key())
     }
 
     fn program(self) -> Result<PathBuf> {

@@ -205,7 +205,7 @@ function viewRow(scene, i, all) {
       underField(`${base}/length`, null, draft, `len-${id}`),
       scene.voice && h("button", { class: "link", onclick: () => act(() => [{ op: "set", path: length.path, value: isVoice ? time?.seconds ?? 3 : "voice" }], "Change length") }, isVoice ? "Set seconds" : "Follow the voice")),
     h("div", { class: "do" }, iconButton("split", "Split at the cursor in the narration", { onpointerdown: e => e.preventDefault(), onclick: () => splitNarration(id) }), iconButton("copy", "Duplicate", { onclick: () => duplicate(id) }), iconButton("bin", "Delete scene", { onclick: () => remove(id) })),
-    h("div", { class: "rownotes" }, viewSceneNotes(id)),
+    h("div", { class: "rownotes" }, viewSuggestions(id), viewSceneNotes(id)),
     h("button", { class: "between", title: "Add a scene here", "aria-label": `Add a scene after ${id}`, onclick: e => askScene(e, id) }, icon("plus")));
 }
 

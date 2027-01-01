@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::app;
+use crate::project::library;
 use crate::project::notes::{self, Desk};
 use crate::system::{self, Ends, Group};
 
@@ -110,7 +111,12 @@ impl Program {
         let file = self.file().with_context(|| format!("{} is not installed: there is no command `{}`", self.name(), self.key()))?;
         let own = std::env::current_exe().context("the path of this program")?;
         let (own, folder) = (own.to_string_lossy(), dir.to_string_lossy());
-        let servers = json!({ "mcpServers": { "agentframes": { "command": own, "args": ["mcp", folder] } } });
+        let mut servers = json!({ "mcpServers": { "agentframes": { "command": own, "args": ["mcp", folder] } } });
+        // Not every program hands all its variables on to a server, which would then look for another library.
+        let home = std::env::var_os("AGENTFRAMES_HOME").map(|_| library::home().to_string_lossy().into_owned());
+        if let Some(home) = &home {
+            servers["mcpServers"]["agentframes"]["env"] = json!({ "AGENTFRAMES_HOME": home });
+        }
         let mut command = system::command(file);
         for mark in MARKS {
             command.env_remove(mark);
@@ -142,6 +148,9 @@ impl Program {
                     "mcp_servers.agentframes.default_tools_approval_mode=\"approve\"".into(),
                 ] {
                     command.args(["-c", &setting]);
+                }
+                if let Some(home) = &home {
+                    command.args(["-c", &format!("mcp_servers.agentframes.env.AGENTFRAMES_HOME={}", json!(home))]);
                 }
                 command.args(conversation).arg("-");
             }
@@ -340,6 +349,11 @@ pub fn request(told: &Value, is_started: bool) -> String {
         Do not write script.json or template.json yourself: the person has the film open, sees each change at once and can undo it.\n\
         - Read `guide` (`agentframes schema`) before your first change, and look at the moment in question with `frame` before and after it.\n";
     text += &format!("- You may use other files and commands, but only in {dir}. Write nothing outside of it.\n");
+    text +=
+        "- `assets` also lists the person's own library (`user:...`), and tells with each file when to suggest it. Whenever you plan or \
+        change scenes, look there for what fits. In a film that is theirs, leave it with `suggest` and do not add it yourself. If they \
+        asked you for a whole draft, put it into the film and say in a note for the scene what was your idea. Change the library only \
+        with the tools of the server.\n";
     if !notes.is_empty() {
         text += "- Answer every note by its id with `answer_note` (`agentframes answer <film> <id> \"...\"`): one or two sentences on what you did, \
             in the language of the note. If you need a decision or cannot do it, say so with `done` false (`--open`).\n";

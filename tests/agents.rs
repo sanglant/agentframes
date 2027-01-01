@@ -164,7 +164,9 @@ fn a_person_sends_notes_to_an_installed_program() {
     let dir = TempDir::new();
     let film = film(&dir);
     let place = film.to_str().unwrap();
-    let editor = Editor::open(program(&dir, &["open", place, "--port", "0"]), 1);
+    let mut command = program(&dir, &["open", place, "--port", "0"]);
+    command.env("AGENTFRAMES_HOME", dir.join("Own files"));
+    let editor = Editor::open(command, 1);
     let told = editor.get("/api/notes");
     assert_eq!((&told["notes"], &told["agent"]["targets"], &told["agent"]["run"]), (&json!([]), &json!([]), &Value::Null));
     assert_eq!(editor.ask("POST", "/api/send", json!({ "to": "claude", "notes": [], "message": "Hello" })).0, 400, "it is not installed");
@@ -208,6 +210,8 @@ fn a_person_sends_notes_to_an_installed_program() {
     let config = if config.starts_with('{') { config.into() } else { std::fs::read_to_string(config).unwrap() };
     let servers: Value = serde_json::from_str(&config).unwrap();
     assert_eq!(servers["mcpServers"]["agentframes"]["args"], json!(["mcp", system::full(&film).unwrap()]));
+    // The server of the agent finds the same library as this editor.
+    assert_eq!(servers["mcpServers"]["agentframes"]["env"]["AGENTFRAMES_HOME"], json!(dir.join("Own files")));
     assert!(!args.contains("--resume"));
     assert!(Path::new(servers["mcpServers"]["agentframes"]["command"].as_str().unwrap()).is_file());
 

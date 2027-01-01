@@ -27,7 +27,9 @@ async function readNotes(key) {
 function hear(told) {
   const before = S.notes, was = S.agent;
   if (!before) try { Object.assign(S, JSON.parse(localStorage.getItem(answersKey()))); } catch { /* nothing was kept */ }
-  Object.assign(S, { notes: told.notes, agent: told.agent });
+  const suggested = before && S.suggestions;
+  Object.assign(S, { notes: told.notes, agent: told.agent, suggestions: list(told.suggestions) });
+  tellSuggested(suggested);
   if (before) tellNews(new Map(before.map(note => [note.id, note])), was);
   if (S.note && !noteOf(S.note)) S.note = null;
   watchRun();
@@ -465,5 +467,5 @@ function viewSceneNotes(scene) {
 function viewBrief() {
   const brief = plainField("script/brief", "brief", "Brief of the film", { rows: "2", placeholder: "What the film is for, who watches it, what has to be in it, and how it should feel" });
   return h("div", { key: "brief", class: "briefing" }, h("div", { class: "f" }, h("label", { for: "brief" }, "Brief"), h("textarea", brief.own), underField("script/brief", null, brief.draft, "brief")),
-    h("div", { class: "f", role: "group", "aria-label": "Notes about the whole film" }, h("span", { class: "lab" }, "Notes about the whole film"), viewSceneNotes(null)));
+    h("div", { class: "f", role: "group", "aria-label": "Notes about the whole film" }, h("span", { class: "lab" }, "Notes about the whole film"), viewSuggestions(null), viewSceneNotes(null)));
 }

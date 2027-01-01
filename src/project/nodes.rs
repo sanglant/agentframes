@@ -13,6 +13,7 @@ use super::film::LONGEST;
 use super::focus::Steer;
 use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
+use super::library;
 use super::lines::is_space;
 use super::media;
 use super::motion::{self, Moments, Moved};
@@ -671,9 +672,8 @@ impl<'a> Painter<'a> {
                     return self.lacks(placed, "a picture needs `src` or `field`", "add one of them");
                 };
                 if let Some((code, message)) = self.fault_of_file(&src, own.kind == Kind::Svg) {
-                    let fix =
-                        if code == "missing-file" { "correct the path, which starts at the project folder" } else { "use another file" };
-                    self.note(placed, code, message, fix);
+                    let fix = if code == "missing-file" { library::missing(&src) } else { "use another file".into() };
+                    self.note(placed, code, message, &fix);
                     return Vec::new();
                 }
                 if own.kind == Kind::Svg {

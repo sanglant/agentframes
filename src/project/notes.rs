@@ -95,11 +95,38 @@ pub struct Note {
     pub replies: Vec<Reply>,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+/// A file that an agent thinks would fit, for the person to take or to leave. It is no note: nobody has to do or answer anything.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Suggestion {
+    pub id: String,
+    pub src: String,
+    /// Why.
+    pub text: String,
+    /// What a sound would be to the film.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scene: Option<String>,
+    /// Seconds of the scene, or of the film without one, at which it should be heard or seen.
+    #[serde(default)]
+    pub from: f64,
+    /// It stays when it is not wanted, or the agent would suggest it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
+    /// The track or element that came of it. It counts only as long as the film has that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
+    pub at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Notes {
     #[serde(default)]
     notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    suggestions: Vec<Suggestion>,
 }
 
 /// Notes on their way to an agent that runs already.
@@ -158,23 +185,45 @@ impl Desk {
         self.dir.join(FOLDER).join(name)
     }
 
+    fn all(&self) -> Result<Notes> {
+        Ok(read(&self.dir.join(FILE))?.unwrap_or_default())
+    }
+
     pub fn notes(&self) -> Result<Vec<Note>> {
-        Ok(read::<Notes>(&self.dir.join(FILE))?.unwrap_or_default().notes)
+        Ok(self.all()?.notes)
     }
 
-    fn write(&self, notes: Vec<Note>) -> Result<()> {
-        save(&self.dir.join(FILE), &format!("{:#}\n", serde_json::to_value(Notes { notes })?))
+    pub fn suggestions(&self) -> Result<Vec<Suggestion>> {
+        Ok(self.all()?.suggestions)
     }
 
-    /// Changes notes and writes them, unless they stayed as they were.
-    pub fn change<T>(&self, work: impl FnOnce(&mut Vec<Note>) -> Result<T>) -> Result<T> {
-        let before = self.notes()?;
-        let mut notes = before.clone();
-        let done = work(&mut notes)?;
-        if notes != before {
-            self.write(notes)?;
+    /// Changes the file, unless everything in it stays as it was.
+    fn change_all<T>(&self, work: impl FnOnce(&mut Notes) -> Result<T>) -> Result<T> {
+        let before = self.all()?;
+        let mut all = before.clone();
+        let done = work(&mut all)?;
+        if all != before {
+            save(&self.dir.join(FILE), &format!("{:#}\n", serde_json::to_value(all)?))?;
         }
         Ok(done)
+    }
+
+    pub fn change<T>(&self, work: impl FnOnce(&mut Vec<Note>) -> Result<T>) -> Result<T> {
+        self.change_all(|all| work(&mut all.notes))
+    }
+
+    pub fn change_suggestions<T>(&self, work: impl FnOnce(&mut Vec<Suggestion>) -> Result<T>) -> Result<T> {
+        self.change_all(|all| work(&mut all.suggestions))
+    }
+
+    /// Keeps a suggestion under a name of its own.
+    pub fn suggest(&self, new: Suggestion) -> Result<Suggestion> {
+        self.change_suggestions(|all| {
+            // None is ever taken out, so their number is free.
+            let new = Suggestion { id: format!("s{}", all.len() + 1), ..new };
+            all.push(new.clone());
+            Ok(new)
+        })
     }
 
     pub fn add(&self, text: &str, spot: Spot, by: By, revision: String) -> Result<Note> {
@@ -257,9 +306,20 @@ pub fn follow(dir: &Path, project: &Project, ops: &[Op]) -> Result<()> {
         return Ok(());
     }
     let layout_of = |scene: &str| project.value(&format!("script/scenes/{scene}/layout")).ok();
-    Desk::open(dir)?.change(|notes| {
+    Desk::open(dir)?.change_all(|Notes { notes, suggestions }| {
         for (path, new) in &renames {
             let old = *path.last().expect("a path has a step");
+            for suggestion in suggestions.iter_mut() {
+                let (name, is_it) = match path.as_slice() {
+                    ["script", "scenes", _] => (&mut suggestion.scene, true),
+                    ["script", "audio" | "elements", _] => (&mut suggestion.added, suggestion.scene.is_none() || path[1] == "audio"),
+                    ["script", "scenes", scene, "elements", _] => (&mut suggestion.added, suggestion.scene.as_deref() == Some(*scene)),
+                    _ => continue,
+                };
+                if is_it && name.as_deref() == Some(old) {
+                    *name = Some((*new).into());
+                }
+            }
             for spot in notes.iter_mut().map(|note| &mut note.spot) {
                 let scene = spot.scene.as_deref();
                 let (is_here, kind) = match path.as_slice() {

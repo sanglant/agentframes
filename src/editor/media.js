@@ -3,19 +3,23 @@
 // ---------- Files: bringing them in, showing them, and dragging them into the film
 
 async function readAssets() {
-  try { S.assets = (await api("/api/assets")).assets; } catch { S.assets ??= []; }
+  S.assetsAt = Date.now();
+  try {
+    const { assets, missing, refused, library } = await api("/api/assets");
+    Object.assign(S, { assets, lacking: list(missing).filter(one => isOwn(one.src)), unusable: list(refused), libraryAt: library });
+  } catch { S.assets ??= []; }
   render();
 }
 
 /** Copies files into the project one after the other, and tells what each became. */
 async function importFiles(files, where) {
-  const queue = [...files].map(file => ({ id: Math.random(), name: file.name, file, size: file.size }));
+  const isForAll = !where && S.isOwnShelf && S.side === "media", queue = [...files].map(file => ({ id: Math.random(), name: file.name, file, size: file.size }));
   S.imports.push(...queue);
   if (!where && S.mode === "montage") S.side = "media";
   render();
   for (const entry of queue) {
     try {
-      const answer = await fetch(`/api/import?name=${encodeURIComponent(entry.name)}`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: entry.file });
+      const answer = await fetch(`/api/import?name=${encodeURIComponent(entry.name)}${isForAll ? "&user=1" : ""}`, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: entry.file });
       const told = await answer.json();
       if (!answer.ok) throw new Error(told.message || told.error);
       await readAssets();
@@ -35,16 +39,17 @@ const bytes = n => n > 1e9 ? `${(n / 1e9).toFixed(1)} GB` : n > 1e6 ? `${(n / 1e
 const lasting = seconds => seconds == null ? "" : seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds / 60)}:${String(Math.round(seconds % 60)).padStart(2, "0")}`;
 
 function viewMedia() {
-  const all = S.assets, usable = list(all).filter(asset => asset.kind !== "font"), text = JSON.stringify(S.film?.script ?? "");
+  const all = S.assets, usable = list(all).filter(asset => asset.kind !== "font" && isOwn(asset.src) === S.isOwnShelf), text = JSON.stringify(S.film?.script ?? "");
   return [
     h("div", { key: "do", class: "mediabar" }, h("button", { class: "main", onclick: () => $("files").click() }, icon("plus"), "Import files"), h("span", { class: "soft" }, "or drop them anywhere")),
+    all && viewShelves(all),
     S.files.some(src => ["image", "svg", "video"].includes(assetOf(src)?.kind)) && viewFileActs(),
     S.imports.length > 0 && h("ul", { key: "coming", class: "coming", role: "status" }, S.imports.map(entry => h("li", { key: entry.id }, h("span", { class: "cut grow" }, entry.name), h("span", { class: "soft num" }, bytes(entry.size)), h("progress", { "aria-label": `Importing ${entry.name}` })))),
-    !all ? h("p", { key: "reading", class: "none soft", role: "status" }, "Reading the files…") : !usable.length && !S.imports.length ? h("div", { key: "none", class: "none" }, h("p", null, "No pictures, videos or sounds yet."), h("p", { class: "soft" }, "Files you import are copied into the film's assets folder."))
+    !all ? h("p", { key: "reading", class: "none soft", role: "status" }, "Reading the files…") : !usable.length && !S.imports.length && !(S.isOwnShelf && (S.lacking.length || S.unusable.length)) ? h("div", { key: "none", class: "none" }, h("p", null, "No pictures, videos or sounds yet."), h("p", { class: "soft" }, S.isOwnShelf ? "Put files here that all your films may use, such as sounds you bought. A film only names them: they are not copied into its folder, so they are not passed on with it." : "Files you import are copied into the film's assets folder."))
       : h("div", { key: "list", class: "scroll media" }, KINDS.map(([kind, title]) => {
         const files = usable.filter(asset => groupOf(asset) === kind);
         return files.length > 0 && h("section", { key: kind }, h("h3", null, title), h("ul", { role: "list", class: kind === "sound" ? "sounds" : "grid" }, files.map(asset => viewAsset(asset, text.includes(JSON.stringify(asset.src).slice(1, -1))))));
-      }), usable.length > 0 && h("p", { key: "how", class: "soft how" }, "Drag a file onto the picture or the timeline, or double click it to add it at the playhead. Ctrl click selects several, to make scenes of them.")),
+      }), viewShelfTroubles(), usable.length > 0 && h("p", { key: "how", class: "soft how" }, "Drag a file onto the picture or the timeline, or double click it to add it at the playhead. Ctrl click selects several, to make scenes of them.")),
   ];
 }
 
@@ -61,14 +66,15 @@ function viewAsset(asset, isUsed) {
   const name = fileName(asset.src), url = asset.kind !== "sound" && thumbOf(asset.src, Math.min(1, (asset.seconds ?? 0) / 2), 240), isSound = asset.kind === "sound";
   const about = [asset.size?.join(" × "), lasting(asset.seconds), bytes(asset.bytes)].filter(Boolean).join(", ");
   return h("li", { key: asset.src }, h("div", {
-    class: "asset", tabindex: "0", draggable: "true", role: "button", "aria-label": `${name}, ${about}. Press Enter to add it at the playhead.`, title: `${asset.src}\n${about}${isUsed ? "\nUsed in the film" : ""}`, "data-fresh": S.freshAsset === asset.src,
+    class: "asset", tabindex: "0", draggable: "true", role: "button", "aria-label": `${name}, ${about}. Press Enter to add it at the playhead.`, title: [asset.src, about, isUsed && "Used in the film", aboutText(asset.about)].filter(Boolean).join("\n"), "data-fresh": S.freshAsset === asset.src,
     ondragstart: e => { S.carry = asset; e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData("text/x-agentframes", asset.src); },
     onclick: e => { const isIn = S.files.includes(asset.src); S.files = e.ctrlKey || e.metaKey || e.shiftKey ? isIn ? S.files.filter(src => src !== asset.src) : [...S.files, asset.src] : isIn && S.files.length === 1 ? [] : [asset.src]; render(); }, "aria-pressed": String(S.files.includes(asset.src)), "data-n": S.files.length > 1 && S.files.includes(asset.src) ? S.files.indexOf(asset.src) + 1 : null,
     ondragend: endCarry, ondblclick: () => addAsset(asset), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); addAsset(asset); } },
   },
     isSound ? h("span", { class: "pic" }, viewWave(asset.src, 0, asset.seconds)) : h("span", { class: "pic", style: url ? `background-image:url(${url})` : null }, !url && icon(asset.kind === "video" ? "video" : "image"), asset.seconds != null && h("span", { class: "long num" }, lasting(asset.seconds))),
     h("span", { class: "fileline" }, h("span", { class: "cut grow", translate: "no" }, name), isUsed && h("span", { class: "used", title: "Used in the film" }, icon("ok")), isSound && h("span", { class: "soft num" }, lasting(asset.seconds)))),
-    isSound && h("div", { class: "acts" }, h("button", { class: "link", onclick: () => addAsset(asset) }, "Add as sound"), sceneOf(S.sel) && h("button", { class: "link", title: `Use it as the narration of scene ${S.sel}`, onclick: () => setVoice(S.sel, asset) }, `Voice of ${cutText(S.sel, 12)}`)));
+    h("button", { class: "describe link", "data-on": !!asset.about, title: asset.about?.trouble ?? (aboutText(asset.about) || "Tell the agent what this is and when to suggest it"), onclick: e => openAbout(asset, e) }, asset.about?.trouble ? "The description cannot be read" : asset.about ? cutText(asset.about.text || asset.about.use_when || "Described", 60) : "Describe"),
+    isSound && h("div", { class: "acts" }, hearButton(asset.src), h("button", { class: "link", onclick: () => addAsset(asset) }, "Add as sound"), sceneOf(S.sel) && h("button", { class: "link", title: `Use it as the narration of scene ${S.sel}`, onclick: () => setVoice(S.sel, asset) }, `Voice of ${cutText(S.sel, 12)}`)));
 }
 
 // ---------- Dropping: files of the media panel, and files from outside the browser

@@ -22,10 +22,13 @@ agentframes new <folder>
 agentframes get <project> [path]
 agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
-agentframes import <project> <file>            copies a file into the film's assets
+agentframes import <project> <file> [--user]   copies a file into the film's assets, or into the person's library for all films
 agentframes add-language <project> <name> [--from NAME]
 agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
-agentframes assets <project>
+agentframes assets <project>                   every file the film can use, and what is written about each
+agentframes describe <project> <file> [text|-]  the description of a file; with a text, writes it
+agentframes suggest <project> <file> <why> [--scene SCENE] [--at SECONDS] [--role effect|music]
+agentframes settle <project> <id> add|dismiss|wait                    decides about a suggestion, when the person says so
 agentframes listen <project> <file>           silence, main part, speech and beat of a sound
 agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]  a frame of a video, or a part of it, with a scale, and its faces
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
@@ -302,6 +305,7 @@ For a morph give an element the same id in both scenes, also in different layout
 
 - `src` is a file, or `synth` has notes, see below. `role` is `music` or `effect`. Music goes down by `under` dB while someone speaks and comes back in longer pauses. An effect keeps the level of its file.
 - `at` is seconds of the film or `{"scene": "bye", "offset": 0.2}`, which moves with the scene. `in` and `out` are seconds of the file.
+- An effect needs `"fade_in": 0`, or the usual 0.08 s take the attack off a hit or a pop. End it with a short `fade_out`, such as 0.05.
 - An effect that goes on after its scene is told as `sound-over-cut`: `"carry": true` lets it, `"carry": false` ends it with the scene.
 - `listen` tells where a file is silent, where the main part of music begins, and its beat. `beats` puts markers on the beat; begin scenes and clips there.
 - With a `master`, speech is brought to -15 LUFS and music to -20 before `volume`, and the whole film to the master's level.
@@ -336,8 +340,34 @@ A track can have `synth` in place of `src`: notes that are made into sound, for 
 {sounds}
 
 - To let a beat fall on a cut or a movement, put `zero` on that second and choose the `bpm` so that a whole number of beats lies between two of them: 60 x beats / seconds.
-- A single effect needs no beats: `{"at": 3.2, "role": "effect", "synth": {"parts": [{"sound": "sweep"}]}}`.
+- A single effect needs no beats: `{"at": 3.2, "role": "effect", "fade_in": 0, "fade_out": 0.1, "synth": {"parts": [{"sound": "sweep"}]}}`.
 - Nobody has heard it yet when you have written it: say so, and let the person judge.
+
+## Files and suggestions
+
+`assets` lists what a film can use: the files in its folder, and those in the person's library, which belong to all their films. A film names the latter `user:whoosh.mp3`, wherever it can name a file. They are not copied, often because they must not be passed on, so leave them where they are. On another computer they can be missing: an effect is silent then (a warning), anything else is an error. `missing` lists files that are described but not there.
+
+A file may have a description beside it, `whoosh.mp3.md`, which `assets` shows as `about`:
+
+```md
+---
+role: effect
+hit: 0.085
+most: 1
+---
+Short whoosh, dark.
+
+## Use when
+A card flies in; a hard cut to a new topic.
+
+## Not when
+Someone is speaking.
+```
+
+- `hit` is the second of the sound that belongs on the cut or word: start the track that much earlier. Without it `listen` tells the `loudest` moment. `most` is how often one film may have it.
+- **Whenever you plan or change scenes, read the descriptions and look for what fits.** In a film that is the person's work, leave it with `suggest`, with the reason in a sentence: they see it at its scene in the script, listen to it, and add or dismiss it. If they asked you for a whole draft, put it into the film yourself and say in a note for the scene what was your idea.
+- `notes` also answers with all `suggestions` and what became of them. Do not suggest again what was dismissed. `settle` only when the person tells you to.
+- `describe` writes a description. Listen to or look at the file first, and never claim what you did not hear or see. Change the library only when the person asks for it, and with the tools of the MCP server if your own commands may not write there.
 
 ## Notes
 
@@ -470,7 +500,9 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `unknown-field`, `invalid-value`, `kind-mismatch`, `out-of-range` | The message says what is expected |
 | `invalid-operation` | The path leads nowhere: read the film again |
 | `unknown-reference` | Use a name that exists; the message suggests the closest |
-| `missing-file`, `not-a-font` | Correct the path, which starts at the project folder |
+| `missing-file`, `not-a-font` | Correct the path, which starts at the project folder. A `user:` file belongs into the person's library: ask them for it |
+| `name-case` | Warning: the file is found here although large and small letters differ. Write the name as the file has it |
+| `sound-too-often` | Warning: the description of the sound allows fewer. Take another one |
 | `missing-glyph` | The font lacks these letters: use another one |
 | `cue-undefined`, `cue-not-spoken` | Define the cue, or use a phrase that is spoken |
 | `clip-too-short` | Start earlier with `in`, or make the scene shorter |

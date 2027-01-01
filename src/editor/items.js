@@ -410,8 +410,8 @@ function askDrop(asset, where) {
 }
 
 function addSound(asset, t) {
-  const id = freeId(freeElement(fileName(asset.src)), new Set(list(S.film.script.audio).map(idOf))), isMusic = asset.seconds > 20;
-  return act(() => [{ op: "insert", path: "script/audio", value: { id, src: asset.src, role: isMusic ? "music" : "effect", at: onFrame(t) } }], "Add the sound", () => choose({ kind: "audio", id }))
+  const id = freeId(freeElement(fileName(asset.src)), new Set(list(S.film.script.audio).map(idOf))), isMusic = asset.about?.role ? asset.about.role === "music" : asset.seconds > 20;
+  return act(() => [{ op: "insert", path: "script/audio", value: { id, src: asset.src, role: isMusic ? "music" : "effect", at: onFrame(t), ...(!isMusic && { fade_in: 0 }) } }], "Add the sound", () => choose({ kind: "audio", id }))
     .then(seq => seq && toast(`Added ${id} as ${isMusic ? "music, which gets quieter while someone speaks" : "an effect"}, from ${clock(t)}`, null, "info"));
 }
 function setVoice(scene, asset) {

@@ -11,6 +11,7 @@ use anyhow::{ensure, Context, Result};
 use super::check::{Finding, Severity};
 use super::compile::{Compiled, Paced};
 use super::format::{Master, Role, Script, SoundRole, Track, TrackAt};
+use super::library;
 use super::listen::{self, heard};
 use super::media::{content_hash, each, part_of, CLIPS};
 use super::mixer::{self, taped, Around, Care, Line, Tape};
@@ -260,7 +261,10 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled, care: Care) -> (Vec
         };
         let src = p.dir.join(&track.src);
         if !src.is_file() {
-            note("missing-file", format!("there is no file \"{}\"", track.src), "correct the path, which starts at the project folder");
+            let message = format!("there is no file \"{}\"", track.src);
+            // An effect that only another computer has is no reason to have no film.
+            let is_spared = track.role == Role::Effect && library::name(&library::shown(&track.src)).is_some();
+            (if is_spared { &warn as &dyn Fn(_, _, &str) } else { &note })("missing-file", message, &library::missing(&track.src));
             continue;
         }
         let seconds = match video::probe(&src) {

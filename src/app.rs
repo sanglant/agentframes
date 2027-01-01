@@ -20,12 +20,12 @@ use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt
 use crate::project::grow;
 use crate::project::history::{self, Author, Brief, EditError, Entry, Store};
 use crate::project::layout::Placed;
-use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, What};
+use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot, Suggestion, What};
 use crate::project::ops::{apply, Op};
 use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, listen, review, sound, subtitles, Project};
+use crate::project::{cutting, library, listen, review, sound, subtitles, Project};
 use crate::stencil;
 use crate::system;
 use crate::video;
@@ -80,7 +80,7 @@ pub fn failure(e: &anyhow::Error) -> Value {
     if let Some(Refused(found)) = e.downcast_ref::<Refused>() {
         return json!({ "error": "invalid_film", "details": found, "message": e.to_string() });
     }
-    json!({ "error": "failed", "message": format!("{e:#}") })
+    json!({ "error": "failed", "message": library::shown(&format!("{e:#}")) })
 }
 
 /// Makes a small film to start from in an empty or new folder.
@@ -308,6 +308,7 @@ pub fn check(dir: &Path, output: Option<&str>) -> Result<Value> {
 pub fn frames(dir: &Path, output: Option<&str>, times: &[f64], into: &Path) -> Result<Value> {
     let p = open(dir)?;
     let output = film::output(&p, output)?;
+    library::spare(into)?;
     std::fs::create_dir_all(into).with_context(|| into.display().to_string())?;
     let mut files = Vec::new();
     for time in times {
@@ -322,6 +323,7 @@ pub fn frames(dir: &Path, output: Option<&str>, times: &[f64], into: &Path) -> R
 pub fn sheet(dir: &Path, output: Option<&str>, times: Option<&[f64]>, png: &Path) -> Result<Value> {
     let p = open(dir)?;
     let outputs = if output == Some("all") { variant::outputs(&p.script)? } else { vec![film::output(&p, output)?] };
+    library::spare(png)?;
     film::sheet(&p, &outputs, times, png)?;
     let names: Vec<&str> = outputs.iter().map(|output| output.name.as_str()).collect();
     Ok(json!({ "revision": p.revision(), "output": names.join(", "), "file": png }))
@@ -366,6 +368,7 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
         bail!(Refused(found));
     }
     let into: PathBuf = into.map_or_else(|| p.dir.join("out"), Path::to_path_buf);
+    library::spare(&into)?;
     let files = outputs.iter().map(|output| target(&p, &into, output, how, outputs.len() > 1, other_fps)).collect::<Result<Vec<_>>>()?;
     // Before the work: at its end the old film could not give way to the new one.
     if let Some(held) = files.iter().find(|file| file.is_file() && !system::can_replace(file)) {
@@ -414,7 +417,7 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
     let own = system::full(&file).ok();
     // Any text can stand there, and Windows looks for some of them in the network.
     let is_near = |src: &str| !cfg!(windows) || src.to_lowercase().ends_with(".mp4");
-    let is_same = |src: &str| own.is_some() && is_near(src) && system::full(&p.dir.join(src)).ok() == own;
+    let is_same = |src: &str| own.is_some() && is_near(src) && library::path(&p.dir, src).is_ok_and(|src| system::full(&src).ok() == own);
     let mut sources = Vec::new();
     texts(&p.script, &mut sources);
     texts(&p.template, &mut sources);
@@ -697,7 +700,8 @@ fn told_notes<'a>(p: &Project, notes: impl Iterator<Item = &'a Note>, message: O
         told.push(own);
     }
     let changes = since.and_then(|since| changed_by_hand(&p.dir, since));
-    Ok(json!({ "revision": p.revision(), "dir": p.dir, "brief": p.script["brief"], "message": message, "notes": told, "changes": changes }))
+    Ok(json!({ "revision": p.revision(), "dir": p.dir, "brief": p.script["brief"], "message": message, "notes": told, "changes": changes,
+        "suggestions": told_suggestions(p, &Desk::open(&p.dir)?.suggestions()?) }))
 }
 
 /// When each scene of an output begins.
@@ -942,22 +946,204 @@ pub fn wait_for_notes(dir: &Path, name: &str, until: Option<Instant>, is_over: &
     }
 }
 
-/// Copies a file into the project's `assets` and tells what it is.
-pub fn import(dir: &Path, file: &Path) -> Result<Value> {
+/// Copies a file into the project's `assets`, or into the person's library, and tells what it is.
+pub fn import(dir: &Path, file: &Path, is_user: bool) -> Result<Value> {
     let name = file.file_name().context("the path has no file name")?.to_string_lossy().into_owned();
     let content = std::fs::File::open(file).with_context(|| file.display().to_string())?;
-    receive(dir, &name, content)
+    receive(dir, &name, content, is_user)
 }
 
 /// Like `import`, for content that comes from elsewhere.
-pub fn receive(dir: &Path, name: &str, content: impl std::io::Read) -> Result<Value> {
+pub fn receive(dir: &Path, name: &str, content: impl std::io::Read, is_user: bool) -> Result<Value> {
     Store::open(dir)?;
-    Ok(json!(files::import(dir, name, content)?))
+    Ok(json!(files::import(dir, name, content, is_user)?))
 }
 
+/// What the film can use, from its own folder and from the library.
 pub fn assets(dir: &Path) -> Result<Value> {
     Store::open(dir)?;
-    Ok(json!({ "assets": files::list(dir) }))
+    let mut told = json!(files::list(dir));
+    told["library"] = json!(library::assets());
+    Ok(told)
+}
+
+/// The description of a file, which `text` replaces if there is one.
+pub fn describe(dir: &Path, src: &str, text: Option<&str>) -> Result<Value> {
+    Store::open(dir)?;
+    let (asset, text) = files::described(dir, src, text)?;
+    let mut told = json!(asset);
+    told["text"] = json!(text);
+    Ok(told)
+}
+
+/// Opens the folder of the library in the file manager, and makes it if it is not there.
+pub fn show_library() -> Result<Value> {
+    let folder = library::assets();
+    std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
+    system::show(folder.as_os_str()).with_context(|| folder.display().to_string())?;
+    Ok(json!({ "folder": folder }))
+}
+
+// ---------- Suggestions: files that an agent thinks would fit
+
+/// Seconds over which a suggested sound ends. It begins at once, or a hit would lose what it is there for.
+const FADE: f64 = 0.05;
+
+/// The suggestions with what became of each: `waiting`, `added` or `dismissed`.
+fn told_suggestions(p: &Project, all: &[Suggestion]) -> Vec<Value> {
+    let has = |list: &Value, id: &str| list.as_array().into_iter().flatten().any(|item| id_of(item) == Some(id));
+    let scene_of = |id: &str| p.script["scenes"].as_array().into_iter().flatten().find(|scene| scene["id"] == id);
+    let tell = |suggestion: &Suggestion| {
+        let is_there = |id: &String| {
+            let scene = suggestion.scene.as_deref().and_then(scene_of);
+            has(&p.script["audio"], id) || has(&p.script["elements"], id) || scene.is_some_and(|scene| has(&scene["elements"], id))
+        };
+        let is_added = suggestion.added.as_ref().is_some_and(is_there);
+        let mut told = json!(suggestion);
+        told["state"] = json!(if is_added {
+            "added"
+        } else if suggestion.dismissed {
+            "dismissed"
+        } else {
+            "waiting"
+        });
+        if is_gone(p, suggestion.scene.as_deref()) {
+            told["gone"] = json!(true);
+        }
+        told
+    };
+    all.iter().map(tell).collect()
+}
+
+fn id_of(item: &Value) -> Option<&str> {
+    item["id"].as_str().or_else(|| item["element"]["id"].as_str())
+}
+
+pub fn suggestions(dir: &Path) -> Result<Value> {
+    let p = open(dir)?;
+    let all = Desk::open(&p.dir)?.suggestions()?;
+    Ok(json!(told_suggestions(&p, &all)))
+}
+
+/// Leaves a file for the person to take or to leave. `what` has `src`, `text` with the reason, and may have `scene`, `from` and `role`.
+pub fn suggest(dir: &Path, what: &Value) -> Result<Value> {
+    let p = open(dir)?;
+    let word = |key: &str| what[key].as_str().map(str::trim).filter(|text| !text.is_empty());
+    let src = word("src").context("`src` is missing: a file that `assets` lists")?;
+    let (asset, _) = files::described(&p.dir, src, None)?;
+    ensure!(asset.kind != "font", "\"{src}\" is a font, which nobody sees or hears by itself");
+    let text = word("text").context("`text` is missing: why it fits, in a sentence")?;
+    let scene = word("scene");
+    if let Some(scene) = scene {
+        p.value(&format!("script/scenes/{scene}"))?;
+    }
+    let from = what["from"].as_f64().unwrap_or(0.0);
+    ensure!(from.is_finite() && from >= 0.0, "`from` must be 0 or more seconds");
+    let role = word("role").map(String::from).or_else(|| asset.about?.role).or_else(|| (asset.kind == "sound").then(|| "effect".into()));
+    ensure!(role.as_deref().is_none_or(|role| ["music", "effect"].contains(&role)), "`role` is music or effect");
+    let role = role.filter(|_| asset.kind == "sound");
+    let desk = Desk::open(&p.dir)?;
+    let scene = scene.map(String::from);
+    let all = desk.suggestions()?;
+    if let Some(old) = all.iter().find(|old| old.src == src && old.scene == scene && (old.from - from).abs() < 0.05) {
+        let known = told_suggestions(&p, std::slice::from_ref(old)).remove(0);
+        bail!("\"{src}\" was suggested there already, as {}, which is {}", old.id, known["state"].as_str().unwrap_or_default());
+    }
+    let (src, text) = (src.into(), text.into());
+    let new = Suggestion { id: String::new(), src, text, role, scene, from, dismissed: false, added: None, at: notes::now() };
+    Ok(told_suggestions(&p, &[desk.suggest(new)?]).remove(0))
+}
+
+/// What a person decides about a suggestion: `add` writes it into the film as one change, `dismiss` leaves it, `wait` takes that back.
+pub fn settle_suggestion(dir: &Path, id: &str, what: &str, author: Author) -> Result<Value> {
+    ensure!(["add", "dismiss", "wait"].contains(&what), "a suggestion can be added, dismissed, or wait");
+    let store = Store::open(dir)?;
+    let p = store.project()?;
+    let all = Desk::open(&p.dir)?.suggestions()?;
+    let known = || all.iter().map(|one| one.id.as_str()).collect::<Vec<_>>().join(", ");
+    let own = all.iter().find(|one| one.id == id).with_context(|| format!("there is no suggestion \"{id}\"; there are: {}", known()))?;
+    let mut told = json!({ "revision": p.revision() });
+    let mut added = own.added.clone();
+    if what == "add" {
+        let state = told_suggestions(&p, std::slice::from_ref(own)).remove(0);
+        ensure!(state["state"] != "added", "\"{id}\" is in the film already");
+        ensure!(state["gone"] != true, "the scene of \"{id}\" is not in the film any more");
+        let (ops, name) = taken(&p, own)?;
+        let entry = store.edit(&p.revision(), author, ops).map_err(|e| refused_at(&store, e))?;
+        told = after(&store, &entry)?;
+        told["added"] = json!(name);
+        added = Some(name);
+    }
+    Desk::open(&p.dir)?.change_suggestions(|all| {
+        let own = all.iter_mut().find(|one| one.id == id).context("the suggestion is gone")?;
+        (own.added, own.dismissed) = (added, what == "dismiss");
+        Ok(())
+    })?;
+    let all = Desk::open(&p.dir)?.suggestions()?;
+    told["suggestions"] = json!(told_suggestions(&store.project()?, &all));
+    Ok(told)
+}
+
+/// The operations that put a suggested file into the film, and the id it gets there.
+fn taken(p: &Project, own: &Suggestion) -> Result<(Vec<Op>, String)> {
+    let (asset, _) = files::described(&p.dir, &own.src, None)?;
+    let stem = Path::new(library::name(&own.src).unwrap_or(&own.src)).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    let plain: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let plain = plain.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    let plain = if plain.starts_with(|c: char| c.is_ascii_alphabetic()) { plain } else { format!("{}-{plain}", asset.kind) };
+    let mut ids = Vec::new();
+    texts(&p.script, &mut ids);
+    texts(&p.template, &mut ids);
+    let is_free = |name: &String| !ids.contains(&name.as_str());
+    let plain = plain.trim_end_matches('-').to_string();
+    let name = std::iter::once(plain.clone()).chain((2..).map(|n| format!("{plain}-{n}"))).find(is_free).expect("the names do not end");
+    let round = |n: f64| (n * 1000.0).round() / 1000.0;
+    let op = if asset.kind == "sound" {
+        let role = own.role.as_deref().unwrap_or("effect");
+        // What one hears it for lies on the moment, not where the file begins.
+        let hit = match asset.about.as_ref().and_then(|about| about.hit) {
+            Some(hit) => hit,
+            None if role == "effect" => listen::heard(&p.dir, &library::path(&p.dir, &own.src)?)?.loudest,
+            None => 0.0,
+        };
+        let at = match &own.scene {
+            Some(scene) => json!({ "scene": scene, "offset": round(own.from - hit) }),
+            None => json!(round((own.from - hit).max(0.0))),
+        };
+        let mut track = json!({ "id": name, "src": own.src, "role": role, "at": at });
+        if role == "effect" {
+            (track["fade_in"], track["fade_out"], track["carry"]) = (json!(0), json!(FADE), json!(true));
+        }
+        json!({ "op": "insert", "path": "script/audio", "value": track })
+    } else {
+        // In the middle and half as large as the picture, to be put where it belongs.
+        let (w, h) = asset.size.map_or((1.0, 1.0), |(w, h)| (w as f64, h as f64));
+        let sides = |format: &Value| {
+            let (all_w, all_h) = (format["w"].as_f64().unwrap_or(1920.0), format["h"].as_f64().unwrap_or(1080.0));
+            let k = (all_w / 2.0 / w).min(all_h / 2.0 / h);
+            [(all_w - w * k) / 2.0, (all_h - h * k) / 2.0, w * k, h * k].map(|n| n.round() as i64)
+        };
+        let formats: Vec<(&str, [i64; 4])> = p.script["formats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|format| Some((format["name"].as_str()?, sides(format))))
+            .collect();
+        let mut element = json!({ "id": name, "kind": asset.kind, "src": own.src });
+        for (i, key) in ["x", "y", "w", "h"].into_iter().enumerate() {
+            element[key] = match formats.as_slice() {
+                [(_, sides)] => json!(sides[i]),
+                all => Value::Object(all.iter().map(|(format, sides)| (format.to_string(), json!(sides[i]))).collect()),
+            };
+        }
+        if own.from > 0.0 {
+            element["from"] = json!(round(own.from));
+        }
+        let list = own.scene.as_ref().map_or_else(|| "script/elements".into(), |scene| format!("script/scenes/{scene}/elements"));
+        let value = if own.scene.is_some() { json!({ "element": element }) } else { element };
+        json!({ "op": "insert", "path": list, "value": value })
+    };
+    Ok((vec![serde_json::from_value(op)?], name))
 }
 
 /// Makes the small copies of the videos from which the film plays, as far as they are not there.
@@ -1033,7 +1219,7 @@ pub fn font(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let fonts = p.template["tokens"]["fonts"].as_object();
     let mut fonts = fonts.into_iter().flatten().filter_map(|(name, font)| Some((name, font.as_str().or(font["src"].as_str())?)));
     let (_, src) = fonts.find(|(known, src)| *known == name || *src == name).with_context(|| format!("there is no font \"{name}\""))?;
-    std::fs::read(p.dir.join(src)).with_context(|| src.to_string())
+    std::fs::read(library::path(&p.dir, src)?).with_context(|| src.to_string())
 }
 
 /// An element of a scene or of the film, with its place among the others and its moves.
@@ -1207,10 +1393,10 @@ pub fn timeline(dir: &Path, output: Option<&str>) -> Result<Value> {
                 "seconds": seconds, "loop": track.r#loop, "volume": track.volume, "scene": matches!(&track.at, TrackAt::Scene { .. }), "pace": paced })
         })
         .collect();
-    Ok(json!({
+    Ok(library::told(json!({
         "revision": p.revision(), "output": output.name, "fps": fps, "w": compiled.film.width, "h": compiled.film.height, "seconds": rounded(length),
         "scenes": scenes, "elements": elements, "audio": tracks, "markers": script.markers,
-    }))
+    })))
 }
 
 /// Where everything is at one moment, for pointing at it in the picture. `matrix` leads from the element's box to the
@@ -1305,7 +1491,7 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
     let fields: Map<String, Value> = fields.collect();
     // Leads from the scene to the picture, where its own camera has gone closer.
     let camera = [camera.scale_x(), camera.skew_y(), camera.skew_x(), camera.scale_y(), camera.translate_x(), camera.translate_y()];
-    Ok(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "camera": camera, "elements": all }))
+    Ok(library::told(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "camera": camera, "elements": all })))
 }
 
 fn bare() -> Node {
@@ -1352,7 +1538,7 @@ pub fn listen(dir: &Path, src: &str) -> Result<Value> {
     let speech: Vec<_> = heard.speech.iter().map(|(from, to)| [rounded(*from), rounded(*to)]).collect();
     let beats: Vec<f64> = heard.beats.iter().copied().map(rounded).collect();
     Ok(json!({ "src": src, "seconds": rounded(heard.seconds), "first": rounded(heard.first), "last": rounded(heard.last),
-        "main": rounded(heard.main), "speech": speech, "tempo": heard.tempo().map(|bpm| (bpm * 10.0).round() / 10.0), "beats": beats }))
+        "main": rounded(heard.main), "loudest": rounded(heard.loudest), "speech": speech, "tempo": heard.tempo().map(|bpm| (bpm * 10.0).round() / 10.0), "beats": beats }))
 }
 
 /// The longest pause that stays unless another is asked for.
@@ -1497,8 +1683,24 @@ pub fn spoken<'a>(file: Option<&'a str>, scene: Option<&'a str>) -> Result<Spoke
     }
 }
 
+/// A sound file and its kind, for a player in the browser.
+pub fn sound_file(dir: &Path, src: &str) -> Result<(PathBuf, &'static str)> {
+    let path = source(dir, src)?;
+    let extension = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    let kinds = [
+        ("mp3", "audio/mpeg"),
+        ("wav", "audio/wav"),
+        ("m4a", "audio/mp4"),
+        ("aac", "audio/aac"),
+        ("ogg", "audio/ogg"),
+        ("flac", "audio/flac"),
+    ];
+    let kind = kinds.into_iter().find(|(own, _)| *own == extension).with_context(|| format!("\"{src}\" is no sound"))?.1;
+    Ok((path, kind))
+}
+
 fn source(dir: &Path, src: &str) -> Result<PathBuf> {
-    let path = dir.join(src);
+    let path = library::path(dir, src)?;
     ensure!(files::kind_of(&path).is_some() && path.is_file(), "there is no picture, video or sound \"{src}\"");
     Ok(path)
 }

@@ -276,7 +276,8 @@ fn tools(has_project: bool) -> Vec<Value> {
         tool(
             "import",
             "Copies a video, picture, sound or font into the film's `assets` and answers with the path to write as `src`, its length and size.",
-            json!({ "file": { "type": "string", "description": "Path of the file on this computer" } }),
+            json!({ "file": { "type": "string", "description": "Path of the file on this computer" },
+                "user": { "type": "boolean", "description": "Into the person's library instead, for all films: only if they ask for it" } }),
             &["file"],
             false,
         ),
@@ -295,7 +296,40 @@ fn tools(has_project: bool) -> Vec<Value> {
             &["name", "w", "h"],
             false,
         ),
-        tool("assets", "Every video, picture, sound and font the film's folder has.", json!({}), &[], true),
+        tool(
+            "assets",
+            "Every video, picture, sound and font that the film can use: those in its folder, and those in the person's library, whose `src` begins with `user:`. `about` tells what a file is, and when to suggest it and when not.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            "describe",
+            "The whole description of a file; with `text`, writes it. Free text, then `## Use when` and `## Not when`. Look at or listen to the file first.",
+            json!({ "file": { "type": "string", "description": "As `assets` names it" }, "text": { "type": "string", "description": "An empty one takes the description away" } }),
+            &["file"],
+            false,
+        ),
+        tool(
+            "suggest",
+            "Leaves a file from `assets` at a moment of the film for the person to take or to leave, with the reason. Nothing is in the film until they add it.",
+            json!({
+                "src": { "type": "string", "description": "As `assets` names it" },
+                "text": { "type": "string", "description": "Why it fits there, in a sentence in the person's language" },
+                "scene": { "type": "string" },
+                "from": { "type": "number", "description": "Second of the scene, or of the film without one, at which it should be heard or seen" },
+                "role": { "type": "string", "enum": ["effect", "music"] },
+            }),
+            &["src", "text"],
+            false,
+        ),
+        tool(
+            "settle_suggestion",
+            "Decides about a suggestion when the person told you to: `add` writes it into the film, `dismiss` leaves it, `wait` takes that back.",
+            json!({ "id": { "type": "string", "description": "Such as s1" }, "do": { "type": "string", "enum": ["add", "dismiss", "wait"] } }),
+            &["id", "do"],
+            false,
+        ),
         tool(
             "listen",
             "What can be heard in a file: silence at its ends, where the main part of music begins, stretches of speech, and the beats, in seconds.",
@@ -460,8 +494,14 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "get" => app::get(&dir, word("path"))?,
         "edit" => app::edit(&dir, word("base").context("`base` is missing")?, arguments["ops"].clone(), Author::Agent)?,
         "check" => app::check(&dir, output)?,
-        "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?))?,
+        "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?), arguments["user"] == true)?,
         "assets" => app::assets(&dir)?,
+        "describe" => app::describe(&dir, word("file").context("`file` is missing")?, word("text"))?,
+        "suggest" => app::suggest(&dir, arguments)?,
+        "settle_suggestion" => {
+            let (id, what) = (word("id").context("`id` is missing")?, word("do").context("`do` is missing")?);
+            app::settle_suggestion(&dir, id, what, Author::Agent)?
+        }
         "add_language" => app::add_language(&dir, word("name").context("`name` is missing")?, word("from"), Author::Agent)?,
         "add_format" => {
             let side = |key: &str| arguments[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));

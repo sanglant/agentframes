@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 
+use super::about::{self, About};
+use super::library;
 use super::media::{colours_of, each, part_of, reading};
 use crate::live::Kept;
 use crate::system;
@@ -36,6 +38,28 @@ pub struct Asset {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size: Option<(usize, usize)>,
     pub has_sound: bool,
+    /// Whose it is: `film`, or `user` for the library.
+    pub from: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+}
+
+/// What lies in a folder of files.
+#[derive(Serialize, Debug, Default)]
+pub struct Listed {
+    pub assets: Vec<Asset>,
+    /// Descriptions whose file is not there, such as in a library that somebody shared without its sounds.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<Missing>,
+    /// Files that no film can name, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Debug)]
+pub struct Missing {
+    pub src: String,
+    pub about: About,
 }
 
 pub fn kind_of(path: &Path) -> Option<&'static str> {
@@ -44,9 +68,11 @@ pub fn kind_of(path: &Path) -> Option<&'static str> {
 }
 
 fn describe(dir: &Path, src: String) -> Result<Asset> {
-    let path = dir.join(&src);
+    let path = library::path(dir, &src)?;
     let kind = kind_of(&path).context("a kind of file that a film cannot use")?;
-    let mut asset = Asset { src, kind, bytes: std::fs::metadata(&path)?.len(), seconds: None, size: None, has_sound: false };
+    let from = if library::name(&src).is_some() { "user" } else { "film" };
+    let about = about::of(&path).map(About::short);
+    let mut asset = Asset { src, kind, bytes: std::fs::metadata(&path)?.len(), seconds: None, size: None, has_sound: false, from, about };
     if ["video", "image", "sound"].contains(&kind) {
         let media = video::glance(&path)?;
         asset.has_sound = media.channels > 0;
@@ -56,14 +82,18 @@ fn describe(dir: &Path, src: String) -> Result<Asset> {
     Ok(asset)
 }
 
-/// Copies a file into the project. The same file again is not copied twice; another one of the same name gets a number.
-pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
+/// Copies a file into the project, or into the library. The same file again is not copied twice; another one of the same name gets a
+/// number.
+pub fn import(dir: &Path, name: &str, mut content: impl Read, is_user: bool) -> Result<Asset> {
     let name: String = name.rsplit(['/', '\\']).next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
     let name = name.trim_start_matches('.');
     let known = || KINDS.iter().flat_map(|(_, extensions)| extensions.iter().copied()).collect::<Vec<_>>().join(", ");
     ensure!(kind_of(Path::new(name)).is_some(), "\"{name}\" cannot be used in a film; these can: {}", known());
     ensure!(system::is_file_name(name), "\"{name}\" cannot be the name of a file");
-    let folder = dir.join(FOLDER);
+    if let Some(fault) = library::fault(name).filter(|_| is_user) {
+        bail!("{fault}; give it another name first");
+    }
+    let folder = if is_user { library::assets() } else { dir.join(FOLDER) };
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     let part = part_of(&folder.join("import"), "");
     let kept = (|| {
@@ -89,17 +119,17 @@ pub fn import(dir: &Path, name: &str, mut content: impl Read) -> Result<Asset> {
             } else {
                 system::rename(&part, &path)?;
             }
-            return Ok(format!("{FOLDER}/{name}"));
+            return Ok(if is_user { library::named(&name) } else { format!("{FOLDER}/{name}") });
         }
         unreachable!("the names do not end")
     })();
     let src = kept.inspect_err(|_: &anyhow::Error| drop(std::fs::remove_file(&part))).with_context(|| format!("importing \"{name}\""))?;
-    describe(dir, src.clone()).with_context(|| format!("\"{src}\" is in the project, but cannot be read"))
+    describe(dir, src.clone()).with_context(|| format!("\"{src}\" was copied, but cannot be read"))
 }
 
 /// Writes word times into the project under a name of their own; a file that someone corrected stays.
 pub fn keep_timings(dir: &Path, src: &str, language: &str, words: &[(f64, f64, String)]) -> Result<String> {
-    let stem = Path::new(src).file_stem().context("the file has no name")?.to_string_lossy().into_owned();
+    let stem = Path::new(library::name(src).unwrap_or(src)).file_stem().context("the file has no name")?.to_string_lossy().into_owned();
     let lines: Vec<String> = words.iter().map(|word| serde_json::to_string(word)).collect::<Result<_, _>>()?;
     let text = format!("[\n  {}\n]\n", lines.join(",\n  "));
     let folder = dir.join(TIMINGS);
@@ -118,14 +148,38 @@ pub fn keep_timings(dir: &Path, src: &str, language: &str, words: &[(f64, f64, S
     unreachable!("the names do not end")
 }
 
-/// Every file of the project that a film can use, by name.
-pub fn list(dir: &Path) -> Vec<Asset> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    let mut folders = vec![dir.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+/// Every file that the film can use, by name: those of the project, then those of the library.
+pub fn list(dir: &Path) -> Listed {
+    let mut listed = Listed::default();
+    for (folder, is_user) in [(dir.to_path_buf(), false), (library::assets(), true)] {
+        let (paths, texts) = walk(&folder, !is_user);
+        let name_of = |path: &Path| {
+            let name = system::as_written(path.strip_prefix(&folder).ok()?)?;
+            Some(if is_user { library::named(&name) } else { name })
+        };
+        let is_refused = |name: &String| library::name(name).and_then(library::fault);
+        let names: Vec<String> = paths.iter().filter_map(|path| name_of(path)).collect();
+        listed.refused.extend(names.iter().filter_map(|name| Some((name.clone(), is_refused(name)?))));
+        let names: Vec<String> = names.into_iter().filter(|name| is_refused(name).is_none()).collect();
+        // In several threads, because a program looks at each file.
+        listed.assets.extend(each(&names, |src| describe(dir, src.clone())).into_iter().flatten());
+        listed.missing.extend(texts.iter().filter_map(|text| {
+            let file = text.with_extension("");
+            (kind_of(&file).is_some() && !file.exists()).then_some(())?;
+            Some(Missing { src: name_of(&file)?, about: about::of(&file)?.short() })
+        }));
+    }
+    listed
+}
+
+/// The files in a folder that a film can use, and the texts, each sorted.
+fn walk(folder: &Path, is_film: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut paths, mut texts) = (Vec::new(), Vec::new());
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(inside) = folders.pop() {
+        for entry in std::fs::read_dir(&inside).into_iter().flatten().flatten() {
             let (path, name) = (entry.path(), entry.file_name());
-            let is_hidden = name.to_string_lossy().starts_with('.') || folder == dir && name == "out";
+            let is_hidden = name.to_string_lossy().starts_with('.') || is_film && inside == folder && name == "out";
             let Ok(kind) = entry.file_type() else { continue };
             if is_hidden || paths.len() >= MOST {
                 continue;
@@ -134,14 +188,23 @@ pub fn list(dir: &Path) -> Vec<Asset> {
                 folders.push(path);
             } else if kind_of(&path).is_some() {
                 paths.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "md") {
+                texts.push(path);
             }
         }
     }
     paths.sort();
-    let names = paths.iter().filter_map(|path| system::as_written(path.strip_prefix(dir).ok()?));
-    let names: Vec<String> = names.collect();
-    // In several threads, because a program looks at each file.
-    each(&names, |src| describe(dir, src.clone())).into_iter().flatten().collect()
+    texts.sort();
+    (paths, texts)
+}
+
+/// The description of a file as it was written, and the file as the list shows it. With `text` it is written first.
+pub fn described(dir: &Path, src: &str, text: Option<&str>) -> Result<(Asset, Option<String>)> {
+    let path = library::path(dir, src)?;
+    let is_own = library::name(src).is_some() || Path::new(src).components().all(|part| matches!(part, std::path::Component::Normal(_)));
+    ensure!(is_own && kind_of(&path).is_some() && path.is_file(), "there is no picture, video, sound or font \"{src}\"");
+    text.map_or(Ok(()), |text| about::write(&path, text))?;
+    Ok((describe(dir, src.into())?, about::text_of(&path)))
 }
 
 /// How loud a file is over its length: the largest value, from 0 to 1, of each of `count` equal parts.

@@ -1,7 +1,9 @@
 //! All checks of a film: what the compiler finds, and what would render but is probably not meant.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
+use serde_json::Value;
 use skia_safe::Color;
 
 use super::accept::loose_ends;
@@ -13,7 +15,7 @@ use super::layout::{Placed, Rect};
 use super::pace::{self, Speed};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
-use super::{film, media, sound, subtitles, voice, Project};
+use super::{about, film, library, media, sound, subtitles, voice, Project};
 use crate::color;
 use crate::model::{Fill, Prop, State, Tween};
 
@@ -40,6 +42,7 @@ fn checked(p: &Project, outputs: &[Output], is_whole: bool) -> Vec<Finding> {
             own.extend(scenes(&script, &template, &compiled, output));
             own.extend(pace(&script, &template.rules, &compiled));
             own.extend(late(&script, &compiled, output));
+            own.extend(too_often(p, &script));
         }
         found.extend(own.into_iter().map(|finding| named(finding, output)));
     }
@@ -55,6 +58,7 @@ fn checked(p: &Project, outputs: &[Output], is_whole: bool) -> Vec<Finding> {
         ..stray
     }));
     found.extend(unused_fields(p));
+    found.extend(other_cases(p));
 
     let mut found = merged(found);
     let order: Vec<&str> = p.script["scenes"].as_array().into_iter().flatten().filter_map(|scene| scene["id"].as_str()).collect();
@@ -451,6 +455,50 @@ fn ratio(a: Color, b: Color) -> f64 {
     };
     let (a, b) = (light(a), light(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Sounds that a film has more often than their description allows.
+fn too_often(p: &Project, script: &Script) -> Vec<Finding> {
+    let mut times: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let files = script.audio.iter().filter(|track| track.synth.is_none());
+    files.for_each(|track| times.entry(&track.src).or_default().push(&track.id));
+    times.retain(|_, ids| ids.len() > 1);
+    let tell = |(src, ids): (&str, Vec<&str>)| {
+        let most = about::of(&p.dir.join(src))?.most.filter(|most| ids.len() > *most)?;
+        let path = format!("script/audio/{}", ids[most]);
+        let message = format!("{path}: \"{src}\" is used {} times, and its description allows {most}", ids.len());
+        Some(warning(Finding::error("sound-too-often", &path, message, Some("take another sound, or leave it out".into()))))
+    };
+    times.into_iter().filter_map(tell).collect()
+}
+
+/// Names of the library that Windows takes for the file although large and small letters differ. Other systems do not find it.
+fn other_cases(p: &Project) -> Vec<Finding> {
+    fn walk(value: &Value, path: String, found: &mut Vec<Finding>) {
+        match value {
+            Value::String(text) => {
+                let Some(name) = library::name(text).filter(|name| library::fault(name).is_none()) else { return };
+                if !library::path(Path::new(""), text).is_ok_and(|file| file.is_file()) {
+                    return;
+                }
+                if let Some(real) = library::other_case(name) {
+                    let message =
+                        format!("{path}: \"{text}\" is called \"{}\", and other computers will not find it", library::named(&real));
+                    found.push(warning(Finding::error("name-case", &path, message, Some(format!("write \"{}\"", library::named(&real))))));
+                }
+            }
+            Value::Array(items) => items.iter().enumerate().for_each(|(i, item)| {
+                let step = item["id"].as_str().or(item["element"]["id"].as_str()).map_or_else(|| i.to_string(), String::from);
+                walk(item, format!("{path}/{step}"), found);
+            }),
+            Value::Object(map) => map.iter().for_each(|(key, item)| walk(item, format!("{path}/{key}"), found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(&p.script, "script".into(), &mut found);
+    walk(&p.template, "template".into(), &mut found);
+    found
 }
 
 fn unused_fields(p: &Project) -> Vec<Finding> {

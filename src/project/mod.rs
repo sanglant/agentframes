@@ -1,5 +1,6 @@
 //! A film as people and agents write it: `script.json` and `template.json`.
 
+pub mod about;
 mod accept;
 pub mod camera;
 pub mod check;
@@ -18,6 +19,7 @@ mod journal;
 mod kept;
 pub mod layout;
 mod level;
+pub mod library;
 mod lines;
 pub mod listen;
 pub mod media;
@@ -50,6 +52,7 @@ use std::sync::Mutex;
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 
+use crate::model::Font;
 use crate::system;
 
 use check::Finding;
@@ -172,8 +175,12 @@ impl Project {
             format::check_script(script, template.as_ref(), &names, &script_at, &mut found);
         }
         match (script, template) {
-            (Some(mut script), Some(template)) if found.is_empty() => {
+            (Some(mut script), Some(mut template)) if found.is_empty() => {
                 script.scenes.retain(|s| output.includes(s.only.iter().map(String::as_str)));
+                place_files(&mut script, &mut template, (&script_at, &template_at), &mut found);
+                if !found.is_empty() {
+                    return Err(found);
+                }
                 for track in &mut script.audio {
                     let Some(score) = &track.synth else { continue };
                     let at = script_at.key("audio").key(&track.id).key("synth");
@@ -184,6 +191,38 @@ impl Project {
             }
             _ => Err(found),
         }
+    }
+}
+
+/// Turns the names of the library into paths, wherever nothing can change them any more. Elements follow when they are built.
+fn place_files(script: &mut Script, template: &mut Template, (script_at, template_at): (&Spot, &Spot), found: &mut Vec<Finding>) {
+    let mut place = |src: &mut String, at: &dyn Fn() -> Finding| match library::placed(src) {
+        Ok(path) => *src = path,
+        Err(e) => {
+            let Finding { message, .. } = at();
+            found.push(Finding { message: format!("{message}{e:#}"), ..at() });
+        }
+    };
+    fn wrong(at: Spot) -> Finding {
+        at.error("invalid-value", String::new(), Some("correct the name".into()))
+    }
+    for track in &mut script.audio {
+        let id = track.id.clone();
+        place(&mut track.src, &|| wrong(script_at.key("audio").key(&id).key("src")));
+    }
+    for scene in &mut script.scenes {
+        let at = script_at.key("scenes").scene(&scene.id);
+        for clip in &mut scene.clips {
+            let id = clip.id.clone();
+            place(&mut clip.src, &|| wrong(at.key("clips").key(&id).key("src")));
+        }
+        for (key, file) in scene.voice.iter_mut().flat_map(|voice| [("src", &mut voice.src), ("timings", &mut voice.timings)]) {
+            file.iter_mut().for_each(|file| place(file, &|| wrong(at.key("voice").key(key))));
+        }
+    }
+    for (name, font) in &mut template.tokens.fonts {
+        let (Font::File(src) | Font::Weight { src, .. }) = font;
+        place(src, &|| wrong(template_at.key("tokens").key("fonts").key(name)));
     }
 }
 

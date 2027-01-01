@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::compile::{ClipJob, Compiled, Grade};
 use super::film::{compiled, compiled_as, refused};
 use super::kept::{is_same, stamp, Stamp};
+use super::library;
 use super::review::has_errors;
 use super::variant::Output;
 use super::{media, Project};
@@ -59,7 +60,11 @@ pub(super) fn named(p: &Project) -> Vec<(PathBuf, Stamp)> {
     let mut texts = BTreeSet::new();
     walk(&p.script, &mut texts);
     walk(&p.template, &mut texts);
-    texts.into_iter().map(|text| p.dir.join(text)).filter_map(|path| stamp(&path).map(|found| (path, Some(found)))).collect()
+    texts
+        .into_iter()
+        .filter_map(|text| library::path(&p.dir, text).ok())
+        .filter_map(|path| stamp(&path).map(|found| (path, Some(found))))
+        .collect()
 }
 
 fn film_of(p: &Project, output: &Output, is_small: bool) -> Result<Arc<Ready>> {

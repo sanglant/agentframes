@@ -89,7 +89,7 @@ pub fn is_file_name(name: &str) -> bool {
 }
 
 /// `D:cut.mp4` lies on another drive there and `cut: 2.mp4` inside of another file, and `nul.mp4` is no file at all.
-fn is_name_in_windows(name: &str) -> bool {
+pub fn is_name_in_windows(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
     let is_port = ["COM", "LPT"].iter().any(|kind| stem.strip_prefix(kind).is_some_and(|n| n.len() == 1 && ("1"..="9").contains(&n)));
     let is_device = is_port || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str());
