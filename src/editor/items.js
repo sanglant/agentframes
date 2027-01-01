@@ -3,7 +3,7 @@
 // ---------- What can be done with the things in the film. Every function sends one edit, so one undo takes it back.
 
 const onFrame = t => ms(Math.round(t * fps()) / fps());
-const lineScene = id => S.line?.scenes.find(scene => scene.id === id);
+const lineScene = id => itemIn(list(S.line?.scenes), id);
 const lineSceneAt = t => S.line?.scenes.find(scene => t >= scene.from - 1e-6 && t < scene.to - 1e-6) ?? S.line?.scenes.at(-1);
 
 function choose(item, { isKept } = {}) {

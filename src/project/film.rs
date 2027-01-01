@@ -1,6 +1,7 @@
 //! Pictures and films from a project: compiles one output, prepares its clips and sound, and hands it to the engine.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -10,6 +11,7 @@ use skia_safe::{
 
 use super::check::Finding;
 use super::compile::{self, Compiled, Grade};
+use super::kept::Last;
 use super::review::has_errors;
 use super::variant::{self, Output};
 use super::{media, ready, sound, Project};
@@ -19,8 +21,8 @@ use crate::render::{self, RenderOptions, RenderReport};
 use crate::system;
 use crate::video::Encoder;
 
-/// Seconds. The sound of a film is mixed in memory, and a longer one is most likely a slip.
-const LONGEST: f64 = 3600.0;
+/// Seconds. A longer film is most likely a slip.
+pub(super) const LONGEST: f64 = 6.0 * 3600.0;
 /// The widest part of a picture that is drawn for a screen.
 const SCREEN: usize = 3840;
 /// Up to this width a picture looks the same from the small copies.
@@ -58,8 +60,18 @@ pub fn output(p: &Project, name: Option<&str>) -> Result<Output> {
 }
 
 /// The film without its clips and sound, unless it is too long to be meant.
-pub fn compiled(p: &Project, output: &Output) -> (Option<Compiled>, Vec<Finding>) {
-    compiled_as(p, output, Grade::Full)
+pub fn compiled(p: &Project, output: &Output) -> (Option<Arc<Compiled>>, Vec<Finding>) {
+    type Made = (Option<Arc<Compiled>>, Vec<Finding>);
+    static COMPILED: Last<Made> = Last::new(4);
+    let made = COMPILED.get(p, format!("{} {}", p.revision(), output.name), || {
+        // Before, or a file that changes meanwhile would not be noticed.
+        let stamps = ready::named(p);
+        let (made, found) = compiled_as(p, output, Grade::Full);
+        // With an error a file may be missing, and nobody would see that it has come.
+        let is_whole = made.is_some() && !has_errors(&found);
+        ((made.map(Arc::new), found), is_whole.then_some(stamps))
+    });
+    (*made).clone()
 }
 
 pub(super) fn compiled_as(p: &Project, output: &Output, grade: Grade) -> (Option<Compiled>, Vec<Finding>) {
@@ -86,7 +98,7 @@ pub fn frame(p: &Project, output: &Output, seconds: f64, png: &Path) -> Result<(
 /// The film with only the scene of this time, ready to be drawn, and the time in it.
 fn scene_at(p: &Project, output: &Output, seconds: f64) -> Result<(Film, f64)> {
     let (compiled, found) = compiled(p, output);
-    let Some(mut compiled) = compiled else { return Err(refused(found)) };
+    let Some(mut compiled) = compiled.map(Arc::unwrap_or_clone) else { return Err(refused(found)) };
     let fps = compiled.film.fps;
     let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
     let end = frames as f64 / fps;
@@ -137,6 +149,9 @@ pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Opt
     } else {
         Grade::FullIfMade
     };
+    if width > GLANCE {
+        ready::look_at(p, seconds, false);
+    }
     let image = ready::draw(p, output, seconds, grade, |film, at| {
         let most = if area.is_some() { SCREEN } else { film.width };
         render::quick(film, &p.dir, at, width.clamp(16, most), area, is_clear)
@@ -146,6 +161,7 @@ pub fn quick(p: &Project, output: &Output, seconds: f64, width: usize, area: Opt
 
 /// Like `quick`, while the film plays: from the small copies in any width, because large ones take too long to read.
 pub fn playing(p: &Project, output: &Output, seconds: f64, width: usize) -> Result<Vec<u8>> {
+    ready::look_at(p, seconds, true);
     let image = ready::draw(p, output, seconds, Grade::Small, |film, at| {
         render::quick(film, &p.dir, at, width.clamp(16, film.width), None, false)
     })?;
@@ -372,7 +388,7 @@ pub fn export(
         return Err(refused(found));
     }
     let (compiled, _) = compiled(p, output);
-    let mut compiled = compiled.ok_or_else(|| anyhow!("the film changed while it was read"))?;
+    let mut compiled = compiled.map(Arc::unwrap_or_clone).ok_or_else(|| anyhow!("the film changed while it was read"))?;
     let (script, _) = p.typed(output).map_err(refused)?;
     let mut later = media::fill(&p.dir, &mut compiled, script.fps);
     let (mix, more) = sound::mix(p, &script, &compiled)?;
@@ -403,13 +419,13 @@ pub fn export(
 /// elsewhere does not matter, and what is wrong in it shows. Returns the seconds it really covers.
 pub fn part(p: &Project, output: &Output, (from, to): (f64, f64), out: &Path) -> Result<(f64, f64)> {
     let (compiled, found) = compiled(p, output);
-    let Some(mut compiled) = compiled else { return Err(refused(found)) };
+    let Some(mut compiled) = compiled.map(Arc::unwrap_or_clone) else { return Err(refused(found)) };
     let (script, _) = p.typed(output).map_err(refused)?;
     let fps = compiled.film.fps;
     let all = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
     let first = ((from * fps).round().max(0.0) as usize).min(all.saturating_sub(1));
     let end = ((to * fps).round().max(0.0) as usize).clamp(first + 1, all.max(first + 1));
-    let (mix, _) = sound::mix(p, &script, &compiled)?;
+    let (mix, _) = sound::mixed(p, &script, &compiled)?;
 
     let seen: Vec<bool> = compiled.film.scenes.iter().map(|scene| scene.first < end && scene.first + scene.frames > first).collect();
     let mut keys = std::collections::HashSet::new();
@@ -441,8 +457,8 @@ pub fn part(p: &Project, output: &Output, (from, to): (f64, f64), out: &Path) ->
     std::fs::create_dir_all(folder).with_context(|| folder.display().to_string())?;
     let (start, seconds) = (first as f64 / fps, (end - first) as f64 / fps);
     let wav = media::part_of(out, ".wav");
-    if let Some(mix) = mix {
-        sound::cut(&p.dir.join(mix), (start, seconds), &wav)?;
+    if let Some((_, mix)) = mix {
+        sound::cut(&p.dir, &mix, (start, seconds), &wav)?;
         let src = wav.strip_prefix(&p.dir).ok().and_then(Path::to_str).context("the cache lies in the project")?;
         film.audio = vec![AudioClip { src: src.into(), at: 0.0 }];
     }

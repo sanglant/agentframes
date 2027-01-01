@@ -217,10 +217,10 @@ pub fn edit(dir: &Path, base: &str, ops: Value, author: Author) -> Result<Value>
     let ops: Vec<Op> =
         serde_json::from_value(ops).context("the operations must be a list such as [{\"op\": \"set\", \"path\": ..., \"value\": ...}]")?;
     let store = Store::open(dir)?;
-    let before = store.project().map(|p| anchors(&p)).unwrap_or_default();
+    let before = open(dir).map(|p| anchors(&p)).unwrap_or_default();
     let entry = store.edit(base, author, ops).map_err(|e| refused_at(&store, e))?;
     let mut told = after(&store, &entry)?;
-    let moved = store.project().map(|p| slipped(&before, &anchors(&p))).unwrap_or_default();
+    let moved = slipped(&before, &anchors(&left_by(dir, &entry)));
     if !moved.is_empty() {
         told["slipped"] = json!(moved);
     }
@@ -271,20 +271,25 @@ pub fn undo(dir: &Path, seq: u64, author: Author) -> Result<Value> {
     after(&store, &entry)
 }
 
+/// The film as a change left it, without reading it again.
+fn left_by(dir: &Path, entry: &Entry) -> Project {
+    Project { dir: dir.into(), script: entry.script.clone(), template: entry.template.clone() }
+}
+
 fn after(store: &Store, entry: &Entry) -> Result<Value> {
     let mut told = json!({ "revision": entry.revision, "seq": entry.seq, "ops": entry.ops });
     if let Some(notice) = &entry.notice {
         told["notice"] = json!(notice);
     }
     // The film is written already; a note that lost its element is no reason to call the change failed.
-    if let Err(e) = store.project().and_then(|p| notes::follow(&p.dir, &p, &entry.ops)) {
+    let p = left_by(store.dir(), entry);
+    if let Err(e) = notes::follow(&p.dir, &p, &entry.ops) {
         told["notice"] = json!(format!("the notes do not follow the new names: {e:#}"));
     }
     // The change is written; a film that cannot be checked is told, not taken for a failed edit.
     // The editor asks for the whole check by itself and goes on meanwhile; an agent reads this answer.
     let check = if entry.author == Author::Editor { review::check_quickly } else { review::check };
-    let found = store.project().and_then(|p| Ok(check(&p, &variant::outputs(&p.script)?)));
-    match found {
+    match variant::outputs(&p.script).map(|outputs| check(&p, &outputs)) {
         Ok(found) => told["findings"] = json!(found),
         Err(e) => told["notice"] = json!(format!("the film cannot be checked: {e:#}")),
     }
@@ -974,7 +979,8 @@ pub fn sound(dir: &Path, output: Option<&str>) -> Result<Value> {
     let (compiled, found) = film::compiled(&p, &output);
     let compiled = compiled.ok_or(Refused(found))?;
     let (script, _) = p.typed(&output).map_err(Refused)?;
-    let (src, _) = sound::mix(&p, &script, &compiled)?;
+    // In blocks: the server puts them together as they are asked for.
+    let src = sound::mixed(&p, &script, &compiled)?.0.map(|(name, _)| name);
     Ok(json!({ "revision": p.revision(), "output": output.name, "src": src }))
 }
 

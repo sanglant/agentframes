@@ -30,9 +30,9 @@ function joinOf(item) {
     if (i < 1) return null;
     [at, before, seconds] = [all[i].from, all[i - 1].id, all[i].to - all[i].from];
   } else {
-    const home = lineScene(item.scene), bar = home?.clips.find(clip => clip.id === item.id), queue = list(home?.clips).filter(clip => clip.slot === bar?.slot), i = queue.indexOf(bar);
-    if (i < 1) return null;
-    [at, before, seconds] = [bar.from, queue[i - 1].id, bar.to - bar.from];
+    const clips = list(lineScene(item.scene)?.clips), bar = itemIn(clips, item.id), last = bar && clips.slice(0, clips.indexOf(bar)).findLast(clip => clip.slot === bar.slot);
+    if (!last) return null;
+    [at, before, seconds] = [bar.from, last.id, bar.to - bar.from];
   }
   const { kind = "cut", length, ease, ...values } = resolve(joinPath(item)).value ?? {}, isOn = kind !== "cut", most = kind === "j-cut" ? Math.min(at, 30) : kind === "l-cut" ? Math.min(total() - at, 30) : seconds;
   return { at, before, most, kind, length: isOn ? Math.min(length ?? joinSpec(kind)?.length ?? 0.5, most) : 0, values, ease: ease ?? usualEase(kind) };

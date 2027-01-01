@@ -23,7 +23,7 @@ node export-linkedin.mjs           # writes film.json; needs the binary to measu
 ./target/release/agentframes render film.json -o out/film.mp4 --scale 2 --encoder x264-quick
 ```
 
-Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick` (the fast one), `vaapi`, `lossless` (reference for quality), `null` (times the drawing alone). `--cache DIR` re-renders only scenes whose content changed.
+Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick` (the fast one), `vaapi`, `lossless` (reference for quality), `null` (times the drawing alone). `--cache DIR` draws only those chunks again in which a change can be seen.
 
 ## From project to film
 
@@ -36,7 +36,7 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
    - `vision/room.rs` lets an element hang in the room (`pin` without `corners`), and `vision/fresh.rs` cuts out what was not there at an earlier second, such as a hand.
    - `pin.rs`, `vision/surface.rs`, `plane.rs`: an element that lies on a flat surface in a video (`pin`) becomes one of the `pins` of the video's node, with the four corners of the surface for every frame; `draw::lay` paints it flat and reads it in perspective.
    - `camera.rs` moves a whole scene as one group (`camera::under`), but never captions and elements of the film. Punch in, match, J and L cut are no `Join`s: nothing of both pictures is mixed (`TransitionKind::is_cut`).
-5. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV, `film.rs` puts them together and renders. `review.rs` is every check.
+5. `media.rs` prepares clips, `sound.rs` mixes everything into one WAV (`mixer.rs` in blocks of 30 s that stay in the cache, `level.rs` measures loudness and limits peaks), `film.rs` puts them together and renders. `review.rs` is every check.
    - `synth.rs` makes the sound of a track with `synth` in place of `src`, when a project is read (`Project::typed`). From there on it is a file in the cache like any other. `SOUNDS` is the table of the sounds: one entry each.
 6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
 7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
@@ -45,6 +45,8 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 What differs between Linux and Windows is in `system.rs` and its two files in `system/`: starting programs, paths, replacing files, processes, folders. Elsewhere stands at most a `cfg!(windows)` around a value or a line.
 
 Generated files go to `<project>/.agentframes/`; nothing is written into assets. The WAV reaches the engine as the film's only `audio` clip.
+
+`kept.rs` keeps what was made of an unchanged film or file in memory, such as the laid-out film of a revision. What long films need is in `docs/knowledge/long-films.md`.
 
 ## How a frame is made
 
@@ -89,12 +91,12 @@ Generated files go to `<project>/.agentframes/`; nothing is written into assets.
 - **A morph takes entrances and exits away** from the elements that both scenes have (`without_entrance`), also outside the transition, or they would jump where it ends.
 - **Clip times get 1 ms of tolerance** in `media::filters`, because MKV, WebM and some MP4 files round to milliseconds; less makes every third frame disappear. Formats without an index (`.ts`, `.mpg`) are refused: ffmpeg's seek lands on wrong frames.
 - **A baked zoom works on a copy exactly 1 or 2 times the box**, so that at rest it matches the clip without a zoom.
-- **Videos among the elements are converted in pieces of 20 s and in their own shape** (`media::reel`); the engine picks the frames and the part shown. Otherwise every cut or resize in the editor would convert again.
+- **Videos among the elements are converted in pieces of 5 s and in their own shape** (`media::reel`); the engine picks the frames and the part shown. Otherwise every cut or resize in the editor would convert again.
 - **What the editor asks for with every picture is kept in memory by size and time of change**: probes (`video::look`), the film (`history::read`), voices, small pictures (`live::Kept`). A picture opens no file of the project, which matters on Windows and in WSL. `history::read` trusts no file that is younger than two seconds.
 - **The editor's picture is not the export's** (`frame::quick`): it is drawn in RGB at the size of the window, with fonts, pictures and frames of videos kept in memory (`live.rs`), in about 25 ms instead of 1.4 s. `tests/live.rs` compares it with the exact one. `Shared::live()` switches the frame memory on; an export must not use it. Changes that are not saved yet are drawn by `/api/draft`. The laid-out film and each checked scene are kept between frames (`project/ready.rs`): with many elements they took over 100 ms a frame, the drawing under 10. A new revision, or another size or time of a file that the project names, makes them again.
 - **The film plays from small copies** (`Grade::Small`, `media::SMALL`), 540 pixels on the shorter side: a camera's file or its full copy takes 14 ms and more a frame to read, which is too slow beside a render, and starts slowly at every cut. `/api/copies` makes them ahead, one after the other. A picture at rest takes the full copy if it is there (`Grade::FullIfMade`) and never waits for one; the preview makes them, and `finish` in `play.js` then asks for the picture again. In small copies every clip is drawn, so `nodes.rs` puts its start on the frame that the film shows. The name of a full copy must stay as it is, or everybody's clips are converted again.
 - **A new `ffmpeg` in `live.rs` costs 250 to 500 ms**, so one must not be started for frames that only come out of order: the player asks for four at once. It begins `BESIDE` frames early and goes on to a frame up to `NEAR` ahead. Another width is another video for it and starts one too, so `player.js` changes the width rarely.
-- **Play uses the rendered preview if it shows the present film**, and draws otherwise. `renderAtRest` in `player.js` renders one 3 s after the last change, on Linux at low priority, and with `x264-preview`; only changed scenes are rendered again, so a film in one scene gains nothing. An export has another encoder and shares no scenes with it.
+- **Play uses the rendered preview if it shows the present film**, and draws otherwise. `renderAtRest` in `player.js` renders one 3 s after the last change, on Linux at low priority, and with `x264-preview`; only chunks in which a change shows are rendered again, and a film longer than `LONG` gets none. An export has another encoder and shares no scenes with it.
 - **The features of `skia-safe` are chosen by what is published.** rust-skia publishes a built library only for a few sets; with only `svg` and `textlayout` the build compiles all of Skia. Look for the archive before changing the version or the features.
 - **The npm package holds one program**, for Linux or Windows on x86-64. On Windows `npm/agentframes` is a script for Node that starts `agentframes.exe`, because npm makes the command from its first line. `prepare` builds it, so `npm install -g github:…` needs Rust while a package from the registry would not. A package that is published should be built on an old distribution: the program needs the glibc of the machine that built it.
 - **Speech recognizers are separate programs**, found in `~/.local/share/agentframes/speech/<name>`, on Windows `%LOCALAPPDATA%\agentframes\speech\<name>` (or `AGENTFRAMES_SPEECH`), and never downloaded by AgentFrames. TinyASR is under the GPL, so it must not be linked; `speech/tinyasr.c` is a program of its own. The user chose TinyASR as the default. The connections were written from documentation and tested only with stand-ins (`tests/kit.rs`).

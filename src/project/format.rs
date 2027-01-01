@@ -231,7 +231,6 @@ impl Count {
     /// Every number it shows, with the seconds from and to which it does.
     pub fn steps(&self) -> Vec<(f64, f64, String)> {
         const RATE: f64 = 30.0;
-        const LONGEST: f64 = 3600.0;
         let count = (self.time.clamp(0.0, 60.0) * RATE).ceil() as usize;
         let mut all: Vec<(f64, f64, String)> = vec![(0.0, self.at.max(0.0), self.text(self.from))];
         for i in 1..=count.max(1) {
@@ -246,7 +245,7 @@ impl Count {
                 all.push((from, at, text));
             }
         }
-        all.last_mut().expect("it starts with one").1 = LONGEST;
+        all.last_mut().expect("it starts with one").1 = super::film::LONGEST;
         all.retain(|(from, to, _)| to > from);
         all
     }

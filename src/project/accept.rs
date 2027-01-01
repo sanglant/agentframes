@@ -1,8 +1,10 @@
 //! Which states of a project an edit may leave behind.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use super::check::{merged, Finding};
+use super::kept::Last;
 use super::ops::NAME;
 use super::path::{overlap, Place};
 use super::read::suggestion;
@@ -66,7 +68,7 @@ pub fn check(before: &Project, after: &Project, touched: &[String], is_undo: boo
     }
     let is_repair = new.findings.len() < old.findings.len() || old.findings.iter().flat_map(places).any(|path| touches(&path));
     if was_broken && !is_repair {
-        return Err(merged(old.findings));
+        return Err(merged(old.findings.clone()));
     }
     Ok(())
 }
@@ -74,8 +76,8 @@ pub fn check(before: &Project, after: &Project, touched: &[String], is_undo: boo
 /// Names that lead nowhere, also in layouts that no scene uses, and changes of elements that the scene does not have.
 pub fn loose_ends(project: &Project) -> (Vec<Finding>, Vec<Finding>) {
     let faults = faults(project);
-    let gaps = faults.findings.into_iter().filter(|finding| finding.code == "unknown-reference");
-    (gaps.collect(), faults.strays.into_iter().map(|(_, stray)| stray).collect())
+    let gaps = faults.findings.iter().filter(|finding| finding.code == "unknown-reference").cloned();
+    (gaps.collect(), faults.strays.iter().map(|(_, stray)| stray.clone()).collect())
 }
 
 type Key = (&'static str, String, Vec<String>);
@@ -113,7 +115,13 @@ fn repeats(finding: &Finding, touched: &[String]) -> bool {
     touched.iter().any(|path| is_element(path) || scene.as_ref().is_some_and(|scene| overlap(path, scene)))
 }
 
-fn faults(project: &Project) -> Faults {
+/// Asked for the state before and after every edit, and for the findings.
+fn faults(project: &Project) -> Arc<Faults> {
+    static KEPT: Last<Faults> = Last::new(4);
+    KEPT.get(project, project.revision(), || (found(project), Some(Vec::new())))
+}
+
+fn found(project: &Project) -> Faults {
     let names = Names::of(&project.script);
     let names_known = names.is_ok();
     let names = names.unwrap_or_default();

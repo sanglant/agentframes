@@ -39,6 +39,8 @@ pub struct SceneReport {
     pub id: String,
     pub frames: usize,
     pub chunks: usize,
+    /// Chunks that had to be drawn. The others came from the cache or from an identical scene.
+    pub drawn: usize,
     /// Nothing was drawn: every chunk came from the cache or from an identical scene.
     pub cached: bool,
     /// Seconds taken by the slowest chunk.
@@ -150,15 +152,15 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
     let (jobs, threads, longest) = (o.jobs.unwrap_or((cores * 3 / 4).max(1)), o.threads.unwrap_or(2), o.chunk.unwrap_or(100));
     let work = Work::new(o.cache.as_deref())?;
 
-    let digests = model::asset_digests(film, base)?;
+    let digests = model::asset_digests(film, base, o.cache.as_deref())?;
     let encoding = format!("{} x{scale} t{threads}", encoder.id());
     let mut chunks = Vec::new();
     for (i, scene) in film.scenes.iter().enumerate() {
-        let key = model::scene_key(film, scene, &digests, &encoding);
         // A scene without a recording animates the whole picture and costs more per frame.
         let parts = scene.frames.div_ceil(if scene.video.is_some() { longest } else { (longest / 2).max(1) });
         for p in 0..parts {
             let frames = scene.frames * p / parts..scene.frames * (p + 1) / parts;
+            let key = model::part_key(film, scene, &frames, &digests, &encoding);
             let file = work.dir.join(format!("{key}-{}-{}.mp4", frames.start, frames.end));
             chunks.push(Chunk { scene: i, frames, file });
         }
@@ -234,6 +236,7 @@ pub fn render_telling(film: &Film, base: &Path, out: &Path, o: &RenderOptions, d
             id: s.id.clone(),
             frames: s.frames,
             chunks: chunks.iter().filter(|c| c.scene == i).count(),
+            drawn: parts.iter().filter(|l| !l.1).count(),
             cached: parts.iter().all(|l| l.1),
             longest: parts.iter().map(|l| l.3).fold(0.0, f64::max),
             repainted: 100.0 * parts.iter().map(|l| l.2).sum::<u64>() as f64 / (full * s.frames as f64),

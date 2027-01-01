@@ -37,8 +37,12 @@ const WITHOUT_INDEX: [&str; 5] = ["mpegts", "mpeg", "mpegvideo", "h264", "hevc"]
 /// What ffmpeg says when a seek lands inside an open group of frames, although the pictures shown are right.
 const HARMLESS: [&str; 3] = ["mmco: unref short failure", "co located POCs unavailable", "Last message repeated"];
 const SCALER: &str = "flags=lanczos+accurate_rnd+full_chroma_int";
-/// Seconds of a video that are converted at a time, and the longest side it keeps.
-const PIECE: f64 = 20.0;
+/// Seconds of a video that are converted at a time. Longer pieces are made again less often when a clip is trimmed, but of a short clip
+/// from a long recording most of the work would be for nothing.
+const PIECE: f64 = 5.0;
+/// Pieces were this long once. Those that are there are taken, so that nobody's clips are converted again.
+const LONG_PIECE: f64 = 20.0;
+/// The longest side that a converted video keeps.
 const WIDEST: f64 = 2560.0;
 /// For pictures one can see through, which H.264 cannot hold.
 const CLEAR: [&str; 9] = ["-an", "-c:v", "ffv1", "-g", "1", "-colorspace", "bt709", "-color_range", "tv"];
@@ -66,8 +70,6 @@ const ENCODING: [&str; 19] = [
 
 /// The shorter side of a small copy, which the editor plays: a camera's file is several times as much work to read.
 const SMALL: usize = 540;
-/// Like `PIECE`: somebody waits for the first one.
-const SMALL_PIECE: f64 = 5.0;
 /// Goes after `ENCODING`, for a copy that is made and read fast.
 const LIGHT: [&str; 8] = ["-preset", "ultrafast", "-tune", "fastdecode", "-crf", "20", "-g", "10"];
 
@@ -710,13 +712,16 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
         return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
     }
     // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
-    let piece = if grade == Grade::Small { SMALL_PIECE } else { PIECE };
-    let begin = ((job.from / piece).floor() * piece * fps).round() / fps;
-    let end = ((job.from + frames as f64 / fps) / piece - 1e-9).ceil() * piece;
-    let first = ((job.from - begin) * fps).round() as usize;
-    let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
-    let whole = ClipJob { from: begin, frames: there.max(first + frames), ..whole };
-    let (made, trouble) = convert(dir, path, media, &whole, fps, None)?;
+    let in_pieces = |piece: f64, grade: Grade| {
+        let begin = ((job.from / piece).floor() * piece * fps).round() / fps;
+        let end = ((job.from + frames as f64 / fps) / piece - 1e-9).ceil() * piece;
+        let first = ((job.from - begin) * fps).round() as usize;
+        let there = ((end.min(end_of(media)) - begin) * fps + 1e-6) as usize;
+        let whole = ClipJob { from: begin, frames: there.max(first + frames), grade, ..whole.clone() };
+        convert(dir, path, media, &whole, fps, None).map(|(made, trouble)| (made, first, trouble))
+    };
+    let known = if grade == Grade::Small { None } else { in_pieces(LONG_PIECE, Grade::FullIfMade).ok() };
+    let (made, first, trouble) = known.map_or_else(|| in_pieces(PIECE, grade), Ok)?;
     Ok(Made { layer: layer(made, first, Matrix::Bt709), frames, channels: media.channels, trouble, is_bare: false })
 }
 
@@ -869,7 +874,7 @@ fn retimed(
     let (w, h) = (whole.w, whole.h);
     let there = ((pace.played_at(end_of(media)) * fps + 1e-6).max(0.0) as usize).max(1);
     // In steps, so that a clip can be made a little longer without preparing it again.
-    let step = (PIECE / 4.0 * fps).round().max(1.0) as usize;
+    let step = (PIECE * fps).round().max(1.0) as usize;
     let count = (frame_at(paced.whole, fps).max(least)).div_ceil(step).saturating_mul(step).min(there).max(least);
     let rate = own_rate(media, fps);
     let is_flowing = speed.frames == Frames::Flow && rate * speed.slowest() < fps * 0.99;
@@ -1174,7 +1179,7 @@ pub(super) fn save(file: &Path, text: &str) -> Result<()> {
 }
 
 /// The hash of the file's content, read again only when its size or time of change differ.
-pub(super) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
+pub(crate) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
     let metadata = std::fs::metadata(path)?;
     let (seconds, rest) = system::changed(&metadata)?;
     let stamp = format!("{} {seconds} {rest}\n", metadata.len());

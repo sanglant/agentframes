@@ -15,14 +15,22 @@ function wantedThumbs() {
   return scenes().filter(scene => timesOf(scene.id)).map(scene => ({ id: scene.id, name: `${S.out}/${scene.id}`, key: `${look}|${code(JSON.stringify(scene))}|${timesOf(scene.id).seconds}` }));
 }
 
+/** The scene that needs a small picture, the nearest to the selected one first. */
+function nextThumb() {
+  const all = wantedThumbs(), here = Math.max(0, all.findIndex(({ id }) => id === S.sel));
+  let best = null, way = Infinity;
+  all.forEach((thumb, i) => { if (Math.abs(i - here) < way && S.thumbs.get(thumb.name)?.key !== thumb.key) [best, way] = [thumb, Math.abs(i - here)]; });
+  return best;
+}
 async function wantPicture() {
   wantBoxes();
   // While an edit is on its way, the server may already have a film with other times.
   if (isDrawing || !S.film || !total() || S.broken || S.busy || [...S.drafts.values()].some(draft => draft.state === "saving")) return;
   const main = wantedPicture();
   const isMain = !S.playing && S.mode === "montage" && main.key !== S.picture.key;
-  const small = isMain ? null : wantedThumbs().find(({ name, key }) => S.thumbs.get(name)?.key !== key);
-  if (!isMain && (S.isLive || S.isDragging)) return;
+  // Small pictures of the scenes wait while the film plays: each takes programs that read videos, and the film would stand still.
+  if (!isMain && (S.isLive || S.isDragging || S.playing || S.run)) return;
+  const small = isMain ? null : nextThumb();
   const area = !isMain && !S.playing && S.mode === "montage" ? sharpArea() : null, sharp = area && `${S.film.revision}|${S.out}|${Math.round(S.t * fps())}|${areaText(area)}|${area.px}`;
   if (sharp && S.sharpKey !== sharp) {
     isDrawing = true;
@@ -257,7 +265,7 @@ async function loopAgain(own = S.loop) {
 
 function paintTime() {
   keepInSight();
-  paint();
+  if (S.playing && S.mode === "montage") moveNow(); else paint();
 }
 
 // ---------- Rendering: one film at a time, a preview into the cache or an export into `out`

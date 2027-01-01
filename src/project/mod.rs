@@ -15,10 +15,13 @@ pub mod format;
 pub mod grow;
 pub mod history;
 mod journal;
+mod kept;
 pub mod layout;
+mod level;
 mod lines;
 pub mod listen;
 pub mod media;
+mod mixer;
 mod motion;
 mod nodes;
 pub mod notes;
@@ -42,6 +45,7 @@ pub mod variant;
 pub mod voice;
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
@@ -100,6 +104,23 @@ impl Project {
 
     /// Follows the content of both files, not their white space.
     pub fn revision(&self) -> String {
+        // Writing and hashing both texts takes milliseconds for a long film, and every picture asks several times.
+        static KNOWN: Mutex<Vec<([u64; 2], String)>> = Mutex::new(Vec::new());
+        let mark = [&self.script, &self.template].into_iter().fold([1, 2], kept::mark);
+        let known = || KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, revision)) = known().iter().find(|(other, _)| *other == mark) {
+            return revision.clone();
+        }
+        let revision = self.hashed();
+        let mut known = known();
+        if known.len() >= 16 {
+            known.remove(0);
+        }
+        known.push((mark, revision.clone()));
+        revision
+    }
+
+    fn hashed(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         for text in [&self.script, &self.template].map(|value| format!("{value:#}\n")) {
             hasher.update(&(text.len() as u64).to_le_bytes());
@@ -110,6 +131,20 @@ impl Project {
 
     /// The film as one output sees it: one value per choice, and only the scenes that output has.
     pub fn typed(&self, output: &Output) -> Result<(Script, Template), Vec<Finding>> {
+        static TYPED: kept::Last<Result<(Script, Template), Vec<Finding>>> = kept::Last::new(6);
+        let typed = TYPED.get(self, format!("{} {}", self.revision(), output.name), || {
+            let typed = self.read_as(output);
+            // The sounds that were made from notes lie in the cache, which may be cleared.
+            let made = typed.as_ref().ok().map(|(script, _)| {
+                let sources = script.audio.iter().filter(|track| track.synth.is_some()).map(|track| self.dir.join(&track.src));
+                sources.map(|path| (path.clone(), kept::stamp(&path))).collect()
+            });
+            (typed, made)
+        });
+        (*typed).clone()
+    }
+
+    fn read_as(&self, output: &Output) -> Result<(Script, Template), Vec<Finding>> {
         let source = Source::new(&output.name);
         let (script_at, template_at) = (Spot::root(&source, "script"), Spot::root(&source, "template"));
         let names = Names::of(&self.script).map_err(|e| vec![script_at.error("invalid-variant", e.to_string(), None)])?;

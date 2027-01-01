@@ -1,5 +1,9 @@
 //! Paths into a project: `script/scenes/filter/fields/label/pl`, `template/layouts/chapter/elements/logo/x`.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
 use serde_json::{json, Value};
 
 use super::check::Finding;
@@ -34,7 +38,10 @@ pub struct Place<'a> {
 #[derive(Clone)]
 struct Elements<'a> {
     value: &'a Value,
-    path: String,
+    path: Arc<str>,
+    /// How many elements have each id, counted when it is wanted for the second time: whoever goes through a long list asks for
+    /// every one of them.
+    counts: Arc<(AtomicBool, OnceLock<HashMap<String, usize>>)>,
 }
 
 /// Why a path leads nowhere.
@@ -95,6 +102,49 @@ pub fn value_mut<'a>(project: &'a mut Project, steps: &[Step]) -> &'a mut Value 
     value
 }
 
+/// Calls `f` with the id of every element in a list or an element, at any depth, itself included.
+fn each_id(value: &Value, names: &Names, f: &mut dyn FnMut(&str)) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| each_id(item, names, f)),
+        Value::Object(_) => {
+            if let Some(id) = item_id(value, names) {
+                f(id);
+            }
+            each_inner(value, names, f);
+        }
+        _ => {}
+    }
+}
+
+fn each_inner(value: &Value, names: &Names, f: &mut dyn FnMut(&str)) {
+    let Some(map) = value.as_object() else { return };
+    if names.is_choice(map) {
+        let lists = item_id(value, names).is_none();
+        return map.values().for_each(|entry| if lists { each_id(entry, names, f) } else { each_inner(entry, names, f) });
+    }
+    match map.get("element").filter(|_| !map.contains_key("id")) {
+        Some(element) => each_inner(element, names, f),
+        None => ["children", "item"].iter().filter_map(|key| map.get(*key)).for_each(|value| each_id(value, names, f)),
+    }
+}
+
+impl Elements<'_> {
+    fn count(&self, id: &str, names: &Names) -> usize {
+        let (is_asked, counts) = &*self.counts;
+        if !is_asked.swap(true, Ordering::Relaxed) {
+            let mut count = 0;
+            each_id(self.value, names, &mut |own| count += usize::from(own == id));
+            return count;
+        }
+        let all = counts.get_or_init(|| {
+            let mut all = HashMap::new();
+            each_id(self.value, names, &mut |own| *all.entry(own.to_string()).or_default() += 1);
+            all
+        });
+        all.get(id).copied().unwrap_or(0)
+    }
+}
+
 impl<'a> Place<'a> {
     pub fn root(project: &'a Project, names: &'a Names, root: &str) -> Option<Place<'a>> {
         let (value, level) = match root {
@@ -136,15 +186,14 @@ impl<'a> Place<'a> {
     fn enter(&self, value: &'a Value, level: Level, step: Step, name: &str) -> Place<'a> {
         let steps = self.steps.iter().cloned().chain([step]).collect();
         let (path, touch) = (join(&self.path, name), join(&self.touch, name));
-        Place { value, level, steps, path, touch, ..self.clone() }
+        Place { names: self.names, value, level, steps, path, touch, elements: self.elements.clone() }
     }
 
     /// Calls an element by its id alone, however deep it is.
     fn by_element_id(mut self) -> Place<'a> {
         let (Some(id), Some(elements)) = (self.id(), &self.elements) else { return self };
         self.touch = join(&elements.path, id);
-        let top = Place { value: elements.value, level: Level::Element, ..self.clone() };
-        if top.count(id) == 1 && elements.value.get(id).is_none() {
+        if elements.count(id, self.names) == 1 && elements.value.get(id).is_none() {
             self.path = self.touch.clone();
         }
         self
@@ -161,7 +210,7 @@ impl<'a> Place<'a> {
         if key == "element" && self.is_extra() {
             (place.path, place.touch) = (self.path.clone(), self.touch.clone());
         } else if key == "elements" && level == Level::Element {
-            place.elements = Some(Elements { value, path: place.path.clone() });
+            place.elements = Some(Elements { value, path: place.path.as_str().into(), counts: Arc::default() });
         } else if key == "item" && level == Level::Element {
             place = place.by_element_id();
         }
@@ -229,32 +278,6 @@ impl<'a> Place<'a> {
         }
     }
 
-    /// How many elements have this id. Counts on the JSON alone, since `key` and `index` need the answer.
-    fn count(&self, id: &str) -> usize {
-        fn count(value: &Value, id: &str, names: &Names) -> usize {
-            match value {
-                Value::Array(items) => items.iter().map(|item| count(item, id, names)).sum(),
-                Value::Object(_) => {
-                    let own = usize::from(item_id(value, names) == Some(id));
-                    own + inner(value, id, names)
-                }
-                _ => 0,
-            }
-        }
-        fn inner(value: &Value, id: &str, names: &Names) -> usize {
-            let Some(map) = value.as_object() else { return 0 };
-            if names.is_choice(map) {
-                let lists = item_id(value, names).is_none();
-                return map.values().map(|entry| if lists { count(entry, id, names) } else { inner(entry, id, names) }).sum();
-            }
-            if !map.contains_key("id") && map.contains_key("element") {
-                return inner(&map["element"], id, names);
-            }
-            ["children", "item"].iter().filter_map(|key| map.get(*key)).map(|value| count(value, id, names)).sum()
-        }
-        count(self.value, id, self.names)
-    }
-
     /// How many elements lie inside each other here.
     pub fn nesting(&self) -> usize {
         if self.value.is_array() || self.is_choice() {
@@ -316,7 +339,9 @@ impl<'a> Place<'a> {
     /// The item called `rest[0]`: directly in this list, or for elements at any depth.
     fn item(&self, rest: &[&str], project: &Project) -> Result<Place<'a>, Miss<'a>> {
         let named = |places: Vec<Place<'a>>| places.into_iter().filter(|place| place.id() == Some(rest[0])).collect::<Vec<_>>();
-        let mut found = if self.value.is_array() { named(self.inside()) } else { Vec::new() };
+        // Only what has the name becomes a place: a long list is gone through for every step of every path.
+        let own = self.value.as_array().into_iter().flatten().enumerate().filter(|(_, item)| item_id(item, self.names) == Some(rest[0]));
+        let mut found: Vec<Place<'a>> = own.filter_map(|(i, _)| self.index(i)).collect();
         if found.len() > 1 {
             return Err(self.wrong(rest, format!("the id \"{}\" is used more than once; set the whole list", rest[0])));
         }

@@ -315,6 +315,38 @@ fn repeated_scenes_render() {
     }
 }
 
+/// In one long scene a change makes only those frames again in which it can be seen, and the film is the same as one drawn as a whole.
+#[test]
+fn a_change_is_drawn_where_it_shows() {
+    let hidden = |at: f64, to: f64| json!({"prop": "opacity", "from": 1.0 - to, "to": to, "at": at, "dur": 0.0, "ease": "none"});
+    let shown = |x: f64, from: f64, to: f64| json!({"kind": "rect", "x": x, "y": 20, "w": 60, "h": 60, "fill": "#0f0", "base": {"opacity": 0.0}, "tweens": [hidden(from, 1.0), hidden(to, 0.0)]});
+    // Ten seconds in ten chunks; the camera's group holds what is in the scene.
+    let of = |x: f64| {
+        let held = json!({"kind": "group", "children": [shown(x, 4.2, 4.8), shown(200.0, 7.2, 7.4)], "tweens": [{"prop": "x", "from": 0.0, "to": 9.0, "at": 0.0, "dur": 10.0, "ease": "none"}]});
+        film(&movie(
+            320,
+            180,
+            scene(300, json!({"under": [{"kind": "rect", "w": 320, "h": 180, "fill": "#223"}], "over": [held]})),
+            json!([]),
+        ))
+    };
+    let (before, dir) = of(30.0);
+    let (after, _own) = of(90.0);
+    let mut o = options("x264");
+    (o.chunk, o.cache) = (Some(60), Some(dir.join("cache")));
+    let render = |film: &agentframes::model::Film, name: &str, o: &RenderOptions| {
+        render::render(film, dir.path(), &dir.join(name), o).unwrap().scenes[0].drawn
+    };
+    assert_eq!(render(&before, "before.mp4", &o), 10);
+    assert_eq!(render(&before, "before.mp4", &o), 0);
+    assert_eq!(render(&after, "after.mp4", &o), 1, "only the fifth second has changed");
+    o.cache = None;
+    render(&after, "whole.mp4", &o);
+    let raw = |name: &str| ffmpeg(&["-i", dir.join(name).to_str().unwrap(), "-map", "0:v", "-f", "rawvideo", "-"]);
+    assert!(raw("after.mp4") == raw("whole.mp4"), "the film differs from one that is drawn as a whole");
+    assert!(raw("after.mp4") != raw("before.mp4"));
+}
+
 fn picture_of(colour: &str, to: &Path) {
     let source = format!("color=c={colour}:size=320x180");
     ffmpeg(&["-f", "lavfi", "-i", &source, "-frames:v", "1", "-update", "1", to.to_str().unwrap()]);

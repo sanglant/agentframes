@@ -28,6 +28,7 @@ use crate::video;
 /// Seconds that stand in for a voice that cannot be read.
 const GUESS: f64 = 3.0;
 
+#[derive(Clone)]
 pub struct Compiled {
     /// Without clips and sound: `clips` and `talk` say what to add. Its paths start at the project folder.
     pub film: Film,
@@ -49,6 +50,7 @@ pub struct Compiled {
 }
 
 /// The sound of a video, in seconds of the film.
+#[derive(Clone)]
 pub struct ClipSound {
     pub src: String,
     pub from: f64,
@@ -64,6 +66,7 @@ pub struct ClipSound {
 }
 
 /// A voice and when it starts, in seconds of the film.
+#[derive(Clone)]
 pub struct VoiceTime {
     pub scene: String,
     pub at: f64,

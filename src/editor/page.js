@@ -320,7 +320,7 @@ document.onkeydown = e => {
     "[": () => trimToPlayhead("from"), "]": () => trimToPlayhead("to"), Delete: () => e.shiftKey ? closeGap() : deleteItem(), Backspace: () => S.pick && deleteItem(),
     PageUp: () => S.pick?.kind === "element" && shiftLayer(S.pick, 1), PageDown: () => S.pick?.kind === "element" && shiftLayer(S.pick, -1),
     // Zooms what the pointer is over.
-    ...Object.fromEntries([["+", 1.5], ["=", 1.5], ["-", 1 / 1.5]].map(([key, by]) => [key, () => S.over === "view" ? zoomView(camera().k * by) : setZoom(zoom() * by)])), "\\": () => { S.zoom = null; render(); },
+    ...Object.fromEntries([["+", 1.5], ["=", 1.5], ["-", 1 / 1.5]].map(([key, by]) => [key, () => S.over === "view" ? zoomView(camera().k * by) : setZoom(zoom() * by)])), "\\": showWhole,
     Escape: () => { if (S.pop) closePop(); else if (S.tool !== "select") setTool("select"); else if (S.loop) stop(); else if (S.maskOn) S.maskOn = null; else if (pickedKeys().size) S.keys = new Set(); else if (S.more.length) S.more = []; else if (S.inside) { const group = S.boxes.all.find(box => box.id === S.inside), up = group && parentOf(group); S.inside = up?.id ?? null; if (group) S.pick = itemOfBox(group); } else S.pick = null; render(); },
   };
   const work = does[e.key] ?? does[key];

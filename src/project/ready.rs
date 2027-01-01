@@ -3,14 +3,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use serde_json::Value;
 
 use super::compile::{ClipJob, Compiled, Grade};
-use super::film::{compiled_as, refused};
+use super::film::{compiled, compiled_as, refused};
+use super::kept::{is_same, stamp, Stamp};
 use super::review::has_errors;
 use super::variant::Output;
 use super::{media, Project};
@@ -19,14 +20,6 @@ use crate::render;
 
 /// Films that are kept: the one that plays, and a few other outputs or drafts.
 const MOST: usize = 4;
-
-/// Size and time of change, or nothing for a name that is no file.
-type Stamp = Option<(u64, SystemTime)>;
-
-fn stamp(path: &Path) -> Stamp {
-    let data = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file)?;
-    Some((data.len(), data.modified().ok()?))
-}
 
 /// A scene with its clips converted, and checked: ready to be drawn.
 struct Shot {
@@ -53,12 +46,8 @@ struct Ready {
 
 static KEPT: Mutex<Vec<Arc<Ready>>> = Mutex::new(Vec::new());
 
-fn is_same(stamps: &[(PathBuf, Stamp)]) -> bool {
-    stamps.iter().all(|(path, old)| stamp(path) == *old)
-}
-
 /// Every text of the project that is the name of a file there.
-fn named(p: &Project) -> Vec<(PathBuf, Stamp)> {
+pub(super) fn named(p: &Project) -> Vec<(PathBuf, Stamp)> {
     fn walk<'a>(value: &'a Value, texts: &mut BTreeSet<&'a str>) {
         match value {
             Value::String(text) => drop(texts.insert(text)),
@@ -87,7 +76,12 @@ fn film_of(p: &Project, output: &Output, is_small: bool) -> Result<Arc<Ready>> {
         }
     }
     let stamps = named(p);
-    let (made, found) = compiled_as(p, output, if is_small { Grade::Small } else { Grade::Full });
+    let (made, found) = if is_small {
+        compiled_as(p, output, Grade::Small)
+    } else {
+        let (made, found) = compiled(p, output);
+        (made.map(Arc::unwrap_or_clone), found)
+    };
     let Some(made) = made else { return Err(refused(found)) };
     let (dir, output) = (p.dir.clone(), output.name.clone());
     let ready = Arc::new(Ready { dir, revision, output, is_small, stamps, film: made.film, clips: made.clips, shots: Mutex::default() });
@@ -149,11 +143,72 @@ fn shot_at(p: &Project, ready: &Ready, i: usize, n: f64, grade: Grade) -> Result
     Ok((shot, at, is_whole))
 }
 
-/// Makes the small copies of all videos of the film, one after the other in its order: whoever plays it from the start needs the first
-/// one soon, and not several later. What cannot be converted is told by `check`.
+/// Where somebody looks at a film, and when they last played it.
+#[derive(Clone, Copy)]
+struct Watched {
+    second: f64,
+    played: Option<Instant>,
+    /// Counts those who make copies for this film: only the newest goes on.
+    makers: u64,
+}
+
+static WATCHED: LazyLock<Mutex<HashMap<PathBuf, Watched>>> = LazyLock::new(Mutex::default);
+
+fn watched<T>(dir: &Path, change: impl FnOnce(&mut Watched) -> T) -> T {
+    let mut all = WATCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    change(all.entry(dir.to_path_buf()).or_insert(Watched { second: 0.0, played: None, makers: 0 }))
+}
+
+/// Remembers where somebody looks at the film. Small pictures of scenes do not count: nobody is there.
+pub(super) fn look_at(p: &Project, seconds: f64, is_playing: bool) {
+    watched(&p.dir, |watched| (watched.second, watched.played) = (seconds, is_playing.then(Instant::now)));
+}
+
+/// A film plays as long as its frames are asked for. Then copies are made only for what comes in the next seconds: they take the
+/// whole computer, and the picture would stand still.
+const PLAYS: Duration = Duration::from_millis(1500);
+const SOON: f64 = 25.0;
+/// Seconds that a clip which began before somebody's place may still last.
+const LASTS: f64 = 12.0;
+
+/// Makes the small copies of all videos of the film, one after the other and nearest to where somebody is first: whoever works in the
+/// third hour of a film would otherwise wait until the first two are done. What cannot be converted is told by `check`.
 pub(super) fn make_copies(p: &Project, output: &Output) -> Result<()> {
+    let own = watched(&p.dir, |watched| {
+        watched.makers += 1;
+        watched.makers
+    });
     let ready = film_of(p, output, true)?;
-    ready.clips.iter().for_each(|job| drop(media::prepare(&p.dir, job, ready.film.fps)));
+    let fps = ready.film.fps;
+    // When each video first shows, by the name that the scenes have for it.
+    let mut begins: HashMap<&str, f64> = HashMap::new();
+    for scene in &ready.film.scenes {
+        let begin = scene.first as f64 / fps - scene.phase;
+        for node in scene.under.iter().chain(&scene.over) {
+            node.reels(&mut |reel| {
+                begins.entry(reel.src.as_str()).or_insert(begin + reel.at);
+            });
+        }
+    }
+    let begin = |job: &ClipJob| {
+        let scene = || ready.film.scenes.get(job.index).map_or(0.0, |scene| scene.first as f64 / fps);
+        job.node.as_deref().and_then(|node| begins.get(node).copied()).unwrap_or_else(scene)
+    };
+    let mut left: Vec<(f64, &ClipJob)> = ready.clips.iter().map(|job| (begin(job), job)).collect();
+    while !left.is_empty() {
+        let Watched { second, played, makers } = watched(&p.dir, |watched| *watched);
+        if makers != own {
+            break;
+        }
+        // First what comes, then what has been, the nearest of each before the others.
+        let wait = |from: f64| if from >= second - LASTS { (from - second).max(0.0) } else { 1e6 + second - from };
+        let (next, soon) = (0..left.len()).map(|i| (i, wait(left[i].0))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default();
+        if played.is_some_and(|played| played.elapsed() < PLAYS) && soon > SOON {
+            std::thread::sleep(Duration::from_millis(150));
+            continue;
+        }
+        drop(media::prepare(&p.dir, left.swap_remove(next).1, fps));
+    }
     Ok(())
 }
 

@@ -11,15 +11,15 @@ use super::check::{Finding, Severity};
 use super::compile::{Compiled, Paced};
 use super::format::{Master, Role, Script, SoundRole, Track, TrackAt};
 use super::listen::heard;
-use super::media::{content_hash, each, part_of, AT_ONCE, CLIPS};
+use super::media::{content_hash, each, part_of, CLIPS};
+pub use super::mixer::Blocks;
+use super::mixer::{self, taped, Line, Tape};
 use super::pace::{self, Pitch, Speed};
 use super::{stretch, Project};
 use crate::system;
 use crate::video::{self, literal};
 
 pub(super) const SOUND: &str = ".agentframes/cache/sound";
-/// Goes into every key: raise it when the same film would sound different.
-const RECIPE: u32 = 4;
 const RATE: f64 = 48000.0;
 /// Loudness of speech and of music on its own before the master level is set, in LUFS.
 const SPEECH: f64 = -15.0;
@@ -35,19 +35,13 @@ const UP: f64 = 1.2;
 /// Music stays down in pauses shorter than this, inside one scene and between two.
 const PAUSE: f64 = 8.0;
 const PAUSE_BETWEEN: f64 = 4.0;
-/// Seconds over which the end of a loop turns into its start.
-const CROSSFADE: f64 = 1.5;
 /// Keeps a cut in a sound from clicking.
 const EDGE: f64 = 0.01;
-/// Quieter than this counts as silence at the ends of a loop: -50 dB.
-const SILENCE: f32 = 0.003_162;
-
-/// One channel at `listen::RATE`, to be measured and not to be heard.
-pub(super) fn decode_mono(path: &Path) -> Result<Vec<f32>> {
+/// Gives one channel at `listen::RATE`, to be measured and not to be heard, part by part.
+pub(super) fn decode_mono(path: &Path, hear: &mut dyn FnMut(&[f32])) -> Result<()> {
     let mut c = video::ffmpeg();
     c.arg("-i").arg(literal(path)).args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]);
-    let (bytes, _) = pipe(c, &[])?;
-    Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    mixer::run(c, path, hear)
 }
 
 /// Interleaved left and right.
@@ -83,9 +77,31 @@ enum Part {
     },
 }
 
-/// The mix as a path from the project folder, or none if the film is silent. Tracks that cannot be used give findings,
-/// which name no output.
+/// The mix as a WAV file, by its path from the project folder, or none if the film is silent. Tracks that cannot be used give
+/// findings, which name no output.
 pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<String>, Vec<Finding>)> {
+    let (made, found) = mixed(p, script, compiled)?;
+    let Some((name, blocks)) = made else { return Ok((None, found)) };
+    let file = p.dir.join(&name);
+    if file.metadata().is_ok_and(|data| data.len() == blocks.size()) {
+        system::touch(&file);
+    } else {
+        blocks.save(&p.dir.join(SOUND), (0, blocks.frames), &file)?;
+    }
+    Ok((Some(name), found))
+}
+
+/// The blocks of a mix by the name of its WAV file, which need not exist.
+pub fn blocks(dir: &Path, file: &str) -> Option<Blocks> {
+    let list = dir.join(SOUND).join(Path::new(file).with_extension("blocks"));
+    serde_json::from_slice(&std::fs::read(list).ok()?).ok()
+}
+
+/// A sound that plays from a second of the film on for so many, if it lasts that long, and the blocks it is made of.
+pub type Made = Option<(String, Blocks)>;
+
+/// The mix in blocks, with the name that its WAV file would have.
+pub fn mixed(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Made, Vec<Finding>)> {
     let (pieces, found) = pieces(p, script, compiled);
     if pieces.is_empty() {
         return Ok((None, found));
@@ -93,24 +109,20 @@ pub fn mix(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<
     let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
     let total = (frames as f64 / script.fps * RATE).round() as usize;
     let talk = talk(p, &pieces, &compiled.talk);
-    let mut what = format!("{RECIPE} {total} {:?} {talk:?}", script.master);
-    for piece in &pieces {
-        let hash = content_hash(&p.dir.join(CLIPS), &piece.src).with_context(|| piece.src.display().to_string())?;
-        let Piece { from, seconds, at, volume, fade_in, fade_out, role, .. } = piece;
-        what += &format!(" {hash} {from} {seconds} {at} {volume} {fade_in} {fade_out} {role:?}");
-        if let Some(Paced { speed, played, .. }) = &piece.paced {
-            what += &format!(" {} {played}", serde_json::to_string(speed)?);
-        }
-    }
-    let name = format!("{SOUND}/{}.wav", &blake3::hash(what.as_bytes()).to_hex()[..32]);
-    let file = p.dir.join(&name);
-    if !file.is_file() {
-        let mixed = mixed(&pieces, &talk, total, script.master)?;
-        save(&file, &mixed)?;
+    let start = |piece: &Piece| (piece.at * RATE).round() as usize;
+    let heard: Vec<&Piece> = pieces.iter().filter(|piece| start(piece) < total && piece.seconds > 0.0).collect();
+    let lines = each(&heard, |piece| line(&p.dir, piece, start(piece), total, script.master)).into_iter().collect::<Result<Vec<_>>>()?;
+    let blocks = mixer::mixed(&p.dir, &lines, &talk, total, script.master, SPEECH)?;
+    let text = serde_json::to_string(&blocks)?;
+    let name = format!("{SOUND}/{}.wav", &blake3::hash(text.as_bytes()).to_hex()[..32]);
+    let list = p.dir.join(&name).with_extension("blocks");
+    if list.is_file() {
+        system::touch(&list);
     } else {
-        system::touch(&file);
+        let part = part_of(&list, "");
+        std::fs::write(&part, text).and_then(|()| system::settle(&part, &list)).with_context(|| list.display().to_string())?;
     }
-    Ok((Some(name), found))
+    Ok((Some((name, blocks)), found))
 }
 
 /// When someone speaks: the voices, and what is said in clips.
@@ -291,138 +303,92 @@ fn lowered(role: Part) -> f64 {
     }
 }
 
-fn amplitude(db: f64) -> f32 {
+pub(super) fn amplitude(db: f64) -> f32 {
     10f64.powf(db / 20.0) as f32
 }
 
-fn mixed(pieces: &[Piece], talk: &[(f64, f64, String)], total: usize, master: Option<Master>) -> Result<Stereo> {
-    let mut sum: Stereo = vec![0.0; total * 2];
-    let mut voices: Stereo = vec![0.0; total * 2];
-    let start = |piece: &Piece| (piece.at * RATE).round() as usize;
-    let heard: Vec<&Piece> = pieces.iter().filter(|piece| start(piece) < total && piece.seconds > 0.0).collect();
-    // Some at a time, because a program decodes each, and not all, because they lie in memory. They are added in their order.
-    let made = heard.chunks(AT_ONCE).flat_map(|some| some.iter().zip(each(some, |piece| levelled(piece, total - start(piece), master))));
-    for (piece, made) in made {
-        let (sound, level) = made?;
-        let at = start(piece);
-        let gain = amplitude(level + piece.volume);
-        let into = if piece.role == Part::Voice { &mut voices } else { &mut sum };
-        let into = &mut into[at * 2..];
-        match piece.role {
-            Part::Music { .. } | Part::Clip(SoundRole::Ambience) if lowered(piece.role) < 0.0 && !talk.is_empty() => {
-                let under = lowered(piece.role);
-                let levels = music_level(talk, total, 0.0, under);
-                for (i, (o, s)) in into.chunks_exact_mut(2).zip(sound.chunks_exact(2)).enumerate() {
-                    let gain = gain * levels[at + i];
-                    o[0] += s[0] * gain;
-                    o[1] += s[1] * gain;
-                }
-            }
-            _ => into.iter_mut().zip(&sound).for_each(|(o, s)| *o += s * gain),
+/// A piece as the mixer takes it, in the room that is left for it.
+fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Master>) -> Result<Line> {
+    let hash = content_hash(&dir.join(CLIPS), &piece.src).with_context(|| piece.src.display().to_string())?;
+    let room = total - start;
+    let tape = match &piece.paced {
+        None => Tape::open(dir, &piece.src, &hash, (piece.from, piece.seconds))?,
+        Some(Paced { speed, played, .. }) => {
+            let what = format!("{hash} {} {} {} {played}", piece.from, piece.seconds, serde_json::to_string(speed)?);
+            taped(dir, &what, || decode(piece))?
         }
-    }
-    let level = match master {
-        Some(_) => loudness(&voices)?.map_or(0.0, |(lufs, _)| SPEECH - lufs),
-        None => 0.0,
     };
-    let gain = amplitude(level);
-    sum.iter_mut().zip(&voices).for_each(|(o, s)| *o += s * gain);
-    match master {
-        Some(master) => mastered(sum, master),
-        None => Ok(sum),
-    }
-}
-
-/// The sound of a piece in the room that is left for it, and how many dB it has to be raised.
-fn levelled(piece: &Piece, room: usize, master: Option<Master>) -> Result<(Stereo, f64)> {
-    let mut sound = decode(piece)?;
-    if let Part::Music { is_loop: true, .. } = piece.role {
-        sound = looped(&sound, room);
-    }
-    sound.truncate(room * 2);
+    let tape = if let Part::Music { is_loop: true, .. } = piece.role { tape.looped(dir, room)? } else { tape.cut(room) };
     // Without a master level nobody asked for other levels than those of the files.
     let level = match piece.role {
-        Part::Music { .. } if master.is_some() => loudness(&sound)?.map_or(0.0, |(lufs, _)| MUSIC - lufs),
-        Part::Clip(role) if master.is_some() => {
+        _ if master.is_none() => 0.0,
+        Part::Music { .. } => tape.scan(dir)?.lufs.map_or(0.0, |lufs| MUSIC - lufs),
+        Part::Clip(role) => {
             // Raising a very quiet recording further would mostly raise its noise.
             let (wanted, most) = match role {
                 SoundRole::Speech => (SPEECH, 20.0),
                 SoundRole::Ambience => (AMBIENCE, 12.0),
                 SoundRole::Background => (BACKGROUND, 12.0),
             };
-            loudness(&sound)?.map_or(0.0, |(lufs, _)| (wanted - lufs).min(most))
+            tape.scan(dir)?.lufs.map_or(0.0, |lufs| (wanted - lufs).min(most))
         }
         _ => 0.0,
     };
-    fade(&mut sound, piece.fade_in, piece.fade_out);
-    Ok((sound, level))
-}
-
-/// How loud music is at every sample, as a factor: `solo` dB on its own, `under` dB while someone speaks.
-pub fn music_level(talk: &[(f64, f64, String)], total: usize, solo: f64, under: f64) -> Vec<f32> {
-    let mut spans: Vec<(f64, f64, &str)> = Vec::new();
-    for (start, end, scene) in talk {
-        match spans.last_mut() {
-            Some(last) if start - last.1 < if last.2 == scene { PAUSE } else { PAUSE_BETWEEN } => {
-                *last = (last.0, end.max(last.1), scene);
-            }
-            _ => spans.push((*start, *end, scene)),
-        }
-    }
-    let mut levels = vec![amplitude(solo); total];
-    let sample = |t: f64| ((t * RATE).max(0.0) as usize).min(total);
-    for (start, end, _) in spans {
-        let from = sample(start - DOWN);
-        for (i, level) in levels[from..sample(end + UP).max(from)].iter_mut().enumerate() {
-            let t = (from + i) as f64 / RATE;
-            let share = ((t - start + DOWN) / DOWN).min((end + UP - t) / UP).clamp(0.0, 1.0);
-            let share = share * share * (3.0 - 2.0 * share);
-            *level = level.min(amplitude(solo + (under - solo) * share));
-        }
-    }
-    levels
-}
-
-/// The sound again and again, each end turning into the next start, until it fills `room` samples.
-fn looped(sound: &[f32], room: usize) -> Stereo {
-    let is_heard = |s: &[f32]| s[0].abs().max(s[1].abs()) > SILENCE;
-    let first = sound.chunks_exact(2).position(is_heard).unwrap_or(0);
-    let last = sound.chunks_exact(2).rposition(is_heard).map_or(0, |i| i + 1);
-    let once = &sound[first * 2..last * 2];
-    let length = once.len() / 2;
-    if length == 0 || length >= room {
-        return once.to_vec();
-    }
-    let cross = ((CROSSFADE * RATE) as usize).min(length / 3);
-    let step = length - cross;
-    let mut all = vec![0.0; room * 2];
-    for (turn, at) in (0..room).step_by(step.max(1)).enumerate() {
-        for (i, s) in once.chunks_exact(2).enumerate().take(room - at) {
-            let share = |i: usize| (i as f32 / cross.max(1) as f32 * std::f32::consts::FRAC_PI_2).sin();
-            let coming = if turn > 0 && i < cross { share(i) } else { 1.0 };
-            let going = if i >= step { share(length - i) } else { 1.0 };
-            all[(at + i) * 2] += s[0] * coming * going;
-            all[(at + i) * 2 + 1] += s[1] * coming * going;
-        }
-    }
-    all
-}
-
-fn fade(sound: &mut [f32], fade_in: f64, fade_out: f64) {
-    let length = sound.len() / 2;
     // The usual fade out is longer than many effects.
-    let [up, down] = [fade_in, fade_out].map(|seconds| ((seconds * RATE) as usize).min(length / 2));
-    for (i, s) in sound.chunks_exact_mut(2).enumerate() {
-        let left = length - 1 - i;
-        let share = |n: usize, of: usize| if n < of { n as f32 / of as f32 } else { 1.0 };
-        let gain = share(i, up) * share(left, down);
-        s[0] *= gain;
-        s[1] *= gain;
+    let fades = [piece.fade_in, piece.fade_out].map(|seconds| ((seconds * RATE) as usize).min(tape.count() / 2));
+    let (gain, under, is_voice) = (level + piece.volume, lowered(piece.role), piece.role == Part::Voice);
+    Ok(Line { tape, start, gain, fades, under, is_voice })
+}
+
+/// When someone speaks, for the music below it.
+pub(super) struct MusicLevel(Vec<(f64, f64)>);
+
+impl MusicLevel {
+    pub(super) fn new(talk: &[(f64, f64, String)]) -> MusicLevel {
+        let mut spans: Vec<(f64, f64, &str)> = Vec::new();
+        for (start, end, scene) in talk {
+            match spans.last_mut() {
+                Some(last) if start - last.1 < if last.2 == scene { PAUSE } else { PAUSE_BETWEEN } => {
+                    *last = (last.0, end.max(last.1), scene);
+                }
+                _ => spans.push((*start, *end, scene)),
+            }
+        }
+        MusicLevel(spans.into_iter().map(|(start, end, _)| (start, end)).collect())
     }
+
+    /// The spans that change something between two frames, in seconds from another one.
+    pub(super) fn near(&self, from: usize, to: usize, zero: usize) -> Vec<(f64, f64)> {
+        let second = |frame: usize| frame as f64 / RATE;
+        let is_near = |(start, end): &&(f64, f64)| start - DOWN < second(to) && end + UP > second(from);
+        let round = |t: f64| ((t - second(zero)) * 1e5).round() / 1e5;
+        self.0.iter().filter(is_near).map(|(start, end)| (round(*start), round(*end))).collect()
+    }
+
+    /// How loud music is at `count` frames from one on, as a factor: as it is on its own, and `under` dB lower while someone speaks.
+    pub(super) fn levels(&self, first: usize, count: usize, under: f64) -> Vec<f32> {
+        let mut levels = vec![1.0; count];
+        let place = |t: f64| ((t * RATE).max(0.0) as usize).clamp(first, first + count) - first;
+        for (start, end) in &self.0 {
+            let from = place(start - DOWN);
+            for (i, level) in levels[from..place(end + UP).max(from)].iter_mut().enumerate() {
+                let t = (first + from + i) as f64 / RATE;
+                let share = ((t - start + DOWN) / DOWN).min((end + UP - t) / UP).clamp(0.0, 1.0);
+                let share = share * share * (3.0 - 2.0 * share);
+                *level = f32::min(*level, amplitude(under * share));
+            }
+        }
+        levels
+    }
+}
+
+/// How loud music is at every sample of a film, as a factor: as it is on its own, `under` dB lower while someone speaks.
+pub fn music_level(talk: &[(f64, f64, String)], total: usize, under: f64) -> Vec<f32> {
+    MusicLevel::new(talk).levels(0, total, under)
 }
 
 fn decode(piece: &Piece) -> Result<Stereo> {
-    let Some(paced) = &piece.paced else { return decoded(piece, piece.from, piece.seconds) };
+    let paced = piece.paced.as_ref().context("it plays as it was recorded")?;
     // With a little more on both sides, which the methods look at.
     let begin = (paced.file_at(0.0) - 0.25).max(0.0);
     let end = paced.file_at(piece.seconds) + 0.25;
@@ -505,46 +471,10 @@ pub fn loudness(sound: &[f32]) -> Result<Option<(f64, f64)>> {
     Ok((lufs > -69.0).then_some((lufs, peak)))
 }
 
-/// Brings the sum to the master's loudness and holds its peaks under the limit.
-fn mastered(sum: Stereo, master: Master) -> Result<Stereo> {
-    let Some((lufs, peak)) = loudness(&sum)? else { return Ok(sum) };
-    let mut gain = master.lufs - lufs;
-    if peak + gain <= master.peak {
-        let factor = amplitude(gain);
-        return Ok(sum.into_iter().map(|s| s * factor).collect());
-    }
-    // A limiter takes some loudness away, so what is missing is added and tried again.
-    let mut best = Vec::new();
-    for _ in 0..4 {
-        best = limited(&sum, gain, master.peak)?;
-        let Some((lufs, _)) = loudness(&best)? else { break };
-        if (master.lufs - lufs).abs() <= 0.1 {
-            break;
-        }
-        gain += master.lufs - lufs;
-    }
-    Ok(best)
-}
-
-fn limited(sum: &[f32], gain: f64, peak: f64) -> Result<Stereo> {
-    let mut c = video::ffmpeg();
-    from_samples(&mut c);
-    // At four times the rate the limiter also sees the peaks between samples. Coming back adds a little, hence the margin.
-    let limit = amplitude(peak - 0.3);
-    let filter =
-        format!("volume={gain}dB,aresample=192000,alimiter=limit={limit}:attack=5:release=50:level=disabled:latency=1,aresample=48000");
-    c.args(["-af", &filter, "-f", "f32le", "-ac", "2", "-"]);
-    let mut all = samples(&pipe(c, sum)?.0);
-    all.resize(sum.len(), 0.0);
-    Ok(all)
-}
-
-/// Copies a part of a finished mix, given by its start and length.
-pub fn cut(mix: &Path, (start, seconds): (f64, f64), to: &Path) -> Result<()> {
-    let mut c = video::ffmpeg();
-    c.args(["-ss", &format!("{start:.6}"), "-t", &format!("{seconds:.6}"), "-i"]).arg(literal(mix));
-    c.args(["-c:a", "pcm_s24le"]).arg(literal(to));
-    pipe(c, &[]).map(drop)
+/// Copies a part of a mix, given by its start and length, into a WAV file.
+pub fn cut(dir: &Path, mix: &Blocks, (start, seconds): (f64, f64), to: &Path) -> Result<()> {
+    let frame = |t: f64| (t * RATE).round().max(0.0) as usize;
+    mix.save(&dir.join(SOUND), (frame(start), frame(start + seconds)), to)
 }
 
 pub(super) fn save(file: &Path, sound: &[f32]) -> Result<()> {

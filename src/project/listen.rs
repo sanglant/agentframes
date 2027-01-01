@@ -19,6 +19,8 @@ const QUIET: f32 = 40.0;
 const SPOKEN: f32 = 28.0;
 /// A lead-in up to this many seconds is skipped without asking; a longer one is a decision about the music.
 const LEAD: f64 = 3.0;
+/// Seconds up to which a file can be a piece of music whose beat is looked for.
+const LONGEST_MUSIC: usize = 30 * 60;
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Heard {
@@ -65,7 +67,7 @@ pub fn heard(dir: &Path, path: &Path) -> Result<Heard> {
         system::touch(&file);
         return Ok(known);
     }
-    let heard = hear(&decode_mono(path)?);
+    let heard = hear_file(path)?;
     std::fs::create_dir_all(dir.join(FOLDER)).with_context(|| FOLDER.to_string())?;
     let part = part_of(&file, "");
     let text = serde_json::to_string(&heard)?;
@@ -73,9 +75,59 @@ pub fn heard(dir: &Path, path: &Path) -> Result<Heard> {
     Ok(heard)
 }
 
+/// Listens to a file without holding all of it, which for three hours would take gigabytes.
+fn hear_file(path: &Path) -> Result<Heard> {
+    let mut sums = Sums::default();
+    let mut start = Vec::new();
+    decode_mono(path, &mut |part| {
+        sums.hear(part);
+        // Only music has a beat that somebody cuts to, and no piece of it is this long.
+        let left = (LONGEST_MUSIC * RATE + 1).saturating_sub(start.len());
+        start.extend_from_slice(&part[..part.len().min(left)]);
+    })?;
+    Ok(told(&sums, if start.len() > LONGEST_MUSIC * RATE { &[] } else { &start }))
+}
+
 pub fn hear(sound: &[f32]) -> Heard {
-    let seconds = sound.len() as f64 / RATE as f64;
-    let levels = levels(sound, 0.02, 0.01);
+    let mut sums = Sums::default();
+    sums.hear(sound);
+    told(&sums, sound)
+}
+
+/// The energy of a sound in steps of 10 ms. Every level is made from these.
+#[derive(Default)]
+struct Sums {
+    /// The sum of the squares up to the end of each step, from 0 on.
+    until: Vec<f64>,
+    sum: f64,
+    count: usize,
+}
+
+const HOP: usize = RATE / 100;
+
+impl Sums {
+    fn hear(&mut self, sound: &[f32]) {
+        if self.until.is_empty() {
+            self.until.push(0.0);
+        }
+        for s in sound {
+            self.sum += f64::from(*s).powi(2);
+            self.count += 1;
+            if self.count.is_multiple_of(HOP) {
+                self.until.push(self.sum);
+            }
+        }
+    }
+
+    /// Up to a step, or to the end of the sound.
+    fn at(&self, step: usize) -> f64 {
+        self.until.get(step).copied().unwrap_or(self.sum)
+    }
+}
+
+fn told(sums: &Sums, sound: &[f32]) -> Heard {
+    let seconds = sums.count as f64 / RATE as f64;
+    let levels = levels(sums, 2, 1);
     let loud = percentile(&levels, 0.95);
     let is_heard = |level: &f32| *level > loud - QUIET && *level > -70.0;
     let (Some(first), Some(last)) = (levels.iter().position(is_heard), levels.iter().rposition(is_heard)) else {
@@ -88,27 +140,17 @@ pub fn hear(sound: &[f32]) -> Heard {
         seconds,
         first: at(first),
         last: (at(last) + 0.02).min(seconds),
-        main: main_part(sound, at(first)),
+        main: main_part(sums, at(first)),
         speech: speech(&levels),
         beats,
     }
 }
 
-/// Level in decibels of windows of `long` seconds, every `step` seconds.
-fn levels(sound: &[f32], long: f64, step: f64) -> Vec<f32> {
-    let (long, step) = ((long * RATE as f64) as usize, (step * RATE as f64) as usize);
-    let mut sums = Vec::with_capacity(sound.len() + 1);
-    sums.push(0.0f64);
-    let mut sum = 0.0f64;
-    for s in sound {
-        sum += f64::from(*s).powi(2);
-        sums.push(sum);
-    }
-    let level = |from: usize| {
-        let to = (from + long).min(sound.len());
-        (10.0 * ((sums[to] - sums[from]) / long as f64 + 1e-10).log10()) as f32
-    };
-    (0..sound.len().saturating_sub(long / 2)).step_by(step.max(1)).map(level).collect()
+/// Level in decibels of windows of `long` steps of 10 ms, every `step` of them.
+fn levels(sums: &Sums, long: usize, step: usize) -> Vec<f32> {
+    let level = |from: usize| (10.0 * ((sums.at(from + long) - sums.at(from)) / (long * HOP) as f64 + 1e-10).log10()) as f32;
+    let count = sums.count.saturating_sub(long * HOP / 2).div_ceil(HOP);
+    (0..count).step_by(step).map(level).collect()
 }
 
 fn percentile(values: &[f32], share: f64) -> f32 {
@@ -118,8 +160,8 @@ fn percentile(values: &[f32], share: f64) -> f32 {
 }
 
 /// The second from which a whole second is about as loud as the usual loud parts, a hair before the hit that begins it.
-fn main_part(sound: &[f32], first: f64) -> f64 {
-    let wide = levels(sound, 0.4, 0.05);
+fn main_part(sums: &Sums, first: f64) -> f64 {
+    let wide = levels(sums, 40, 5);
     let loudest = wide.iter().copied().fold(-100.0, f32::max);
     let body: Vec<f32> = wide.iter().copied().filter(|level| *level > loudest - 25.0).collect();
     let usual = percentile(&body, 0.5) - 4.5;
@@ -129,7 +171,7 @@ fn main_part(sound: &[f32], first: f64) -> f64 {
     };
     let Some(main) = (0..wide.len()).find(|i| lasts(*i)) else { return first };
     // The window sees the hit up to 0.4 s before it sounds.
-    let fine = levels(sound, 0.05, 0.01);
+    let fine = levels(sums, 5, 1);
     let from = main * 5;
     let hit = fine.iter().skip(from).take(60).position(|level| *level >= usual).unwrap_or(0);
     ((from + hit) as f64 * 0.01 - 0.02).max(first)

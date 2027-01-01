@@ -84,10 +84,10 @@ fn master_level_and_music_under_speech() {
 #[test]
 fn a_steady_level_in_pauses_between_scenes() {
     let talk = |b: f64| vec![(1.0, 2.0, "a".to_string()), (b, b + 1.0, "b".to_string())];
-    let short = sound::music_level(&talk(5.5), 12 * RATE, 0.0, -10.0);
+    let short = sound::music_level(&talk(5.5), 12 * RATE, -10.0);
     let at = |levels: &[f32], t: f64| 20.0 * f64::from(levels[(t * RATE as f64) as usize]).log10();
     assert!((at(&short, 4.0) + 10.0).abs() < 0.01, "a short pause keeps the music down");
-    let long = sound::music_level(&talk(7.0), 12 * RATE, 0.0, -10.0);
+    let long = sound::music_level(&talk(7.0), 12 * RATE, -10.0);
     assert!(at(&long, 4.5).abs() < 0.01, "a long one lets it come back");
     assert!(at(&long, 0.1).abs() < 0.01 && at(&long, 9.5).abs() < 0.01);
 }

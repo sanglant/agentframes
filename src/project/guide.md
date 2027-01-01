@@ -427,7 +427,7 @@ Most blurs, glows, `chromatic-aberration`, `shake` and `rgb-shake` take `"edge":
 
 Those of `motion` and `old-film`, `vhs`, `crt`, `kaleidoscope` and `sparkle` move by themselves, without keyframes, and the same way at every render. Give `pulse` the `tempo` that `listen` measures as its `bpm`, and as `offset` the time of a beat of the track, counted from the start of the scene. For a single hit use `shake`, `rgb-shake` or `glitch` with a track that takes `strength` or `amount` down to 0. A `glitch` in short moments says more than one that goes on; `[[0, 1, "none"], [0.3, 1, "none"], [0.3, 0, "none"]]` switches it on for 0.3 s.
 
-`confetti` is drawn over the element: put it on an empty `rect` that fills the film, and let `start` be the second of the scene at which it goes off.
+`confetti` is drawn over the element: put it on an empty `rect` that fills the film, and let `start` be the second of the scene at which it goes off. Over a person it covers the face. Let it fall behind them: below it the video, above it a second `video` element with the same `src`, `in`, `speed` and place, and with `"cutout": "person"`.
 
 `effects` (`agentframes effects blur`) tells what each one does, what it takes, and the usual values and limits. An effect that covers the picture costs time in every frame in which something in it moves: put it on the element that needs it, not on a group around everything.
 

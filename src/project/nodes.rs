@@ -9,6 +9,7 @@ use super::camera::Punch;
 use super::check::Finding;
 use super::compile::{Paced, Part, ROUNDED};
 use super::cutout::{Cutout, Subject};
+use super::film::LONGEST;
 use super::focus::Steer;
 use super::format::{self, By, Kind, Look as Colours, Motion, Sound, Stagger, StaggerFrom, Target, Template, Transition, TransitionKind};
 use super::layout::{self, Placed, Rect};
@@ -254,7 +255,6 @@ type Window = (f64, f64);
 
 /// Seconds after the end of a clip for which its crop is planned as well, and the longest video that is steered.
 const AFTER: f64 = 2.0;
-const LONGEST: f64 = 3600.0;
 
 /// The element whose motion is read, the caption around it, and when it shows.
 type Around<'p> = (&'p Placed, Item, Window);

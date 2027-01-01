@@ -165,16 +165,36 @@ fn is_settled(changed: SystemTime) -> bool {
 /// The film as it is now, and its revision. The editor asks for them with every picture, so they are read again only when one of
 /// the files has changed.
 pub fn read(dir: &Path) -> Result<(Project, String)> {
-    type Known = HashMap<PathBuf, (Stamps, Project, String)>;
-    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
-    let before = stamps(dir);
-    if let Some((_, project, revision)) = KNOWN.lock().unwrap().get(dir).filter(|(stamps, ..)| before.as_ref() == Some(stamps)) {
-        return Ok((project.clone(), revision.clone()));
+    struct Known {
+        /// None as long as the files are so young that another change might not show in them.
+        stamps: Option<Stamps>,
+        content: [blake3::Hash; 2],
+        project: Project,
+        revision: String,
+    }
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Known>>> = LazyLock::new(Mutex::default);
+    let now = || stamps(dir).filter(|stamps| stamps.iter().all(|(_, time)| is_settled(*time)));
+    let content = || -> Option<[blake3::Hash; 2]> {
+        let hash = |name: &str| fs::read(dir.join(name)).ok().map(|bytes| blake3::hash(&bytes));
+        Some([hash("script.json")?, hash("template.json")?])
+    };
+    let before = now();
+    if let Some(known) = KNOWN.lock().unwrap().get(dir).filter(|known| before.is_some() && known.stamps == before) {
+        return Ok((known.project.clone(), known.revision.clone()));
+    }
+    // Right after a change, as with every picture while somebody works, the text itself says whether it is still the same. Reading
+    // it takes a hundredth of the time that it takes to understand it.
+    let text = content();
+    if let Some(known) = KNOWN.lock().unwrap().get_mut(dir).filter(|known| text == Some(known.content)) {
+        known.stamps = before.filter(|before| stamps(dir).as_ref() == Some(before));
+        return Ok((known.project.clone(), known.revision.clone()));
     }
     let project = Store::open(dir)?.project()?;
     let revision = project.revision();
-    if let Some(before) = before.filter(|before| stamps(dir).as_ref() == Some(before) && before.iter().all(|(_, time)| is_settled(*time))) {
-        KNOWN.lock().unwrap().insert(dir.into(), (before, project.clone(), revision.clone()));
+    // Only if nobody has written meanwhile.
+    if let Some(content) = text.filter(|text| content().as_ref() == Some(text)) {
+        let stamps = before.filter(|before| stamps(dir).as_ref() == Some(before));
+        KNOWN.lock().unwrap().insert(dir.into(), Known { stamps, content, project: project.clone(), revision: revision.clone() });
     }
     Ok((project, revision))
 }
@@ -208,6 +228,10 @@ impl Store {
         let mut lock = store.lock()?;
         let _ = store.sync(&mut lock);
         Ok(store)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Reads both files as one state, which `Project::open` cannot promise while someone writes.

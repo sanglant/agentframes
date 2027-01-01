@@ -194,7 +194,7 @@ async function refreshRun() {
 
 async function play() {
   if (S.playing) return stop();
-  if (S.wantPlay) { endRun(); Object.assign(S, { wantPlay: false, loop: null }); return render(); }
+  if (S.wantPlay) { endRun(); Object.assign(S, { wantPlay: false, loop: null }); render(); return wantPicture(); }
   Object.assign(S, { wantPlay: true, playError: null, loop: null });
   render();
   await flush();
@@ -250,11 +250,13 @@ async function makeCopies() {
 
 /** Seconds: how long an edit has to be past before a preview is rendered, and how long Play waits for one. */
 const CALM = 3, PATIENCE = 8;
+/** Seconds: a longer film is not rendered by itself. It would take hours and fill the disk, and it plays drawn. */
+const LONG = 1800;
 let atRest = 0, atRestKey = null;
 const filmKey = () => `${S.film?.revision}|${S.out}`;
 /** Renders the preview while nobody does anything. Only scenes that have changed are rendered again. */
 function renderAtRest() {
-  if (!S.film || !total() || isCurrent() || filmKey() === atRestKey) return;
+  if (!S.film || !total() || total() > LONG || isCurrent() || filmKey() === atRestKey) return;
   const key = atRestKey = filmKey();
   clearTimeout(atRest);
   const soon = () => {

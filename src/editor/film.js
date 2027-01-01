@@ -3,11 +3,11 @@
 // ---------- Reading the film
 
 const scenes = () => list(S.film?.script?.scenes);
-const sceneOf = id => scenes().find(scene => scene.id === id);
+const sceneOf = id => itemIn(scenes(), id);
 const output = () => S.film?.outputs.find(output => output.name === S.out) || S.film?.outputs[0];
 const total = () => output()?.seconds || 0;
 const fps = () => { const [n, d] = String(S.film?.fps ?? 30).split("/").map(Number); return n / (d || 1) || 30; };
-const timesOf = id => S.film?.scenes.find(scene => scene.id === id)?.times?.[S.out];
+const timesOf = id => itemIn(list(S.film?.scenes), id)?.times?.[S.out];
 const middle = id => { const time = timesOf(id); return time ? snap(time.start + time.seconds / 2) : null; };
 const snap = t => Math.min(Math.max(0, Math.round(t * fps())), Math.max(0, Math.round(total() * fps()) - 1)) / fps();
 const sceneAt = t => S.film?.scenes.find(({ times }) => { const time = times?.[S.out]; return time && t >= time.start - 1e-6 && t < time.start + time.seconds - 1e-6; })?.id;
@@ -15,6 +15,15 @@ const clock = t => { const c = Math.round(t * 100); return `${Math.floor(c / 600
 const folder = () => (S.film?.dir || "").split(/[\\/]/).filter(Boolean).pop() || "Film";
 
 const idOf = item => item?.id ?? item?.element?.id;
+/** The item of a list with this id. Where each stands is kept, because the timeline asks for every one of thousands; the answer is checked. */
+const places = new WeakMap();
+function itemIn(all, id) {
+  if (all.length < 24) return all.find(item => idOf(item) === id);
+  let known = places.get(all);
+  if (!known) { known = new Map(); all.forEach((item, i) => { if (!known.has(idOf(item))) known.set(idOf(item), i); }); places.set(all, known); }
+  const found = all[known.get(id)];
+  return found && idOf(found) === id ? found : all.find(item => idOf(item) === id);
+}
 const insides = element => [...list(element?.children), ...(isObject(element?.item) ? [element.item] : [])];
 /** An element in a list by its id, however deep it lies. A scene's own element stands in an entry with its place. */
 function elementIn(elements, id) {
@@ -40,7 +49,7 @@ function go(path, isDeep, out = output()) {
   while (steps.length && value !== undefined) {
     if (!["fields", "overrides", "layouts", "colors", "text", "fonts", "presets"].includes(last)) choose();
     let step = steps.shift();
-    if (Array.isArray(value)) value = ["elements", "children"].includes(last) ? elementIn(value, step) : value.find(item => idOf(item) === step);
+    if (Array.isArray(value)) value = ["elements", "children"].includes(last) ? elementIn(value, step) : itemIn(value, step);
     else if (isObject(value)) {
       if (last === "overrides") {
         // The change of an item in a repeat stands under a name with slashes.

@@ -15,6 +15,7 @@ use crate::app;
 use crate::project::film::{Export, PREVIEW};
 use crate::project::history::{self, Author, EditError, Store};
 use crate::project::notes::{self, By, Desk};
+use crate::project::sound;
 use crate::system;
 
 const PORT: u16 = 7878;
@@ -31,6 +32,7 @@ const LARGEST_HEAD: u64 = 64 << 10;
 const LARGEST_BODY: usize = 16 << 20;
 const LARGEST_REFUSED: u64 = 1 << 30;
 const PREVIEWS: &str = ".agentframes/cache/preview";
+const SOUNDS: &str = ".agentframes/cache/sound";
 
 /// What the last render came to. One runs at a time.
 #[derive(Default)]
@@ -213,7 +215,11 @@ impl Editor {
                 told["src"] = json!(name);
                 told
             }
-            ("GET", "/api/copies") => app::copies(dir, word("output"))?,
+            ("GET", "/api/copies") => {
+                // Nobody waits for them, and the picture has to be drawn meanwhile. The thread ends with this answer.
+                system::step_back();
+                app::copies(dir, word("output"))?
+            }
             ("GET", "/api/folders") => app::folders(dir, word("path"))?,
             ("POST", "/api/reveal") => self.reveal()?,
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
@@ -445,13 +451,26 @@ impl Editor {
         let folder = match folder {
             "preview" => PREVIEWS,
             "out" => "out",
-            "sound" => ".agentframes/cache/sound",
+            "sound" => SOUNDS,
             _ => return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))),
         };
         let is_plain = [".mp4", ".wav"].iter().any(|end| file.ends_with(end)) && !file.contains(['/', '\\']) && system::is_file_name(file);
-        let opened = is_plain.then(|| std::fs::File::open(self.dir.join(folder).join(file)).ok()).flatten();
-        let Some(mut file) = opened else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
-        let length = file.metadata()?.len();
+        enum Found {
+            File(std::fs::File, u64),
+            /// The sound of a film lies in blocks, which are one file only for the player.
+            Sound(sound::Blocks),
+        }
+        let blocks = |_| sound::blocks(&self.dir, file).filter(|_| folder == SOUNDS).map(Found::Sound);
+        let open = || {
+            std::fs::File::open(self.dir.join(folder).join(file))
+                .and_then(|file| Ok(Found::File(file.try_clone()?, file.metadata()?.len())))
+        };
+        let found = is_plain.then(|| open().map_or_else(blocks, Some)).flatten();
+        let Some(found) = found else { return send(stream, json_answer("404 Not Found", &json!({ "error": "not_found" }))) };
+        let length = match &found {
+            Found::File(_, length) => *length,
+            Found::Sound(blocks) => blocks.size(),
+        };
         let asked = range.and_then(|range| range.strip_prefix("bytes=")?.split_once('-'));
         let number = |text: &str| text.trim().parse::<u64>().ok();
         let (first, last) = match asked.map(|(first, last)| (number(first), number(last))) {
@@ -473,9 +492,14 @@ impl Editor {
             "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {first}-{last}/{length}\r\nContent-Length: {size}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(head.as_bytes())?;
-        file.seek(SeekFrom::Start(first))?;
-        std::io::copy(&mut BufReader::with_capacity(256 << 10, file.take(size)), stream)?;
-        Ok(())
+        match found {
+            Found::File(mut file, _) => {
+                file.seek(SeekFrom::Start(first))?;
+                std::io::copy(&mut BufReader::with_capacity(256 << 10, file.take(size)), stream)?;
+                Ok(())
+            }
+            Found::Sound(blocks) => blocks.send(&self.dir.join(SOUNDS), first, size, stream),
+        }
     }
 }
 
@@ -557,10 +581,30 @@ fn send(stream: &mut &TcpStream, answer: Answer) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::decoded;
+    use std::collections::HashMap;
+
+    use super::{decoded, PARTS};
 
     #[test]
     fn addresses() {
         assert_eq!(decoded("Za%C5%BC%C3%B3%C5%82%C4%87+a%2Fb%"), "Zażółć a/b%");
+    }
+
+    /// The scripts of the page share their names. One that is declared twice keeps the whole second script from loading.
+    #[test]
+    fn names_of_the_page_are_its_own() {
+        let mut known: HashMap<&str, &str> = HashMap::new();
+        for (file, text) in PARTS.iter().filter(|(file, _)| file.ends_with(".js")) {
+            for line in text.lines() {
+                let line = line.strip_prefix("async ").unwrap_or(line);
+                let Some(rest) = ["const ", "let ", "class ", "function "].iter().find_map(|word| line.strip_prefix(word)) else {
+                    continue;
+                };
+                let name = rest.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').next().unwrap_or_default();
+                let before = (!name.is_empty()).then(|| known.insert(name, file)).flatten();
+                assert!(before.is_none(), "{name} is declared in {} and in {file}", before.unwrap_or_default());
+            }
+        }
+        assert!(known.len() > 500);
     }
 }

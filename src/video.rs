@@ -112,15 +112,30 @@ fn look(path: &Path, counts: bool) -> Result<Media> {
 }
 
 fn ask(path: &Path, counts: bool) -> Result<Media> {
-    let out = system::command("ffprobe")
-        .args(["-v", "error"])
-        .args(counts.then_some("-count_packets"))
-        .args(["-show_streams", "-show_format", "-of", "json"])
-        .arg(path)
-        .output()
-        .context("ffprobe")?;
-    ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
-    let json: Value = serde_json::from_slice(&out.stdout)?;
+    let ask = |counts: bool| -> Result<Value> {
+        let out = system::command("ffprobe")
+            .args(["-v", "error"])
+            .args(counts.then_some("-count_packets"))
+            .args(["-show_streams", "-show_format", "-of", "json"])
+            .arg(path)
+            .output()
+            .context("ffprobe")?;
+        ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr).trim());
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let mut json = ask(false)?;
+    if counts {
+        // MP4 and MOV have a table of all frames. In other files they have to be counted, for which all of it is read.
+        let has_table = json["format"]["format_name"].as_str().is_some_and(|name| name.contains("mp4"));
+        let streams = json["streams"].as_array_mut().into_iter().flatten();
+        let is_told = streams.filter(|stream| stream["codec_type"] == "video").all(|stream| {
+            stream["nb_read_packets"] = stream["nb_frames"].clone();
+            stream["nb_frames"].is_string()
+        });
+        if !has_table || !is_told {
+            json = ask(true)?;
+        }
+    }
     let streams = json["streams"].as_array().context("no streams")?;
     let of = |kind: &'static str| streams.iter().filter(move |s| s["codec_type"] == kind);
     let number = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);

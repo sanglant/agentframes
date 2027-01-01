@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -10,10 +11,11 @@ use skia_safe::Path as SkPath;
 use crate::color;
 pub use crate::ease::Ease;
 use crate::effects::{self, Given, Param, Takes};
+use crate::project::media::content_hash;
 use crate::stencil;
 use crate::video::Matrix;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Film {
     pub width: usize,
     pub height: usize,
@@ -39,7 +41,7 @@ impl Font {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct AudioClip {
     pub src: String,
     pub at: f64,
@@ -826,6 +828,22 @@ impl Node {
         }
     }
 
+    /// Whether the node is certainly invisible for all of this time of the scene.
+    fn is_hidden(&self, from: f64, to: f64) -> bool {
+        let is_over = |reel: &Reel| reel.at + reel.seconds < from || reel.at > to;
+        if matches!(&self.shape, Shape::Video(reel) if self.effects.is_empty() && is_over(reel)) {
+            return true;
+        }
+        let mut opacity = self.base.opacity;
+        for tween in self.tweens.iter().filter(|tween| tween.prop == Prop::Opacity && tween.at <= to) {
+            if tween.again.is_some() || tween.at + tween.dur >= from {
+                return false;
+            }
+            opacity = tween.to;
+        }
+        opacity <= 0.0
+    }
+
     /// The nodes in here, whatever they are for.
     pub fn inside(&self) -> impl Iterator<Item = &Node> {
         let [a, b]: [&[Node]; 2] = match &self.shape {
@@ -987,10 +1005,16 @@ pub fn sources(film: &Film) -> Vec<&str> {
     sources
 }
 
-pub fn asset_digests(film: &Film, base: &Path) -> Result<Digests> {
+/// What tells the contents of the files apart. `known` is the folder that remembers the hashes, so that a large file is read only when it
+/// has changed. Without one nothing is kept from one render to the next, and the names are enough.
+pub fn asset_digests(film: &Film, base: &Path, known: Option<&Path>) -> Result<Digests> {
     let digest = |s: &&str| {
-        let bytes = std::fs::read(base.join(s)).with_context(|| s.to_string())?;
-        Ok((s.to_string(), blake3::hash(&bytes).to_hex().to_string()))
+        let path = base.join(s);
+        let digest = match known {
+            Some(known) => content_hash(known, &path),
+            None => std::fs::metadata(&path).map(|_| s.to_string()).map_err(Into::into),
+        };
+        Ok((s.to_string(), digest.with_context(|| s.to_string())?))
     };
     sources(film).iter().map(digest).collect()
 }
@@ -1007,16 +1031,48 @@ fn key(parts: &[&str]) -> String {
     hasher.finalize().to_hex()[..24].to_string()
 }
 
-pub fn scene_key(film: &Film, scene: &Scene, digests: &Digests, encoder: &str) -> String {
+/// Seconds around a stretch of a scene in which an element still counts as seen there. An open shutter adds its own.
+const AROUND: f64 = 0.1;
+
+/// Names what these frames of a scene show. What cannot be seen in them is left out, so that in a long scene a change makes only those
+/// frames again in which it shows.
+pub fn part_key(film: &Film, scene: &Scene, frames: &Range<usize>, digests: &Digests, encoder: &str) -> String {
+    let second = |frame: usize| scene.phase + frame as f64 / film.fps;
+    let (from, to) = (second(frames.start) - AROUND, second(frames.end) + AROUND);
+    let [under, over] = [&scene.under, &scene.over].map(|nodes| seen(nodes, from, to));
     let mut sources: Vec<&str> = film.fonts.values().map(Font::src).collect();
-    scene.under.iter().chain(&scene.over).for_each(|n| n.sources(&mut sources));
+    under.iter().chain(&over).for_each(|n| n.sources(&mut sources));
     sources.extend(scene.video.iter().map(|v| v.src.as_str()));
     let assets: String = sources.iter().map(|s| digests[*s].as_str()).collect();
     // `first` is left out: a scene that only moved in the film keeps its pixels.
-    let body = serde_json::to_string(&(&scene.under, &scene.video, &scene.over, scene.phase, scene.frames)).unwrap();
+    let body = serde_json::to_string(&(&under, &scene.video, &over, scene.phase, scene.frames)).unwrap();
     let fonts = serde_json::to_string(&film.fonts).unwrap();
     let canvas = format!("{}x{}@{}", film.width, film.height, film.fps);
     key(&[&canvas, encoder, &assets, &fonts, &body])
+}
+
+/// The nodes without those that stay invisible for all of this time of the scene.
+fn seen(nodes: &[Node], from: f64, to: f64) -> Vec<Node> {
+    let open = |node: &Node| node.shutter.unwrap_or(0.0) / 2.0;
+    let seen = |node: &Node| match &node.shape {
+        // Only where nothing looks at the children but the group itself.
+        Shape::Group { children } if node.effects.is_empty() && node.mask.is_none() => {
+            let children = seen(children, from - open(node), to + open(node));
+            Node {
+                shape: Shape::Group { children },
+                drop: node.drop.clone(),
+                tweens: node.tweens.clone(),
+                turns: node.turns.clone(),
+                stencil: node.stencil.clone(),
+                pins: node.pins.clone(),
+                effects: Vec::new(),
+                mask: None,
+                ..*node
+            }
+        }
+        _ => node.clone(),
+    };
+    nodes.iter().filter(|node| !node.is_hidden(from - open(node), to + open(node))).map(seen).collect()
 }
 
 pub fn audio_key(film: &Film, digests: &Digests) -> String {
