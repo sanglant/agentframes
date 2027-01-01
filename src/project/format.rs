@@ -12,6 +12,7 @@ use super::focus::{Focus, OnParts, ShotParts, Steady};
 use super::pace::{Point, Speed, SpeedParts};
 use super::pin::Pin;
 use super::read::{self, list, loose, loose_map, loose_option, map, words_of, Loose, Spot};
+use super::skills::Agent;
 use super::speech::Program;
 use super::synth::Score;
 use super::tone::{Room, RoomParts, Tone, ToneParts, Treat, TreatParts};
@@ -47,6 +48,9 @@ pub struct Script {
     /// What the film is for and what it should be like, for the people and agents who make it.
     #[serde(default)]
     pub brief: Option<String>,
+    /// How the agents who work on it should go about it.
+    #[serde(default)]
+    pub agent: Agent,
     pub languages: Vec<String>,
     #[serde(default)]
     pub cuts: Vec<String>,
@@ -1793,6 +1797,7 @@ pub(super) fn keys() -> BTreeSet<&'static str> {
     }
     let words = words![
         Script,
+        Agent,
         Marker,
         Count,
         Line,

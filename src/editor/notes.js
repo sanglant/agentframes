@@ -446,7 +446,7 @@ function viewSending(place) {
   return h("section", { key: "sending", class: "sending", "aria-label": "Send to the agent" }, news, !isRunning && !(agent.letter && !n && !S.sendText) && h("div", { key: "form", class: "sendform" },
     h("textarea", { id, class: "sendtext", rows: "1", value: S.sendText, placeholder: n ? "Add a message, if you like" : "Write a message to the agent", "aria-label": "Message to the agent", oninput: e => { S.sendText = e.target.value; render(); }, onkeydown: e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendNotes(); } } }),
     h("div", { class: "sendrow" }, targets.length > 1 ? h("select", { "aria-label": "Which agent gets it", value: to.id, onchange: e => { S.sendTo = e.target.value; render(); } }, targets.map(({ id, name }) => h("option", { key: id, value: id }, id === "open" ? `${name} (open)` : name))) : h("span", { class: "grow cut" }, `To ${to.name}`),
-      h("button", { class: "main", disabled: !isReady, title: isReady ? "Ctrl Enter in the message" : "Write a note or a message first", onclick: () => sendNotes() }, S.isSending ? "Sending…" : n ? `Send ${plural(n, "note")}` : agent.changes > 0 && !S.sendText.trim() ? `Send ${plural(agent.changes, "change")}` : "Send")),
+      viewSkillsButton(), h("button", { class: "main", disabled: !isReady, title: isReady ? "Ctrl Enter in the message" : "Write a note or a message first", onclick: () => sendNotes() }, S.isSending ? "Sending…" : n ? `Send ${plural(n, "note")}` : agent.changes > 0 && !S.sendText.trim() ? `Send ${plural(agent.changes, "change")}` : "Send")),
     (about || told) && h("p", { key: "about", class: "soft about" }, about, told)));
 }
 

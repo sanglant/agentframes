@@ -231,6 +231,7 @@ fn mcp() {
             "undo",
             "effects",
             "platforms",
+            "skills",
             "styles",
             "apply_style",
             "save_style",

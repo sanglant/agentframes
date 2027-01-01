@@ -1,6 +1,8 @@
 # Library, sound, platforms, styles and skills: plan
 
-Status: second version, waiting for the user's approval. Nothing of it is built. The first version was reviewed against the code; what that changed is at the end.
+Status: approved by the user. Stages 1 to 5 are built; 5.1 and HDR need designs of their own. The first version was reviewed against the code; what that changed is at the end.
+
+Built otherwise than planned: `treat` is one object in place of single keys; `tone` has `presence` and `body`, because bass alone cannot be heard on a phone; the zones come from public sources and Google's own diagram, with entries of their own for posts and advertisements; and what lies in a film's folder is kept from agents until it is allowed.
 
 ## Intent
 

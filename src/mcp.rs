@@ -447,6 +447,13 @@ fn tools(has_project: bool) -> Vec<Value> {
             &[],
             true,
         ),
+        tool(
+            "skills",
+            "How the person wants you to work on this film: the skills it has (`chosen`) and the others there are. With `name`, the whole text of one; with `file`, another file of it. Read the chosen ones before you begin.",
+            json!({ "name": { "type": "string" }, "file": { "type": "string", "description": "As `files` of the skill names it" } }),
+            &[],
+            true,
+        ),
         tool("styles", "The person's styles: how a film can look and sound, each with its colours and fonts.", json!({}), &[], true),
         tool(
             "apply_style",
@@ -524,6 +531,10 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "check" => app::check(&dir, output)?,
         "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?), arguments["user"] == true)?,
         "assets" => app::assets(&dir)?,
+        "skills" => match word("name") {
+            None => app::skills(&dir)?,
+            Some(name) => app::skill(&dir, name, word("file"), false)?,
+        },
         "apply_style" => app::apply_style(&dir, word("name").context("`name` is missing")?, Author::Agent)?,
         "save_style" => {
             app::save_style(&dir, word("name").context("`name` is missing")?, output, word("about"), arguments["replace"] == true)?

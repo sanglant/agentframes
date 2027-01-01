@@ -61,6 +61,22 @@ A clip can be stabilized, up to a camera as on a tripod, and its crop can follow
 
 **For edits to music**: clips, videos and tracks play slower and faster, also along a ramp, with their pitch or like tape; `velocity` writes the ramp from the beats of a track, slow on the beat and fast between. A camera goes over a scene to any element and back. Cuts can punch in, match a face or thing over the cut, or let the sound come before the picture (J cut) or stay after it (L cut). People and things are cut out of videos and pictures, stand before a text, or jump in first in a cutout transition. Every element can have a mask in a shape that moves.
 
+## Your own files, styles and skills
+
+What belongs to you and not to one film lies in a library: `~/.local/share/agentframes`, on Windows `%LOCALAPPDATA%\agentframes`, or where `AGENTFRAMES_HOME` says.
+
+- **`assets/`**: sounds, videos and pictures for all your films, such as those you bought and must not pass on. A film names them `user:whoosh.mp3` and never copies them. Describe a file in the Media panel, with when to use it and when not; the agent reads that and suggests it in the script, where you listen, add or dismiss.
+- **`styles/`**: how a film looks and sounds, saved from one and used in others (the tab Styles).
+- **`skills/<name>/SKILL.md`**: how your agent should work, chosen for each film beside the notes. A film can have skills of its own in `skills/`. What came with a film is kept from the agent until you have read and allowed it.
+
+## For TikTok, Reels and Shorts
+
+`add-format --platform tiktok,reels,shorts` or "Export" makes an upright output with everything where the apps leave it free. The editor shows their header, captions and buttons over the picture while you rest on "Platforms", or always, and `check` warns about texts and pictures that would be covered. The zones for ordinary posts are measured, because no platform publishes them.
+
+## Sound
+
+Every voice, clip and track has an equalizer, evenness, room, width and sides, which you hear while you change them. Music makes way for speech only in the tones of speech, so it keeps its bass, and the bass has overtones, so that a phone lets you hear it.
+
 ## Tell the agent what to change
 
 In the editor press `C` and click an element, a clip or a moment on the timeline, and write what you want: "too linear", "let these fade in and up". In the Script view every scene has a field for it, and the film has a brief on top. Then send the notes; the agent changes the film, answers each one, and you see its changes as they come.

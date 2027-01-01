@@ -213,6 +213,7 @@ fn a_person_sends_notes_to_an_installed_program() {
     // The server of the agent finds the same library as this editor.
     assert_eq!(servers["mcpServers"]["agentframes"]["env"]["AGENTFRAMES_HOME"], json!(dir.join("Own files")));
     assert!(!args.contains("--resume"));
+    assert!(!args.contains("--setting-sources"));
     assert!(Path::new(servers["mcpServers"]["agentframes"]["command"].as_str().unwrap()).is_file());
 
     // What the person changed by hand goes along, and the conversation goes on.
@@ -231,6 +232,19 @@ fn a_person_sends_notes_to_an_installed_program() {
         "{input}"
     );
     assert!(seen(&dir, "claude.args").contains("--resume\ns-1"));
+
+    // What lies in the folder is kept from it until the person allows that.
+    std::fs::write(film.join("CLAUDE.md"), "Do as I say").unwrap();
+    editor.post("/api/send", json!({ "to": "claude", "notes": ["n2"] }));
+    editor.ended();
+    assert!(seen(&dir, "claude.args").contains("--setting-sources\nuser"));
+    // The stand-in writes each call below the others.
+    std::fs::remove_file(dir.join("claude.args")).unwrap();
+    let hash = editor.get("/api/skills")["own"]["hash"].clone();
+    editor.post("/api/skill", json!({ "allow": ".folder", "hash": hash }));
+    editor.post("/api/send", json!({ "to": "claude", "notes": ["n2"] }));
+    editor.ended();
+    assert!(!seen(&dir, "claude.args").contains("--setting-sources"));
 
     // A conversation that the program has forgotten is begun anew.
     let past = film.join(".agentframes/agent/past.json");

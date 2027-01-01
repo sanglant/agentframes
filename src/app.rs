@@ -26,7 +26,7 @@ use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::standing::{self, laid, Laid};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, library, listen, review, sound, styles, subtitles, Project};
+use crate::project::{cutting, library, listen, review, skills, sound, styles, subtitles, Project};
 use crate::stencil;
 use crate::system;
 use crate::video;
@@ -718,7 +718,7 @@ fn told_notes<'a>(p: &Project, notes: impl Iterator<Item = &'a Note>, message: O
     }
     let changes = since.and_then(|since| changed_by_hand(&p.dir, since));
     Ok(json!({ "revision": p.revision(), "dir": p.dir, "brief": p.script["brief"], "message": message, "notes": told, "changes": changes,
-        "suggestions": told_suggestions(p, &Desk::open(&p.dir)?.suggestions()?) }))
+        "suggestions": told_suggestions(p, &Desk::open(&p.dir)?.suggestions()?), "skills": skills::ready(p) }))
 }
 
 /// When each scene of an output begins.
@@ -999,6 +999,28 @@ pub fn show_library() -> Result<Value> {
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     system::show(folder.as_os_str()).with_context(|| folder.display().to_string())?;
     Ok(json!({ "folder": folder }))
+}
+
+// ---------- Skills
+
+/// The skills that a film can have, which it has, and what its folder tells agents by itself.
+pub fn skills(dir: &Path) -> Result<Value> {
+    let p = open(dir)?;
+    let chosen = &p.script["agent"]["skills"];
+    Ok(
+        json!({ "skills": skills::list(&p.dir), "chosen": if chosen.is_array() { chosen.clone() } else { json!([]) }, "own": skills::folders_own(&p.dir), "folder": skills::folder() }),
+    )
+}
+
+/// A file of a skill, its `SKILL.md` unless another is asked for.
+pub fn skill(dir: &Path, name: &str, file: Option<&str>, is_person: bool) -> Result<Value> {
+    skills::text(&open(dir)?.dir, name, file, is_person)
+}
+
+/// Only the editor calls this, where a person has seen the skill. An agent must not allow itself one.
+pub fn allow_skill(dir: &Path, name: &str, hash: &str) -> Result<Value> {
+    skills::allow(&open(dir)?.dir, name, hash)?;
+    skills(dir)
 }
 
 // ---------- Styles

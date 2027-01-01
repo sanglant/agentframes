@@ -9,7 +9,7 @@ Films from data, in Rust: a project of two JSON files goes in, an MP4 comes out,
 - **Agents write the film.** The project's JSON is the interface for them; `src/project/guide.md` (`agentframes schema`) explains it and has to stay complete.
 - **The editor is an editing room** with many layers over time, direct work on the picture, and a script view to plan a film first. The user asked for this; a form for texts is not enough.
 - **Nothing is added unchecked.** Before a library, a model, an action or any other file from elsewhere goes in, look at who publishes it, its license, its code or content, its checksum at the source, and known faults (`cargo audit`). Fewer is better; actions are named by commit.
-- **One set of actions.** Whatever the editor can change, MCP and the command line can change too, and the other way round: all three call `src/app.rs`.
+- **One set of actions.** Whatever the editor can change, MCP and the command line can change too, and the other way round: all three call `src/app.rs`. The one exception is allowing a skill, which only a person can do.
 
 ## Setup
 
@@ -39,8 +39,9 @@ Encoders: `x264` (HyperFrames' own settings, for fair comparisons), `x264-quick`
 5. `media.rs` prepares clips: copies for the editor, and for an export (`Grade::Direct`) only what ffmpeg has to do while the file itself is read (`model::Raw`). `sound.rs` mixes everything into one WAV (`mixer.rs` in blocks of 30 s that stay in the cache, `level.rs` measures loudness and limits peaks, `tone.rs` has the equalizer, the compressor and the room), `film.rs` puts them together and renders. `review.rs` is every check.
    - `synth.rs` makes the sound of a track with `synth` in place of `src`, when a project is read (`Project::typed`). From there on it is a file in the cache like any other. `SOUNDS` is the table of the sounds: one entry each.
 6. `listen.rs` measures what can be heard (silence, speech, beats) and `cutting.rs` turns that into operations; `speech.rs` runs the recognizers, `subtitles.rs` writes SRT and chapters.
-7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do.
+7. `project/notes.rs` keeps the person's notes to the agent, `agents.rs` starts Claude Code, Codex or Antigravity with them and reads what they do. `project/skills.rs` finds the skills that a film names, and asks the person about those that came with it.
 8. `project/library.rs` finds the person's own files for all films (`user:whoosh.mp3`), in `AGENTFRAMES_HOME` or beside the speech programs; `about.rs` reads what is written about a file in `<file>.md`, and `notes.rs` keeps what an agent suggests of them.
+   `styles.rs` keeps the look and sound of a film there for others.
 9. `platform.rs` is the table of what TikTok, Reels and Shorts lay over a film; `project/standing.rs` tells where elements stand at a moment and finds those that would be covered.
 10. `app.rs` has the actions as JSON; `main.rs`, `mcp.rs` and `server.rs` only translate. The page is `src/editor/`, plain scripts without a build step. It is compiled into the program (`PARTS` in `server.rs`), so rebuild after changing it.
 

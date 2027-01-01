@@ -576,6 +576,7 @@ function viewPop() {
   if (kind === "drop") return viewDropPop();
   if (kind === "about") return viewAboutPop();
   if (kind === "zones") return viewZonesPop();
+  if (kind === "skills") return viewSkillsPop();
   if (kind === "output") return viewOutputPop();
   if (kind === "menu") return viewMenu();
   if (kind === "note") return viewNotePop();

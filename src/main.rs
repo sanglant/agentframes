@@ -26,6 +26,7 @@ agentframes assets <project>
 agentframes describe <project> <file> [text|-]
 agentframes suggest <project> <file> <why> [--scene SCENE] [--at SECONDS] [--role effect|music]
 agentframes settle <project> <id> add|dismiss|wait
+agentframes skills <project> [name] [file]   how an agent should work on a film: all skills, or the text of one
 agentframes styles                           your styles: how a film can look and sound
 agentframes apply-style <project> <name>
 agentframes save-style <project> <name> [--about TEXT] [--output NAME] [--replace]
@@ -68,6 +69,7 @@ const COMMANDS: &[&str] = &[
     "describe",
     "suggest",
     "settle",
+    "skills",
     "styles",
     "apply-style",
     "save-style",
@@ -213,8 +215,8 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "import" => &["--user"],
         "suggest" => &["--scene", "--at", "--role"],
         "save-style" => &["--about", "--output", "--replace"],
-        "new" | "get" | "assets" | "describe" | "settle" | "platforms" | "styles" | "apply-style" | "listen" | "speech" | "effects"
-        | "mcp" | "schema" | "measure" => &[],
+        "new" | "get" | "assets" | "describe" | "settle" | "platforms" | "styles" | "skills" | "apply-style" | "listen" | "speech"
+        | "effects" | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -285,7 +287,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     args.only(match command {
         "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" | "apply-style"
         | "save-style" => 2,
-        "describe" | "suggest" | "settle" | "tighten" | "answer" | "velocity" => 3,
+        "describe" | "suggest" | "settle" | "skills" | "tighten" | "answer" | "velocity" => 3,
         _ => 1,
     })?;
     let told = match command {
@@ -298,6 +300,11 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "check" => app::check(dir, output)?,
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?), args.get("--user").is_some())?,
         "assets" => app::assets(dir)?,
+        "skills" => match args.plain.get(1) {
+            None => app::skills(dir)?,
+            // An agent works here as well, so what is not allowed stays closed.
+            Some(name) => app::skill(dir, name, args.plain.get(2).map(String::as_str), false)?,
+        },
         "apply-style" => app::apply_style(dir, args.nth(1, "the name of the style")?, Author::Agent)?,
         "save-style" => {
             let name = args.nth(1, "the name of the style")?;
@@ -478,6 +485,21 @@ fn show(command: &str, told: &Value) {
         "edit" | "add-language" | "add-format" => println!("revision {}", word(&told["revision"])),
         "import" => println!("{}", word(&told["src"])),
         "describe" => println!("{}", told["text"].as_str().unwrap_or("there is no description yet").trim_end()),
+        "skills" if told.get("text").is_some() => println!("{}", told["text"].as_str().unwrap_or("this file is no text").trim_end()),
+        "skills" => {
+            for skill in told["skills"].as_array().into_iter().flatten() {
+                let is_chosen = told["chosen"].as_array().into_iter().flatten().any(|name| *name == skill["name"]);
+                let state = if skill["state"] == "asks" { ", not allowed yet" } else { "" };
+                println!(
+                    "{} {} ({}{state}): {}",
+                    if is_chosen { "*" } else { " " },
+                    word(&skill["name"]),
+                    word(&skill["from"]),
+                    word(&skill["description"])
+                );
+            }
+            println!("Yours lie in {}", word(&told["folder"]));
+        }
         "save-style" => println!("the style {} is in your library", word(&told["name"])),
         "suggest" => println!("{} is {}", word(&told["id"]), word(&told["state"])),
         "notes" if told["waiting"] == true => println!("nothing was sent yet"),

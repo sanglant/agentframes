@@ -189,7 +189,10 @@ fn walk(folder: &Path, is_film: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
                 continue;
             }
             if kind.is_dir() {
-                folders.push(path);
+                // What belongs to a skill is no file of the film.
+                if !path.join("SKILL.md").is_file() {
+                    folders.push(path);
+                }
             } else if kind_of(&path).is_some() {
                 paths.push(path);
             } else if path.extension().is_some_and(|extension| extension == "md") {

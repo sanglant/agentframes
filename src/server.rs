@@ -26,7 +26,7 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "zones.js" "styles.js" "treat.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "zones.js" "styles.js" "skills.js" "treat.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
     "speed.js" "focus.js" "cutout.js" "pins.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
@@ -252,6 +252,13 @@ impl Editor {
             ("GET", "/api/effects") => app::effects(None),
             ("GET", "/api/platforms") => app::platforms(),
             ("GET", "/api/styles") => app::styles(),
+            ("GET", "/api/skills") => app::skills(dir)?,
+            ("GET", "/api/skill") => app::skill(dir, word("name").context("`name` is missing")?, word("file"), true)?,
+            ("POST", "/api/skill") => {
+                let body = body()?;
+                let word = |key: &str| body[key].as_str().with_context(|| format!("`{key}` is missing"));
+                app::allow_skill(dir, word("allow")?, word("hash")?)?
+            }
             ("GET", "/api/style") => app::try_style(dir, word("name").context("`name` is missing")?)?,
             ("POST", "/api/style") => {
                 let body = body()?;

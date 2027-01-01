@@ -35,6 +35,7 @@ mod read;
 mod ready;
 mod refs;
 pub mod review;
+pub mod skills;
 pub mod sound;
 pub mod speech;
 pub mod standing;

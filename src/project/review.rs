@@ -15,7 +15,7 @@ use super::layout::{Placed, Rect};
 use super::pace::{self, Speed};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
-use super::{about, film, library, media, sound, standing, subtitles, voice, Project};
+use super::{about, film, library, media, skills, sound, standing, subtitles, voice, Project};
 use crate::color;
 use crate::model::{Fill, Prop, State, Tween};
 
@@ -61,6 +61,7 @@ fn checked(p: &Project, outputs: &[Output], is_whole: bool) -> Vec<Finding> {
     }));
     found.extend(unused_fields(p));
     found.extend(other_cases(p));
+    found.extend(unknown_skills(p));
 
     let mut found = merged(found);
     let order: Vec<&str> = p.script["scenes"].as_array().into_iter().flatten().filter_map(|scene| scene["id"].as_str()).collect();
@@ -501,6 +502,21 @@ fn other_cases(p: &Project) -> Vec<Finding> {
     walk(&p.script, "script".into(), &mut found);
     walk(&p.template, "template".into(), &mut found);
     found
+}
+
+fn unknown_skills(p: &Project) -> Vec<Finding> {
+    let chosen = p.script["agent"]["skills"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let known = skills::list(&p.dir);
+    let lost = chosen.into_iter().filter(|name| !known.iter().any(|skill| skill.name == *name));
+    let tell = |name| {
+        let path = "script/agent/skills";
+        let fix = format!("put its folder into {} or into `skills` of the film, or take the name away", skills::folder().display());
+        warning(Finding::error("skill-missing", path, format!("{path}: there is no skill \"{name}\" here"), Some(fix)))
+    };
+    lost.map(tell).collect()
 }
 
 fn unused_fields(p: &Project) -> Vec<Finding> {
