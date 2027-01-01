@@ -11,7 +11,7 @@ Scope: What keeps a film of hours with thousands of clips quick to edit, to play
 
 - Only what can be seen on the timeline is made (`inSight`), with half a width beside it. What somebody holds, has selected or has the focus on stays (`isHeld`), because a drag, a menu and the keyboard need the node. While the film plays only the playhead and the clock move (`moveNow`).
 - The timeline stays in the DOM. Making and placing nodes was never the cost, describing thousands of bars was, and a canvas would describe them as well and lose focus, menus and titles.
-- Zooming out stops at 30 pixels for a minute (`LEAST_SCALE`), also when a film opens. Only "Fit" shows a longer film as a whole.
+- Zooming out goes to the whole film, however long, and a film opens like that, as in Premiere and Resolve. The user preferred this to a least width of a minute.
 - No interlacing in the preview. Reading and drawing a frame costs the same for half of its lines, so a smaller picture, and then fewer frames (`tickRun`), is what helps a busy computer.
 - A chunk of a render is named by what can be seen in its frames (`part_key`), so that a change in a long scene draws only those frames again. What moves in time is another picture for everything after it: in a scene of its own a stretch keeps its chunks when others before it change in length.
 - The sound is mixed in blocks of 30 s (`mixer::BLOCK`) that stay in the cache. An export joins them, and the editor is served the joined file without anything writing it (`Blocks::send`).

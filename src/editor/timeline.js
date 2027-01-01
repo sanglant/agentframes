@@ -8,17 +8,12 @@ const KIND_ICON = { text: "text", image: "image", svg: "image", video: "video", 
 
 const room = () => Math.max(200, S.view.w - LABEL);
 const fitZoom = () => (room() - 28) / Math.max(total(), 0.1);
-/** Pixels of a second below which zooming out stops: a minute has at least 30. A long film is then wider than the window. */
-const LEAST_SCALE = 30 / 60;
-const usualZoom = () => Math.max(fitZoom(), Math.min(LEAST_SCALE, LARGEST_ZOOM));
-/** `S.zoom` is a number, `null` for the usual one, or "whole" when somebody asked to see all of a long film at once. */
-const zoom = () => S.zoom == null ? usualZoom() : S.zoom === "whole" ? fitZoom() : S.zoom;
-const isAllSeen = () => zoom() <= fitZoom() * 1.001;
-function showWhole() { S.zoom = fitZoom() < usualZoom() ? "whole" : null; render(); }
+const zoom = () => S.zoom == null ? fitZoom() : S.zoom;
+const showWhole = () => { S.zoom = null; render(); };
 const LARGEST_ZOOM = 400;
 
 function setZoom(next, clientX) {
-  const lanes = $("lanes"), box = lanes?.getBoundingClientRect(), old = zoom(), least = Math.min(usualZoom(), LARGEST_ZOOM);
+  const lanes = $("lanes"), box = lanes?.getBoundingClientRect(), old = zoom(), least = Math.min(fitZoom(), LARGEST_ZOOM);
   const pin = clientX == null ? clamp(S.t * old - lanes.scrollLeft, 0, room()) : clientX - box.left - LABEL, t = (lanes.scrollLeft + pin) / old;
   S.zoom = next <= least * 1.001 ? null : Math.min(next, LARGEST_ZOOM);
   draw();
@@ -32,6 +27,16 @@ const inSight = (from, to = from, pps = zoom()) => { const more = room() / 2; re
 /** A bar that somebody holds, has selected or has the focus on stays, wherever it lies. */
 const isHeld = item => isPicked(item) || document.activeElement?.key === barKey(item) || !!S.live?.bars?.[barKey(item)] || S.live?.lift?.key === barKey(item) || S.live?.liftClip?.id === item.id;
 const needsBar = (item, bar) => inSight(bar.from, bar.to) || isHeld(item);
+/** Tells of the bars of a lane, one after the other, which ones would only lie on the one before: seen from afar a bar is thinner than it can be drawn. */
+function crowding(pps) {
+  let last = -Infinity;
+  return (item, bar) => {
+    const x = bar.from * pps;
+    if ((bar.to - bar.from) * pps < 2 && x >= last && x - last < 2 && !isHeld(item)) return true;
+    last = x;
+    return false;
+  };
+}
 
 const barKey = item => `${item.scene ?? ""}/${item.kind}/${item.id}`;
 
@@ -561,13 +566,14 @@ function viewTime() {
       return [lane("scene", `layer-${n}`, height, [names.bar ? viewTwisty(ofScene(names.scene.id, names.bar.id, names.bar.source)) : h("i", { class: "twisty" }), icon(KIND_ICON[names.kind] ?? "layers"), h("span", { class: "cut grow", translate: "no", "data-other": !names.isHere }, names.text)], [cuts, all.map(([scene, bar]) => bar && viewElementBar(ofScene(scene.id, bar.id, bar.source), bar, height)), !live?.lift && line.scenes.map(scene => inSight(scene.from, scene.to) && joins(list(packs.get(scene.id)?.[n]).map(own => scene.elements.find(bar => bar.id === own.id)), bar => ofScene(scene.id, bar.id, bar.source)))],
         { "data-n": n, "data-first": i === 0, labelProps: { title: `${names.text}: in ${names.isHere ? "this scene" : "other scenes"}. Higher lanes lie in front.`, "data-on": all.some(([scene, bar]) => bar && isPicked(ofScene(scene.id, bar.id, bar.source))), onpointerdown: e => { const { bar, scene } = names; if (bar) dragLane(e, ofScene(scene.id, bar.id, bar.source)); } } }), all.map(([scene, bar]) => bar && below(ofScene(scene.id, bar.id, bar.source), bar))];
     }),
-    Array.from({ length: slots }, (_, n) => lane("clips", `clips-${n}`, TALL + 2, [icon("video"), h("span", { class: "cut" }, slots > 1 ? `Clips ${n + 1}` : "Clips")], [cuts, line.scenes.map(scene => {
+    Array.from({ length: slots }, (_, n) => [n, crowding(pps)]).map(([n, isCrowded]) => lane("clips", `clips-${n}`, TALL + 2, [icon("video"), h("span", { class: "cut" }, slots > 1 ? `Clips ${n + 1}` : "Clips")], [cuts, line.scenes.map(scene => {
       // A scene that is out of sight may still have a clip that somebody holds.
       if (!inSight(scene.from, scene.to) && !scene.clips.some(clip => isHeld({ kind: "clip", id: clip.id, scene: scene.id }))) return null;
       const slot = slotsOf(scene)[n], clips = scene.clips.filter(clip => clip.slot === slot);
       if (slot && !clips.length) return h("span", { key: `none-${scene.id}`, class: "gap", style: `left:${(scene.from * pps).toFixed(1)}px;width:${((scene.to - scene.from) * pps).toFixed(1)}px` }, `Drop a video for “${slot}”`);
       return clips.map(clip => {
-        if (!needsBar({ kind: "clip", id: clip.id, scene: scene.id }, clip)) return null;
+        const item = { kind: "clip", id: clip.id, scene: scene.id };
+        if (!needsBar(item, clip) || isCrowded(item, clip)) return null;
         const lift = live?.liftClip?.id === clip.id ? live.liftClip.dx : 0, speed = speedAt({ kind: "clip", id: clip.id, scene: scene.id });
         return barView({ kind: "clip", id: clip.id, scene: scene.id }, clip, { label: fileName(clip.src), title: `Clip ${clip.id} in “${slot}” of ${scene.id}: ${fileName(clip.src)}, ${clip.in.toFixed(2)} – ${fileAfter(speed, clip.in, clip.to - clip.from).toFixed(2)} s of the file`, speed,
           tiles: viewTiles(clip.src, "video", clip.in, clip.from, clip.to, TALL - 2, speed), wave: clip.sound != null && viewWave(clip.src, clip.in, clip.to - clip.from, false, loudness(clip.sound), speed), onpointerdown: (e, edge) => dragClip(e, scene.id, clip.id, edge), extra: lift ? { "data-lift": true, style: `left:${clip.from * pps + lift}px;width:${(clip.to - clip.from) * pps}px` } : {} });
@@ -620,7 +626,7 @@ function viewTransport() {
   const toStart = () => { const start = timesOf(sceneAt(S.t))?.start ?? 0; const before = sceneAt(start - frame); seek(S.t > start + frame / 2 ? start : timesOf(before)?.start ?? 0); };
   const preview = S.playError ? ["warn", S.playError] : S.job && !S.job.export ? [null, `Rendering preview${shareOf(S.job) == null ? "…" : ` ${shareOf(S.job)}%`}`] : isOff ? [null, ""]
     : [null, ""];
-  const ratio = Math.log(zoom() / usualZoom()) / Math.log(LARGEST_ZOOM / usualZoom());
+  const ratio = Math.log(zoom() / fitZoom()) / Math.log(LARGEST_ZOOM / fitZoom());
   return [
     h("div", { key: "edit", class: "tools" },
       h("button", { class: "bare", disabled: isOff, title: `Split ${item && item.kind !== "view" ? item.id : "the scene"} at the playhead (S)`, onclick: () => split() }, icon("split"), "Split"),
@@ -637,10 +643,10 @@ function viewTransport() {
       h("span", { class: "clock" }, h("b", null, clock(S.t)), h("span", null, ` / ${clock(total())}`))),
     h("div", { key: "zoom", class: "tools right" },
       h("span", { class: "preview soft cut", "data-kind": preview[0], role: "status", title: preview[1] }, preview[0] && icon("warn"), h("span", { class: "cut" }, preview[1])),
-      iconButton("minus", "Zoom out (−)", { disabled: isOff || zoom() <= usualZoom(), onclick: () => setZoom(zoom() / 1.5) }),
-      h("input", { type: "range", min: "0", max: "1", step: "0.01", "aria-label": "Zoom of the timeline", disabled: isOff, value: String(clamp(ratio || 0, 0, 1).toFixed(2)), oninput: e => setZoom(usualZoom() * (LARGEST_ZOOM / usualZoom()) ** Number(e.target.value)) }),
+      iconButton("minus", "Zoom out (−)", { disabled: isOff || S.zoom == null, onclick: () => setZoom(zoom() / 1.5) }),
+      h("input", { type: "range", min: "0", max: "1", step: "0.01", "aria-label": "Zoom of the timeline", disabled: isOff, value: String(clamp(ratio || 0, 0, 1).toFixed(2)), oninput: e => setZoom(fitZoom() * (LARGEST_ZOOM / fitZoom()) ** Number(e.target.value)) }),
       iconButton("plus", "Zoom in (+)", { disabled: isOff, onclick: () => setZoom(zoom() * 1.5) }),
-      h("button", { class: "bare", disabled: isOff || isAllSeen(), title: "Show the whole film (\\)", onclick: showWhole }, "Fit")),
+      h("button", { class: "bare", disabled: isOff || S.zoom == null, title: "Show the whole film (\\)", onclick: showWhole }, "Fit")),
   ];
 }
 
