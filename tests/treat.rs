@@ -305,3 +305,30 @@ fn what_makes_no_sense_is_refused() {
     }
     assert_eq!(errors(with(json!({ "tone": "warm", "room": 0.2, "channels": "mono" }))), []);
 }
+
+#[test]
+fn a_loop_from_a_longer_file_ends_when_it_is_told() {
+    let dir = TempDir::new();
+    tone(&dir, "m.wav", "sine=f=300:d=12:r=48000");
+    let track = json!({ "id": "m", "src": "m.wav", "role": "music", "loop": true, "until": 3, "fade_out": 0.5 });
+    let all = heard(&film(&dir, json!({ "scenes": [scene("a", 8.0)], "audio": [track] })));
+    assert!(level(&all[0], 300.0, 1.0, 2.0) > -40.0 && level(&all[0], 300.0, 3.1, 7.5) < -90.0);
+}
+
+#[test]
+fn a_short_hit_stays_as_loud_as_it_was() {
+    let dir = TempDir::new();
+    // Shorter than what a meter of loudness listens to at once.
+    tone(&dir, "hit.wav", "aevalsrc='0.4*sin(2*PI*80*t)+0.1*sin(2*PI*1500*t)':d=0.3:s=48000");
+    let of = |treat: Value| {
+        let track = json!({ "id": "m", "src": "hit.wav", "role": "effect", "at": 0.5, "fade_in": 0, "fade_out": 0, "treat": treat });
+        lufs(&heard(&film(&dir, json!({ "scenes": [scene("a", 2.0)], "audio": [track], "master": null }))))
+    };
+    let plain = of(json!({}));
+    for treat in
+        [json!({ "compress": 1 }), json!({ "tone": "deep" }), json!({ "tone": "deep", "compress": 0.5 }), json!({ "tone": "bright" })]
+    {
+        let own = of(treat.clone());
+        assert!((own - plain).abs() < 1.0, "{treat}: {own} and {plain}");
+    }
+}

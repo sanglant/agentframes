@@ -136,7 +136,7 @@ impl Args {
             } else if known.contains(&arg.as_str()) {
                 let Some(value) = all.next() else { return usage(format!("{arg} needs a value")) };
                 args.named.push((arg, value));
-            } else if arg.starts_with('-') && arg != "-" && arg.parse::<f64>().is_err() {
+            } else if arg.starts_with('-') && arg != "-" && arg.parse::<f64>().is_err() && !arg.contains('\n') {
                 return usage(format!("there is no option {arg} here"));
             } else {
                 args.plain.push(arg);
@@ -301,7 +301,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?), args.get("--user").is_some())?,
         "assets" => app::assets(dir)?,
         "skills" => match args.plain.get(1) {
-            None => app::skills(dir)?,
+            None => app::skills(dir, false)?,
             // An agent works here as well, so what is not allowed stays closed.
             Some(name) => app::skill(dir, name, args.plain.get(2).map(String::as_str), false)?,
         },

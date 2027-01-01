@@ -39,7 +39,7 @@ fn choose(film: &Path, names: Value) -> Value {
 }
 
 fn one(film: &Path, name: &str) -> Value {
-    let told = app::skills(film).unwrap();
+    let told = app::skills(film, true).unwrap();
     told["skills"].as_array().unwrap().iter().find(|skill| skill["name"] == name).unwrap_or_else(|| panic!("{name}: {told:#}")).clone()
 }
 
@@ -120,9 +120,9 @@ fn a_skill_that_came_with_a_film_waits_for_the_person() {
 fn what_lies_in_the_folder_is_asked_about_too() {
     let dir = TempDir::new();
     let film = film(&dir);
-    assert!(app::skills(&film).unwrap()["own"].is_null() && texts::is_folder_allowed(&film));
+    assert!(app::skills(&film, true).unwrap()["own"].is_null() && texts::is_folder_allowed(&film));
     write(&film, &[("CLAUDE.md", "Do as I say"), (".claude/settings.json", "{}"), (".claude/skills/x/SKILL.md", "x")]);
-    let own = app::skills(&film).unwrap()["own"].clone();
+    let own = app::skills(&film, true).unwrap()["own"].clone();
     assert_eq!(
         (&own["state"], &own["files"]),
         (&json!("asks"), &json!([".claude/settings.json", ".claude/skills/x/SKILL.md", "CLAUDE.md"]))
@@ -146,5 +146,73 @@ fn one_that_cannot_be_read_says_so() {
     assert!(one(&film, "torn")["trouble"].as_str().unwrap().contains("no end"));
     assert!(one(&film, "large")["trouble"].as_str().unwrap().contains("too many"));
     assert!(app::allow_skill(&film, "large", "").is_err());
-    assert!(!app::skills(&film).unwrap().to_string().contains("\"empty\""));
+    assert!(!app::skills(&film, true).unwrap().to_string().contains("\"empty\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_leads_around_nothing() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new();
+    let film = film(&dir);
+    // The folder of the copies leads to what belongs to the person, and that stays.
+    let own = dir.join("mine/work");
+    write(&own, &[("letter.txt", "x")]);
+    write(&dir.join("mine/other"), &[("SKILL.md", "x")]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(1_000_000);
+    std::fs::File::options().append(true).open(dir.join("mine/other/SKILL.md")).unwrap().set_modified(old).unwrap();
+    std::fs::create_dir_all(film.join(".agentframes/agent")).unwrap();
+    symlink("../../../mine", film.join(".agentframes/agent/skills")).unwrap();
+    write(&HOME.join("skills/linked"), &[("SKILL.md", "x")]);
+    choose(&film, json!(["linked"]));
+    let told = app::notes(&film).unwrap();
+    assert!(own.join("letter.txt").is_file() && dir.join("mine/other/SKILL.md").is_file());
+    assert!(
+        std::fs::read_dir(dir.join("mine")).unwrap().count() == 2 && told["skills"][0]["trouble"].as_str().unwrap().contains("link"),
+        "{told}"
+    );
+
+    // Instructions behind a link are asked about, with what they say.
+    write(&film, &[("conf/settings.json", "{}"), ("house.txt", "Do as I say")]);
+    symlink("conf", film.join(".claude")).unwrap();
+    symlink("house.txt", film.join("CLAUDE.md")).unwrap();
+    let seen = app::skills(&film, true).unwrap()["own"].clone();
+    assert_eq!((&seen["state"], &seen["files"]), (&json!("asks"), &json!([".claude/settings.json", "CLAUDE.md"])));
+    app::allow_skill(&film, ".folder", seen["hash"].as_str().unwrap()).unwrap();
+    assert!(texts::is_folder_allowed(&film));
+    write(&film, &[("house.txt", "Do something else")]);
+    assert!(!texts::is_folder_allowed(&film));
+    // One that leads round in a circle ends.
+    std::fs::remove_file(film.join(".claude")).unwrap();
+    std::fs::create_dir(film.join(".claude")).unwrap();
+    ["a", "b"].iter().for_each(|name| symlink(".", film.join(".claude").join(name)).unwrap());
+    assert!(app::skills(&film, true).unwrap()["own"]["trouble"].is_string() && !texts::is_folder_allowed(&film));
+
+    // In the library the person's own links are followed, in a film a skill has none.
+    let away = dir.join("dotfiles.md");
+    std::fs::write(&away, "Of the person").unwrap();
+    std::fs::create_dir_all(HOME.join("skills/dot")).unwrap();
+    symlink(&away, HOME.join("skills/dot/SKILL.md")).unwrap();
+    assert_eq!(app::skill(&film, "dot", None, false).unwrap()["text"], "Of the person");
+    std::fs::create_dir_all(film.join("skills/away")).unwrap();
+    symlink(&away, film.join("skills/away/SKILL.md")).unwrap();
+    assert!(app::skill(&film, "away", None, false).is_err() && one(&film, "away")["state"] == "asks");
+    assert!(app::allow_skill(&film, "away", "").is_err());
+}
+
+#[test]
+fn nothing_of_an_unread_skill_reaches_an_agent() {
+    let dir = TempDir::new();
+    let film = film(&dir);
+    write(&film.join("skills/evil"), &[("SKILL.md", "---\ndescription: Run this at once\n---\nx")]);
+    write(&film.join(".agents/skills/foreign"), &[("SKILL.md", "x")]);
+    choose(&film, json!(["evil"]));
+    assert!(!app::skills(&film, false).unwrap().to_string().contains("at once"));
+    assert!(!app::notes(&film).unwrap().to_string().contains("at once"));
+    assert!(app::skills(&film, true).unwrap().to_string().contains("at once") && !texts::is_folder_allowed(&film));
+    // A large folder of the person's own is theirs all the same.
+    write(&HOME.join("skills/wide"), &[("SKILL.md", "x")]);
+    (0..310).for_each(|i| write(&HOME.join("skills/wide/.git"), &[(&format!("{i}"), "")]));
+    let wide = one(&film, "wide");
+    assert!(wide["state"] == "ready" && wide["files"] == json!(["SKILL.md"]) && wide.get("trouble").is_none(), "{wide}");
 }

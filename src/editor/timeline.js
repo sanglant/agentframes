@@ -88,7 +88,12 @@ function grant() {
     running++;
     // What could not be made is asked for again, a few times.
     const failed = () => { const n = (tries.get(key) ?? 0) + 1; tries.set(key, n); small.set(key, { value: null }); if (n < 4) setTimeout(() => { small.delete(key); render(); }, 1500 * n); };
-    get().then(value => value == null ? failed() : small.set(key, { value }), failed).finally(() => { running--; paint(); grant(); });
+    get().then(value => value == null ? failed() : small.set(key, { value }), failed).finally(() => {
+      running--;
+      // The list of styles is no part of what is painted with every frame.
+      if (/^(tile\|)?style\|/.test(key)) render(); else paint();
+      grant();
+    });
   }
 }
 const thumbOf = (src, t = 0, w = 160) => {
@@ -298,6 +303,9 @@ function trackOps(id, edge, next, bar) {
   if (edge !== "to" && Math.abs(next.from - bar.from) > 1e-3) ops.push({ op: "set", path: isObject(track.at) ? `${path}/at/offset` : `${path}/at`, value: ms((isObject(track.at) ? (track.at.offset ?? 0) - bar.from : 0) + next.from) });
   if (edge === "from") ops.push({ op: "set", path: `${path}/in`, value: ms(next.in) });
   if (edge === "to") ops.push({ op: "set", path: `${path}/out`, value: ms(fileAfter(speedAt({ kind: "audio", id }), next.in, next.to - next.from)) });
+  // It may have ended before its file does because the film says until when it plays.
+  const { until } = track, ends = isObject(until) ? (lineScene(until.scene)?.from ?? 0) + (until.offset ?? 0) : until;
+  if (edge === "to" && until != null && next.to > ends) ops.push(isObject(until) ? { op: "set", path: `${path}/until/offset`, value: ms((until.offset ?? 0) + next.to - ends) } : { op: "set", path: `${path}/until`, value: ms(next.to) });
   return ops;
 }
 

@@ -37,7 +37,7 @@ const CROSSFADE: f64 = 1.5;
 /// Quieter than this counts as silence at the ends of a loop: -50 dB.
 const SILENCE: f32 = 0.003_162;
 /// Raise it when the same treatment would sound different.
-const TREATED: u32 = 2;
+const TREATED: u32 = 3;
 /// Frames that are treated in one go, several of them at the same time: whole steps of the meter.
 const PART: usize = 60 * RATE;
 /// Frames up to which somebody who waits gets a sound treated as a whole.
@@ -45,6 +45,8 @@ const SHORT: usize = 90 * RATE;
 /// Where the loudest 50 ms of every even effect lie, in dB of full scale: 5 below speech. And how high its peaks may be.
 const EVEN: f64 = -20.0;
 const HIGHEST: f64 = -9.0;
+/// How many dB a treated sound is raised or lowered at most, to be as loud as it was.
+const MOST_GAIN: f64 = 12.0;
 /// Bytes of a frame in a finished block: two sides with 16 bits.
 const WIDE: u64 = 4;
 
@@ -216,23 +218,36 @@ impl Tape {
         Ok((sound, lead * 2))
     }
 
-    /// What a treatment has to know about it. Pressed it has to be as loud as before, or `compress` would mostly make it quieter.
+    /// What a treatment has to know about it. With a tone and pressed it has to be as loud as without, or `deep` would mostly make it
+    /// louder and `compress` quieter. Sides and channels may change how loud it is.
     fn learned(&self, treat: Treat) -> Result<Live> {
-        let measured = |live: Live| -> Result<f64> {
+        let least = RATE * 2 / 5;
+        let measured = |treat: Treat, level: f64| -> Result<Option<f64>> {
+            let live = Live { treat, loudness: level, gain: 0.0 };
             // Of a long recording some minutes tell how loud it is.
             let count = self.count.div_ceil(PART);
             let parts: Vec<usize> = (0..count).step_by(count.div_ceil(12).max(1)).collect();
-            let energies = each(&parts, |i| self.part(live, *i).map(|(part, lead)| energies_of(&part, lead)));
-            let energies = energies.into_iter().collect::<Result<Vec<_>>>()?.concat();
-            Ok(loudness(&energies).unwrap_or(-20.0))
+            let energies = each(&parts, |i| {
+                self.part(live, *i).map(|(mut part, lead)| {
+                    // A hit is shorter than what the meter listens to at once.
+                    if self.count < least {
+                        part.resize(lead + least * 2, 0.0);
+                    }
+                    energies_of(&part, lead)
+                })
+            });
+            Ok(loudness(&energies.into_iter().collect::<Result<Vec<_>>>()?.concat()))
         };
-        let plain = Live { treat, loudness: 0.0, gain: 0.0 };
-        if treat.compress.is_none() {
-            return Ok(plain);
+        if treat.tone.is_none() && treat.compress.is_none() {
+            return Ok(Live { treat, loudness: 0.0, gain: 0.0 });
         }
-        let before = measured(Live { treat: Treat { compress: None, ..treat }, ..plain })?;
-        let after = measured(Live { loudness: before, ..plain })?;
-        Ok(Live { treat, loudness: before, gain: before - after })
+        let bare = measured(Treat { tone: None, compress: None, ..treat }, 0.0)?;
+        let toned = if treat.tone.is_some() { measured(Treat { compress: None, ..treat }, 0.0)? } else { bare };
+        let level = toned.unwrap_or(-20.0);
+        let done = if treat.compress.is_some() { measured(treat, level)? } else { toned };
+        // A tone that leaves nearly nothing of a sound must not raise its noise.
+        let gain = bare.zip(done).map_or(0.0, |(bare, done)| (bare - done).clamp(-MOST_GAIN, MOST_GAIN));
+        Ok(Live { treat, loudness: level, gain })
     }
 
     /// What brings the loudest moment of an effect to where that of every other one is, in dB.

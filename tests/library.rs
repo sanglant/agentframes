@@ -362,3 +362,60 @@ fn word_times_of_a_library_file_have_a_plain_name() {
     assert_eq!((&told["timings"], &told["src"]), (&json!("timings/talk-en.json"), &json!("user:talk.wav")), "{told:#}");
     assert!(files(dir.path()).iter().all(|name| !name.contains(':')));
 }
+
+#[test]
+fn an_added_suggestion_is_known_wherever_it_goes() {
+    let dir = TempDir::new();
+    film(&dir, json!({ "scenes": [scene(json!({})), scene(json!({ "id": "b" }))] }), json!([]));
+    let at = |scene: &str, src: &str| json!({ "src": src, "text": "x", "scene": scene });
+    let states = || {
+        app::suggestions(dir.path())
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["state"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    app::suggest(dir.path(), &at("a", "user:red.png")).unwrap();
+    let told = app::settle_suggestion(dir.path(), "s1", "add", Author::Editor).unwrap();
+    let element = app::get(dir.path(), Some("script/scenes/a/elements/red")).unwrap()["value"]["element"].clone();
+    let group = json!({ "element": { "id": "g", "kind": "group", "x": 0, "y": 0, "children": [element] } });
+    let moved = json!([{ "op": "remove", "path": "script/scenes/a/elements/red" }, { "op": "insert", "path": "script/scenes/b/elements", "value": group }]);
+    app::edit(dir.path(), told["revision"].as_str().unwrap(), moved, Author::Editor).unwrap();
+    assert_eq!(states(), ["added"]);
+
+    // One that was undone is not taken for another one of the same file.
+    app::suggest(dir.path(), &at("a", WHOOSH)).unwrap();
+    let told = app::settle_suggestion(dir.path(), "s2", "add", Author::Editor).unwrap();
+    app::undo(dir.path(), told["seq"].as_u64().unwrap(), Author::Editor).unwrap();
+    app::suggest(dir.path(), &at("b", WHOOSH)).unwrap();
+    let other = app::settle_suggestion(dir.path(), "s3", "add", Author::Editor).unwrap();
+    assert_ne!(told["added"], other["added"]);
+    assert_eq!(states(), ["added", "waiting", "added"]);
+
+    // A long sound has no single moment for which one hears it.
+    let rain = "aevalsrc='0.3*sin(2*PI*300*t)*exp(-pow((t-20)/2\\,2))':d=25:s=8000";
+    ffmpeg(&["-f", "lavfi", "-i", rain, dir.join("rain.wav").to_str().unwrap()]);
+    assert_eq!(app::suggest(dir.path(), &at("b", "rain.wav")).unwrap()["role"], "music");
+    app::settle_suggestion(dir.path(), "s4", "add", Author::Editor).unwrap();
+    assert_eq!(app::get(dir.path(), Some("script/audio/rain/at/offset")).unwrap()["value"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn a_description_comes_as_an_argument_and_a_new_folder_stays_out() {
+    let dir = TempDir::new();
+    film(&dir, json!({ "scenes": [scene(json!({}))] }), json!([]));
+    ffmpeg(&["-f", "lavfi", "-i", "sine=d=0.2", dir.join("s.wav").to_str().unwrap()]);
+    let program = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentframes"));
+        command.env("AGENTFRAMES_HOME", &*HOME);
+        command
+    };
+    let text = "---\nrole: music\n---\nRain";
+    assert!(program().args(["describe", dir.path().to_str().unwrap(), "s.wav", text]).status().unwrap().success());
+    assert!(std::fs::read_to_string(dir.join("s.wav.md")).unwrap().contains("Rain"));
+    let out =
+        program().current_dir(library("hits")).args(["frame", dir.path().to_str().unwrap(), "--at", "0.5", "-o", "new"]).output().unwrap();
+    assert!(!out.status.success() && !library("hits/new").exists(), "{out:?}");
+}

@@ -5,9 +5,9 @@
 /** The pointer no longer rests on a style once its list is gone. */
 const forgetStyle = () => { if (S.styleTried && (S.tab !== "styles" || S.mode !== "montage")) { S.styleTried = null; if (!S.busy) endLive(false); } };
 async function readStyles() { try { Object.assign(S, { styles: await api("/api/styles") }); } catch { S.styles ??= { styles: [] }; } render(); }
-const styleOps = name => wish(`style|${S.film.revision}|${name}`, async () => (await api(`/api/style?name=${encodeURIComponent(name)}`)).ops);
+const styleOps = name => wish(`style|${S.film.revision}|${S.styleSaves}|${name}`, async () => (await api(`/api/style?name=${encodeURIComponent(name)}`)).ops);
 /** The present moment as a small picture, drawn with a style. */
-const styleShot = (name, ops) => ops && wish(`tile|style|${S.film.revision}|${S.out}|${S.t.toFixed(2)}|${name}`, async () => { const blob = await draftPicture(() => ({ output: S.out, t: S.t, w: 240, ops })); return blob && URL.createObjectURL(blob); });
+const styleShot = (name, ops) => ops && wish(`tile|style|${S.film.revision}|${S.styleSaves}|${S.out}|${S.t.toFixed(2)}|${name}`, async () => { const blob = await draftPicture(() => ({ output: S.out, t: S.t, w: 240, ops })); return blob && URL.createObjectURL(blob); });
 
 function takeStyle(name) {
   // The picture stays until the server has drawn the film with it.
@@ -19,6 +19,7 @@ async function keepStyle() {
   try {
     S.styles = { ...S.styles, styles: (await api("/api/style", { do: "save", name, about: own.about, output: S.out, replace: isThere })).styles };
     S.newStyle = null;
+    S.styleSaves++;
     toast(`${name} is in your library. Other films can take it here.`, null, "info");
   } catch (e) { own.fault = reason(e); }
   render();

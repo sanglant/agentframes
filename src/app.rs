@@ -1004,11 +1004,14 @@ pub fn show_library() -> Result<Value> {
 // ---------- Skills
 
 /// The skills that a film can have, which it has, and what its folder tells agents by itself.
-pub fn skills(dir: &Path) -> Result<Value> {
+pub fn skills(dir: &Path, is_person: bool) -> Result<Value> {
     let p = open(dir)?;
     let chosen = &p.script["agent"]["skills"];
+    let mut all = skills::list(&p.dir);
+    // A description is an instruction too.
+    all.iter_mut().filter(|skill| !is_person && skill.state == skills::State::Asks).for_each(skills::Skill::hide);
     Ok(
-        json!({ "skills": skills::list(&p.dir), "chosen": if chosen.is_array() { chosen.clone() } else { json!([]) }, "own": skills::folders_own(&p.dir), "folder": skills::folder() }),
+        json!({ "skills": all, "chosen": if chosen.is_array() { chosen.clone() } else { json!([]) }, "own": skills::folders_own(&p.dir), "folder": skills::folder() }),
     )
 }
 
@@ -1020,7 +1023,7 @@ pub fn skill(dir: &Path, name: &str, file: Option<&str>, is_person: bool) -> Res
 /// Only the editor calls this, where a person has seen the skill. An agent must not allow itself one.
 pub fn allow_skill(dir: &Path, name: &str, hash: &str) -> Result<Value> {
     skills::allow(&open(dir)?.dir, name, hash)?;
-    skills(dir)
+    skills(dir, true)
 }
 
 // ---------- Styles
@@ -1055,16 +1058,27 @@ pub fn try_style(dir: &Path, name: &str) -> Result<Value> {
 
 /// Seconds over which a suggested sound ends. It begins at once, or a hit would lose what it is there for.
 const FADE: f64 = 0.05;
+/// Seconds from which a sound is rather music, as in the editor, or has no single moment for which one hears it.
+const LONG: f64 = 20.0;
 
 /// The suggestions with what became of each: `waiting`, `added` or `dismissed`.
 fn told_suggestions(p: &Project, all: &[Suggestion]) -> Vec<Value> {
-    let has = |list: &Value, id: &str| list.as_array().into_iter().flatten().any(|item| id_of(item) == Some(id));
-    let scene_of = |id: &str| p.script["scenes"].as_array().into_iter().flatten().find(|scene| scene["id"] == id);
+    // It may have been moved to another scene or into a group.
+    fn has(value: &Value, id: &str, src: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                let is_it = map.get("id").is_some_and(|own| own == id)
+                    && map
+                        .get("src")
+                        .is_some_and(|own| own == src || own.as_object().is_some_and(|all| all.values().any(|own| own == src)));
+                is_it || map.values().any(|value| has(value, id, src))
+            }
+            Value::Array(items) => items.iter().any(|item| has(item, id, src)),
+            _ => false,
+        }
+    }
     let tell = |suggestion: &Suggestion| {
-        let is_there = |id: &String| {
-            let scene = suggestion.scene.as_deref().and_then(scene_of);
-            has(&p.script["audio"], id) || has(&p.script["elements"], id) || scene.is_some_and(|scene| has(&scene["elements"], id))
-        };
+        let is_there = |id: &String| ["audio", "elements", "scenes"].iter().any(|list| has(&p.script[*list], id, &suggestion.src));
         let is_added = suggestion.added.as_ref().is_some_and(is_there);
         let mut told = json!(suggestion);
         told["state"] = json!(if is_added {
@@ -1080,10 +1094,6 @@ fn told_suggestions(p: &Project, all: &[Suggestion]) -> Vec<Value> {
         told
     };
     all.iter().map(tell).collect()
-}
-
-fn id_of(item: &Value) -> Option<&str> {
-    item["id"].as_str().or_else(|| item["element"]["id"].as_str())
 }
 
 pub fn suggestions(dir: &Path) -> Result<Value> {
@@ -1106,7 +1116,10 @@ pub fn suggest(dir: &Path, what: &Value) -> Result<Value> {
     }
     let from = what["from"].as_f64().unwrap_or(0.0);
     ensure!(from.is_finite() && from >= 0.0, "`from` must be 0 or more seconds");
-    let role = word("role").map(String::from).or_else(|| asset.about?.role).or_else(|| (asset.kind == "sound").then(|| "effect".into()));
+    let role = word("role").map(String::from).or_else(|| asset.about?.role);
+    let usual =
+        || (asset.kind == "sound").then(|| if asset.seconds.is_some_and(|seconds| seconds > LONG) { "music" } else { "effect" }.into());
+    let role = role.or_else(usual);
     ensure!(role.as_deref().is_none_or(|role| ["music", "effect"].contains(&role)), "`role` is music or effect");
     let role = role.filter(|_| asset.kind == "sound");
     let desk = Desk::open(&p.dir)?;
@@ -1135,7 +1148,9 @@ pub fn settle_suggestion(dir: &Path, id: &str, what: &str, author: Author) -> Re
         let state = told_suggestions(&p, std::slice::from_ref(own)).remove(0);
         ensure!(state["state"] != "added", "\"{id}\" is in the film already");
         ensure!(state["gone"] != true, "the scene of \"{id}\" is not in the film any more");
-        let (ops, name) = taken(&p, own)?;
+        // A name that another suggestion had comes back when adding that is done again.
+        let held: Vec<&str> = all.iter().filter(|one| one.id != id).filter_map(|one| one.added.as_deref()).collect();
+        let (ops, name) = taken(&p, own, &held)?;
         let entry = store.edit(&p.revision(), author, ops).map_err(|e| refused_at(&store, e))?;
         told = after(&store, &entry)?;
         told["added"] = json!(name);
@@ -1152,7 +1167,7 @@ pub fn settle_suggestion(dir: &Path, id: &str, what: &str, author: Author) -> Re
 }
 
 /// The operations that put a suggested file into the film, and the id it gets there.
-fn taken(p: &Project, own: &Suggestion) -> Result<(Vec<Op>, String)> {
+fn taken(p: &Project, own: &Suggestion, held: &[&str]) -> Result<(Vec<Op>, String)> {
     let (asset, _) = files::described(&p.dir, &own.src, None)?;
     let stem = Path::new(library::name(&own.src).unwrap_or(&own.src)).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
     let plain: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -1161,7 +1176,7 @@ fn taken(p: &Project, own: &Suggestion) -> Result<(Vec<Op>, String)> {
     let mut ids = Vec::new();
     texts(&p.script, &mut ids);
     texts(&p.template, &mut ids);
-    let is_free = |name: &String| !ids.contains(&name.as_str());
+    let is_free = |name: &String| !ids.contains(&name.as_str()) && !held.contains(&name.as_str());
     let plain = plain.trim_end_matches('-').to_string();
     let name = std::iter::once(plain.clone()).chain((2..).map(|n| format!("{plain}-{n}"))).find(is_free).expect("the names do not end");
     let round = |n: f64| (n * 1000.0).round() / 1000.0;
@@ -1170,7 +1185,9 @@ fn taken(p: &Project, own: &Suggestion) -> Result<(Vec<Op>, String)> {
         // What one hears it for lies on the moment, not where the file begins.
         let hit = match asset.about.as_ref().and_then(|about| about.hit) {
             Some(hit) => hit,
-            None if role == "effect" => listen::heard(&p.dir, &library::path(&p.dir, &own.src)?)?.loudest,
+            None if role == "effect" && asset.seconds.is_none_or(|seconds| seconds <= LONG) => {
+                listen::heard(&p.dir, &library::path(&p.dir, &own.src)?)?.loudest
+            }
             None => 0.0,
         };
         let at = match &own.scene {

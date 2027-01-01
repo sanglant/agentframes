@@ -5,8 +5,8 @@
 async function readAssets() {
   S.assetsAt = Date.now();
   try {
-    const { assets, missing, refused, library } = await api("/api/assets");
-    Object.assign(S, { assets, lacking: list(missing).filter(one => isOwn(one.src)), unusable: list(refused), libraryAt: library });
+    const { assets, missing, refused, more, library } = await api("/api/assets");
+    Object.assign(S, { assets, lacking: list(missing).filter(one => isOwn(one.src)), unusable: list(refused), unlisted: more ?? 0, libraryAt: library });
   } catch { S.assets ??= []; }
   render();
 }

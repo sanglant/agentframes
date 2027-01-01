@@ -154,3 +154,30 @@ fn styles_over_the_command_line() {
     assert_eq!(run(&["apply-style", place, "Zażółć 1"]).0, Some(0));
     assert_eq!(value(&film, "template/tokens/colors/paper"), "#f6f7f9");
 }
+
+#[test]
+fn a_style_leaves_the_film_whole() {
+    let dir = TempDir::new();
+    let (one, two) = (film(&dir, "first"), film(&dir, "second"));
+    let preset = json!({ "params": { "dist": 30 }, "tracks": { "y": [[0, "$dist"], [0.5, 0]] } });
+    let used = value(&one, "template").to_string().contains("\"with\"");
+    assert!(!used, "the starter film gives its presets nothing, so they can change");
+    edit(&one, json!([{ "op": "set", "path": "template/presets/rise", "value": preset }]));
+    app::save_style(&one, "Whole", None, None, false).unwrap();
+    app::add_format(&two, "tall", Some((1080, 1920)), None, &[], Author::Editor).unwrap();
+    let motion = json!([{ "id": "own", "preset": "rise", "at": 0, "with": { "from": 100 } }]);
+    let element = json!({ "id": "x", "kind": "rect", "x": 0, "y": 0, "w": 10, "h": 10, "fill": "#ffffff", "motion": motion });
+    edit(
+        &two,
+        json!([
+            { "op": "set", "path": "script/elements", "value": [element] },
+            { "op": "set", "path": "template/tokens/text/title/size", "value": { "wide": 60, "tall": 40 } },
+        ]),
+    );
+    let told = app::apply_style(&two, "Whole", Author::Editor).unwrap();
+    assert!(told["errors"].as_u64().unwrap_or(0) == 0, "{told:#}");
+    assert!(value(&two, "template/presets/rise/params").get("from").is_some());
+    let usual = value(&one, "template/tokens/text/title/size").as_f64().unwrap();
+    assert_eq!(value(&two, "template/tokens/text/title/size"), json!({ "wide": usual, "tall": usual * 40.0 / 60.0 }));
+    assert_eq!(app::try_style(&two, "Whole").unwrap()["ops"], json!([]));
+}

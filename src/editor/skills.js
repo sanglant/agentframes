@@ -12,7 +12,13 @@ function setSkill(name, isOn) {
 }
 /** Shows the text of a skill, or another of its files. */
 async function openSkill(one, file) {
-  try { S.skillOpen = await api(`/api/skill?name=${encodeURIComponent(one.name)}${file ? `&file=${encodeURIComponent(file)}` : ""}`); S.skillSeen = (file ? S.skillSeen : new Set()) ?? new Set(); S.skillSeen.add(S.skillOpen.file); } catch (e) { toast(`${one.name}: ${reason(e)}`); }
+  try {
+    const told = await api(`/api/skill?name=${encodeURIComponent(one.name)}${file ? `&file=${encodeURIComponent(file)}` : ""}`);
+    // What was read before counts only while nothing has changed.
+    if (!file || S.skillOpen?.hash !== told.hash) S.skillSeen = new Set();
+    S.skillOpen = told;
+    S.skillSeen.add(told.file);
+  } catch (e) { toast(`${one.name}: ${reason(e)}`); }
   render();
 }
 async function allowSkill({ name, hash }) {

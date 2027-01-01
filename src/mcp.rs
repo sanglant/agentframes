@@ -532,7 +532,7 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?), arguments["user"] == true)?,
         "assets" => app::assets(&dir)?,
         "skills" => match word("name") {
-            None => app::skills(&dir)?,
+            None => app::skills(&dir, false)?,
             Some(name) => app::skill(&dir, name, word("file"), false)?,
         },
         "apply_style" => app::apply_style(&dir, word("name").context("`name` is missing")?, Author::Agent)?,

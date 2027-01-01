@@ -258,6 +258,7 @@ function copyItem(item = S.pick) {
     return tryTo(() => {
       const track = structuredClone(at(`script/audio/${item.id}`)), length = bar && !bar.loop ? bar.to - bar.from : 0;
       track.at = isObject(track.at) ? { ...track.at, offset: ms((track.at.offset ?? 0) + length) } : ms((track.at ?? 0) + length);
+      if (track.until != null) track.until = isObject(track.until) ? { ...track.until, offset: ms((track.until.offset ?? 0) + length) } : ms(track.until + length);
       return [{ op: "insert", path: "script/audio", value: { ...track, id } }];
     }, "Duplicate the sound", () => choose({ ...item, id }));
   }

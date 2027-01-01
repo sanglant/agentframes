@@ -6,6 +6,8 @@ const TONE_NAMES = [["none", "None"], ["clear-voice", "Clear voice"], ["warm", "
 /** The same numbers as `TONES` in tone.rs. */
 const TONE_KEYS = ["low", "mid", "presence", "high", "body", "low_cut", "high_cut"], TONE_VALUES = { none: [0, 0, 0, 0, 0], "clear-voice": [-1, -2, 4, 2.5, 0, 80], warm: [2, 0, -1.5, -2, 0.4, 30], deep: [2, -1, 0, 1, 0.7, 28], bright: [-1, 0, 2, 4, 0], phone: [0, 4, 0, 0, 0, 350, 3200] };
 const TONE_BANDS = [["low", "Bass", "Around 100 Hz. A phone does not play it"], ["mid", "Middle", "Around 1000 Hz"], ["presence", "Presence", "Around 3500 Hz, where speech is understood"], ["high", "Treble", "Above 8000 Hz"]];
+/** Says no to everything, also to what the film does with such sounds. */
+const UNTREATED = { tone: "none", compress: 0, room: 0, width: 1, pan: 0, channels: "stereo" };
 const withoutEmpty = value => { const kept = Object.entries(value).filter(([, one]) => one != null); return kept.length ? Object.fromEntries(kept) : undefined; };
 const toneNumbers = tone => isObject(tone) ? tone : Object.fromEntries(TONE_KEYS.map((key, i) => [key, TONE_VALUES[tone ?? "none"]?.[i]]).filter(([, value]) => value != null));
 const inDb = value => `${value > 0 ? "+" : ""}${value.toFixed(1)} dB`, inShare = value => `${Math.round(value * 100)}%`;
@@ -49,18 +51,19 @@ function viewTreat(key, get, make, { kind, t, usual = {} }) {
   const tones = [["", isFilm ? "As it is" : `As the film${toneWord(usual.tone) ? ` (${toneWord(usual.tone)})` : ""}`], ...TONE_NAMES.filter(([id]) => !(isFilm && id === "none")), ["own", "Own"]];
   return h("div", { class: "f looks" },
     h("div", { key: "hear", class: "acts" }, h("button", { disabled: t == null, onclick: () => own ? endTrialSound() : hear([], false) }, icon(own ? "pause" : "play"), own ? "Stop" : "Listen"),
-      own && h("button", { "aria-pressed": String(!!own.isWithout), title: "The same place without any of this, as loud as with it", onclick: () => own.isWithout ? hear([], false) : hear(make(undefined), true) }, "Without"), own?.isWaiting && h("span", { class: "soft", role: "status" }, "Mixing…")),
+      own && h("button", { "aria-pressed": String(!!own.isWithout), title: "The same place without any of this, as loud as with it", onclick: () => own.isWithout ? hear([], false) : hear(make(isFilm || kind.startsWith("usual") ? undefined : { ...UNTREATED, ...(kind === "music" && { under_tone: 0 }) }), true) }, "Without"), own?.isWaiting && h("span", { class: "soft", role: "status" }, "Mixing…")),
     h("div", { key: "tones", class: "lookrow", role: "group", "aria-label": "Tone" }, tones.map(([id, label]) => h("button", { key: id || "film", "aria-pressed": String(name === id), onclick: () => put({ tone: id === "own" ? { ...numbers } : id || undefined }, "Change the tone") }, label))),
     name === "own" && TONE_BANDS.map(([band, label, title]) => slide(band, label, numbers[band], [-12, 12, 0], inDb, n => ({ tone: withoutEmpty({ ...toneNumbers(get()?.tone ?? numbers), [band]: n ?? 0 }) }), title)),
     name === "own" && slide("body", "Bass on phones", numbers.body, [0, 1, 0], inShare, n => ({ tone: withoutEmpty({ ...toneNumbers(get()?.tone ?? numbers), body: n ?? 0 }) }), "Overtones of the bass, by which one hears it on small speakers"),
     slide("compress", "Evenness", value.compress ?? (isFilm ? undefined : usual.compress), [0, 1, 0], inShare, n => ({ compress: n }), "Loud parts get quieter and quiet ones louder"),
     !isFilm && slide("room", "Room", (value.room ?? usual.room)?.amount ?? value.room ?? usual.room, [0, 1, 0], inShare, n => ({ room: n ? { ...(isObject(get()?.room) && get().room), amount: n } : n === 0 && usual.room ? 0 : undefined }), "How much of a room is heard around it"),
-    !isFilm && (isObject(value.room) || isObject(usual.room)) && slide("size", "Room size", (value.room ?? usual.room).size, [0, 1, 0.4], inShare, n => ({ room: { ...(isObject(get()?.room) ? get().room : usual.room), size: n } })),
+    !isFilm && roomOf(value.room ?? usual.room).amount > 0 && slide("size", "Room size", roomOf(value.room ?? usual.room).size, [0, 1, 0.4], inShare, n => ({ room: { ...roomOf(get()?.room ?? usual.room), size: n } })),
     (kind === "music" || kind === "usual-music") && slide("under_tone", "Clear for speech", value.under_tone ?? usual.under_tone, [-24, 0, 0], n => `${n.toFixed(1)} dB`, n => ({ under_tone: n }), "While someone speaks, only the tones of speech go down, so the music keeps its bass"),
     !isFilm && slide("width", "Width", value.width ?? usual.width, [0, 2, 1], inShare, n => ({ width: n }), "0% is the same on both sides. Deep tones stay in the middle"),
     !isFilm && !kind.startsWith("usual") && slide("pan", "Left or right", value.pan, [-1, 1, 0], n => Math.abs(n) < 0.01 ? "middle" : `${n < 0 ? "left" : "right"} ${Math.round(Math.abs(n) * 100)}%`, n => ({ pan: n && Math.abs(n) < 0.02 ? undefined : n })),
     !isFilm && !kind.startsWith("usual") && choiceField("Channels", value.channels ?? "stereo", [["stereo", "As recorded"], ["left", "Only the left, on both sides"], ["right", "Only the right, on both sides"], ["swap", "Swapped"], ["mono", "The same on both sides"]], channels => put({ channels: channels === "stereo" ? undefined : channels }, "Change the channels")));
 }
+const roomOf = room => isObject(room) ? room : { amount: room ?? 0 };
 const round2 = n => Math.round(n * 100) / 100;
 
 // ---------- Where it belongs

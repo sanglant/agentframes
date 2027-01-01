@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -139,7 +139,7 @@ impl Program {
                 command.args(["--mcp-config", &config, "--allowedTools", "mcp__agentframes"]);
                 if !is_allowed {
                     // Without a window it asks nobody whether it may trust the folder.
-                    command.args(["--setting-sources", "user", "--strict-mcp-config"]);
+                    command.args(["--setting-sources", "user"]);
                 }
                 command.args(conversation.iter().flat_map(|id| ["--resume", id]));
             }
@@ -157,7 +157,7 @@ impl Program {
                     command.args(["-c", &setting]);
                 }
                 if !is_allowed {
-                    command.args(["-c", "project_doc_max_bytes=0"]);
+                    command.args(["-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false"]);
                 }
                 if let Some(home) = &home {
                     command.args(["-c", &format!("mcp_servers.agentframes.env.AGENTFRAMES_HOME={}", json!(home))]);
@@ -165,6 +165,11 @@ impl Program {
                 command.args(conversation).arg("-");
             }
             Program::Antigravity => {
+                // It has no setting that keeps it from reading them.
+                ensure!(
+                    is_allowed,
+                    "the folder of this film has instructions of its own, which Antigravity would follow: read and allow them with Skills, or choose another program"
+                );
                 // It takes servers only from files, and looks for them in every folder it is given.
                 let home = dir.join(".agentframes/agent/agy");
                 std::fs::create_dir_all(home.join(".agents")).with_context(|| home.display().to_string())?;

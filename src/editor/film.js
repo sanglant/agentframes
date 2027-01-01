@@ -134,6 +134,13 @@ function missingFields(layout, scene) {
   return Object.fromEntries(lacking.map(value).filter(([, value]) => value !== undefined));
 }
 
+/** A name that no format, language or cut has. Unlike ids these may have no hyphen. */
+function freeFormat(name) {
+  const { formats, languages, cuts } = S.film.script, taken = new Set([...list(formats).map(format => format.name), ...list(languages), ...list(cuts)]);
+  let free = name;
+  for (let n = 2; taken.has(free); n++) free = `${name}_${n}`;
+  return free;
+}
 function freeId(wanted, taken = new Set(scenes().map(scene => scene.id))) {
   const stem = wanted.replace(/-\d+$/, "");
   if (!taken.has(wanted)) return wanted;

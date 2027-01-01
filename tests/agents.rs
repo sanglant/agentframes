@@ -238,6 +238,10 @@ fn a_person_sends_notes_to_an_installed_program() {
     editor.post("/api/send", json!({ "to": "claude", "notes": ["n2"] }));
     editor.ended();
     assert!(seen(&dir, "claude.args").contains("--setting-sources\nuser"));
+    stand_in(&dir, "agy", "agent-answers");
+    editor.post("/api/send", json!({ "to": "agy", "notes": ["n2"] }));
+    let run = editor.ended()["agent"]["run"].clone();
+    assert!(run["state"] == "failed" && run["text"].as_str().unwrap().contains("Skills"), "{run}");
     // The stand-in writes each call below the others.
     std::fs::remove_file(dir.join("claude.args")).unwrap();
     let hash = editor.get("/api/skills")["own"]["hash"].clone();

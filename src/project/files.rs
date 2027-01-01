@@ -26,6 +26,8 @@ const KINDS: [(&str, &[&str]); 5] = [
 ];
 /// More than anyone looks through, and a guard against a folder that is no project.
 const MOST: usize = 1000;
+/// Packs of sounds have thousands.
+const MOST_OWN: usize = 20_000;
 
 #[derive(Serialize, Debug)]
 pub struct Asset {
@@ -54,6 +56,13 @@ pub struct Listed {
     /// Files that no film can name, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<(String, String)>,
+    /// How many files are not listed, because there are too many.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub more: usize,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[derive(Serialize, Debug)]
@@ -156,7 +165,8 @@ pub fn keep_timings(dir: &Path, src: &str, language: &str, words: &[(f64, f64, S
 pub fn list(dir: &Path) -> Listed {
     let mut listed = Listed::default();
     for (folder, is_user) in [(dir.to_path_buf(), false), (library::assets(), true)] {
-        let (paths, texts) = walk(&folder, !is_user);
+        let (paths, texts, more) = walk(&folder, !is_user);
+        listed.more += more;
         let name_of = |path: &Path| {
             let name = system::as_written(path.strip_prefix(&folder).ok()?)?;
             Some(if is_user { library::named(&name) } else { name })
@@ -177,15 +187,16 @@ pub fn list(dir: &Path) -> Listed {
 }
 
 /// The files in a folder that a film can use, and the texts, each sorted.
-fn walk(folder: &Path, is_film: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let (mut paths, mut texts) = (Vec::new(), Vec::new());
+fn walk(folder: &Path, is_film: bool) -> (Vec<PathBuf>, Vec<PathBuf>, usize) {
+    let (mut paths, mut texts, mut more) = (Vec::new(), Vec::new(), 0);
+    let most = if is_film { MOST } else { MOST_OWN };
     let mut folders = vec![folder.to_path_buf()];
     while let Some(inside) = folders.pop() {
         for entry in std::fs::read_dir(&inside).into_iter().flatten().flatten() {
             let (path, name) = (entry.path(), entry.file_name());
             let is_hidden = name.to_string_lossy().starts_with('.') || is_film && inside == folder && name == "out";
             let Ok(kind) = entry.file_type() else { continue };
-            if is_hidden || paths.len() >= MOST {
+            if is_hidden {
                 continue;
             }
             if kind.is_dir() {
@@ -194,7 +205,11 @@ fn walk(folder: &Path, is_film: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
                     folders.push(path);
                 }
             } else if kind_of(&path).is_some() {
-                paths.push(path);
+                if paths.len() < most {
+                    paths.push(path);
+                } else {
+                    more += 1;
+                }
             } else if path.extension().is_some_and(|extension| extension == "md") {
                 texts.push(path);
             }
@@ -202,7 +217,7 @@ fn walk(folder: &Path, is_film: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
     }
     paths.sort();
     texts.sort();
-    (paths, texts)
+    (paths, texts, more)
 }
 
 /// The description of a file as it was written, and the file as the list shows it. With `text` it is written first.

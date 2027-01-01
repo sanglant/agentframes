@@ -31,6 +31,7 @@ function viewShelves(all) {
 function viewShelfTroubles() {
   if (!S.isOwnShelf) return null;
   return [S.lacking.length > 0 && h("section", { key: "missing" }, h("h3", null, "Described, but not there"), h("ul", { class: "lacking" }, S.lacking.map(({ src, about }) => h("li", { key: src }, h("b", { class: "cut", translate: "no" }, fileName(src)), about.text && h("span", { class: "soft" }, about.text))))),
+    S.unlisted > 0 && h("p", { key: "more", class: "soft" }, `${plural(S.unlisted, "more file")} not shown: there are too many.`),
     S.unusable.length > 0 && h("section", { key: "refused" }, h("h3", null, "Give these another name"), h("ul", { class: "lacking" }, S.unusable.map(([src, why]) => h("li", { key: src }, h("b", { class: "cut", translate: "no" }, src.replace(/^user:/, "")), h("span", { class: "soft" }, why)))))];
 }
 
@@ -49,8 +50,8 @@ function readAbout(text) {
   if (lines[0] === "---") {
     const end = lines.indexOf("---", 1);
     for (const line of lines.splice(0, end + 1).slice(1, -1)) {
-      const [, key, value] = /^(role|hit|most)\s*:\s*(.*)$/.exec(line) ?? [];
-      if (key) parts[key] = value.trim(); else parts.rest.push(line);
+      const [, key, value] = /^(role|hit|most)\s*:\s*(.*)$/i.exec(line) ?? [];
+      if (key) parts[key.toLowerCase()] = value.trim(); else parts.rest.push(line);
     }
   }
   let to = "text";

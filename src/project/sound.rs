@@ -411,6 +411,8 @@ fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Ma
         }
     };
     let tape = if let Part::Music { is_loop: true, .. } = piece.role { tape.looped(dir, room, care)? } else { tape.cut(room) };
+    // One file that is longer than its time needs no second turn, and would go on.
+    let tape = if piece.until.is_finite() { tape.cut(room) } else { tape };
     let tape = match piece.treat.own() {
         Some(treat) => tape.treated(dir, treat, care)?,
         None => tape,

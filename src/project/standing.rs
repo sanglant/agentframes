@@ -72,13 +72,19 @@ impl Laid<'_> {
 }
 
 /// The second in the middle of the time in which an element shows, the way from its own box to the picture then, and how much of it
-/// can be seen.
-fn halfway(all: &[Laid], i: usize, seconds: f64, outer: &dyn Fn(&Placed, f64) -> Matrix) -> Option<(f64, Matrix)> {
+/// can be seen. What goes on over several scenes is looked at only in the one that has its middle. The time it can have goes from
+/// `begin` to `end`, in seconds of a scene that is `seconds` long.
+fn halfway(
+    all: &[Laid],
+    i: usize,
+    (begin, end, seconds): (f64, f64, f64),
+    outer: &dyn Fn(&Placed, f64) -> Matrix,
+) -> Option<(f64, Matrix)> {
     let mut line = vec![i];
     while let Some(parent) = all[*line.last()?].parent {
         line.push(parent);
     }
-    let (from, to) = line.iter().fold((0.0f64, seconds), |(from, to), i| {
+    let (from, to) = line.iter().fold((begin, end), |(from, to), i| {
         let own = all[*i].window();
         (from.max(own.0), to.min(own.1))
     });
@@ -88,6 +94,9 @@ fn halfway(all: &[Laid], i: usize, seconds: f64, outer: &dyn Fn(&Placed, f64) ->
         return None;
     }
     let t = (from + to) / 2.0;
+    if !(0.0..=seconds).contains(&t) {
+        return None;
+    }
     let mut matrix = outer(all[*line.last()?].placed, t);
     for i in line.iter().rev() {
         let state = all[*i].state(t);
@@ -142,6 +151,7 @@ pub(super) fn covered(compiled: &Compiled, format: &Format, scenes: &[super::for
         })
         .collect();
     let mut hits: BTreeMap<String, Hit> = BTreeMap::new();
+    let length = compiled.scenes.last().map_or(0, |last| last.first + last.frames) as f64 / compiled.film.fps;
     for (i, (time, scene)) in compiled.scenes.iter().zip(scenes).enumerate() {
         let seconds = time.frames as f64 / compiled.film.fps;
         let camera = compiled.cameras.get(i).map_or(&[][..], Vec::as_slice);
@@ -151,9 +161,22 @@ pub(super) fn covered(compiled: &Compiled, format: &Format, scenes: &[super::for
             let all = laid(placed, moves);
             let outer =
                 |placed: &Placed, t: f64| if is_film || shows_captions(placed) { Matrix::default() } else { camera_at(camera, size, t) };
+            let start = time.first as f64 / compiled.film.fps;
+            let span = |mut i: usize| {
+                while let Some(parent) = all[i].parent {
+                    i = parent;
+                }
+                // Captions are others in every scene.
+                let is_long = is_film && !shows_captions(all[i].placed);
+                if is_long {
+                    (-start, length - start, seconds)
+                } else {
+                    (0.0, seconds, seconds)
+                }
+            };
             for (n, own) in all.iter().enumerate() {
                 let parts = matters(own.placed, w * h);
-                let Some((t, matrix)) = (!parts.is_empty()).then(|| halfway(&all, n, seconds, &outer)).flatten() else { continue };
+                let Some((t, matrix)) = (!parts.is_empty()).then(|| halfway(&all, n, span(n), &outer)).flatten() else { continue };
                 for part in parts {
                     let seen = matrix.map_rect(part).0;
                     for (app, what, zone) in &zones {

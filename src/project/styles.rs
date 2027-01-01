@@ -1,6 +1,7 @@
 //! Styles: how a film looks and sounds, kept in the library under a name, to be used in other films. A style is copied into a film and
 //! not linked, so that a film stays whole without the library and does not change when its style does.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -138,11 +139,58 @@ pub fn ops(p: &Project, name: &str, is_tried: bool) -> Result<Vec<Op>> {
         new.template["rules"] = rules;
     }
     let mut tokens = style.remove("tokens").unwrap_or_default();
+    if let Some(first) = p.script["formats"][0]["name"].as_str() {
+        keep_sizes(&mut tokens["text"], &p.template["tokens"]["text"], first);
+    }
     for key in TOKENS {
         blend(&mut new.template["tokens"], key, tokens[key].take());
     }
-    blend(&mut new.template, "presets", style.remove("presets").unwrap_or_default());
+    let mut presets = style.remove("presets").unwrap_or_default();
+    if let Some(presets) = presets.as_object_mut() {
+        // One that does not know what the film's motions tell it would leave the film without a picture.
+        let mut used = BTreeMap::new();
+        [&p.script, &p.template].into_iter().for_each(|root| told_to_presets(root, &mut used));
+        presets
+            .retain(|name, preset| used.get(name.as_str()).is_none_or(|told| told.iter().all(|name| preset["params"].get(name).is_some())));
+    }
+    blend(&mut new.template, "presets", presets);
     Ok(diff(p, &new))
+}
+
+/// Texts that have another size in every format keep that, as much larger or smaller as the style makes them in the first one.
+fn keep_sizes(new: &mut Value, old: &Value, first: &str) {
+    for (name, text) in new.as_object_mut().into_iter().flatten() {
+        let (Some(size), Some(sizes)) = (text["size"].as_f64(), old[name]["size"].as_object()) else { continue };
+        let Some(usual) = sizes.get(first).or_else(|| sizes.get("*")).or_else(|| sizes.values().next()).and_then(Value::as_f64) else {
+            continue;
+        };
+        if usual <= 0.0 || !sizes.values().all(Value::is_number) {
+            continue;
+        }
+        let scaled = |old: &Value| {
+            let new = (old.as_f64().unwrap_or(usual) * size / usual * 100.0).round() / 100.0;
+            if size == usual {
+                old.clone()
+            } else {
+                json!(new)
+            }
+        };
+        text["size"] = sizes.iter().map(|(key, old)| (key.clone(), scaled(old))).collect();
+    }
+}
+
+/// Which parameters the motions of a film give to each preset.
+fn told_to_presets<'v>(value: &'v Value, used: &mut BTreeMap<&'v str, BTreeSet<&'v str>>) {
+    match value {
+        Value::Array(items) => items.iter().for_each(|item| told_to_presets(item, used)),
+        Value::Object(map) => {
+            if let (Some(preset), Some(with)) = (map.get("preset").and_then(Value::as_str), map.get("with").and_then(Value::as_object)) {
+                used.entry(preset).or_default().extend(with.keys().map(String::as_str));
+            }
+            map.values().for_each(|value| told_to_presets(value, used));
+        }
+        _ => {}
+    }
 }
 
 /// Puts entries by name into those that are there.

@@ -127,7 +127,11 @@ pub(super) fn missing(src: &str) -> String {
 
 /// Keeps what is written from landing among the files that other films use.
 pub fn spare(folder: &Path) -> Result<()> {
-    let full = |path: &Path| path.ancestors().find(|path| path.exists()).and_then(|path| system::full(path).ok());
+    let full = |path: &Path| {
+        let path = std::path::absolute(path).ok()?;
+        let there = path.ancestors().find(|path| path.exists())?;
+        system::full(there).ok()
+    };
     let own = system::full(&assets()).ok();
     let is_inside = own.is_some_and(|own| full(folder).is_some_and(|folder| folder.starts_with(own)));
     ensure!(!is_inside, "{} is the folder for your own files, which other films use; choose another one", folder.display());

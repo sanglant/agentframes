@@ -19,5 +19,8 @@ Parent: [agents](../agents.md)
 
 ## Gotchas
 
-- Claude Code started with `-p` asks nobody whether it may trust a folder. A hook in `.claude/settings.json` of the film's folder ran at once when this was tried, and did not with `--setting-sources user`. So it starts with that, and Codex with `project_doc_max_bytes=0`, until the person has allowed what lies in the folder (`skills::folders_own`). What Antigravity reads by itself was not tried.
+- Claude Code started with `-p` asks nobody whether it may trust a folder. A hook in `.claude/settings.json` of the film's folder ran at once when this was tried, and did not with `--setting-sources user`. So it starts with that, and Codex with `project_doc_max_bytes=0`, until the person has allowed what lies in the folder (`skills::folders_own`). Antigravity has no such setting, so it is not started before that.
+- Codex also lists skills of `.agents/skills`, for which `project_doc_max_bytes` changes nothing; `skills.include_instructions=false` keeps them out, and the person's own Codex skills with them.
+- A film can contain links. The folder of the copies may lead to the person's own files, so nothing is written or cleared behind one (`is_real`), and `CLAUDE.md` or `.claude` may be one, so links are followed when the person is asked about them (`files_in`). In a skill of a film they count as not there.
+- The description of a skill is an instruction too. `skills` and `notes` leave it out for agents until it is allowed.
 - Only the film's own folder is looked at. Programs also read `CLAUDE.md` and `AGENTS.md` in the folders above it.

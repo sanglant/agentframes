@@ -60,7 +60,7 @@ function viewZonesPop() {
 
 // ---------- An output for a platform
 
-const addForPlatform = (key, name) => addOutput("/api/format", { name: freeId("tall", new Set(list(S.film.script.formats).map(format => format.name).concat(list(S.film.script.languages)))), platforms: [key], from: output().format }, name);
+const addForPlatform = (key, name) => addOutput("/api/format", { name: freeFormat("tall"), platforms: [key], from: output().format }, name);
 function viewPlatformShapes() {
   readPlatforms();
   return h("div", { class: "tongues" }, list(S.platforms?.platforms).map(({ key, name }) => h("button", { key, title: "1080 × 1920, with everything where the app leaves it free", onclick: () => addForPlatform(key, name) }, name)));

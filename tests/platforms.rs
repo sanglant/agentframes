@@ -184,3 +184,105 @@ fn the_command_line_knows_platforms() {
     assert_eq!(run(&["add-format", place.to_str().unwrap(), "tall", "--platform", "tiktok, reels"]).0, Some(0));
     assert_eq!(run(&["add-format", place.to_str().unwrap(), "more"]).0, Some(2));
 }
+
+/// A wide film with these elements over it, and a new format for these platforms.
+fn grown(dir: &TempDir, languages: &[&str], elements: Value, platforms: &[&str]) -> (Value, Vec<Value>) {
+    film(dir, (1920, 1080), json!([]), json!([]), json!({}));
+    let mut script: Value = serde_json::from_slice(&std::fs::read(dir.join("script.json")).unwrap()).unwrap();
+    script["formats"] = json!([{ "name": "wide", "w": 1920, "h": 1080 }]);
+    script["languages"] = json!(languages);
+    script["outputs"] = languages.iter().map(|language| format!("{language}-wide")).collect();
+    script["elements"] = elements;
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    let template = std::fs::read_to_string(dir.join("template.json")).unwrap().replace("\"tall\"", "\"wide\"");
+    std::fs::write(dir.join("template.json"), template).unwrap();
+    let size = platforms.is_empty().then_some((1080, 1920));
+    let told =
+        app::add_format(dir.path(), "tall", size, None, &platforms.iter().map(|name| name.to_string()).collect::<Vec<_>>(), Author::Agent)
+            .unwrap();
+    assert_eq!(told["errors"].as_u64().unwrap_or(0), 0, "{told:#}");
+    (app::get(dir.path(), Some("script/elements")).unwrap()["value"].clone(), told["findings"].as_array().unwrap().clone())
+}
+
+#[test]
+fn places_that_differ_by_language_have_one_in_the_new_format_too() {
+    let dir = TempDir::new();
+    let all = json!([
+        text("a", 0.0, 100.0, json!({ "x": { "*": 300, "en": 140 } })),
+        text("b", 0.0, 300.0, json!({ "x": { "en+wide": 900, "pl+wide": 1400 } })),
+        text("c", 100.0, 500.0, json!({ "opacity": { "wide": 0.5 } })),
+    ]);
+    let (made, _) = grown(&dir, &["en", "pl"], all, &[]);
+    let x = &made[0]["x"];
+    assert!(x["tall"].is_number() && x["en+tall"].is_number() && x["tall"] != x["en+tall"] && x["en"] == 140, "{x}");
+    let x = &made[1]["x"];
+    assert!(x["en+tall"].is_number() && x["pl+tall"].is_number() && x.get("tall").is_none(), "{x}");
+    assert_eq!(made[2]["opacity"], json!({ "wide": 0.5, "tall": 0.5 }));
+}
+
+#[test]
+fn what_has_no_size_is_no_background() {
+    let dir = TempDir::new();
+    let inside = |id: &str| json!([text(id, 100.0, 850.0, json!({ "w": 900 }))]);
+    let all = json!([
+        text("long", 100.0, 600.0, json!({ "w": "fill", "content": [{ "text": "Words up to the very edge" }] })),
+        { "id": "pill", "kind": "group", "x": 100, "y": 850, "w": "hug", "h": "hug", "column": {}, "children": [text("p", 0.0, 0.0, json!({}))] },
+        { "id": "all", "kind": "group", "w": "fill", "h": "fill", "children": inside("deep") },
+    ]);
+    let (made, found) = grown(&dir, &["en"], all, &["reels"]);
+    assert!(!found.iter().any(|one| one["code"] == "under-interface"), "{found:#?}\n{made:#}");
+    assert!(made[0]["w"]["*"] == "fill" && made[0]["w"]["tall"].is_number(), "{made:#}");
+    assert!(made[2].get("x").is_none() && made[2]["w"] == "fill", "a background stays one: {made:#}");
+}
+
+#[test]
+fn what_stood_clear_for_one_app_is_not_made_narrow_again() {
+    let dir = TempDir::new();
+    let place = dir.join("film");
+    app::create(&place).unwrap();
+    let add =
+        |name: &str, app_: &str, from: Option<&str>| app::add_format(&place, name, None, from, &[app_.to_string()], Author::Agent).unwrap();
+    add("tall", "reels", None);
+    let told = add("tall2", "reels", Some("tall"));
+    assert!(!told["findings"].to_string().contains("under-interface"));
+    let template = app::get(&place, Some("template/layouts")).unwrap()["value"].clone();
+    fn same(value: &Value) {
+        if let Some(tall) = value.get("tall").and_then(Value::as_f64) {
+            // Nothing is written where it would say the same.
+            let other = value["tall2"].as_f64().unwrap_or(tall);
+            assert!((tall - other).abs() < 2.0, "{value}");
+        }
+        value.as_object().into_iter().flat_map(|map| map.values()).chain(value.as_array().into_iter().flatten()).for_each(same);
+    }
+    same(&template);
+}
+
+#[test]
+fn a_change_in_a_scene_lies_where_its_element_does() {
+    let dir = TempDir::new();
+    let place = dir.join("film");
+    app::create(&place).unwrap();
+    let base = app::get(&place, None).unwrap()["revision"].as_str().unwrap().to_string();
+    let layout = app::get(&place, Some("template/layouts/title/elements")).unwrap()["value"].clone();
+    let own = layout.as_array().unwrap().iter().find(|own| own["kind"] != "rect" && own["y"].is_number()).unwrap();
+    let change =
+        json!([{ "op": "set", "path": "script/scenes/opening/overrides", "value": { own["id"].as_str().unwrap(): { "y": own["y"] } } }]);
+    app::edit(&place, &base, change, Author::Agent).unwrap();
+    app::add_format(&place, "tall", None, None, &["reels".into()], Author::Agent).unwrap();
+    let id = own["id"].as_str().unwrap();
+    let read = |path: String| app::get(&place, Some(&path)).unwrap()["value"].clone();
+    assert_eq!(read(format!("script/scenes/opening/overrides/{id}/y")), read(format!("template/layouts/title/elements/{id}/y")));
+}
+
+#[test]
+fn an_element_over_a_cut_is_judged_in_the_middle_of_its_own_time() {
+    let dir = TempDir::new();
+    let scenes = json!([{ "id": "a", "layout": "main", "length": 4 }, { "id": "b", "layout": "main", "length": 4 }]);
+    let slide = json!([{ "id": "in", "at": 0, "tracks": { "y": [[0, 800], [0.5, 0]] } }]);
+    let over = text("t", 200.0, 1000.0, json!({ "from": 3.8, "to": 8, "motion": slide }));
+    film(&dir, (1080, 1920), json!(["reels"]), json!([]), json!({ "scenes": scenes, "elements": [over] }));
+    assert_eq!(found(&dir), Vec::<Value>::new());
+    let under = text("t", 200.0, 1800.0, json!({ "from": 3.8, "to": 8 }));
+    film(&dir, (1080, 1920), json!(["reels"]), json!([]), json!({ "scenes": scenes, "elements": [under] }));
+    assert_eq!(found(&dir).len(), 1);
+}
