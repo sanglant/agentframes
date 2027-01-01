@@ -336,7 +336,7 @@ For a morph give an element the same id in both scenes, also in different layout
 | `channels` | `stereo`, `left` or `right` (only that side, on both: for a microphone on one side), `swap`, `mono` |
 | `under_tone` | Only for music: dB by which just the tones of speech go down while someone speaks, such as -8. The music keeps its bass, so `under` can be smaller |
 
-`sound` of the script has the usual values for a whole film: `{"speech": {"tone": "clear-voice", "compress": 0.3}, "music": {"tone": "deep", "under_tone": -8}, "under": -5}`. `speech` is for voices and for clips whose sound is `speech`, `under` for all music. What a sound says itself counts more; `"tone": "none"` and `"compress": 0` take the usual ones away. `master` takes `tone` and `compress` for everything together, and the film still has its loudness.
+`sound` of the script has the usual values for a whole film: `{"speech": {"tone": "clear-voice", "compress": 0.3}, "music": {"under_tone": -8}, "under": -5}`, as a new film has them. Music keeps its own tone: give it `"tone": "deep"` or `warm` only if the person wants more bass. `speech` is for voices and for clips whose sound is `speech`, `under` for all music. What a sound says itself counts more; `"tone": "none"` and `"compress": 0` take the usual ones away. `master` takes `tone` and `compress` for everything together, and the film still has its loudness.
 
 A treated sound is brought to the same loudness as before, so more bass does not make it louder but fuller. You cannot hear what you wrote: say what you changed, and let the person judge with the button Listen.
 

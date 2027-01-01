@@ -17,7 +17,7 @@ Scope: How a sound is treated beside its volume, where in the mix that happens, 
 - `deep` and `warm` have `body`, overtones of the bass. People watch on phones, whose speakers play nothing below about 300 Hz: more `low` alone made music 4 dB quieter there, because the loudness counts what nobody hears. Judge a change of a tone with everything below 400 Hz cut off, too.
 - The mix stays at 16 bits. Measured with ffmpeg 6.1.1, their error is at -96 dB and that of AAC at -67 dB with 320 kbit/s, so 24 bits would change nothing in the film.
 - Effects get no other fade in by themselves, because that would change films that exist. Whatever adds an effect writes `"fade_in": 0`.
-- New films have values in `sound` (the starter); without that key a film sounds as before, sample by sample.
+- New films have values in `sound` (the starter): a clear voice, and music that makes way for it. They give music no tone: the user compared, found the untouched music subtler, and wants `deep` as a choice. Without the key a film sounds as before, sample by sample.
 - Dolby Atmos cannot be encoded by ffmpeg.
 
 ## Gotchas

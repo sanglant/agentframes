@@ -75,7 +75,7 @@ What belongs to you and not to one film lies in a library: `~/.local/share/agent
 
 ## Sound
 
-Every voice, clip and track has an equalizer, evenness, room, width and sides, which you hear while you change them. Music makes way for speech only in the tones of speech, so it keeps its bass, and the bass has overtones, so that a phone lets you hear it.
+Every voice, clip and track has an equalizer, evenness, room, width and sides, which you hear while you change them. Music makes way for speech only in the tones of speech, so it keeps its bass. If you want more of it, the tones "Deep" and "Warm" add overtones, by which one hears the bass on a phone too.
 
 ## Tell the agent what to change
 
