@@ -629,6 +629,14 @@ pub fn mix_audio(film: &Film, base: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The film with another sound, which is as long, in a new file.
+pub fn with_sound(film: &Path, sound: &Path, out: &Path) -> Result<()> {
+    let mut c = ffmpeg();
+    c.arg("-i").arg(literal(film)).arg("-i").arg(literal(sound));
+    c.args(["-map", "0:v", "-map", "1:a", "-c", "copy", "-movflags", "+faststart"]).arg(literal(out));
+    run(c, "writing the film with the other sound")
+}
+
 pub fn concat(segments: &[PathBuf], audio: &Path, out: &Path) -> Result<()> {
     let list = segments.first().context("no segments to join")?;
     let list = part_of(list, ".txt");

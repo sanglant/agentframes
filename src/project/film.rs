@@ -12,9 +12,9 @@ use skia_safe::{
 use super::check::Finding;
 use super::compile::{self, Compiled, Grade};
 use super::kept::Last;
-use super::review::has_errors;
+use super::review::{self, has_errors};
 use super::variant::{self, Output};
-use super::{media, ready, sound, Project};
+use super::{media, ready, sound, surround, Project};
 use crate::draw::load_image;
 use crate::model::{AudioClip, Film};
 use crate::render::{self, RenderOptions, RenderReport};
@@ -365,11 +365,21 @@ pub struct Export {
     pub fps: Option<f64>,
     /// Name of the file, without its ending. With several outputs, each adds its own name.
     pub name: Option<String>,
+    /// Writes a second film beside each, with the same picture and sound for six speakers.
+    pub surround: bool,
+}
+
+/// What an export has made.
+pub struct Exported {
+    pub report: RenderReport,
+    pub found: Vec<Finding>,
+    /// The film with sound for six speakers, if there is one.
+    pub surround: Option<PathBuf>,
 }
 
 impl Default for Export {
     fn default() -> Self {
-        Export { encoder: "x264-quick".into(), scale: 1, fps: None, name: None }
+        Export { encoder: "x264-quick".into(), scale: 1, fps: None, name: None, surround: false }
     }
 }
 
@@ -381,6 +391,11 @@ pub fn export(
     how: &Export,
     done: &(dyn Fn(usize) + Sync),
 ) -> Result<(RenderReport, Vec<Finding>)> {
+    exported(p, output, out, how, done).map(|made| (made.report, made.found))
+}
+
+/// The same, with all that was made.
+pub fn exported(p: &Project, output: &Output, out: &Path, how: &Export, done: &(dyn Fn(usize) + Sync)) -> Result<Exported> {
     // Before clips and sounds are prepared for nothing.
     Encoder::parse(&how.encoder)?;
     let mut found = super::review::check(p, std::slice::from_ref(output));
@@ -401,6 +416,22 @@ pub fn export(
         return Err(refused(later));
     }
     found.extend(later);
+    // That it cannot be made is no reason to have no film.
+    let failed = |e: anyhow::Error| {
+        let message = format!("script: the film with 5.1 sound could not be made: {e:#}");
+        let fix = "the film with stereo sound is there; export again when this is mended";
+        review::warning(Finding::error("surround-failed", "script", message, Some(fix.into())))
+    };
+    let mut around = None;
+    if how.surround && how.encoder != PREVIEW {
+        match sound::surround(p, &script, &compiled) {
+            Ok((made, more)) => {
+                around = made;
+                found.extend(more);
+            }
+            Err(e) => found.push(failed(e)),
+        }
+    }
     // The checks before have looked at the same files.
     let found = media::once(found);
     compiled.film.audio = mix.into_iter().map(|src| AudioClip { src, at: 0.0 }).collect();
@@ -412,12 +443,29 @@ pub fn export(
     let part = media::part_of(out, ".mp4");
     let options =
         RenderOptions { encoder: how.encoder.clone(), scale: how.scale, jobs: None, threads: None, chunk: None, cache: Some(cache) };
-    let report = render::render_telling(&compiled.film, &p.dir, &part, &options, done)
-        .and_then(|report| system::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
-        .inspect_err(|_| drop(std::fs::remove_file(&part)))?;
-    let found = media::once(found.into_iter().chain(media::complaints(&p.dir, &compiled)).collect());
+    let (report, track) = std::thread::scope(|scope| {
+        let track = around.map(|mut around| scope.spawn(move || around.make()));
+        let report = render::render_telling(&compiled.film, &p.dir, &part, &options, done)
+            .and_then(|report| system::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
+            .inspect_err(|_| drop(std::fs::remove_file(&part)));
+        (report, track.map(|track| track.join().unwrap_or_else(|_| Err(anyhow!("the program failed at it")))))
+    });
+    let report = report?;
+    let mut found = media::once(found.into_iter().chain(media::complaints(&p.dir, &compiled)).collect());
+    let joined = track.map(|track| track.and_then(|(sound, loud)| Ok((surround::join(out, &sound)?, loud))));
+    let surround = match joined {
+        Some(Ok((film, loud))) => {
+            found.extend(sound::heard_around(&script, loud));
+            Some(film)
+        }
+        Some(Err(e)) => {
+            found.push(failed(e));
+            None
+        }
+        None => None,
+    };
     sweep(&p.dir.join(CACHE));
-    Ok((report, found))
+    Ok(Exported { report, found, surround })
 }
 
 /// Renders a short part of the film, from its first frame at or after `from`, so that it can be judged at once. What is wrong

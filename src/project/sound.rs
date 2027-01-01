@@ -17,6 +17,7 @@ use super::media::{content_hash, each, part_of, CLIPS};
 use super::mixer::{self, taped, Around, Care, Line, Tape};
 pub use super::mixer::{Blocks, Rough, LONG};
 use super::pace::{self, Pitch, Speed};
+use super::surround::{Loudness, Place, Surround};
 use super::tone::Treat;
 use super::{stretch, Project};
 use crate::system;
@@ -127,14 +128,7 @@ pub fn mixed(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Made,
     if pieces.is_empty() {
         return Ok((None, found));
     }
-    let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
-    let total = (frames as f64 / script.fps * RATE).round() as usize;
-    let talk = talk(p, &pieces, &compiled.talk);
-    let start = |piece: &Piece| (piece.at * RATE).round() as usize;
-    let heard: Vec<&Piece> = pieces.iter().filter(|piece| start(piece) < total && piece.seconds > 0.0).collect();
-    let lines = each(&heard, |piece| line(&p.dir, piece, start(piece), total, script.master, Care::Exact))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    let Lines { lines, talk, total } = lines(p, script, compiled, &pieces)?;
     let blocks = mixer::mixed(&p.dir, &lines, &talk, total, script.master, SPEECH)?;
     let text = serde_json::to_string(&blocks)?;
     let name = format!("{SOUND}/{}.wav", &blake3::hash(text.as_bytes()).to_hex()[..32]);
@@ -146,6 +140,72 @@ pub fn mixed(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Made,
         std::fs::write(&part, text).and_then(|()| system::settle(&part, &list)).with_context(|| list.display().to_string())?;
     }
     Ok((Some((name, blocks)), found))
+}
+
+/// What the mixer takes, with the length of the film in frames.
+struct Lines {
+    lines: Vec<Line>,
+    talk: Vec<(f64, f64, String)>,
+    total: usize,
+}
+
+fn lines(p: &Project, script: &Script, compiled: &Compiled, pieces: &[Piece]) -> Result<Lines> {
+    let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
+    let total = (frames as f64 / script.fps * RATE).round() as usize;
+    let talk = talk(p, pieces, &compiled.talk);
+    let start = |piece: &Piece| (piece.at * RATE).round() as usize;
+    let heard: Vec<&Piece> = pieces.iter().filter(|piece| start(piece) < total && piece.seconds > 0.0).collect();
+    let lines = each(&heard, |piece| line(&p.dir, piece, start(piece), total, script.master, Care::Exact))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Lines { lines, talk, total })
+}
+
+/// What is needed for the sound with six channels, unless the film is silent. The stereo mix is made first, if it is not there.
+pub fn surround(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Option<Surround>, Vec<Finding>)> {
+    let (pieces, _) = pieces(p, script, compiled, Care::Exact);
+    let warn = |code, path: &str, message: String, fix: &str| Finding {
+        severity: Severity::Warning,
+        ..Finding::error(code, path, format!("{path}: {message}"), Some(fix.into()))
+    };
+    let (Some((_, blocks)), _) = mixed(p, script, compiled)? else {
+        let message = "the film has no sound, so there is none with 5.1 either".into();
+        return Ok((None, vec![warn("surround-silent", "script/audio", message, "add a voice, music or a clip with sound")]));
+    };
+    let is_folded = |piece: &&Piece| video::glance(&piece.src).is_ok_and(|media| media.channels > 2);
+    let mut folded: Vec<String> =
+        pieces.iter().filter(is_folded).filter_map(|piece| system::as_written(piece.src.file_name()?.as_ref())).collect();
+    folded.sort();
+    folded.dedup();
+    let message = || format!("{} had more than two channels, which were folded into two and placed anew", folded.join(", "));
+    let found = (!folded.is_empty()).then(|| warn("surround-folded", "script", message(), "nothing, unless its own places matter"));
+    let Lines { lines, talk, total } = lines(p, script, compiled, &pieces)?;
+    let seconds = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>() as f64 / compiled.film.fps;
+    let made = Surround { dir: p.dir.clone(), lines, talk, total, master: script.master, speech: SPEECH, blocks, seconds };
+    Ok((Some(made), found.into_iter().collect()))
+}
+
+/// What could be better about it, now that it is made.
+pub fn heard_around(script: &Script, loud: Loudness) -> Vec<Finding> {
+    let warn = |code, path: &str, message: String, fix: &str| Finding {
+        severity: Severity::Warning,
+        ..Finding::error(code, path, format!("{path}: {message}"), Some(fix.into()))
+    };
+    let mut found = Vec::new();
+    if loud.behind.is_none_or(|behind| behind < -35.0) {
+        let fix = "give ambience, an effect or music `\"treat\": {\"behind\": 0.5}`, or a sound some `room`";
+        found.push(warn("surround-front", "script/audio", "with 5.1 nearly nothing is heard from behind".into(), fix));
+    }
+    if let Some((lufs, master)) = loud.lufs.zip(script.master).filter(|(lufs, master)| (lufs - master.lufs).abs() > 1.5) {
+        let fix = "use smaller values of `behind`: what comes from there counts as louder";
+        found.push(warn(
+            "surround-level",
+            "script/master",
+            format!("with 5.1 the film is at {lufs:.1} LUFS instead of {}", master.lufs),
+            fix,
+        ));
+    }
+    found
 }
 
 /// The sound for somebody who wants to hear the film now from a second on, or none if it is
@@ -438,7 +498,9 @@ fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Ma
     let (gain, under, is_voice) = (level + piece.volume, lowered(piece.role), piece.role == Part::Voice);
     // Only music makes room for speech, and everything else would hide it less than it hides itself.
     let under_tone = piece.treat.under_tone.filter(|_| matches!(piece.role, Part::Music { .. })).unwrap_or(0.0);
-    Ok(Line { tape, start, gain, fades, under, under_tone, room: piece.treat.room(), is_voice })
+    let role = if let Part::Clip(role) = piece.role { Some(role) } else { None };
+    let place = Place::of(piece.treat, is_voice, matches!(piece.role, Part::Music { .. }), role);
+    Ok(Line { tape, start, gain, fades, under, under_tone, room: piece.treat.room(), is_voice, place })
 }
 
 /// When someone speaks, for the music below it.

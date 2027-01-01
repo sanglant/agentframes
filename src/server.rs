@@ -492,6 +492,7 @@ impl Editor {
             scale: asked["scale"].as_u64().unwrap_or(1) as usize,
             fps: asked["fps"].as_f64(),
             name: text("name").filter(|_| is_export),
+            surround: is_export && asked["surround"] == true,
             encoder: text("encoder").unwrap_or_else(|| if is_export { Export::default().encoder } else { PREVIEW.into() }),
         };
         let into = if is_export { app::place(&self.dir, &text("folder").unwrap_or_else(|| "out".into())) } else { self.dir.join(PREVIEWS) };

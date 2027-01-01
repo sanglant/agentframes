@@ -59,10 +59,13 @@ function viewTreat(key, get, make, { kind, t, usual = {} }) {
     !isFilm && slide("room", "Room", (value.room ?? usual.room)?.amount ?? value.room ?? usual.room, [0, 1, 0], inShare, n => ({ room: n ? { ...(isObject(get()?.room) && get().room), amount: n } : n === 0 && usual.room ? 0 : undefined }), "How much of a room is heard around it"),
     !isFilm && roomOf(value.room ?? usual.room).amount > 0 && slide("size", "Room size", roomOf(value.room ?? usual.room).size, [0, 1, 0.4], inShare, n => ({ room: { ...roomOf(get()?.room ?? usual.room), size: n } })),
     (kind === "music" || kind === "usual-music") && slide("under_tone", "Clear for speech", value.under_tone ?? usual.under_tone, [-24, 0, 0], n => `${n.toFixed(1)} dB`, n => ({ under_tone: n }), "While someone speaks, only the tones of speech go down, so the music keeps its bass"),
+    !isFilm && (value.behind != null || usual.behind != null || exportChoice().surround) && slide("behind", "Behind you, in 5.1", value.behind ?? usual.behind ?? USUAL_BEHIND[kind.replace("usual-", "")], [0, 1, 0], inShare, n => ({ behind: n }), "How much comes from the speakers behind in the film with 5.1 sound. Listen plays stereo, where this changes nothing"),
     !isFilm && slide("width", "Width", value.width ?? usual.width, [0, 2, 1], inShare, n => ({ width: n }), "0% is the same on both sides. Deep tones stay in the middle"),
     !isFilm && !kind.startsWith("usual") && slide("pan", "Left or right", value.pan, [-1, 1, 0], n => Math.abs(n) < 0.01 ? "middle" : `${n < 0 ? "left" : "right"} ${Math.round(Math.abs(n) * 100)}%`, n => ({ pan: n && Math.abs(n) < 0.02 ? undefined : n })),
     !isFilm && !kind.startsWith("usual") && choiceField("Channels", value.channels ?? "stereo", [["stereo", "As recorded"], ["left", "Only the left, on both sides"], ["right", "Only the right, on both sides"], ["swap", "Swapped"], ["mono", "The same on both sides"]], channels => put({ channels: channels === "stereo" ? undefined : channels }, "Change the channels")));
 }
+/** What comes from behind unless the film says otherwise, as in surround.rs. */
+const USUAL_BEHIND = { music: 0.5, ambience: 0.3, background: 0.3 };
 const roomOf = room => isObject(room) ? room : { amount: room ?? 0 };
 const round2 = n => Math.round(n * 100) / 100;
 

@@ -41,7 +41,7 @@ agentframes transcribe <project> <file> | --scene SCENE [--language NAME] [--wit
 agentframes timeline <project> [--output NAME]
 agentframes frame <project> [--output NAME] --at 1,2.5 [-o FOLDER]
 agentframes frame <project> [--output NAME|all] [--at 1,2.5] --sheet FILE.png
-agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E]
+agentframes render <project> [--output NAME|all] [-o FOLDER] [--name FILE] [--fps N] [--scale N] [--encoder E] [--surround]
 agentframes history <project> [--since REVISION] [--undo NUMBER] [--show NUMBER]
 agentframes notes <project> [--wait [--seconds N]]
 agentframes note <project> <text> [--scene SCENE] [--element ID | --clip ID] [--at SECONDS] [--to SECONDS]
@@ -100,7 +100,7 @@ const COMMANDS: &[&str] = &[
 const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` and then a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
-const FLAGS: &[&str] = &["--wait", "--open", "--user", "--replace"];
+const FLAGS: &[&str] = &["--wait", "--open", "--user", "--replace", "--surround"];
 
 /// Used wrongly, as opposed to refused.
 #[derive(Debug)]
@@ -199,7 +199,9 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "edit" => &["--base"],
         "check" | "timeline" => &["--output"],
         "frame" => &["--output", "--at", "-o", "--sheet"],
-        "render" => &["--output", "-o", "--name", "--fps", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
+        "render" => {
+            &["--output", "-o", "--name", "--fps", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache", "--surround"]
+        }
         "history" => &["--since", "--undo", "--show"],
         "add-language" => &["--from"],
         "add-format" => &["--from", "--size", "--platform"],
@@ -387,6 +389,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
                 scale: args.number("--scale")?.unwrap_or(1),
                 fps: args.number("--fps")?,
                 name: args.get("--name").map(String::from),
+                surround: args.get("--surround").is_some(),
             };
             let last = std::sync::Mutex::new(String::new());
             let tell = |progress: app::Progress| {
@@ -515,7 +518,7 @@ fn show(command: &str, told: &Value) {
         "render" => {
             for film in told["films"].as_array().into_iter().flatten() {
                 println!("{}: {} frames in {} s", word(&film["file"]), film["frames"], film["took"]);
-                ["subtitles", "chapters"].iter().filter_map(|key| film[key].as_str()).for_each(|file| println!("{file}"));
+                ["surround", "subtitles", "chapters"].iter().filter_map(|key| film[key].as_str()).for_each(|file| println!("{file}"));
             }
         }
         "history" if told.get("inverse").is_some() => println!("{told:#}"),
@@ -638,6 +641,9 @@ fn engine_frame(args: &Args) -> Result<()> {
 fn engine_render(args: &Args) -> Result<()> {
     let (film, base) = render::load(Path::new(args.nth(0, "the film")?))?;
     let Some(out) = args.get("-o") else { return usage("-o out.mp4 is missing") };
+    if args.get("--surround").is_some() {
+        return usage("--surround needs the folder of a project: a film of the engine has only its finished sound");
+    }
     let options = RenderOptions {
         encoder: args.get("--encoder").unwrap_or("x264").into(),
         scale: args.number("--scale")?.unwrap_or(1),

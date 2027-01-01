@@ -18,7 +18,7 @@ const RELEASE: f64 = 0.150;
 const LONGEST: f64 = 2.5;
 
 /// Changes of a sound. What is not given is taken from the film's `sound`, or left as it is in the file.
-#[derive(Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Serialize, Clone, Copy, Default, PartialEq)]
 pub struct Treat {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tone: Option<Tone>,
@@ -38,6 +38,22 @@ pub struct Treat {
     /// dB by which the tones of speech go down in music while someone speaks, on top of what `under` does to all of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub under_tone: Option<f64>,
+    /// 0 to 1: how much of it is heard from behind by somebody with six speakers. Stereo knows nothing of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behind: Option<f64>,
+}
+
+/// Goes into the names of mixed blocks, so what does not change them has to stay out, or everybody's sound would be mixed again.
+impl std::fmt::Debug for Treat {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut told = f.debug_struct("Treat");
+        told.field("tone", &self.tone).field("pan", &self.pan).field("width", &self.width).field("channels", &self.channels);
+        told.field("compress", &self.compress).field("room", &self.room).field("under_tone", &self.under_tone);
+        if let Some(behind) = self.behind {
+            told.field("behind", &behind);
+        }
+        told.finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -51,22 +67,27 @@ pub struct TreatParts {
     compress: Option<f64>,
     room: Option<Room>,
     under_tone: Option<f64>,
+    behind: Option<f64>,
 }
 
 impl<'de> Loose<'de> for Treat {
     const EXPECTS: &'static str =
-        "an object with any of \"tone\", \"pan\", \"width\", \"channels\", \"compress\", \"room\" and \"under_tone\"";
+        "an object with any of \"tone\", \"pan\", \"width\", \"channels\", \"compress\", \"room\", \"under_tone\" and \"behind\"";
 
     fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let TreatParts { tone, pan, width, channels, compress, room, under_tone } = TreatParts::deserialize(d)?;
-        for (name, value, least, most) in
-            [("pan", pan, -1.0, 1.0), ("width", width, 0.0, 2.0), ("compress", compress, 0.0, 1.0), ("under_tone", under_tone, -24.0, 0.0)]
-        {
+        let TreatParts { tone, pan, width, channels, compress, room, under_tone, behind } = TreatParts::deserialize(d)?;
+        for (name, value, least, most) in [
+            ("pan", pan, -1.0, 1.0),
+            ("width", width, 0.0, 2.0),
+            ("compress", compress, 0.0, 1.0),
+            ("under_tone", under_tone, -24.0, 0.0),
+            ("behind", behind, 0.0, 1.0),
+        ] {
             if value.is_some_and(|value| !(least..=most).contains(&value)) {
                 return Err(serde::de::Error::custom(format!("`{name}` goes from {least} to {most}")));
             }
         }
-        Ok(Treat { tone, pan, width, channels, compress, room, under_tone })
+        Ok(Treat { tone, pan, width, channels, compress, room, under_tone, behind })
     }
 }
 
@@ -81,6 +102,7 @@ impl Treat {
             compress: self.compress.or(other.compress),
             room: self.room.or(other.room),
             under_tone: self.under_tone.or(other.under_tone),
+            behind: self.behind.or(other.behind),
         }
     }
 
@@ -94,6 +116,7 @@ impl Treat {
             compress: self.compress.filter(|compress| *compress > 0.0),
             room: None,
             under_tone: None,
+            behind: None,
         };
         (own != Treat::default()).then_some(own)
     }
@@ -407,7 +430,14 @@ impl Chain {
     }
 
     pub(super) fn run(&mut self, sound: &mut [f32]) {
-        for frame in sound.as_chunks_mut::<2>().0 {
+        self.run_with(sound, []);
+    }
+
+    /// What is in `others` is a part of the sound and goes along: it gets the same tone and is held by the same gain, but makes no
+    /// overtones of its own. Sides and channels are left to the sound.
+    pub(super) fn run_with<const N: usize>(&mut self, sound: &mut [f32], mut others: [&mut [f32]; N]) {
+        let mut filters = [(); N].map(|()| self.filters.clone());
+        for (n, frame) in sound.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let [left, right] = frame.map(f64::from);
             let mut x = match self.channels {
                 Channels::Stereo => [left, right],
@@ -432,6 +462,11 @@ impl Chain {
                 x = [middle + side + more, middle - side - more];
             }
             *frame = [x[0] * self.pan[0] * self.gain, x[1] * self.pan[1] * self.gain].map(|s| s as f32);
+            for (other, filters) in others.iter_mut().zip(&mut filters) {
+                let frame = &mut other.as_chunks_mut::<2>().0[n];
+                let gain = self.gain * self.press.as_ref().map_or(1.0, |press| press.gain);
+                *frame = filters.iter_mut().fold(frame.map(f64::from), |x, filter| filter.next(x)).map(|s| (s * gain) as f32);
+            }
         }
     }
 }

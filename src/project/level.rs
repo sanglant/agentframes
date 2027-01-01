@@ -176,11 +176,33 @@ const LATE: usize = TAPS / 2;
 /// Holds the peaks under `most`, a factor of full scale. What lies before the part that counts should be in `sound` too, about a
 /// second of it, and `AHEAD` + `TAPS` frames behind it.
 pub(super) fn limit(sound: &mut [f32], most: f32) {
-    // Between two samples a wave never gets this much higher than at them.
-    if sound.iter().fold(0.0f32, |high, s| high.max(s.abs())) * 2.0 <= most {
-        return;
+    if let Some(gains) = gains(sound, most) {
+        apply(sound, &gains);
     }
-    let heights = heights(sound);
+}
+
+pub(super) fn apply(sound: &mut [f32], gains: &[f32]) {
+    for (s, gain) in sound.as_chunks_mut::<2>().0.iter_mut().zip(gains) {
+        s[0] *= gain;
+        s[1] *= gain;
+    }
+}
+
+/// What `limit` does to each frame, for others that have to go along. `None` if it has nothing to do.
+pub(super) fn gains(sound: &[f32], most: f32) -> Option<Vec<f32>> {
+    gains_of(&[sound], most)
+}
+
+/// The same for several pairs of channels that are held together.
+pub(super) fn gains_of(pairs: &[&[f32]], most: f32) -> Option<Vec<f32>> {
+    // Between two samples a wave never gets this much higher than at them.
+    if pairs.iter().flat_map(|pair| pair.iter()).fold(0.0f32, |high, s| high.max(s.abs())) * 2.0 <= most {
+        return None;
+    }
+    let mut all = pairs.iter().map(|pair| heights(pair));
+    let mut heights = all.next()?;
+    all.for_each(|more| heights.iter_mut().zip(more).for_each(|(height, more)| *height = height.max(more)));
+    let mut gains = Vec::with_capacity(heights.len());
     let count = heights.len();
     let wanted = |n: usize| heights.get(n + LATE).map_or(1.0, |height| if *height > most { most / height } else { 1.0 });
     // The least of the next frames, by a list in which only what may still become the least stays.
@@ -207,10 +229,9 @@ pub(super) fn limit(sound: &mut [f32], most: f32) {
         // The mean of as many frames as it looks ahead comes down without a click, and is all the way down in time.
         sum += f64::from(now) - f64::from(line.pop_front().unwrap_or(1.0));
         line.push_back(now);
-        let gain = (sum / AHEAD as f64).min(1.0) as f32;
-        sound[n * 2] *= gain;
-        sound[n * 2 + 1] *= gain;
+        gains.push((sum / AHEAD as f64).min(1.0) as f32);
     }
+    Some(gains)
 }
 
 #[cfg(test)]

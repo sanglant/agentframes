@@ -26,7 +26,7 @@ use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
 use crate::project::standing::{self, laid, Laid};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, library, listen, review, skills, sound, styles, subtitles, Project};
+use crate::project::{cutting, library, listen, review, skills, sound, styles, subtitles, surround, Project};
 use crate::stencil;
 use crate::system;
 use crate::video;
@@ -372,7 +372,8 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
     library::spare(&into)?;
     let files = outputs.iter().map(|output| target(&p, &into, output, how, outputs.len() > 1, other_fps)).collect::<Result<Vec<_>>>()?;
     // Before the work: at its end the old film could not give way to the new one.
-    if let Some(held) = files.iter().find(|file| file.is_file() && !system::can_replace(file)) {
+    let all: Vec<PathBuf> = files.iter().cloned().chain(files.iter().filter(|_| how.surround).map(|file| surround::beside(file))).collect();
+    if let Some(held) = all.iter().find(|file| file.is_file() && !system::can_replace(file)) {
         bail!("another program has {} open; close it there first, or choose another name", held.display());
     }
     let mut films = Vec::new();
@@ -385,10 +386,11 @@ pub fn render(dir: &Path, output: Option<&str>, into: Option<&Path>, how: &Expor
         let tell = |more: usize| told(Progress { output: &output.name, done: done.fetch_add(more, Ordering::Relaxed) + more, total });
         tell(0);
         let file = files[i].clone();
-        let (report, found) = film::export(&p, output, &file, how, &tell)?;
+        let film::Exported { report, found, surround } = film::exported(&p, output, &file, how, &tell)?;
         let cached = report.scenes.iter().filter(|scene| scene.cached).count();
         let took = rounded(report.seconds);
         let mut film = json!({ "output": output.name, "file": file, "frames": report.frames, "took": took, "scenes": report.scenes.len(), "cached": cached });
+        surround.into_iter().for_each(|file| film["surround"] = json!(file));
         for (kind, text) in beside(&p, output) {
             let file = file.with_file_name(format!("{}.{kind}", file.file_stem().unwrap_or_default().to_string_lossy()));
             std::fs::write(&file, text).with_context(|| file.display().to_string())?;
@@ -415,10 +417,15 @@ fn target(p: &Project, into: &Path, output: &Output, how: &Export, is_one_of_man
         None => fps.map_or_else(|| output.name.clone(), |fps| format!("{}-{fps}fps", output.name)),
     };
     let file = into.join(format!("{name}.mp4"));
-    let own = system::full(&file).ok();
+    let own: Vec<PathBuf> = [Some(file.clone()), how.surround.then(|| surround::beside(&file))]
+        .into_iter()
+        .flatten()
+        .filter_map(|file| system::full(&file).ok())
+        .collect();
     // Any text can stand there, and Windows looks for some of them in the network.
     let is_near = |src: &str| !cfg!(windows) || src.to_lowercase().ends_with(".mp4");
-    let is_same = |src: &str| own.is_some() && is_near(src) && library::path(&p.dir, src).is_ok_and(|src| system::full(&src).ok() == own);
+    let is_same =
+        |src: &str| is_near(src) && library::path(&p.dir, src).is_ok_and(|src| system::full(&src).is_ok_and(|src| own.contains(&src)));
     let mut sources = Vec::new();
     texts(&p.script, &mut sources);
     texts(&p.template, &mut sources);

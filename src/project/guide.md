@@ -336,9 +336,13 @@ For a morph give an element the same id in both scenes, also in different layout
 | `channels` | `stereo`, `left` or `right` (only that side, on both: for a microphone on one side), `swap`, `mono` |
 | `under_tone` | Only for music: dB by which just the tones of speech go down while someone speaks, such as -8. The music keeps its bass, so `under` can be smaller |
 
+| `behind` | 0 to 1: how much is heard from behind in a film with 5.1 sound (below). Stereo does not change. Without it music has 0.5 of what differs between its sides, ambience and background of clips 0.3, a room at least 0.5, speech and effects 0 |
+
 `sound` of the script has the usual values for a whole film: `{"speech": {"tone": "clear-voice", "compress": 0.3}, "music": {"under_tone": -8}, "under": -5}`, as a new film has them. Music keeps its own tone: give it `"tone": "deep"` or `warm` only if the person wants more bass. `speech` is for voices and for clips whose sound is `speech`, `under` for all music. What a sound says itself counts more; `"tone": "none"` and `"compress": 0` take the usual ones away. `master` takes `tone` and `compress` for everything together, and the film still has its loudness.
 
 A treated sound is brought to the same loudness as before, so more bass does not make it louder but fuller. You cannot hear what you wrote: say what you changed, and let the person judge with the button Listen.
+
+**5.1**: `render` with `surround` (`--surround`) writes a second film, `<name>-5.1.mp4`, with the same picture and sound for six speakers: speech in the middle, music in front and its width also behind, places and rooms around. Write `behind` only for what should surround somebody, such as rain, a crowd or wind, with 0.3 to 0.6. Folded into two sides it is the stereo mix again. Offer it only for YouTube, Vimeo and televisions: on a phone it is no better, and TikTok, Instagram, LinkedIn and X take stereo. Advise a first upload that is not public, because some report 5.1 on YouTube that plays too quietly.
 
 ### Sounds and music made here
 
@@ -568,6 +572,11 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `timings-missing` | Warning: captions and spoken cues are spread evenly over the audio; add `timings` |
 | `voice-outdated`, `captions-outdated` | Warning: make the audio again, or correct the text |
 | `slow-start` | Warning: the file begins with silence or a long build-up; set `in` to the second it names |
+| `surround-silent` | Warning: the film has no sound, so there is none with 5.1 |
+| `surround-front` | Warning: with 5.1 nearly nothing is heard from behind. Give ambience or an effect `behind`, or a sound some `room`; or leave 5.1 out |
+| `surround-folded` | Warning: a source with more than two channels was folded into two and placed anew |
+| `surround-level` | Warning: the film with 5.1 is louder or quieter than `master` says. Use smaller values of `behind` |
+| `surround-failed` | Warning: the film with 5.1 could not be made; the usual one is there |
 | `loudness-missed` | Warning: the peaks of the film keep it from getting as loud as `master` says. Give `master` some `compress`, or a lower `lufs` |
 | `sound-over-cut` | Warning: an effect is still heard in the next scene; set `carry` |
 | `shot-too-long`, `shot-too-short`, `too-many-effects` | Warning: outside the template's `rules` |

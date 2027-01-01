@@ -415,6 +415,7 @@ fn tools(has_project: bool) -> Vec<Value> {
                 "fps": { "type": "number", "description": "Frames per second, such as 60; those of the film without it" },
                 "scale": { "type": "integer", "minimum": 1, "description": "2 turns 1920x1080 into 4K" },
                 "encoder": { "type": "string", "enum": if cfg!(windows) { json!(["x264-quick", "x264", "lossless"]) } else { json!(["x264-quick", "x264", "vaapi", "lossless"]) } },
+                "surround": { "type": "boolean", "description": "Also writes `<name>-5.1.mp4`, the same picture with sound for six speakers: only for YouTube, Vimeo and televisions" },
             }),
             &[],
             false,
@@ -585,7 +586,13 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "render" => {
             let scale = arguments["scale"].as_u64().unwrap_or(1) as usize;
             let encoder = word("encoder").unwrap_or("x264-quick").into();
-            let how = Export { encoder, scale, fps: arguments["fps"].as_f64(), name: word("name").map(String::from) };
+            let how = Export {
+                encoder,
+                scale,
+                fps: arguments["fps"].as_f64(),
+                name: word("name").map(String::from),
+                surround: arguments["surround"] == true,
+            };
             app::render(&dir, output, word("folder").map(Path::new), &how, &|_| ())?
         }
         "history" if arguments["seq"].is_u64() => app::change(&dir, arguments["seq"].as_u64().unwrap_or_default())?,

@@ -43,6 +43,7 @@ mod steer;
 mod stretch;
 pub mod styles;
 pub mod subtitles;
+pub mod surround;
 pub mod synth;
 mod text;
 pub mod tone;

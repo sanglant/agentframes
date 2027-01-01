@@ -77,6 +77,8 @@ What belongs to you and not to one film lies in a library: `~/.local/share/agent
 
 Every voice, clip and track has an equalizer, evenness, room, width and sides, which you hear while you change them. Music makes way for speech only in the tones of speech, so it keeps its bass. If you want more of it, the tones "Deep" and "Warm" add overtones, by which one hears the bass on a phone too.
 
+`--surround` also writes the film with 5.1 sound, for YouTube, Vimeo and televisions with speakers around you: speech from the middle, places and rooms from all sides. On phones it is no better than the usual file.
+
 ## Tell the agent what to change
 
 In the editor press `C` and click an element, a clip or a moment on the timeline, and write what you want: "too linear", "let these fade in and up". In the Script view every scene has a field for it, and the film has a brief on top. Then send the notes; the agent changes the film, answers each one, and you see its changes as they come.

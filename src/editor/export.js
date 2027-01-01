@@ -9,7 +9,7 @@ function exportChoice() {
   if (S.choice) return S.choice;
   let kept = {};
   try { kept = JSON.parse(localStorage.getItem(exportKey())) ?? {}; } catch { /* the usual */ }
-  return S.choice = { of: S.out, scale: 1, fps: null, name: "", folder: "", ...kept };
+  return S.choice = { of: S.out, scale: 1, fps: null, name: "", folder: "", surround: false, ...kept };
 }
 function choose_(change) {
   Object.assign(exportChoice(), change);
@@ -37,8 +37,8 @@ const isExporting = () => S.job?.export || waiting.some(job => job.export);
 const isRate = fps_ => fps_ && Math.abs(fps_ - fps()) > 1e-6;
 /** The names of the files, as the server gives them. */
 function exportNames() {
-  const { of, name, fps: rate } = exportChoice(), outs = of === "all" ? S.film.outputs.map(out => out.name) : [of], own = name.trim().replace(/\.mp4$/i, "");
-  return outs.map(out => `${own ? outs.length > 1 ? `${own}-${out}` : own : `${out}${isRate(rate) ? `-${rate}fps` : ""}`}.mp4`);
+  const { of, name, fps: rate, surround } = exportChoice(), outs = of === "all" ? S.film.outputs.map(out => out.name) : [of], own = name.trim().replace(/\.mp4$/i, "");
+  return outs.map(out => own ? outs.length > 1 ? `${own}-${out}` : own : `${out}${isRate(rate) ? `-${rate}fps` : ""}`).flatMap(one => surround ? [`${one}.mp4`, `${one}-5.1.mp4`] : [`${one}.mp4`]);
 }
 const nameFault = name => /[/\\:*?"<>|]/.test(name) ? "A name cannot have any of / \\ : * ? \" < > |" : /^\.+$/.test(name.trim()) ? "Write a name." : null;
 
@@ -65,9 +65,10 @@ function viewExport() {
   const voices = voiceSums();
   return [h("div", { class: "sheet" }, head,
     S.exported && h("div", { key: "done", class: "f exported" }, h("b", { class: "mark", "data-kind": "ok" }, icon("ok"), "Exported"),
-      S.exported.films.map(film => h("div", { key: film.file, class: "f" }, h("p", { class: "path mono" }, film.file), [film.subtitles, film.chapters].some(Boolean) && h("p", { class: "soft" }, `Beside it: ${[film.subtitles && "subtitles", film.chapters && "chapters"].filter(Boolean).join(" and ")}`))),
+      S.exported.films.map(film => h("div", { key: film.file, class: "f" }, h("p", { class: "path mono" }, film.file), film.surround && h("p", { class: "path mono" }, film.surround), [film.subtitles, film.chapters].some(Boolean) && h("p", { class: "soft" }, `Beside it: ${[film.subtitles && "subtitles", film.chapters && "chapters"].filter(Boolean).join(" and ")}`))),
+      list(S.exported.findings).filter(one => one.code.startsWith("surround")).map(one => h("p", { key: one.code, class: "mark", "data-kind": "warning" }, icon("warn"), h("span", null, one.message.replace(/^script\S*: /, "")))),
       h("div", { class: "acts" }, h("button", { onclick: () => api("/api/reveal", {}).catch(e => toast(`The folder could not be opened: ${reason(e)}`)) }, icon("folder"), "Open the folder"),
-        h("button", { onclick: () => navigator.clipboard.writeText(S.exported.films.map(film => film.file).join("\n")).then(() => { S.copied = true; render(); }, () => toast("The browser did not allow copying")) }, S.copied ? [icon("ok"), "Copied"] : "Copy path"),
+        h("button", { onclick: () => navigator.clipboard.writeText(S.exported.films.flatMap(film => [film.file, film.surround]).filter(Boolean).join("\n")).then(() => { S.copied = true; render(); }, () => toast("The browser did not allow copying")) }, S.copied ? [icon("ok"), "Copied"] : "Copy path"),
         S.exported.films.length === 1 && slashed(S.exported.films[0].file).startsWith(`${slashed(S.film.dir)}/out/`) && h("button", { onclick: () => open(`/films/out/${encodeURIComponent(fileName(slashed(S.exported.films[0].file)))}`, "_blank") }, icon("play"), "Watch")),
       S.exported.revision !== S.film.revision && h("p", { style: "color:var(--warn)" }, "The film has changed since this export.")),
     S.exportError && h("div", { key: "failed", class: "f", role: "alert" }, h("b", { class: "fault" }, "The export did not work"),
@@ -77,7 +78,8 @@ function viewExport() {
       h("select", { id: "which", value: choice.of, onchange: e => choose_({ of: e.target.value }) }, h("option", { key: "", value: "all" }, `All ${outs.length} outputs`), outs.map(out => h("option", { key: out.name, value: out.name }, out.name)))),
     h("div", { key: "how", class: "pair" }, h("div", { class: "f" }, h("label", { for: "ex-size" }, "Size"), h("select", { id: "ex-size", class: "num", value: String(choice.scale), onchange: e => choose_({ scale: Number(e.target.value) }) }, [1, 2].map(scale => h("option", { key: scale, value: String(scale) }, `${size(scale)}${scale === 2 ? ", takes longer" : ""}`)))),
       h("div", { class: "f" }, h("label", { for: "ex-fps" }, "Pictures a second"), h("select", { id: "ex-fps", class: "num", value: rate ? String(rate) : "", onchange: e => choose_({ fps: e.target.value ? Number(e.target.value) : null }) }, h("option", { key: "", value: "" }, `${+fps().toFixed(2)}, as the film`), RATES.filter(isRate).map(n => h("option", { key: n, value: String(n) }, `${n}`))))),
-    h("div", { key: "name", class: "f" }, h("label", { for: "ex-name" }, "Name"), h("span", { class: "unit" }, h("input", { id: "ex-name", value: choice.name, placeholder: names.length > 1 ? "Each output keeps its name" : names[0].replace(/\.mp4$/, ""), spellcheck: "false", autocomplete: "off", "aria-invalid": fault ? "true" : null, oninput: e => choose_({ name: e.target.value }) }), names.length > 1 && choice.name.trim() ? `-${wanted[0].name}….mp4` : ".mp4"), fault && h("p", { class: "fault", role: "alert" }, fault)),
+    h("div", { key: "surround", class: "f" }, check("Also with 5.1 sound", !!choice.surround, isOn => choose_({ surround: isOn }), "a second file"), choice.surround && h("p", { class: "soft" }, "For YouTube, Vimeo and televisions with speakers around you. On phones and laptops it is no better than the usual one, and other apps may refuse it.")),
+    h("div", { key: "name", class: "f" }, h("label", { for: "ex-name" }, "Name"), h("span", { class: "unit" }, h("input", { id: "ex-name", value: choice.name, placeholder: wanted.length > 1 ? "Each output keeps its name" : names[0].replace(/\.mp4$/, ""), spellcheck: "false", autocomplete: "off", "aria-invalid": fault ? "true" : null, oninput: e => choose_({ name: e.target.value }) }), wanted.length > 1 && choice.name.trim() ? `-${wanted[0].name}….mp4` : ".mp4"), fault && h("p", { class: "fault", role: "alert" }, fault)),
     h("div", { key: "where", class: "f" }, h("label", { for: "ex-folder" }, "Folder"), h("span", { class: "unit" }, h("input", { id: "ex-folder", class: "mono", value: choice.folder, placeholder: `${S.film.dir}/out`, spellcheck: "false", autocomplete: "off", onchange: e => choose_({ folder: e.target.value.trim() }) }), h("button", { "aria-expanded": String(!!S.isBrowsing), onclick: () => { S.isBrowsing = !S.isBrowsing; render(); } }, icon("folder"), "Choose")), S.isBrowsing ? viewFolders() : S.places?.error && h("p", { class: "soft" }, S.places.error)),
     there.length > 0 && h("p", { key: "there", class: "mark", "data-kind": "warning" }, icon("warn"), h("span", null, `${there.join(", ")} ${there.length > 1 ? "are" : "is"} there already and will be replaced.`)),
     errors.length > 0 && h("div", { key: "errors", class: "f" }, h("p", { class: "fault" }, `Fix ${plural(errors.length, "error")} before exporting.`)),
@@ -85,7 +87,7 @@ function viewExport() {
     unsaved > 0 && h("p", { key: "unsaved", style: "color:var(--warn)" }, `${plural(unsaved, "change")} not saved yet will not be in the film.`),
     h("div", { key: "acts", class: "acts" },
       errors.length ? h("button", { class: "main", onclick: () => { close(); show("problems"); } }, "Show problems")
-        : h("button", { class: "main", disabled: !!fault, onclick: async () => { await flush(); Object.assign(S, { exported: null, exportError: null, copied: false, isBrowsing: false }); startRender({ export: true, output: choice.of, scale: choice.scale, ...(rate && { fps: rate }), ...(choice.name.trim() && { name: choice.name.trim().replace(/\.mp4$/i, "") }), ...(choice.folder && { folder: choice.folder }) }); } }, there.length ? "Replace" : S.exported ? "Export again" : "Export"),
+        : h("button", { class: "main", disabled: !!fault, onclick: async () => { await flush(); Object.assign(S, { exported: null, exportError: null, copied: false, isBrowsing: false }); startRender({ export: true, output: choice.of, scale: choice.scale, ...(rate && { fps: rate }), ...(choice.name.trim() && { name: choice.name.trim().replace(/\.mp4$/i, "") }), ...(choice.folder && { folder: choice.folder }), ...(choice.surround && { surround: true }) }); } }, there.length ? "Replace" : S.exported ? "Export again" : "Export"),
       h("button", { onclick: close }, "Close")))];
 }
 
