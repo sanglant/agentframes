@@ -83,17 +83,17 @@ fn describe(dir: &Path, src: String) -> Result<Asset> {
 }
 
 /// Copies a file into the project, or into the library. The same file again is not copied twice; another one of the same name gets a
-/// number.
-pub fn import(dir: &Path, name: &str, mut content: impl Read, is_user: bool) -> Result<Asset> {
+/// number. `library` is the folder in there, empty for its first one.
+pub fn import(dir: &Path, name: &str, mut content: impl Read, library: Option<&str>) -> Result<Asset> {
     let name: String = name.rsplit(['/', '\\']).next().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
     let name = name.trim_start_matches('.');
     let known = || KINDS.iter().flat_map(|(_, extensions)| extensions.iter().copied()).collect::<Vec<_>>().join(", ");
     ensure!(kind_of(Path::new(name)).is_some(), "\"{name}\" cannot be used in a film; these can: {}", known());
     ensure!(system::is_file_name(name), "\"{name}\" cannot be the name of a file");
-    if let Some(fault) = library::fault(name).filter(|_| is_user) {
+    if let Some(fault) = library::fault(name).filter(|_| library.is_some()) {
         bail!("{fault}; give it another name first");
     }
-    let folder = if is_user { library::assets() } else { dir.join(FOLDER) };
+    let folder = library.map_or_else(|| dir.join(FOLDER), |inside| library::assets().join(inside));
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     let part = part_of(&folder.join("import"), "");
     let kept = (|| {
@@ -119,7 +119,11 @@ pub fn import(dir: &Path, name: &str, mut content: impl Read, is_user: bool) -> 
             } else {
                 system::rename(&part, &path)?;
             }
-            return Ok(if is_user { library::named(&name) } else { format!("{FOLDER}/{name}") });
+            return Ok(match library {
+                None => format!("{FOLDER}/{name}"),
+                Some("") => library::named(&name),
+                Some(inside) => library::named(&format!("{inside}/{name}")),
+            });
         }
         unreachable!("the names do not end")
     })();

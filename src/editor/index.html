@@ -66,6 +66,7 @@
   <symbol id="i-mask" viewBox="0 0 16 16"><path d="M2 3h12v10H2z"/><circle cx="8" cy="8" r="2.800" fill="currentColor"/></symbol>
   <symbol id="i-camera" viewBox="0 0 16 16"><path d="M1.5 4.5h9v7h-9zM10.5 7l4-2v6l-4-2"/></symbol>
   <symbol id="i-aim" viewBox="0 0 16 16"><circle cx="8" cy="8" r="4.500"/><path d="M8 1.500v4M8 10.500v4M1.500 8h4M10.500 8h4"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 16 16"><path d="M4.500 1.500h7v13h-7zM7 12.500h2"/></symbol>
   <symbol id="i-more" viewBox="0 0 16 16"><path d="M3.500 8v.1M8 8v.1M12.500 8v.1" stroke-width="2.200"/></symbol>
 </svg>
 <header id="bar"></header>
@@ -81,6 +82,7 @@
     <canvas id="cine" hidden></canvas>
     <video id="film" playsinline preload="auto" hidden></video>
     <video id="film-next" playsinline preload="auto" hidden></video>
+    <div id="zones" aria-hidden="true"></div>
     <div id="marks"></div>
   </div>
   <div id="over"></div>
@@ -125,6 +127,8 @@
 <script src="/editor/cuts.js"></script>
 <script src="/editor/many.js"></script>
 <script src="/editor/outs.js"></script>
+<script src="/editor/zones.js"></script>
+<script src="/editor/styles.js"></script>
 <script src="/editor/treat.js"></script>
 <script src="/editor/library.js"></script>
 <script src="/editor/media.js"></script>

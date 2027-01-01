@@ -74,7 +74,7 @@ function closeLive() {
   if (liveUrl) { const old = liveUrl; liveUrl = null; setTimeout(URL.revokeObjectURL, 1000, old); }
 }
 /** After an edit that was refused the picture of the film that is there comes back. */
-const settleLive = () => { if (S.isLive && !S.busy && !S.isDragging && !S.writing && ![...S.drafts.values()].some(draft => draft.state !== "refused" && draft.state !== "clash") && S.picture.key === wantedPicture().key) endLive(false); };
+const settleLive = () => { if (S.isLive && !S.busy && !S.isDragging && !S.writing && !S.styleTried && ![...S.drafts.values()].some(draft => draft.state !== "refused" && draft.state !== "clash") && S.picture.key === wantedPicture().key) endLive(false); };
 
 /** The operations of everything that is typed but not saved yet. */
 const draftOps = () => [...S.drafts.values()].filter(draft => draft.value !== INVALID && !draft.isGone && draft.state !== "clash").flatMap(draft => draft.ops ? draft.ops(draft.value) : [draft.value === undefined ? { op: "remove", path: draft.path } : { op: "set", path: draft.path, value: draft.value }]);

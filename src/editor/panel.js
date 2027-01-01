@@ -339,7 +339,8 @@ const usedIn = ids => ids.length ? `Used in ${ids.length === scenes().length && 
 function viewStyles() {
   const { colors = {}, text = {}, fonts = {} } = S.film.template.tokens || {};
   return h("div", { class: "body" },
-    h("p", { class: "soft" }, "These belong to the template and change every scene that uses them."),
+    viewMyStyles(),
+    h("p", { class: "soft" }, "What follows belongs to the whole film and changes every scene that uses it."),
     h("section", { key: "film-look" }, h("h3", { class: "title" }, "All videos"), viewLook(() => resolve("script/look").value, value => write("script/look", value), true)),
     viewFilmSound(),
     viewFilmBlur(),

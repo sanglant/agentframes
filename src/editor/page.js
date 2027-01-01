@@ -15,6 +15,7 @@ function paint() {
   requestAnimationFrame(() => {
     isPainting = false;
     if (!S.film) return;
+    watchZones();
     patch($("marks"), viewMarks());
     if (S.mode === "montage") patch($("time"), viewTimeArea());
     if (S.pop) drawPop();
@@ -39,6 +40,8 @@ function draw() {
   else {
     patch($("side"), viewSide());
     patch($("over"), viewOver());
+    drawZones();
+    forgetStyle();
     patch($("marks"), viewMarks());
     patch($("tools"), viewToolbar());
     patch($("panel"), viewPanel());
@@ -349,4 +352,5 @@ watch.observe($("time"));
 render();
 serial(load).then(poll);
 readKit();
+readPlatforms();
 readAssets();

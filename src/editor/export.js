@@ -72,6 +72,7 @@ function viewExport() {
       S.exported.revision !== S.film.revision && h("p", { style: "color:var(--warn)" }, "The film has changed since this export.")),
     S.exportError && h("div", { key: "failed", class: "f", role: "alert" }, h("b", { class: "fault" }, "The export did not work"),
       h("p", null, S.exportError.error === "invalid_film" ? plural(list(S.exportError.details).filter(finding => finding.severity === "error").length, "error") + " in the film." : S.exportError.message)),
+    viewExportPlatforms(choice),
     outs.length > 1 && h("div", { key: "which", class: "f" }, h("label", { for: "which" }, "Output"),
       h("select", { id: "which", value: choice.of, onchange: e => choose_({ of: e.target.value }) }, h("option", { key: "", value: "all" }, `All ${outs.length} outputs`), outs.map(out => h("option", { key: out.name, value: out.name }, out.name)))),
     h("div", { key: "how", class: "pair" }, h("div", { class: "f" }, h("label", { for: "ex-size" }, "Size"), h("select", { id: "ex-size", class: "num", value: String(choice.scale), onchange: e => choose_({ scale: Number(e.target.value) }) }, [1, 2].map(scale => h("option", { key: scale, value: String(scale) }, `${size(scale)}${scale === 2 ? ", takes longer" : ""}`)))),

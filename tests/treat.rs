@@ -241,7 +241,8 @@ fn the_film_has_usual_values_and_each_sound_its_own() {
     tone(&dir, "m.wav", "aevalsrc='0.1*sin(2*PI*50*t)+0.1*sin(2*PI*1000*t)':d=4:s=48000");
     let of = |treat: Value| {
         let track = json!({ "id": "m", "src": "m.wav", "role": "music", "treat": treat });
-        let sides = heard(&film(&dir, json!({ "scenes": [scene("a", 4.0)], "audio": [track], "sound": { "music": { "tone": "deep" } } })));
+        let sides =
+            heard(&film(&dir, json!({ "scenes": [scene("a", 4.0)], "audio": [track], "sound": { "music": { "tone": { "low": 7 } } } })));
         level(&sides[0], 50.0, 1.0, 3.0) - level(&sides[0], 1000.0, 1.0, 3.0)
     };
     let (usual, none, own) = (of(json!({})), of(json!({ "tone": "none" })), of(json!({ "tone": { "low": -6 }, "pan": 0.1 })));

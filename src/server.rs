@@ -26,7 +26,7 @@ macro_rules! parts {
 }
 /// What the page loads from `/editor/`.
 const PARTS: &[(&str, &str)] = parts!(
-    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "treat.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
+    "style.css" "base.js" "film.js" "save.js" "play.js" "items.js" "timeline.js" "canvas.js" "zones.js" "styles.js" "treat.js" "library.js" "media.js" "script.js" "panel.js" "page.js" "motion.js" "live.js" "view.js" "player.js" "layers.js" "graph.js" "props.js" "frame.js" "tools.js" "insert.js" "export.js" "compose.js"
     "speed.js" "focus.js" "cutout.js" "pins.js" "camera.js" "masks.js" "cuts.js" "many.js" "outs.js" "notes.js" "eases.js" "loops.js" "entrances.js" "effects.js" "gallery.js"
 );
 const LARGEST_HEAD: u64 = 64 << 10;
@@ -250,6 +250,17 @@ impl Editor {
             ("GET", "/api/listen") => app::listen(dir, word("src").context("`src` is missing")?)?,
             ("GET", "/api/look") => app::look(dir, word("src").context("`src` is missing")?, number("t").unwrap_or(0.0))?,
             ("GET", "/api/effects") => app::effects(None),
+            ("GET", "/api/platforms") => app::platforms(),
+            ("GET", "/api/styles") => app::styles(),
+            ("GET", "/api/style") => app::try_style(dir, word("name").context("`name` is missing")?)?,
+            ("POST", "/api/style") => {
+                let body = body()?;
+                let name = body["name"].as_str().context("`name` is missing")?;
+                match body["do"].as_str() {
+                    Some("save") => app::save_style(dir, name, body["output"].as_str(), body["about"].as_str(), body["replace"] == true)?,
+                    _ => app::apply_style(dir, name, Author::Editor)?,
+                }
+            }
             ("GET", "/api/ease") => app::curve(word("name").context("`name` is missing")?)?,
             ("GET", "/api/speech") => app::programs(Some(dir))?,
             ("GET", "/api/thumb") => {
@@ -333,7 +344,9 @@ impl Editor {
                 let body = body()?;
                 let side = |key: &str| body[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));
                 let name = body["name"].as_str().context("`name` is missing")?;
-                app::add_format(dir, name, (side("w")?, side("h")?), body["from"].as_str(), Author::Editor)?
+                let platforms = names(body["platforms"].as_array().map_or(&[], Vec::as_slice));
+                let size = if body["w"].is_null() && !platforms.is_empty() { None } else { Some((side("w")?, side("h")?)) };
+                app::add_format(dir, name, size, body["from"].as_str(), &platforms, Author::Editor)?
             }
             ("POST", "/api/render") => self.render(&body()?)?,
             ("GET", "/api/render") => {

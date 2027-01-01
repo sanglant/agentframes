@@ -122,6 +122,8 @@ pub struct Tone {
     pub mid: f64,
     pub presence: f64,
     pub high: f64,
+    /// 0 to 1: overtones of the bass, by which one hears it on speakers that are too small for it.
+    pub body: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low_cut: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,41 +137,42 @@ pub struct ToneParts {
     mid: f64,
     presence: f64,
     high: f64,
+    body: f64,
     low_cut: Option<f64>,
     high_cut: Option<f64>,
 }
 
-const fn tone([low, mid, presence, high]: [f64; 4], low_cut: Option<f64>, high_cut: Option<f64>) -> Tone {
-    Tone { low, mid, presence, high, low_cut, high_cut }
+const fn tone([low, mid, presence, high]: [f64; 4], body: f64, low_cut: Option<f64>, high_cut: Option<f64>) -> Tone {
+    Tone { low, mid, presence, high, body, low_cut, high_cut }
 }
 
 /// Tones by name. `none` takes the film's tone away from one sound.
 pub const TONES: [(&str, Tone, &str); 6] = [
-    ("none", tone([0.0; 4], None, None), "as it is"),
-    ("clear-voice", tone([-1.5, -1.5, 3.0, 1.5], Some(80.0), None), "speech that is easy to understand, without rumble"),
-    ("warm", tone([2.5, 0.0, -1.5, -2.0], Some(30.0), None), "fuller and softer"),
-    ("deep", tone([5.0, -1.5, 0.0, 0.5], Some(28.0), None), "more bass"),
-    ("bright", tone([-1.0, 0.0, 2.0, 4.0], None, None), "more air and detail"),
-    ("phone", tone([0.0, 4.0, 0.0, 0.0], Some(350.0), Some(3200.0)), "as through a telephone"),
+    ("none", tone([0.0; 4], 0.0, None, None), "as it is"),
+    ("clear-voice", tone([-1.0, -2.0, 4.0, 2.5], 0.0, Some(80.0), None), "speech that is easy to understand, without rumble"),
+    ("warm", tone([2.0, 0.0, -1.5, -2.0], 0.4, Some(30.0), None), "fuller and softer"),
+    ("deep", tone([2.0, -1.0, 0.0, 1.0], 0.7, Some(28.0), None), "more bass, also on a phone"),
+    ("bright", tone([-1.0, 0.0, 2.0, 4.0], 0.0, None, None), "more air and detail"),
+    ("phone", tone([0.0, 4.0, 0.0, 0.0], 0.0, Some(350.0), Some(3200.0)), "as through a telephone"),
 ];
 
 impl<'de> Loose<'de> for Tone {
     const EXPECTS: &'static str =
-        "\"none\", \"clear-voice\", \"warm\", \"deep\", \"bright\", \"phone\" or {\"low\", \"mid\", \"presence\", \"high\", \"low_cut\", \"high_cut\"}";
+        "\"none\", \"clear-voice\", \"warm\", \"deep\", \"bright\", \"phone\" or {\"low\", \"mid\", \"presence\", \"high\", \"body\", \"low_cut\", \"high_cut\"}";
 
     fn text(s: &str) -> Option<Self> {
         TONES.iter().find(|(name, ..)| *name == s).map(|(_, tone, _)| *tone)
     }
 
     fn object<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let ToneParts { low, mid, presence, high, low_cut, high_cut } = ToneParts::deserialize(d)?;
+        let ToneParts { low, mid, presence, high, body, low_cut, high_cut } = ToneParts::deserialize(d)?;
         let is_fine = [low, mid, presence, high].iter().all(|db| (-12.0..=12.0).contains(db));
         let is_cut = |cut: Option<f64>, least: f64, most: f64| cut.is_none_or(|hz| (least..=most).contains(&hz));
-        if !is_fine || !is_cut(low_cut, 10.0, 1000.0) || !is_cut(high_cut, 1000.0, 20_000.0) {
-            let limits = "low, mid, presence and high go from -12 to 12 dB, low_cut from 10 to 1000 Hz and high_cut from 1000 to 20000 Hz";
+        if !is_fine || !(0.0..=1.0).contains(&body) || !is_cut(low_cut, 10.0, 1000.0) || !is_cut(high_cut, 1000.0, 20_000.0) {
+            let limits = "low, mid, presence and high go from -12 to 12 dB, body from 0 to 1, low_cut from 10 to 1000 Hz and high_cut from 1000 to 20000 Hz";
             return Err(serde::de::Error::custom(limits));
         }
-        Ok(Tone { low, mid, presence, high, low_cut, high_cut })
+        Ok(Tone { low, mid, presence, high, body, low_cut, high_cut })
     }
 }
 
@@ -280,6 +283,49 @@ fn filters(tone: Tone) -> Vec<Filter> {
     cuts.chain(bands).chain(high).collect()
 }
 
+/// Makes overtones of the deep tones. A small speaker gives none of a tone of 60 Hz, but from 120, 180 and 240 Hz the ear makes up the
+/// one that is missing.
+struct Body {
+    amount: f64,
+    deep: [Filter; 2],
+    heard: [Filter; 3],
+    level: f64,
+    up: f64,
+    down: f64,
+}
+
+/// At their loudest the overtones lie about 6 dB below the bass that they stand for.
+const LOUD: f64 = 5.5;
+
+impl Body {
+    fn new(amount: f64) -> Body {
+        let share = |seconds: f64| 1.0 - (-1.0 / (seconds * RATE as f64)).exp();
+        let deep = [Filter::new(Kind::HighCut, 130.0, FLAT); 2];
+        let heard =
+            [Filter::new(Kind::LowCut, 160.0, FLAT), Filter::new(Kind::LowCut, 160.0, FLAT), Filter::new(Kind::HighCut, 1100.0, FLAT)];
+        Body { amount: amount * LOUD, deep, heard, level: 0.0, up: share(0.003), down: share(0.060) }
+    }
+
+    #[inline(always)]
+    fn next(&mut self, x: [f64; 2]) -> [f64; 2] {
+        // The bass is in the middle, and so is what is made of it.
+        let mut low = [(x[0] + x[1]) / 2.0; 2];
+        for filter in &mut self.deep {
+            low = filter.next(low);
+        }
+        let high = low[0].abs();
+        self.level += (high - self.level) * if high > self.level { self.up } else { self.down };
+        // Measured by its own level, a quiet bass gets the same overtones as a loud one.
+        let share = (low[0] / (self.level + 1e-6)).clamp(-1.5, 1.5);
+        let bent = (share * 2.5).clamp(-1.0, 1.0) + 0.6 * share * share;
+        let mut made = [bent * self.level; 2];
+        for filter in &mut self.heard {
+            made = filter.next(made);
+        }
+        x.map(|x| x + made[0] * self.amount)
+    }
+}
+
 /// Holds what is louder than a threshold, so that loud and quiet come closer.
 struct Press {
     threshold: f64,
@@ -336,6 +382,7 @@ impl Press {
 pub(super) struct Chain {
     channels: Channels,
     filters: Vec<Filter>,
+    body: Option<Body>,
     press: Option<Press>,
     pan: [f64; 2],
     width: f64,
@@ -350,6 +397,7 @@ impl Chain {
         Chain {
             channels: treat.channels.unwrap_or(Channels::Stereo),
             filters: filters(treat.tone.unwrap_or_default()),
+            body: treat.tone.map(|tone| tone.body).filter(|body| *body > 0.0).map(Body::new),
             press: treat.compress.filter(|amount| *amount > 0.0).map(|amount| Press::new(amount, loudness)),
             pan: [(1.0 - pan).sqrt(), (1.0 + pan).sqrt()],
             width,
@@ -370,6 +418,9 @@ impl Chain {
             };
             for filter in &mut self.filters {
                 x = filter.next(x);
+            }
+            if let Some(body) = &mut self.body {
+                x = body.next(x);
             }
             if let Some(press) = &mut self.press {
                 x = press.next(x);
@@ -499,6 +550,28 @@ mod tests {
         }
         let cut = with(Tone { low_cut: Some(100.0), high_cut: Some(4000.0), ..Tone::default() });
         assert!(change(cut, 25.0) < -20.0 && change(cut, 15000.0) < -18.0 && change(cut, 700.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn a_small_speaker_lets_one_hear_the_bass() {
+        let of = |body: f64, loud: f64| {
+            let mut sound = tone_of(60.0, 2.0, loud);
+            Chain::new(with(Tone { body, ..Tone::default() }), -20.0, 0.0).run(&mut sound);
+            // What a speaker of a phone leaves.
+            let mut small = [Filter::new(Kind::LowCut, 200.0, FLAT), Filter::new(Kind::LowCut, 200.0, FLAT)];
+            sound
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .for_each(|frame| *frame = small.iter_mut().fold(frame.map(f64::from), |x, filter| filter.next(x)).map(|s| s as f32));
+            level(&sound[RATE..], 0)
+        };
+        for loud in [0.3, 0.03] {
+            assert!(of(0.7, loud) > of(0.0, loud) + 18.0, "{} instead of {} dB", of(0.7, loud), of(0.0, loud));
+        }
+        assert!((of(0.7, 0.3) - of(0.7, 0.03) - 20.0).abs() < 1.0);
+        // High tones get nothing.
+        assert!(change(with(Tone { body: 1.0, ..Tone::default() }), 3000.0).abs() < 0.1);
     }
 
     #[test]

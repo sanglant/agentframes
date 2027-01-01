@@ -3,11 +3,11 @@
 // ---------- What is done to a sound beside its volume: tone, evenness, room and sides, heard while it is changed
 
 const TONE_NAMES = [["none", "None"], ["clear-voice", "Clear voice"], ["warm", "Warm"], ["deep", "Deep"], ["bright", "Bright"], ["phone", "Phone"]];
-/** The same numbers as `TONES` in tone.rs: low, mid, presence, high and the two cuts. */
-const TONE_VALUES = { none: [0, 0, 0, 0], "clear-voice": [-1.5, -1.5, 3, 1.5, 80], warm: [2.5, 0, -1.5, -2, 30], deep: [5, -1.5, 0, 0.5, 28], bright: [-1, 0, 2, 4], phone: [0, 4, 0, 0, 350, 3200] };
-const TONE_BANDS = [["low", "Bass", "Around 100 Hz"], ["mid", "Middle", "Around 1000 Hz"], ["presence", "Presence", "Around 3500 Hz, where speech is understood"], ["high", "Treble", "Above 8000 Hz"]];
+/** The same numbers as `TONES` in tone.rs. */
+const TONE_KEYS = ["low", "mid", "presence", "high", "body", "low_cut", "high_cut"], TONE_VALUES = { none: [0, 0, 0, 0, 0], "clear-voice": [-1, -2, 4, 2.5, 0, 80], warm: [2, 0, -1.5, -2, 0.4, 30], deep: [2, -1, 0, 1, 0.7, 28], bright: [-1, 0, 2, 4, 0], phone: [0, 4, 0, 0, 0, 350, 3200] };
+const TONE_BANDS = [["low", "Bass", "Around 100 Hz. A phone does not play it"], ["mid", "Middle", "Around 1000 Hz"], ["presence", "Presence", "Around 3500 Hz, where speech is understood"], ["high", "Treble", "Above 8000 Hz"]];
 const withoutEmpty = value => { const kept = Object.entries(value).filter(([, one]) => one != null); return kept.length ? Object.fromEntries(kept) : undefined; };
-const toneNumbers = tone => isObject(tone) ? tone : Object.fromEntries(["low", "mid", "presence", "high", "low_cut", "high_cut"].map((key, i) => [key, TONE_VALUES[tone ?? "none"]?.[i]]).filter(([, value]) => value != null));
+const toneNumbers = tone => isObject(tone) ? tone : Object.fromEntries(TONE_KEYS.map((key, i) => [key, TONE_VALUES[tone ?? "none"]?.[i]]).filter(([, value]) => value != null));
 const inDb = value => `${value > 0 ? "+" : ""}${value.toFixed(1)} dB`, inShare = value => `${Math.round(value * 100)}%`;
 
 /** A place of the film that plays over and over while its sound is worked on. */
@@ -52,6 +52,7 @@ function viewTreat(key, get, make, { kind, t, usual = {} }) {
       own && h("button", { "aria-pressed": String(!!own.isWithout), title: "The same place without any of this, as loud as with it", onclick: () => own.isWithout ? hear([], false) : hear(make(undefined), true) }, "Without"), own?.isWaiting && h("span", { class: "soft", role: "status" }, "Mixing…")),
     h("div", { key: "tones", class: "lookrow", role: "group", "aria-label": "Tone" }, tones.map(([id, label]) => h("button", { key: id || "film", "aria-pressed": String(name === id), onclick: () => put({ tone: id === "own" ? { ...numbers } : id || undefined }, "Change the tone") }, label))),
     name === "own" && TONE_BANDS.map(([band, label, title]) => slide(band, label, numbers[band], [-12, 12, 0], inDb, n => ({ tone: withoutEmpty({ ...toneNumbers(get()?.tone ?? numbers), [band]: n ?? 0 }) }), title)),
+    name === "own" && slide("body", "Bass on phones", numbers.body, [0, 1, 0], inShare, n => ({ tone: withoutEmpty({ ...toneNumbers(get()?.tone ?? numbers), body: n ?? 0 }) }), "Overtones of the bass, by which one hears it on small speakers"),
     slide("compress", "Evenness", value.compress ?? (isFilm ? undefined : usual.compress), [0, 1, 0], inShare, n => ({ compress: n }), "Loud parts get quieter and quiet ones louder"),
     !isFilm && slide("room", "Room", (value.room ?? usual.room)?.amount ?? value.room ?? usual.room, [0, 1, 0], inShare, n => ({ room: n ? { ...(isObject(get()?.room) && get().room), amount: n } : n === 0 && usual.room ? 0 : undefined }), "How much of a room is heard around it"),
     !isFilm && (isObject(value.room) || isObject(usual.room)) && slide("size", "Room size", (value.room ?? usual.room).size, [0, 1, 0.4], inShare, n => ({ room: { ...(isObject(get()?.room) ? get().room : usual.room), size: n } })),

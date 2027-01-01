@@ -17,6 +17,7 @@ use super::synth::Score;
 use super::tone::{Room, RoomParts, Tone, ToneParts, Treat, TreatParts};
 use super::variant::{check_only, Names};
 use crate::model::{self, Amount, Blend, Ease, Fill, Font, Line, Linear, MaskBy, Prop, Radial, Shadow, Stencil, Stroke};
+use crate::platform::Platform;
 use crate::{color, effects, passage, stencil};
 
 /// Changes to elements, by element id and property. The values stay JSON; `typed` has checked that each could be read.
@@ -91,6 +92,9 @@ pub struct Format {
     pub name: String,
     pub w: usize,
     pub h: usize,
+    /// The apps in which it will be seen, whose buttons and texts must not cover anything that matters.
+    #[serde(default)]
+    pub platforms: Vec<Platform>,
 }
 
 /// Seconds of a scene before and after its voice.

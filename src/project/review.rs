@@ -15,7 +15,7 @@ use super::layout::{Placed, Rect};
 use super::pace::{self, Speed};
 use super::refs::{Index, Kind as Name, Readers};
 use super::variant::{Names, Output};
-use super::{about, film, library, media, sound, subtitles, voice, Project};
+use super::{about, film, library, media, sound, standing, subtitles, voice, Project};
 use crate::color;
 use crate::model::{Fill, Prop, State, Tween};
 
@@ -43,6 +43,8 @@ fn checked(p: &Project, outputs: &[Output], is_whole: bool) -> Vec<Finding> {
             own.extend(pace(&script, &template.rules, &compiled));
             own.extend(late(&script, &compiled, output));
             own.extend(too_often(p, &script));
+            let format = script.formats.iter().find(|format| format.name == output.format);
+            own.extend(format.into_iter().flat_map(|format| standing::covered(&compiled, format, &script.scenes, &output.name)));
         }
         found.extend(own.into_iter().map(|finding| named(finding, output)));
     }

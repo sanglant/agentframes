@@ -317,7 +317,7 @@ const oneOf = (known, wanted, other) => wanted.find(name => known.includes(name)
 
 /** A box for every format; `make` gets the width and height of the film. One set of numbers if they agree. */
 function boxFor(make) {
-  const each = formats().map(name => { const out = S.film.outputs.find(out => out.format === name); return [name, make(out.w ?? 1920, out.h ?? 1080, name === output().format)]; });
+  const each = formats().map(name => { const out = S.film.outputs.find(out => out.format === name); return [name, make(out.w ?? 1920, out.h ?? 1080, name === output().format, name)]; });
   const isOne = each.every(([, box]) => same(box, each[0][1]));
   return isOne ? each[0][1] : Object.fromEntries(Object.keys(each[0][1]).map(key => [key, Object.fromEntries(each.map(([name, box]) => [name, box[key]]))]));
 }
@@ -354,7 +354,7 @@ function addCaptions() {
   const colors = colorsOf(), style = oneOf(stylesOf(), ["caption", "body"]), size = pick(S.film.template.tokens?.text?.[style]?.size) ?? 48;
   const [group, line, pill, words] = ["captions", "caption-lines", "caption-box", "caption-text"].map(freeElement);
   const element = {
-    id: group, kind: "group", ...boxFor((w, h) => ({ x: Math.round(w * 0.08), y: Math.round(h * 0.94 - size * 2.6), w: Math.round(w * 0.84), h: Math.round(size * 2.6) })), column: { align: "center", justify: "end" },
+    id: group, kind: "group", ...boxFor((w, h, isNow, format) => { const [x, y, wide, high] = freeIn(format) ?? [0.08, 0, 0.84, 0.94], tall = Math.round(size * 2.6); return { x: Math.round(w * x), y: Math.round(h * (y + high) - tall), w: Math.round(w * wide), h: tall }; }), column: { align: "center", justify: "end" },
     children: [{ id: line, kind: "captions", w: "hug", h: "hug", item: { id: pill, kind: "rect", w: "hug", h: "hug", fill: oneOf(colors.filter(name => name === "ink"), ["ink"], "#14182b"), radius: 18, row: { pad: [Math.round(size * 0.3), Math.round(size * 0.8)] },
       children: [{ id: words, kind: "text", w: "hug", field: "caption", style, color: colors.includes("paper") ? "paper" : "#ffffff" }] } }],
   };

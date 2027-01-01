@@ -24,11 +24,15 @@ agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
 agentframes import <project> <file> [--user]   copies a file into the film's assets, or into the person's library for all films
 agentframes add-language <project> <name> [--from NAME]
-agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
+agentframes add-format <project> <name> --size 1080x1920 | --platform tiktok,reels,shorts [--from NAME]
+agentframes platforms                          what the apps of each platform lay over the picture, and the box they leave free
 agentframes assets <project>                   every file the film can use, and what is written about each
 agentframes describe <project> <file> [text|-]  the description of a file; with a text, writes it
 agentframes suggest <project> <file> <why> [--scene SCENE] [--at SECONDS] [--role effect|music]
 agentframes settle <project> <id> add|dismiss|wait                    decides about a suggestion, when the person says so
+agentframes styles                            the person's styles: how a film can look and sound
+agentframes apply-style <project> <name>      gives the film a style in one change
+agentframes save-style <project> <name> [--about TEXT] [--output NAME] [--replace]
 agentframes listen <project> <file>           silence, main part, speech and beat of a sound
 agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]  a frame of a video, or a part of it, with a scale, and its faces
 agentframes tighten <project> <scene> <clip> [--pause 0.5]            cuts pauses out of a clip
@@ -134,6 +138,8 @@ template.json:
 ### Variants
 
 Any value may differ by variant. Write an object whose keys are variant names: `"title": {"en": "Hello", "pl": "Cześć"}`, `"x": {"wide": 160, "tall": 80}`. Keys can be joined with `+` (`"pl+tall"`), and `"*"` stands for all others. The entry that names more dimensions wins. Every output needs a match, or the finding is `no-value`; two equally good matches are `ambiguous-value`.
+
+A format can name the apps in which it will be seen: `{"name": "tall", "w": 1080, "h": 1920, "platforms": ["tiktok", "reels", "shorts"]}`. Their buttons and captions lie over the film, so `check` tells what would be covered (`under-interface`), and `platforms` tells the box that stays free: for these three together x 65 to 880 and y 270 to 1500. To change them later set the whole list `script/formats`. `tiktok-ad`, `reels-ad` and `shorts-ad` are for advertisements, which more is laid over. `add-format` with `platforms` makes such a format and puts everything into that box but what fills the picture. Captions belong at its lower edge, such as `"y": {"wide": 880, "tall": 1380}`.
 
 `add-language` and `add-format` do this for a whole film in one change: they add the outputs, copy the texts that differ by language, plan the voices, and give every element a first place in the new format. Then translate, look at `frame`, and correct what does not fit.
 
@@ -322,14 +328,14 @@ For a morph give an element the same id in both scenes, also in different layout
 
 | Property | Meaning |
 |---|---|
-| `tone` | A light equalizer: `none`, `clear-voice`, `warm`, `deep`, `bright`, `phone`, or `{"low": 3, "mid": -2, "presence": 1, "high": 1, "low_cut": 30, "high_cut": 16000}` with -12 to 12 dB around 100, 1000, 3500 and above 8000 Hz. What lies below `low_cut` and above `high_cut` goes |
+| `tone` | A light equalizer: `none`, `clear-voice`, `warm`, `deep`, `bright`, `phone`, or `{"low": 3, "mid": -2, "presence": 1, "high": 1, "body": 0.7, "low_cut": 30, "high_cut": 16000}` with -12 to 12 dB around 100, 1000, 3500 and above 8000 Hz. `body`, 0 to 1, makes overtones of the bass: a phone plays nothing below about 300 Hz, so there `low` alone is lost and only takes loudness away, while `body` lets one hear the bass. What lies below `low_cut` and above `high_cut` goes |
 | `compress` | 0 to 1: loud parts get quieter and quiet ones louder. 0.3 helps most speech |
 | `room` | How much of a room is heard around it, 0 to 1, or `{"size": 0.4, "amount": 0.15}`. Little goes a long way: 0.1 to 0.2 |
 | `width`, `pan` | 0 is the same on both sides, 1 as recorded, up to 2; from -1, left, to 1, right |
 | `channels` | `stereo`, `left` or `right` (only that side, on both: for a microphone on one side), `swap`, `mono` |
 | `under_tone` | Only for music: dB by which just the tones of speech go down while someone speaks, such as -8. The music keeps its bass, so `under` can be smaller |
 
-`sound` of the script has the usual values for a whole film: `{"speech": {"tone": "clear-voice", "compress": 0.3}, "music": {"under_tone": -8}, "under": -5}`. `speech` is for voices and for clips whose sound is `speech`, `under` for all music. What a sound says itself counts more; `"tone": "none"` and `"compress": 0` take the usual ones away. `master` takes `tone` and `compress` for everything together, and the film still has its loudness.
+`sound` of the script has the usual values for a whole film: `{"speech": {"tone": "clear-voice", "compress": 0.3}, "music": {"tone": "deep", "under_tone": -8}, "under": -5}`. `speech` is for voices and for clips whose sound is `speech`, `under` for all music. What a sound says itself counts more; `"tone": "none"` and `"compress": 0` take the usual ones away. `master` takes `tone` and `compress` for everything together, and the film still has its loudness.
 
 A treated sound is brought to the same loudness as before, so more bass does not make it louder but fuller. You cannot hear what you wrote: say what you changed, and let the person judge with the button Listen.
 
@@ -391,6 +397,10 @@ Someone is speaking.
 - **Whenever you plan or change scenes, read the descriptions and look for what fits.** In a film that is the person's work, leave it with `suggest`, with the reason in a sentence: they see it at its scene in the script, listen to it, and add or dismiss it. If they asked you for a whole draft, put it into the film yourself and say in a note for the scene what was your idea.
 - `notes` also answers with all `suggestions` and what became of them. Do not suggest again what was dismissed. `settle` only when the person tells you to.
 - `describe` writes a description. Listen to or look at the file first, and never claim what you did not hear or see. Change the library only when the person asks for it, and with the tools of the MCP server if your own commands may not write there.
+
+## Styles
+
+The person can keep how a film looks and sounds as a style and use it in others: `styles` lists them with what each is for. When you begin a film, look there first, and ask which one they want if several fit. `apply-style` copies its colours, fonts, text styles, presets, `rules`, `look`, `sound` and `master` into the film. What has the same name is replaced, the rest of the film stays; then look at every scene, because other colours and sizes may not fit. The film does not follow the style later. Save one only if the person asks.
 
 ## Notes
 
@@ -543,6 +553,8 @@ Errors of `edit`: `conflict`, `invalid` (with findings), `in_use`, `unknown_base
 | `scene-too-short`, `film-empty` | Give the scene a length, the film a scene |
 | `unsupported` | Not possible yet: the message says what to use instead |
 | `text-overflow` | Warning: shorten the text or give it more room |
+| `under-interface` | Warning: an app of the format's `platforms` shows its buttons or texts over it. Move it into the box that the fix names |
+| `platform-shape` | Warning: these apps show 1080x1920, and this format has another shape |
 | `off-picture` | Warning: move the element into the picture |
 | `low-contrast` | Warning: change the colour of the text or of what is below |
 | `field-missing` | Warning: the layout shows a field that the scene does not give; add it, or `""` to leave it out |

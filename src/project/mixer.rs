@@ -37,7 +37,7 @@ const CROSSFADE: f64 = 1.5;
 /// Quieter than this counts as silence at the ends of a loop: -50 dB.
 const SILENCE: f32 = 0.003_162;
 /// Raise it when the same treatment would sound different.
-const TREATED: u32 = 1;
+const TREATED: u32 = 2;
 /// Frames that are treated in one go, several of them at the same time: whole steps of the meter.
 const PART: usize = 60 * RATE;
 /// Frames up to which somebody who waits gets a sound treated as a whole.

@@ -14,6 +14,7 @@ Scope: How a sound is treated beside its volume, where in the mix that happens, 
 - What the master does comes last in `sum`, before anything is measured, or the film would miss its `lufs`. Its compressor counts from the level of speech, which is known beforehand.
 - `compress` counts from the loudness of the sound after its tone, and brings it back to that loudness. So the same number does the same to a quiet and to a loud file.
 - Where a loop turns is taken from the untreated file: a tail or a filter would move it.
+- `deep` and `warm` have `body`, overtones of the bass. People watch on phones, whose speakers play nothing below about 300 Hz: more `low` alone made music 4 dB quieter there, because the loudness counts what nobody hears. Judge a change of a tone with everything below 400 Hz cut off, too.
 - The mix stays at 16 bits. Measured with ffmpeg 6.1.1, their error is at -96 dB and that of AAC at -67 dB with 320 kbit/s, so 24 bits would change nothing in the film.
 - Effects get no other fade in by themselves, because that would change films that exist. Whatever adds an effect writes `"fade_in": 0`.
 - New films have values in `sound` (the starter); without that key a film sounds as before, sample by sample.

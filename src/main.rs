@@ -20,11 +20,15 @@ agentframes edit <project> <ops.json|-> --base REVISION
 agentframes check <project> [--output NAME]
 agentframes import <project> <file> [--user]   into the film's assets, or into your library for all films
 agentframes add-language <project> <name> [--from NAME]
-agentframes add-format <project> <name> --size 1080x1920 [--from NAME]
+agentframes add-format <project> <name> --size 1080x1920 | --platform tiktok,reels,shorts [--from NAME]
+agentframes platforms                        what the apps of each platform lay over the picture
 agentframes assets <project>
 agentframes describe <project> <file> [text|-]
 agentframes suggest <project> <file> <why> [--scene SCENE] [--at SECONDS] [--role effect|music]
 agentframes settle <project> <id> add|dismiss|wait
+agentframes styles                           your styles: how a film can look and sound
+agentframes apply-style <project> <name>
+agentframes save-style <project> <name> [--about TEXT] [--output NAME] [--replace]
 agentframes listen <project> <file>
 agentframes look <project> <file> [--at SECONDS] [--area x,y,w,h] [-o FILE.jpg]
 agentframes tighten <project> <scene> <clip> [--pause 0.5]
@@ -64,6 +68,9 @@ const COMMANDS: &[&str] = &[
     "describe",
     "suggest",
     "settle",
+    "styles",
+    "apply-style",
+    "save-style",
     "listen",
     "look",
     "tighten",
@@ -71,6 +78,7 @@ const COMMANDS: &[&str] = &[
     "velocity",
     "speech",
     "effects",
+    "platforms",
     "transcribe",
     "timeline",
     "frame",
@@ -90,7 +98,7 @@ const COMMANDS: &[&str] = &[
 const INSTALL: &str = if cfg!(windows) { "winget install Gyan.FFmpeg` and then a new terminal" } else { "sudo apt install ffmpeg`" };
 
 /// Options without a value.
-const FLAGS: &[&str] = &["--wait", "--open", "--user"];
+const FLAGS: &[&str] = &["--wait", "--open", "--user", "--replace"];
 
 /// Used wrongly, as opposed to refused.
 #[derive(Debug)]
@@ -192,7 +200,7 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "render" => &["--output", "-o", "--name", "--fps", "--scale", "--encoder", "--jobs", "--threads", "--chunk", "--cache"],
         "history" => &["--since", "--undo", "--show"],
         "add-language" => &["--from"],
-        "add-format" => &["--from", "--size"],
+        "add-format" => &["--from", "--size", "--platform"],
         "notes" => &["--wait", "--seconds"],
         "note" => &["--scene", "--element", "--clip", "--at", "--to", "--remove"],
         "answer" => &["--open"],
@@ -204,7 +212,9 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "transcribe" => &["--scene", "--language", "--with"],
         "import" => &["--user"],
         "suggest" => &["--scene", "--at", "--role"],
-        "new" | "get" | "assets" | "describe" | "settle" | "listen" | "speech" | "effects" | "mcp" | "schema" | "measure" => &[],
+        "save-style" => &["--about", "--output", "--replace"],
+        "new" | "get" | "assets" | "describe" | "settle" | "platforms" | "styles" | "apply-style" | "listen" | "speech" | "effects"
+        | "mcp" | "schema" | "measure" => &[],
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(true);
@@ -242,6 +252,26 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
             }
             return Ok(true);
         }
+        "styles" => {
+            args.only(0)?;
+            let told = app::styles();
+            if args.json {
+                println!("{told:#}");
+            } else {
+                styles(&told);
+            }
+            return Ok(true);
+        }
+        "platforms" => {
+            args.only(0)?;
+            let told = app::platforms();
+            if args.json {
+                println!("{told:#}");
+            } else {
+                platforms(&told);
+            }
+            return Ok(true);
+        }
         "mcp" => {
             args.only(1)?;
             // An agent that works in the folder of a film means that one.
@@ -253,7 +283,8 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
     let dir = Path::new(args.nth(0, "the project folder")?);
     let output = args.get("--output");
     args.only(match command {
-        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" => 2,
+        "get" | "edit" | "import" | "add-language" | "add-format" | "listen" | "look" | "beats" | "transcribe" | "note" | "apply-style"
+        | "save-style" => 2,
         "describe" | "suggest" | "settle" | "tighten" | "answer" | "velocity" => 3,
         _ => 1,
     })?;
@@ -267,6 +298,11 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         "check" => app::check(dir, output)?,
         "import" => app::import(dir, Path::new(args.nth(1, "the file")?), args.get("--user").is_some())?,
         "assets" => app::assets(dir)?,
+        "apply-style" => app::apply_style(dir, args.nth(1, "the name of the style")?, Author::Agent)?,
+        "save-style" => {
+            let name = args.nth(1, "the name of the style")?;
+            app::save_style(dir, name, output, args.get("--about"), args.get("--replace").is_some())?
+        }
         "describe" => {
             let text = match args.plain.get(2).map(String::as_str) {
                 Some("-") => {
@@ -320,11 +356,13 @@ fn run(command: &str, rest: impl Iterator<Item = String>) -> Result<bool> {
         }
         "add-language" => app::add_language(dir, args.nth(1, "the name of the language")?, args.get("--from"), Author::Agent)?,
         "add-format" => {
-            let size = args.get("--size").and_then(|size| size.split_once('x'));
-            let Some((Ok(w), Ok(h))) = size.map(|(w, h)| (w.parse(), h.parse())) else {
+            let platforms: Vec<String> =
+                args.get("--platform").into_iter().flat_map(|all| all.split(',')).map(|one| one.trim().into()).collect();
+            let size = args.get("--size").map(|size| size.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+            if size == Some(None) || size.is_none() && platforms.is_empty() {
                 return usage("--size needs a size such as 1080x1920");
-            };
-            app::add_format(dir, args.nth(1, "the name of the format")?, (w, h), args.get("--from"), Author::Agent)?
+            }
+            app::add_format(dir, args.nth(1, "the name of the format")?, size.flatten(), args.get("--from"), &platforms, Author::Agent)?
         }
         "timeline" => app::timeline(dir, output)?,
         "frame" => {
@@ -440,6 +478,7 @@ fn show(command: &str, told: &Value) {
         "edit" | "add-language" | "add-format" => println!("revision {}", word(&told["revision"])),
         "import" => println!("{}", word(&told["src"])),
         "describe" => println!("{}", told["text"].as_str().unwrap_or("there is no description yet").trim_end()),
+        "save-style" => println!("the style {} is in your library", word(&told["name"])),
         "suggest" => println!("{} is {}", word(&told["id"]), word(&told["state"])),
         "notes" if told["waiting"] == true => println!("nothing was sent yet"),
         "notes" => print!("{}", agents::request(told, false)),
@@ -520,6 +559,33 @@ fn effects(told: &Value) {
     let blends: Vec<String> = told["blends"].as_array().into_iter().flatten().map(|blend| word(&blend["name"])).collect();
     if !blends.is_empty() {
         println!("BLEND\n  {}", blends.join(", "));
+    }
+}
+
+fn styles(told: &Value) {
+    let word = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    for style in told["styles"].as_array().into_iter().flatten() {
+        let about = if style["trouble"].is_string() { &style["trouble"] } else { &style["about"] };
+        let colors: Vec<String> =
+            style["colors"].as_object().into_iter().flatten().map(|(name, color)| format!("{name} {}", word(color))).collect();
+        println!("{}: {}\n    {}", word(&style["name"]), word(about), colors.join(", "));
+    }
+    println!("They lie in {}", word(&told["folder"]));
+}
+
+fn platforms(told: &Value) {
+    let size = [&told["size"][0], &told["size"][1]].map(|side| side.as_f64().unwrap_or_default());
+    let pixels = |area: &Value| [0, 1, 2, 3].map(|i| (area[i].as_f64().unwrap_or_default() * size[i % 2]).round());
+    println!("In pixels of {}x{}", size[0], size[1]);
+    for one in told["platforms"].as_array().into_iter().flatten() {
+        let word = |key: &str| one[key].as_str().unwrap_or_default();
+        let [x, y, w, h] = pixels(&one["free"]);
+        println!("{:<10} {}: free is x {x} to {}, y {y} to {}", word("key"), word("name"), x + w, y + h);
+        for zone in one["zones"].as_array().into_iter().flatten().filter(|zone| zone["what"] != "edge") {
+            let [x, y, w, h] = pixels(&zone["box"]);
+            println!("    {:<8} x {x} to {}, y {y} to {}", zone["what"].as_str().unwrap_or_default(), x + w, y + h);
+        }
+        println!("    {}", word("source"));
     }
 }
 

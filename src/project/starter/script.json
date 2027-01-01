@@ -3,7 +3,7 @@
   "languages": ["en"],
   "formats": [{ "name": "wide", "w": 1920, "h": 1080 }],
   "outputs": ["en-wide"],
-  "sound": { "speech": { "tone": "clear-voice", "compress": 0.3 }, "music": { "under_tone": -8 }, "under": -5 },
+  "sound": { "speech": { "tone": "clear-voice", "compress": 0.3 }, "music": { "tone": "deep", "under_tone": -8 }, "under": -5 },
   "scenes": [
     {
       "id": "opening",

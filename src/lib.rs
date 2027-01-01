@@ -11,6 +11,7 @@ pub mod model;
 mod outline;
 pub mod passage;
 pub mod plane;
+pub mod platform;
 pub mod project;
 pub mod render;
 pub mod server;

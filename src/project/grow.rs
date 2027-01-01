@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 use super::ops::{diff, Op};
 use super::variant::{self, Level, Names};
 use super::Project;
+use crate::platform::{self, Platform};
 
 /// The operations that add a language. Texts that differ by language start as copies of `from`, or of the first language, and
 /// a voice starts as a plan of the same text: nobody has spoken it in the new language.
@@ -56,18 +57,29 @@ fn planned(voice: &Value) -> Value {
 
 /// The operations that add a format of this size. Everything placed for `from`, or for the first format, gets a first place in
 /// the new one: what filled the width still does, pictures keep their shape, small things keep their size.
-pub fn format(p: &Project, name: &str, (w, h): (usize, usize), from: Option<&str>) -> Result<Vec<Op>> {
+///
+/// For `platforms` everything but what fills the picture goes into the part that their apps leave free.
+pub fn format(p: &Project, name: &str, (w, h): (usize, usize), from: Option<&str>, platforms: &[Platform]) -> Result<Vec<Op>> {
     let names = Names::of(&p.script)?;
     let from = known(&names.formats, from, "format")?;
     let size = |format: &Value| Some((format["w"].as_f64()?, format["h"].as_f64()?));
     let old = p.script["formats"].as_array().into_iter().flatten().find(|format| format["name"] == from.as_str());
     let old = old.and_then(size).with_context(|| format!("the format \"{from}\" has no size"))?;
     let mut new = p.clone();
-    push(&mut new.script, "formats", json!({ "name": name, "w": w, "h": h }))?;
+    let mut added = json!({ "name": name, "w": w, "h": h });
+    if !platforms.is_empty() {
+        ensure!(platform::fits((w, h)), "{w}x{h} is not upright 9:16, as these platforms show it; use 1080x1920");
+        added["platforms"] = json!(platforms);
+    }
+    push(&mut new.script, "formats", added)?;
     outputs(&mut new.script, p, |output| (output.format == from).then(|| rename(&output.name, &from, name)))?;
     Names::of(&new.script)?;
 
-    let frame = Frame { names: &names, from: &from, name, old, new: (w as f64, h as f64) };
+    let free = (!platforms.is_empty()).then(|| {
+        let [x, y, wide, high] = platform::free(platforms);
+        [x * w as f64, y * h as f64, wide * w as f64, high * h as f64]
+    });
+    let frame = Frame { names: &names, from: &from, name, old, new: (w as f64, h as f64), free };
     for layout in new.template["layouts"].as_object_mut().into_iter().flat_map(|layouts| layouts.values_mut()) {
         if let Some(formats) = layout["formats"].as_array_mut().filter(|formats| formats.iter().any(|format| *format == from.as_str())) {
             formats.push(json!(name));
@@ -165,6 +177,8 @@ struct Frame<'a> {
     name: &'a str,
     old: (f64, f64),
     new: (f64, f64),
+    /// The part of the picture into which goes what does not fill it.
+    free: Option<[f64; 4]>,
 }
 
 impl Frame<'_> {
@@ -187,6 +201,18 @@ impl Frame<'_> {
             return;
         }
         let [x, y, w, h] = ["x", "y", "w", "h"].map(|key| self.number(element, key));
+        if let Some([left, top, wide, high]) = self.free {
+            // What fills the picture is a background, and so is a recording that is as wide as it.
+            let fills = |side: Option<f64>, old: f64| side.is_none_or(|side| side >= old * 0.95);
+            let kind = element["kind"].as_str().unwrap_or_default();
+            let is_ground = kind != "text" && fills(w, self.old.0) && fills(h, self.old.1);
+            let inside = Frame { new: if is_ground { self.new } else { (wide, high) }, free: None, ..*self };
+            return inside.put(element, [x, y, w, h], if is_ground { (0.0, 0.0) } else { (left, top) });
+        }
+        self.put(element, [x, y, w, h], (0.0, 0.0));
+    }
+
+    fn put(&self, element: &mut Value, [x, y, w, h]: [Option<f64>; 4], corner: (f64, f64)) {
         let (mut left, mut wide) = along(x, w, self.old.0, self.new.0);
         let (mut top, mut high) = along(y, h, self.old.1, self.new.1);
         let kind = element["kind"].as_str().unwrap_or_default().to_string();
@@ -201,6 +227,7 @@ impl Frame<'_> {
             (wide, high) = (Some(w * share), Some(h * share));
             (left, top) = (fits(x, w, self.old.0, self.new.0), fits(y, h, self.old.1, self.new.1));
         }
+        (left, top) = (left.map(|left| left + corner.0), top.map(|top| top + corner.1));
         for (key, old, new) in [("x", x, left), ("y", y, top), ("w", w, wide), ("h", h, high)] {
             if let (Some(old), Some(new)) = (old, new) {
                 if (old - new).abs() >= 0.5 {

@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::agents;
 use crate::app;
+use crate::platform;
 use crate::project::film::Export;
 use crate::project::history::Author;
 use crate::project::notes::{self, By};
@@ -231,7 +232,7 @@ fn tools(has_project: bool) -> Vec<Value> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str], is_read_only: bool| {
         let mut properties = properties;
         let mut required: Vec<&str> = required.to_vec();
-        if !["guide", "effects"].contains(&name) {
+        if !["guide", "effects", "platforms", "styles"].contains(&name) {
             properties["project"] = folder.clone();
             if !has_project || name == "new" {
                 required.push("project");
@@ -292,8 +293,10 @@ fn tools(has_project: bool) -> Vec<Value> {
             "add_format",
             "Adds a format such as 1080x1920 with its outputs and a first arrangement of every element, in one change. Look at `frame` for the new output and correct what does not fit.",
             json!({ "name": { "type": "string", "description": "Such as tall" }, "w": { "type": "integer" }, "h": { "type": "integer" },
-                "from": { "type": "string", "description": "Format to start from; the first one without it" } }),
-            &["name", "w", "h"],
+                "from": { "type": "string", "description": "Format to start from; the first one without it" },
+                "platforms": { "type": "array", "items": { "type": "string", "enum": platform::PLATFORMS.map(|about| about.key) },
+                    "description": "The apps it is for. It is 1080x1920 then, without `w` and `h`, and what matters goes where their buttons and texts do not cover it. `-ad` is for advertisements, which more is laid over" } }),
+            &["name"],
             false,
         ),
         tool(
@@ -438,6 +441,29 @@ fn tools(has_project: bool) -> Vec<Value> {
             true,
         ),
         tool(
+            "platforms",
+            "The apps that a format can be checked for, with the parts of the picture that each covers and the box it leaves free, in shares.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool("styles", "The person's styles: how a film can look and sound, each with its colours and fonts.", json!({}), &[], true),
+        tool(
+            "apply_style",
+            "Gives the film a style in one change: colours, fonts, text styles, motions, look and sound. What has the same name is replaced, the rest stays. Look at `frame` afterwards.",
+            json!({ "name": { "type": "string", "description": "As `styles` names it" } }),
+            &["name"],
+            false,
+        ),
+        tool(
+            "save_style",
+            "Keeps how this film looks and sounds in the person's library, for their other films. Only if they ask for it.",
+            json!({ "name": { "type": "string" }, "about": { "type": "string", "description": "What it is like and for what films, in a sentence" }, "output": output,
+                "replace": { "type": "boolean", "description": "In place of the style of this name" } }),
+            &["name"],
+            false,
+        ),
+        tool(
             "open",
             "Opens the film in the editor for the person, who can change it there and write notes to you, and answers with its address. The editor ends with this server.",
             json!({}),
@@ -485,6 +511,8 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
     match name {
         "guide" => return Ok(vec![text(&json!(app::guide()))]),
         "effects" => return Ok(vec![text(&app::effects(word("word")))]),
+        "platforms" => return Ok(vec![text(&app::platforms())]),
+        "styles" => return Ok(vec![text(&app::styles())]),
         _ => {}
     }
     let dir = folder(project, arguments)?;
@@ -496,6 +524,10 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "check" => app::check(&dir, output)?,
         "import" => app::import(&dir, &system::given(word("file").context("`file` is missing")?), arguments["user"] == true)?,
         "assets" => app::assets(&dir)?,
+        "apply_style" => app::apply_style(&dir, word("name").context("`name` is missing")?, Author::Agent)?,
+        "save_style" => {
+            app::save_style(&dir, word("name").context("`name` is missing")?, output, word("about"), arguments["replace"] == true)?
+        }
         "describe" => app::describe(&dir, word("file").context("`file` is missing")?, word("text"))?,
         "suggest" => app::suggest(&dir, arguments)?,
         "settle_suggestion" => {
@@ -505,7 +537,9 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         "add_language" => app::add_language(&dir, word("name").context("`name` is missing")?, word("from"), Author::Agent)?,
         "add_format" => {
             let side = |key: &str| arguments[key].as_u64().map(|n| n as usize).with_context(|| format!("`{key}` is missing"));
-            app::add_format(&dir, word("name").context("`name` is missing")?, (side("w")?, side("h")?), word("from"), Author::Agent)?
+            let platforms = listed(&arguments["platforms"]);
+            let size = if arguments["w"].is_null() && !platforms.is_empty() { None } else { Some((side("w")?, side("h")?)) };
+            app::add_format(&dir, word("name").context("`name` is missing")?, size, word("from"), &platforms, Author::Agent)?
         }
         "listen" => app::listen(&dir, word("file").context("`file` is missing")?)?,
         "look" => {
@@ -560,6 +594,10 @@ fn call(project: Option<&Path>, name: &str, arguments: &Value) -> Result<Vec<Val
         _ => unreachable!("every tool is handled"),
     };
     Ok(vec![text(&told)])
+}
+
+fn listed(value: &Value) -> Vec<String> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()
 }
 
 fn base64(bytes: &[u8]) -> String {

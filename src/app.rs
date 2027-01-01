@@ -10,10 +10,10 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
 use skia_safe::{Matrix, Rect};
 
-use crate::draw::turned;
-use crate::model::{Again, Blend, Ease, Node, Shape, Turn, Tween};
+use crate::model::{Again, Blend, Ease, Turn, Tween};
+use crate::platform::{self, Platform};
 use crate::project::check::{Finding, Severity};
-use crate::project::compile::{Moves, Staggered};
+use crate::project::compile::Staggered;
 use crate::project::files;
 use crate::project::film::{self, Export, Refused, JOST};
 use crate::project::format::{Element, Field, Kind, Length, Role, Target, TrackAt, TransitionKind};
@@ -24,8 +24,9 @@ use crate::project::notes::{self, By, Desk, Letter, Listener, Note, Reply, Spot,
 use crate::project::ops::{apply, Op};
 use crate::project::pace::{self, Speed};
 use crate::project::speech::{self, Program};
+use crate::project::standing::{self, laid, Laid};
 use crate::project::variant::{self, Output};
-use crate::project::{cutting, library, listen, review, sound, subtitles, Project};
+use crate::project::{cutting, library, listen, review, sound, styles, subtitles, Project};
 use crate::stencil;
 use crate::system;
 use crate::video;
@@ -506,8 +507,24 @@ pub fn add_language(dir: &Path, name: &str, from: Option<&str>, author: Author) 
 }
 
 /// Adds a format with its outputs and a first arrangement of everything, to be corrected.
-pub fn add_format(dir: &Path, name: &str, size: (usize, usize), from: Option<&str>, author: Author) -> Result<Value> {
-    grown(dir, author, |p| grow::format(p, name, size, from))
+pub fn add_format(
+    dir: &Path,
+    name: &str,
+    size: Option<(usize, usize)>,
+    from: Option<&str>,
+    platforms: &[String],
+    author: Author,
+) -> Result<Value> {
+    let known = || platform::PLATFORMS.iter().map(|about| about.key).collect::<Vec<_>>().join(", ");
+    let named = |key: &String| Platform::named(key).with_context(|| format!("there is no platform \"{key}\"; there are: {}", known()));
+    let platforms = platforms.iter().map(named).collect::<Result<Vec<_>>>()?;
+    let size = size.or((!platforms.is_empty()).then_some(platform::SIZE)).context("the format needs a size such as 1080x1920")?;
+    grown(dir, author, |p| grow::format(p, name, size, from, &platforms))
+}
+
+/// The apps for which a film can be checked, and what each lays over the picture.
+pub fn platforms() -> Value {
+    platform::told()
 }
 
 fn grown(dir: &Path, author: Author, ops: impl Fn(&Project) -> Result<Vec<Op>>) -> Result<Value> {
@@ -956,7 +973,7 @@ pub fn import(dir: &Path, file: &Path, is_user: bool) -> Result<Value> {
 /// Like `import`, for content that comes from elsewhere.
 pub fn receive(dir: &Path, name: &str, content: impl std::io::Read, is_user: bool) -> Result<Value> {
     Store::open(dir)?;
-    Ok(json!(files::import(dir, name, content, is_user)?))
+    Ok(json!(files::import(dir, name, content, is_user.then_some(""))?))
 }
 
 /// What the film can use, from its own folder and from the library.
@@ -982,6 +999,34 @@ pub fn show_library() -> Result<Value> {
     std::fs::create_dir_all(&folder).with_context(|| folder.display().to_string())?;
     system::show(folder.as_os_str()).with_context(|| folder.display().to_string())?;
     Ok(json!({ "folder": folder }))
+}
+
+// ---------- Styles
+
+pub fn styles() -> Value {
+    json!({ "styles": styles::list(), "folder": styles::folder() })
+}
+
+/// Keeps how an output of the film looks and sounds as a style for other films.
+pub fn save_style(dir: &Path, name: &str, output: Option<&str>, about: Option<&str>, may_replace: bool) -> Result<Value> {
+    let p = open(dir)?;
+    let output = film::output(&p, output)?;
+    styles::save(&p, &output, name.trim(), about, may_replace)?;
+    Ok(json!({ "name": name.trim(), "output": output.name, "styles": styles::list() }))
+}
+
+/// Gives the film a style, as one change.
+pub fn apply_style(dir: &Path, name: &str, author: Author) -> Result<Value> {
+    grown(dir, author, |p| {
+        let ops = styles::ops(p, name, false)?;
+        ensure!(!ops.is_empty(), "the film has the style \"{name}\" already");
+        Ok(ops)
+    })
+}
+
+/// The operations of a style, to see and hear the film with it before anything is changed.
+pub fn try_style(dir: &Path, name: &str) -> Result<Value> {
+    Ok(json!({ "ops": styles::ops(&open(dir)?, name, true)? }))
 }
 
 // ---------- Suggestions: files that an agent thinks would fit
@@ -1223,30 +1268,6 @@ pub fn font(dir: &Path, name: &str) -> Result<Vec<u8>> {
     std::fs::read(library::path(&p.dir, src)?).with_context(|| src.to_string())
 }
 
-/// An element of a scene or of the film, with its place among the others and its moves.
-struct Laid<'a> {
-    placed: &'a Placed,
-    moves: &'a Moves,
-    /// Position of the element around it in the same list.
-    parent: Option<usize>,
-}
-
-/// The elements in the order in which the painter met them: each before those inside it.
-fn laid<'a>(placed: &'a [Placed], moves: &'a [Moves]) -> Vec<Laid<'a>> {
-    fn add<'a>(placed: &'a [Placed], moves: &'a [Moves], parent: Option<usize>, all: &mut Vec<Laid<'a>>) {
-        for element in placed {
-            let i = all.len();
-            // One that shows nothing has no moves of its own, and nothing inside.
-            let Some(own) = moves.get(i) else { return };
-            all.push(Laid { placed: element, moves: own, parent });
-            add(&element.children, moves, Some(i), all);
-        }
-    }
-    let mut all = Vec::new();
-    add(placed, moves, None, &mut all);
-    all
-}
-
 /// Ids of the elements that a list of elements has, at any depth.
 fn ids<'a>(elements: impl Iterator<Item = &'a Element>) -> BTreeSet<&'a str> {
     let mut found = BTreeSet::new();
@@ -1446,29 +1467,22 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
     let (time, scene) = (&compiled.scenes[i], &script.scenes[i]);
     let t = n.saturating_sub(time.first).min(time.frames - 1) as f64 / fps;
     let own = ids(scene.elements.iter().map(|extra| &extra.element));
-    let middle = (compiled.film.width as f32 / 2.0, compiled.film.height as f32 / 2.0);
-    let camera = compiled.cameras.get(i).into_iter().flatten().fold(Matrix::default(), |outer, own| {
-        let node = Node { base: own.base, tweens: own.tweens.clone(), ..bare() };
-        Matrix::concat(&outer, &turned(middle, &node.at(t)))
-    });
+    let moves = compiled.cameras.get(i).map_or(&[][..], Vec::as_slice);
+    let camera = standing::camera_at(moves, (compiled.film.width, compiled.film.height), t);
     let mut all = Vec::new();
     for (placed, moves, is_film) in [(&compiled.placed[i], &compiled.moves[i][0], false), (&compiled.over[i], &compiled.moves[i][1], true)]
     {
         let before = all.len();
         let laid = laid(placed, moves);
         let mut around: Vec<(Matrix, bool)> = Vec::new();
-        for Laid { placed, moves, parent } in &laid {
-            let (element, r) = (&placed.element, placed.rect);
-            let state = {
-                let node = Node { base: moves.state, tweens: moves.tweens.clone(), ..bare() };
-                node.at(t)
-            };
-            let origin = element.origin.unwrap_or((r.w / 2.0, r.h / 2.0));
+        for one in &laid {
+            let Laid { placed, moves, parent } = one;
+            let (element, r, state) = (&placed.element, placed.rect, one.state(t));
             let (outer, is_seen) = parent.map_or_else(
                 || (if is_film || review::shows_captions(placed) { Matrix::default() } else { camera }, true),
                 |parent| around[parent],
             );
-            let m = Matrix::concat(&outer, &turned((r.x + origin.0, r.y + origin.1), &state));
+            let m = Matrix::concat(&outer, &one.turned(&state));
             let shows = t >= moves.window.0 - 1e-6 && t < moves.window.1 - 1e-6 && placed.item.is_none_or(|(from, to)| t >= from && t < to);
             // What is pinned is not where it stands itself.
             let is_seen = is_seen && shows && state.opacity > 0.0 && element.pin.is_none();
@@ -1495,10 +1509,6 @@ fn placed_at(p: &Project, output: Option<&str>, seconds: f64) -> Result<Value> {
     // Leads from the scene to the picture, where its own camera has gone closer.
     let camera = [camera.scale_x(), camera.skew_y(), camera.skew_x(), camera.scale_y(), camera.translate_x(), camera.translate_y()];
     Ok(library::told(json!({ "revision": p.revision(), "scene": scene.id, "fields": fields, "camera": camera, "elements": all })))
-}
-
-fn bare() -> Node {
-    Node::new(Shape::Group { children: Vec::new() }, [0.0; 4])
 }
 
 /// A small picture of a file of the project, or how loud it is over its length.
