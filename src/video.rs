@@ -268,15 +268,26 @@ fn start_raw(src: &Path, raw: &Raw, first: usize, frames: Option<usize>, fps: f6
     std::thread::spawn(move || {
         // All of it is read, or ffmpeg would wait, but a few lines tell enough.
         for line in BufReader::new(says).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line);
+            if is_of_output(&line) {
+                continue;
+            }
             let mut all = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let said = all.entry(src.clone()).or_default();
             if said.len() < 10_000 {
-                *said += String::from_utf8_lossy(&line).trim_end();
+                *said += line.trim_end();
                 said.push('\n');
             }
         }
     });
     Ok((child, pipe))
+}
+
+/// Whether ffmpeg complains about where it writes to and not about the file it reads. A reader that has all the frames it wants closes
+/// the pipe, and on Windows ffmpeg can still say so before it is ended.
+fn is_of_output(line: &str) -> bool {
+    let of_old_versions = ["av_interleaved_write_frame()", "pipe:", "Conversion failed!", "Error writing trailer", "Error closing file"];
+    ["[vost#", "[out#"].iter().any(|start| line.starts_with(start)) || of_old_versions.iter().any(|part| line.contains(part))
 }
 
 /// Why there is no frame where one should be.
@@ -648,4 +659,30 @@ pub fn write_png(pixels: &[u8], png: &Path, w: usize, h: usize) -> Result<()> {
     let sent = child.stdin.take().context("no pipe to ffmpeg")?.write_all(pixels);
     ensure!(child.wait()?.success(), "writing {} failed", png.display());
     sent.context("ffmpeg stopped reading")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_of_output;
+
+    /// As ffmpeg 9 says it on Windows, and older ones elsewhere, when the engine has all its frames.
+    #[test]
+    fn a_closed_pipe_is_no_damage() {
+        for line in [
+            "[vost#0:0/rawvideo @ 0000028d14f20940] Error submitting a packet to the muxer: Invalid argument",
+            "[out#0/rawvideo @ 000001d3] Error muxing a packet",
+            "[out#0/rawvideo @ 000001d3] Error closing file: Invalid argument",
+            "av_interleaved_write_frame(): Broken pipe",
+            "Error writing trailer of pipe:: Broken pipe",
+        ] {
+            assert!(is_of_output(line), "{line}");
+        }
+        for line in [
+            "[h264 @ 0x55c9] error while decoding MB 12 7, bytestream -5",
+            "[vist#0:0/h264 @ 0x55c9] Error submitting packet to decoder: Invalid data found when processing input",
+            "[in#0/mov,mp4 @ 0x55c9] corrupt input packet in stream 0",
+        ] {
+            assert!(!is_of_output(line), "{line}");
+        }
+    }
 }
