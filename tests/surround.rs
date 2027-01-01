@@ -193,6 +193,10 @@ fn six_channels_are_as_loud_from_every_kind_of_file() {
     assert!((usual[0] + 20.0).abs() < 0.2 && (usual[1] + 23.0).abs() < 0.2 && (usual[2] + 23.0).abs() < 0.2, "{usual:?}");
     for name in ["six.ac3", "six.mkv"] {
         let own = of(name);
-        assert!(own.iter().zip(usual).all(|(a, b)| (a - b).abs() < 0.3), "{name}: {own:?} and {usual:?}");
+        // An AC-3 file says itself how much of the middle and of the back belongs into two sides, and since version 8 ffmpeg follows
+        // that: 1.5 and 3 dB less in this one.
+        let less = if name == "six.ac3" { [0.0, 1.5, 3.0] } else { [0.0; 3] };
+        let fits = |i: usize| (own[i] - usual[i]).abs() < 0.3 || (own[i] + less[i] - usual[i]).abs() < 0.3;
+        assert!((0..3).all(fits), "{name}: {own:?} and {usual:?}");
     }
 }

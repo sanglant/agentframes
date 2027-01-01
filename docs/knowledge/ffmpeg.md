@@ -24,4 +24,5 @@ Scope: What differs between ffmpeg 5.1 and 9.1 in what the project uses, and how
 - Since version 7 `-color_primaries` and `-color_trc` for the output are lost if the picture itself says nothing. They have to stand before the input too (`video::TAGS`), or in `setparams` (`video::TAGGED`).
 - Full-range 4:2:0 comes out up to a few levels different since version 8, which rounds the range better. HDR differs by about as much.
 - Colours of HDR that BT.709 cannot hold have negative light. On the way to YUV only a new zimg cuts it off; with the old one saturated things came out much darker. `tone_map` ends in RGB, where every version cuts it off.
+- Since version 8 AC-3 with more than two channels is folded with the shares that the file itself names, before that always with 0.707 for the middle and the back. So such a source sounds a little different with a new ffmpeg, with the middle up to 1.5 dB and the back up to 3 dB quieter.
 - A JPEG with a colour for every pixel (`yuvj444p`) needs no place, so the small pictures of `files::thumb` are made that way.
