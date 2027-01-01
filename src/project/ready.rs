@@ -159,6 +159,18 @@ fn watched<T>(dir: &Path, change: impl FnOnce(&mut Watched) -> T) -> T {
     change(all.entry(dir.to_path_buf()).or_insert(Watched { second: 0.0, played: None, makers: 0 }))
 }
 
+fn is_now(played: Option<Instant>) -> bool {
+    played.is_some_and(|played| played.elapsed() < PLAYS)
+}
+
+/// Lets a film that plays go first, for a while.
+pub(super) fn give_way(dir: &Path) {
+    let begin = Instant::now();
+    while is_now(watched(dir, |watched| watched.played)) && begin.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 /// Remembers where somebody looks at the film. Small pictures of scenes do not count: nobody is there.
 pub(super) fn look_at(p: &Project, seconds: f64, is_playing: bool) {
     watched(&p.dir, |watched| (watched.second, watched.played) = (seconds, is_playing.then(Instant::now)));
@@ -203,7 +215,7 @@ pub(super) fn make_copies(p: &Project, output: &Output) -> Result<()> {
         // First what comes, then what has been, the nearest of each before the others.
         let wait = |from: f64| if from >= second - LASTS { (from - second).max(0.0) } else { 1e6 + second - from };
         let (next, soon) = (0..left.len()).map(|i| (i, wait(left[i].0))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default();
-        if played.is_some_and(|played| played.elapsed() < PLAYS) && soon > SOON {
+        if is_now(played) && soon > SOON {
             std::thread::sleep(Duration::from_millis(150));
             continue;
         }

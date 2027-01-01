@@ -71,13 +71,22 @@ fn a_video_over_two_scenes() {
     // It goes on without a gap where one scene ends and the next begins.
     assert!((0..30).all(|i| loud(0.85 + f64::from(i) * 0.01, 0.86 + f64::from(i) * 0.01) > 0.08));
 
-    // Cutting, moving, turning and resizing need no new conversion.
-    assert_eq!(converted(&dir), 1);
+    // An export reads the file itself.
+    assert_eq!(converted(&dir), 0);
     let out = export(&video(json!({"in": 1, "x": 0, "y": 0, "w": 320, "h": 180, "opacity": 0.5, "rotation": 180})));
     let got = lumas(&out, 160, 90)[20];
     let want = (brightness(20, 1.0) + 16.0) / 2.0;
     assert!((got - want).abs() <= 2.5, "{got}, wanted {want}");
-    assert_eq!(converted(&dir), 1);
+    assert_eq!(converted(&dir), 0);
+
+    // For the editor, cutting, moving, turning and resizing need no new conversion.
+    let output =
+        &variant::outputs(&json!({"languages": ["en"], "outputs": ["en-wide"], "formats": [{"name": "wide", "w": 320, "h": 180}]}))
+            .unwrap()[0];
+    for rest in [json!({}), json!({"in": 1, "x": 0, "y": 0, "w": 320, "h": 180, "opacity": 0.5, "rotation": 180})] {
+        film::picture(&video(rest), output, 0.8, 320).unwrap();
+        assert_eq!(converted(&dir), 1);
+    }
 }
 
 #[test]

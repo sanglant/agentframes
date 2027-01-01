@@ -179,7 +179,9 @@ fn filled(fill: &Fill, area: Rect) -> Paint {
 }
 
 pub fn reel_key(reel: &Reel) -> String {
-    format!("{} {}@{}", reel.src, reel.first, reel.at)
+    let key = format!("{} {}@{}", reel.src, reel.first, reel.at);
+    // Of a file that is read itself, several parts show in several looks. Of copies, each is a file of its own.
+    reel.raw.as_ref().map_or(key.clone(), |raw| format!("{key} {} {}", raw.from, raw.filters))
 }
 
 /// How letters are set. Without a `part` all of them show.

@@ -390,6 +390,10 @@ pub fn export(
     let (compiled, _) = compiled(p, output);
     let mut compiled = compiled.map(Arc::unwrap_or_clone).ok_or_else(|| anyhow!("the film changed while it was read"))?;
     let (script, _) = p.typed(output).map_err(refused)?;
+    // The preview is rendered again and again, and what it prepares shows in the editor.
+    if how.encoder != PREVIEW {
+        compiled.clips.iter_mut().filter(|job| job.grade == Grade::Full).for_each(|job| job.grade = Grade::Direct);
+    }
     let mut later = media::fill(&p.dir, &mut compiled, script.fps);
     let (mix, more) = sound::mix(p, &script, &compiled)?;
     later.extend(more);
@@ -411,6 +415,7 @@ pub fn export(
     let report = render::render_telling(&compiled.film, &p.dir, &part, &options, done)
         .and_then(|report| system::rename(&part, out).with_context(|| out.display().to_string()).map(|()| report))
         .inspect_err(|_| drop(std::fs::remove_file(&part)))?;
+    let found = media::once(found.into_iter().chain(media::complaints(&p.dir, &compiled)).collect());
     sweep(&p.dir.join(CACHE));
     Ok((report, found))
 }

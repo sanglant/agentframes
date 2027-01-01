@@ -1215,6 +1215,7 @@ impl<'a> Painter<'a> {
             matrix: Matrix::Bt709,
             plays: None,
             views: Vec::new(),
+            raw: None,
         };
         let from = from_at(at);
         let paced = wanted.paced.as_ref().map(|paced| paced.later(at - wanted.at));

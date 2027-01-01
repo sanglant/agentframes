@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::format::Master;
 use super::level::{self, loudness, Meter, RATE, STEP};
-use super::media::{each, part_of};
+use super::media::{each, maker, part_of};
+use super::ready::give_way;
 use super::sound::{amplitude, save, MusicLevel, SOUND};
 use crate::system;
 use crate::video::{self, literal};
@@ -36,6 +37,14 @@ const CROSSFADE: f64 = 1.5;
 const SILENCE: f32 = 0.003_162;
 /// Bytes of a frame in a finished block: two sides with 16 bits.
 const WIDE: u64 = 4;
+
+/// How carefully a sound is made.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Care {
+    Exact,
+    /// For somebody who waits for it: nothing is listened to or written down as a whole.
+    Rough,
+}
 
 /// A file whose sound can be read from any place on.
 #[derive(Clone, Debug)]
@@ -88,10 +97,11 @@ fn is_exact(format: &str) -> bool {
 
 impl Tape {
     /// The sound of a file from a second on. One that cannot be entered exactly is written down once in full.
-    pub(super) fn open(dir: &Path, path: &Path, hash: &str, (from, seconds): (f64, f64)) -> Result<Tape> {
+    pub(super) fn open(dir: &Path, path: &Path, hash: &str, (from, seconds): (f64, f64), care: Care) -> Result<Tape> {
         let frames = |seconds: f64| (seconds * RATE as f64).round().max(0.0) as usize;
         let (from, count) = (frames(from), frames(seconds));
-        let path = if is_exact(&video::glance(path)?.format) { path.to_path_buf() } else { whole(dir, path, hash)? };
+        let is_fine = care == Care::Rough || is_exact(&video::glance(path)?.format);
+        let path = if is_fine { path.to_path_buf() } else { whole(dir, path, hash)? };
         Ok(Tape { path, hash: hash.into(), from, count, turns: None })
     }
 
@@ -105,8 +115,12 @@ impl Tape {
     }
 
     /// The same again and again, for so many frames.
-    pub(super) fn looped(self, dir: &Path, room: usize) -> Result<Tape> {
-        let heard = self.scan(dir)?;
+    pub(super) fn looped(self, dir: &Path, room: usize, care: Care) -> Result<Tape> {
+        let heard = match care {
+            Care::Exact => self.scan(dir)?,
+            // Where it is silent at its ends is not known without listening to all of it.
+            Care::Rough => self.known(dir).unwrap_or(Scan { lufs: None, first: 0, end: self.count, energies: Vec::new() }),
+        };
         let length = heard.end.saturating_sub(heard.first);
         let from = self.from + heard.first;
         if length == 0 || length >= room {
@@ -147,14 +161,31 @@ impl Tape {
         Ok(all)
     }
 
+    fn scan_file(&self, dir: &Path) -> PathBuf {
+        dir.join(SOUND).join(format!("{}.json", name_of(&format!("scan {RECIPE} {} {} {}", self.hash, self.from, self.count))))
+    }
+
+    /// What was heard in it, if somebody has listened to it already.
+    fn known(&self, dir: &Path) -> Option<Scan> {
+        let file = self.scan_file(dir);
+        let known = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+        system::touch(&file);
+        Some(known)
+    }
+
+    /// Its loudness in LUFS. Roughly, that of its beginning will do.
+    pub(super) fn loudness(&self, dir: &Path, care: Care) -> Result<Option<f64>> {
+        let known = (care == Care::Rough).then(|| self.known(dir)).flatten();
+        let beginning = || if care == Care::Rough { self.clone().cut(BLOCK).scan(dir) } else { self.scan(dir) };
+        Ok(known.map_or_else(beginning, Ok)?.lufs)
+    }
+
     /// Listens to all of it, once.
     pub(super) fn scan(&self, dir: &Path) -> Result<Scan> {
-        let what = format!("scan {RECIPE} {} {} {}", self.hash, self.from, self.count);
-        let file = dir.join(SOUND).join(format!("{}.json", name_of(&what)));
-        if let Some(known) = std::fs::read(&file).ok().and_then(|text| serde_json::from_slice::<Scan>(&text).ok()) {
-            system::touch(&file);
+        if let Some(known) = self.known(dir) {
             return Ok(known);
         }
+        let file = self.scan_file(dir);
         let (mut meter, mut at, mut first, mut end) = (Meter::default(), 0, None, 0);
         stream(&self.path, self.from, self.count, &mut |part| {
             let is_heard = |s: &[f32; 2]| s[0].abs().max(s[1].abs()) > SILENCE;
@@ -297,6 +328,7 @@ struct Loud {
 }
 
 struct Mixer<'a> {
+    dir: &'a Path,
     folder: PathBuf,
     lines: &'a [Line],
     music: MusicLevel,
@@ -320,7 +352,7 @@ pub(super) fn mixed(
     // They speak one after the other, so what is heard of all is what is heard of each.
     let energies: Vec<f64> = scans.iter().flat_map(|scan| scan.energies.iter().copied()).collect();
     let voice = master.and_then(|_| loudness(&energies)).map_or(0.0, |lufs| fine(speech - lufs));
-    let mut mixer = Mixer { folder: dir.join(SOUND), lines, music: MusicLevel::new(talk), voice, total, names: Vec::new() };
+    let mut mixer = Mixer { dir, folder: dir.join(SOUND), lines, music: MusicLevel::new(talk), voice, total, names: Vec::new() };
     std::fs::create_dir_all(&mixer.folder).with_context(|| mixer.folder.display().to_string())?;
     mixer.names = (0..total.div_ceil(BLOCK)).map(|i| mixer.name(i)).collect();
     mixer.finished(master)
@@ -370,12 +402,27 @@ impl Mixer<'_> {
         if let Ok(bytes) = std::fs::read(&kept) {
             return Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect());
         }
+        // One after the other: several blocks are made at the same time.
+        self.sum(i, |lines, read| lines.iter().map(read).collect())
+    }
+
+    /// What `mix` makes. `all` reads the lines.
+    fn sum(
+        &self,
+        i: usize,
+        all: impl FnOnce(&[&Line], &(dyn Fn(&&Line) -> Result<Vec<f32>> + Sync)) -> Vec<Result<Vec<f32>>>,
+    ) -> Result<Vec<f32>> {
         let (from, to) = self.window(i);
         let mut sum = vec![0.0f32; (to - from) * 2];
-        for line in self.heard(i) {
-            let count = line.tape.count();
-            let (first, end) = (line.start.max(from), (line.start + count).min(to));
-            let own = line.tape.read(first - line.start, end - first)?;
+        let part = |line: &Line| (line.start.max(from), (line.start + line.tape.count()).min(to));
+        let lines: Vec<&Line> = self.heard(i).collect();
+        let read = |line: &&Line| {
+            let (first, end) = part(line);
+            line.tape.read(first - line.start, end - first)
+        };
+        for (line, own) in lines.iter().zip(all(&lines, &read)) {
+            let own = own?;
+            let (count, (first, end)) = (line.tape.count(), part(line));
             let gain = amplitude(line.gain + if line.is_voice { self.voice } else { 0.0 });
             let [up, down] = line.fades;
             let levels = (line.under < 0.0).then(|| self.music.levels(first, end - first, line.under));
@@ -414,6 +461,8 @@ impl Mixer<'_> {
         let read = |i: usize| std::fs::read(file(i)).ok().and_then(|text| serde_json::from_slice::<Loud>(&text).ok());
         let missing: Vec<usize> = once.into_iter().filter(|i| read(*i).is_none()).collect();
         for made in each(&missing, |i| {
+            // Who plays the film hears a rough mix meanwhile.
+            give_way(self.dir);
             let sound = self.mix(*i)?;
             let loud = self.measured(*i, &sound);
             let bytes: Vec<u8> = sound.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -468,20 +517,15 @@ impl Mixer<'_> {
                 }
             }
         }
+        if let Some(master) = master {
+            // For a rough mix, which begins before all of the film can be measured. Without it that one measures a few places.
+            let _ = written(&levels_file(&self.folder, master), serde_json::to_string(&(self.voice, gain))?.as_bytes());
+        }
         let peak = master.map_or(String::new(), |master| format!(" {}", master.peak));
         let name = |i: usize| format!("{}.pcm", name_of(&format!("{} {gain:.3}{peak}", self.names[i])));
         let files: Vec<String> = all.iter().map(|i| name(*i)).collect();
         let missing: Vec<usize> = self.once(&all).into_iter().filter(|i| !self.folder.join(&files[*i]).is_file()).collect();
-        for made in each(&missing, |i| {
-            let mut sound = self.mix(*i)?;
-            let factor = amplitude(gain);
-            sound.iter_mut().for_each(|s| *s *= factor);
-            if let Some(most) = most {
-                level::limit(&mut sound, most);
-            }
-            let inside = self.inside(*i);
-            written(&self.folder.join(&files[*i]), &bytes(&sound[inside]))
-        }) {
+        for made in each(&missing, |i| self.finish(*i, self.mix(*i)?, gain, most, &self.folder.join(&files[*i]))) {
             made?;
         }
         for (i, file) in files.iter().enumerate() {
@@ -489,6 +533,16 @@ impl Mixer<'_> {
             let _ = std::fs::remove_file(self.folder.join(format!("{}.mix", self.names[i])));
         }
         Ok(Blocks { frames: self.total, files })
+    }
+
+    /// Writes a block as it is heard.
+    fn finish(&self, i: usize, mut sound: Vec<f32>, gain: f64, most: Option<f32>, file: &Path) -> Result<()> {
+        let factor = amplitude(gain);
+        sound.iter_mut().for_each(|s| *s *= factor);
+        if let Some(most) = most {
+            level::limit(&mut sound, most);
+        }
+        written(file, &bytes(&sound[self.inside(i)]))
     }
 
     /// The energies of a block when its peaks are held.
@@ -560,6 +614,11 @@ impl Blocks {
 
     /// Writes a part of that WAV file, which need not exist, out of the blocks in this folder.
     pub fn send(&self, folder: &Path, from: u64, count: u64, to: &mut dyn Write) -> Result<()> {
+        self.send_of(&|i| Ok(folder.join(self.files.get(i).context("the sound has ended")?)), from, count, to)
+    }
+
+    /// The same of blocks that `file` makes when they are wanted.
+    fn send_of(&self, file: &dyn Fn(usize) -> Result<PathBuf>, from: u64, count: u64, to: &mut dyn Write) -> Result<()> {
         let (mut at, end) = (from, (from + count).min(self.size()));
         if at < 44 {
             let until = end.min(44);
@@ -570,10 +629,10 @@ impl Blocks {
             let long = BLOCK as u64 * WIDE;
             let (block, inside) = ((at - 44) / long, (at - 44) % long);
             let count = (long - inside).min(end - at);
-            let name = self.files.get(block as usize).context("the sound has ended")?;
-            let mut file = std::fs::File::open(folder.join(name)).with_context(|| name.clone())?;
+            let path = file(block as usize)?;
+            let mut file = std::fs::File::open(&path).with_context(|| path.display().to_string())?;
             file.seek(SeekFrom::Start(inside))?;
-            ensure!(std::io::copy(&mut file.take(count), to)? == count, "{name} is too short");
+            ensure!(std::io::copy(&mut file.take(count), to)? == count, "{} is too short", path.display());
             at += count;
         }
         Ok(())
@@ -594,5 +653,126 @@ impl Blocks {
         save().inspect_err(|_| drop(std::fs::remove_file(&part))).with_context(|| file.display().to_string())
     }
 }
+
+/// What can be heard around a block: its lines, and when someone speaks there.
+pub(super) type Around = (Vec<Line>, Vec<(f64, f64, String)>);
+
+/// The sound of a film for somebody who wants to hear it now: each block is made when the player comes to it, and nothing that would
+/// need all of the film is known exactly. The careful mix takes its place as soon as it is there.
+pub struct Rough {
+    dir: PathBuf,
+    /// Tells what is heard between two seconds.
+    around: Box<dyn Fn(f64, f64) -> Result<Around> + Send + Sync>,
+    total: usize,
+    master: Option<Master>,
+    /// What brings the voices, and then the whole film, to their loudness, in dB.
+    voice: f64,
+    gain: f64,
+}
+
+fn levels_file(folder: &Path, master: Master) -> PathBuf {
+    folder.join(format!("levels-{}-{}.json", master.lufs, master.peak))
+}
+
+impl Rough {
+    /// Ready to be played from this second on.
+    pub(super) fn new(
+        dir: &Path,
+        around: Box<dyn Fn(f64, f64) -> Result<Around> + Send + Sync>,
+        total: usize,
+        master: Option<Master>,
+        speech: f64,
+        second: f64,
+    ) -> Result<Rough> {
+        std::fs::create_dir_all(dir.join(SOUND))?;
+        let mut rough = Rough { dir: dir.into(), around, total, master, voice: 0.0, gain: 0.0 };
+        let Some(master) = master else { return rough.ready(second).map(|_| rough) };
+        let known = std::fs::read(levels_file(&dir.join(SOUND), master)).ok();
+        if let Some((voice, gain)) = known.and_then(|text| serde_json::from_slice::<(f64, f64)>(&text).ok()) {
+            (rough.voice, rough.gain) = (voice, gain);
+            return rough.ready(second).map(|_| rough);
+        }
+        // How loud the film is as a whole is guessed from where it begins to play and from a place far from there.
+        let (here, blocks) = (rough.place(second), total.div_ceil(BLOCK).max(1));
+        let mut places = vec![here, (here + blocks / 2) % blocks];
+        places.dedup();
+        let arounds = each(&places, |i| rough.near(*i)).into_iter().collect::<Result<Vec<_>>>()?;
+        let voices: Vec<&Line> = arounds.iter().flat_map(|(lines, _)| lines).filter(|line| line.is_voice).collect();
+        let scans = each(&voices, |line| line.tape.scan(dir)).into_iter().collect::<Result<Vec<_>>>()?;
+        let energies: Vec<f64> = scans.iter().flat_map(|scan| scan.energies.iter().copied()).collect();
+        rough.voice = loudness(&energies).map_or(0.0, |lufs| fine(speech - lufs));
+        let all: Vec<_> = places.iter().zip(&arounds).collect();
+        let sums = each(&all, |(i, around)| rough.mixer(around).sum(**i, |lines, read| each(lines, read)));
+        let sums = sums.into_iter().collect::<Result<Vec<_>>>()?;
+        let energies =
+            all.iter().zip(&sums).flat_map(|((i, around), sum)| rough.mixer(around).measured(**i, sum).energies).collect::<Vec<_>>();
+        // A quiet place is not made as loud as a whole film.
+        rough.gain = loudness(&energies).map_or(0.0, |lufs| fine((master.lufs - lufs).clamp(-15.0, 9.0)));
+        // So that the film is as loud as now after every change, until all of it has been measured.
+        let _ = written(&levels_file(&dir.join(SOUND), master), serde_json::to_string(&(rough.voice, rough.gain))?.as_bytes());
+        for ((i, around), sum) in all.into_iter().zip(sums) {
+            rough.made(*i, around, || Ok(sum))?;
+        }
+        Ok(rough)
+    }
+
+    fn place(&self, second: f64) -> usize {
+        ((second.max(0.0) * RATE as f64) as usize / BLOCK).min(self.total.div_ceil(BLOCK).max(1) - 1)
+    }
+
+    /// Has the block made that is heard at this second, and tells which one it is.
+    pub fn ready(&self, second: f64) -> Result<usize> {
+        let place = self.place(second);
+        self.block(place).map(|_| place)
+    }
+
+    fn near(&self, i: usize) -> Result<Around> {
+        let second = |frame: usize| frame as f64 / RATE as f64;
+        (self.around)(second((i * BLOCK).saturating_sub(LEAD)), second((i + 1) * BLOCK + TAIL))
+    }
+
+    fn mixer<'a>(&'a self, (lines, talk): &'a Around) -> Mixer<'a> {
+        let (folder, music) = (self.dir.join(SOUND), MusicLevel::new(talk));
+        Mixer { dir: &self.dir, folder, lines, music, voice: self.voice, total: self.total, names: Vec::new() }
+    }
+
+    /// The file of a block, made now unless it is there.
+    fn block(&self, i: usize) -> Result<PathBuf> {
+        let around = self.near(i)?;
+        self.made(i, &around, || self.mixer(&around).sum(i, |lines, read| each(lines, read)))
+    }
+
+    fn made(&self, i: usize, around: &Around, sum: impl FnOnce() -> Result<Vec<f32>>) -> Result<PathBuf> {
+        let mixer = self.mixer(around);
+        let most = self.master.map(|master| amplitude(master.peak - 0.3));
+        let name = name_of(&format!("rough {} {:.3} {most:?}", mixer.name(i), self.gain));
+        let file = mixer.folder.join(format!("{name}.pcm"));
+        let turn = maker(&file);
+        let _turn = turn.lock().unwrap_or_else(|broken| broken.into_inner());
+        if file.is_file() {
+            system::touch(&file);
+        } else {
+            mixer.finish(i, sum()?, self.gain, most, &file)?;
+        }
+        Ok(file)
+    }
+
+    /// The sound from a block on: a player reads the start of a file before it goes anywhere else in it, which would be made for nothing.
+    fn from_block(&self, first: usize) -> Blocks {
+        Blocks { frames: self.total.saturating_sub(first * BLOCK), files: Vec::new() }
+    }
+
+    pub fn size(&self, first: usize) -> u64 {
+        self.from_block(first).size()
+    }
+
+    /// Writes a part of the WAV file that it stands for, which begins with this block. What is not made yet is made on the way.
+    pub fn send(&self, first: usize, from: u64, count: u64, to: &mut dyn Write) -> Result<()> {
+        self.from_block(first).send_of(&|i| self.block(first + i), from, count, to)
+    }
+}
+
+/// Seconds of a block.
+pub const LONG: usize = BLOCK / RATE;
 
 const _: () = assert!(BLOCK % STEP == 0);

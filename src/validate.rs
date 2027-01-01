@@ -100,6 +100,10 @@ impl<'a> Check<'a> {
                 Ok(media) => media,
                 Err(e) => return self.found.push(format!("{at}: video `{}`: {e}", reel.src)),
             };
+        // It gets its size and its rate while it is read.
+        if reel.raw.is_some() {
+            return;
+        }
         let frames = reel.first.saturating_add(reel.frames(self.fps));
         if (media.w, media.h) != reel.size || media.w == 0 {
             self.found
@@ -263,6 +267,10 @@ impl<'a> Check<'a> {
         };
         if media.w == 0 {
             return self.found.push(format!("{at}: has no picture"));
+        }
+        // It gets its size, its rate and its colours while it is read.
+        if v.raw.is_some() {
+            return;
         }
         if (media.w, media.h) != (v.w, v.h) {
             self.found.push(format!("{at}: the file is {}x{}, the film declares {}x{}", media.w, media.h, v.w, v.h));

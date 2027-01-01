@@ -207,3 +207,39 @@ fn a_track_that_is_written_as_notes() {
     let wrong = json!({ "parts": [{ "sound": "gong" }] });
     assert_eq!(told(track(wrong)), [("out-of-range", "script/audio/beat/synth".to_string())]);
 }
+
+/// Somebody who plays a long film before all of it is mixed hears nearly the same, from the block on in which they are.
+#[test]
+fn a_rough_mix_sounds_like_the_careful_one() {
+    let dir = TempDir::new();
+    let voice = voice(&dir, "v", 80.0, &[(5.0, 9.0), (33.0, 41.0), (62.0, 70.0)]);
+    tone(&dir, "music.wav", "aevalsrc='0.4*sin(2*PI*900*t)|0.3*sin(2*PI*700*t)':d=17:s=48000");
+    tone(&dir, "ping.wav", "sine=f=1500:d=2:r=48000");
+    let mut a = scene("a", json!("voice"));
+    a["voice"] = voice;
+    let music = json!({ "id": "m", "src": "music.wav", "role": "music", "loop": true });
+    let ping = json!({ "id": "p", "src": "ping.wav", "role": "effect", "at": 59 });
+    let p = project(&dir, json!({ "scenes": [a], "audio": [music, ping] }));
+    let output = &variant::outputs(&p.script).unwrap()[0];
+    let compiled = compile::compile(&p, output).0.unwrap();
+    let script = p.typed(output).unwrap().0;
+    let rough = || {
+        let rough = sound::rough(&p, &script, &compiled, 45.0).unwrap().unwrap();
+        assert_eq!(rough.ready(45.0).unwrap(), 1, "it begins with the second block");
+        let mut wav = Vec::new();
+        rough.send(1, 0, u64::MAX / 2, &mut wav).unwrap();
+        assert_eq!((wav.len() as u64, wav.len()), (rough.size(1), 44 + 50 * RATE * 4));
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, wav.len() - 44);
+        wav[44..].chunks_exact(4).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect::<Vec<f32>>()
+    };
+    let first = rough();
+    let [careful, _] = heard(&p);
+    let careful = &careful[30 * RATE..];
+    for second in 0..49 {
+        let [a, b] = [&first, careful].map(|side| level(side, f64::from(second), f64::from(second) + 1.0));
+        assert!((a - b).abs() < 3.0, "second {}: {a} dB at once, {b} dB in the end", 30 + second);
+    }
+    // Now the levels of the film are known, and only the files have been read less exactly.
+    let apart: Vec<f32> = rough().iter().zip(careful).map(|(a, b)| a - b).collect();
+    assert!(level(&apart, 0.0, 49.9) < level(careful, 0.0, 49.9) - 40.0, "{} dB apart", level(&apart, 0.0, 49.9));
+}

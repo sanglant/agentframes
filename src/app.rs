@@ -1,8 +1,9 @@
 //! What a project can be asked to do, as JSON in and out. The command line, MCP and the editor all go through here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
@@ -982,6 +983,48 @@ pub fn sound(dir: &Path, output: Option<&str>) -> Result<Value> {
     // In blocks: the server puts them together as they are asked for.
     let src = sound::mixed(&p, &script, &compiled)?.0.map(|(name, _)| name);
     Ok(json!({ "revision": p.revision(), "output": output.name, "src": src }))
+}
+
+/// The roughly mixed sounds that a player may still read, the newest last: the project, a name for its revision and the output, and the sound.
+type Roughs = Mutex<VecDeque<(PathBuf, String, Arc<sound::Rough>)>>;
+static ROUGHS: Roughs = Mutex::new(VecDeque::new());
+
+/// The sound of the film to be heard at once from a second on, while `sound` still works. It begins at the second `from` of the film.
+pub fn sound_now(dir: &Path, output: Option<&str>, second: f64) -> Result<Value> {
+    let p = open(dir)?;
+    let output = film::output(&p, output)?;
+    let revision = p.revision();
+    let key = blake3::hash(format!("{revision} {}", output.name).as_bytes()).to_hex()[..32].to_string();
+    let told = |src: Option<String>, first: usize| json!({ "revision": &revision, "output": &output.name, "src": src, "from": first * sound::LONG, "rough": true });
+    let name = |first: usize| Some(format!("{}/rough-{key}-{first}.wav", sound::SOUND));
+    let known = |key: &str| {
+        let all = ROUGHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        all.iter().find(|(known, own, _)| known == dir && own == key).map(|(.., rough)| rough.clone())
+    };
+    if let Some(rough) = known(&key) {
+        let first = rough.ready(second)?;
+        return Ok(told(name(first), first));
+    }
+    let (compiled, found) = film::compiled(&p, &output);
+    let compiled = compiled.ok_or(Refused(found))?;
+    let (script, _) = p.typed(&output).map_err(Refused)?;
+    let Some(rough) = sound::rough(&p, &script, &compiled, second)? else { return Ok(told(None, 0)) };
+    let first = rough.ready(second)?;
+    let mut all = ROUGHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    all.retain(|(known, own, _)| (known.as_path(), own) != (dir, &key));
+    all.push_back((dir.to_path_buf(), key.clone(), rough));
+    if all.len() > 4 {
+        all.pop_front();
+    }
+    Ok(told(name(first), first))
+}
+
+/// A sound that `sound_now` has named, and the block with which its file begins.
+pub fn rough_sound(dir: &Path, file: &str) -> Option<(Arc<sound::Rough>, usize)> {
+    let (key, first) = file.strip_prefix("rough-")?.strip_suffix(".wav")?.split_once('-')?;
+    let all = ROUGHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let rough = all.iter().find(|(known, own, _)| known == dir && own == key).map(|(.., rough)| rough.clone());
+    Some((rough?, first.parse().ok()?))
 }
 
 /// The file of one of the film's fonts, by its name in the template or by its path there.

@@ -124,6 +124,8 @@ pub enum Grade {
     Full,
     /// Only if it is there: it takes long to make, and somebody waits.
     FullIfMade,
+    /// None if it can be helped: an export reads the file itself, which is the same work once instead of twice.
+    Direct,
     /// For playing in the editor.
     Small,
 }

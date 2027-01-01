@@ -14,6 +14,15 @@ async function api(path, body) {
   return told;
 }
 
+/** For what takes long: the server works on without a connection, and is asked now and then. */
+async function apiLater(path) {
+  for (;;) {
+    const told = await api(`${path}&later=1`);
+    if (!told.working) return told;
+    await pause(400);
+  }
+}
+
 let chain = Promise.resolve();
 const serial = work => { const done = chain.then(work); chain = done.catch(() => {}); return done; };
 

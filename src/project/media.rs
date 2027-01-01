@@ -21,7 +21,7 @@ use super::nodes::Matched;
 use super::pace::Frames;
 use super::pin;
 use super::steer::{self, Move, Pose, Seen};
-use crate::model::{Mark, Node, Pin, Reel, Shape, Tween, VideoLayer, View};
+use crate::model::{Mark, Node, Pin, Raw, Reel, Shape, Tween, VideoLayer, View};
 use crate::system;
 use crate::video::{self, Matrix, Media};
 use crate::vision;
@@ -253,7 +253,18 @@ pub fn fill(dir: &Path, compiled: &mut Compiled, fps: f64) -> Vec<Finding> {
             };
             (0..count).map(view).collect()
         };
-        *reel = Reel { src: layer.src.clone(), at: reel.at, seconds, size, first: layer.first, crop, matrix: layer.matrix, plays, views };
+        *reel = Reel {
+            src: layer.src.clone(),
+            at: reel.at,
+            seconds,
+            size,
+            first: layer.first,
+            crop,
+            matrix: layer.matrix,
+            plays,
+            views,
+            raw: layer.raw.clone(),
+        };
         true
     };
     for scene in &mut compiled.film.scenes {
@@ -561,6 +572,24 @@ fn window((w, h): (usize, usize), area: (f32, f32), focus: (f32, f32)) -> (f32, 
     (from(focus.0, w, wide), from(focus.1, h, high), wide, high)
 }
 
+/// What ffmpeg has said about the videos that a render has read itself. It is written down, because what comes from the cache the next
+/// time is not read again.
+pub(super) fn complaints(dir: &Path, compiled: &Compiled) -> Vec<Finding> {
+    let mut found = Vec::new();
+    for job in compiled.clips.iter().filter(|job| job.grade == Grade::Direct) {
+        let path = dir.join(&job.src);
+        let clips = dir.join(CLIPS);
+        let Ok(hash) = content_hash(&clips, &path) else { continue };
+        let log = clips.join("hashes").join(format!("{hash}.said"));
+        if let Some(said) = video::said(&path).filter(|said| trouble(said).is_some()) {
+            let _ = save(&log, &said);
+        }
+        let told = std::fs::read_to_string(&log).ok().and_then(|said| trouble(&said));
+        found.extend(told.into_iter().flat_map(|trouble| findings(job, Ok((2, Some(trouble))))));
+    }
+    found
+}
+
 /// What the sound channels of a job's source, ffmpeg's complaints or the failure mean for the film.
 fn findings(job: &ClipJob, made: Result<(u32, Option<String>)>) -> Vec<Finding> {
     let place = &job.path;
@@ -672,9 +701,14 @@ fn one(dir: &Path, job: &ClipJob, fps: f64) -> Result<Made> {
         let first = made.layer.first - first.parse::<usize>().unwrap_or_default();
         return Ok(Made { layer: VideoLayer { src, first, matrix: Matrix::Bt709, ..made.layer }, is_bare, ..made });
     }
-    let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix };
+    let layer = |src: String, first, matrix| VideoLayer { src, first, x: job.x, y: job.y, w: job.w, h: job.h, matrix, raw: None };
     if scales.is_none() && is_ready(&media, job, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+    }
+    if job.grade == Grade::Direct && scales.is_none() && !media.alpha {
+        let raw = Some(Box::new(raw(dir, &path, &media, job, fps)?));
+        let layer = VideoLayer { raw, ..layer(job.src.clone(), 0, Matrix::Bt709) };
         return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
     }
     let (made, trouble) = convert(dir, &path, &media, job, fps, scales.as_ref())?;
@@ -700,7 +734,7 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     };
     let even = |side: f64| ((side * share / 2.0).round() as usize).max(1) * 2;
     let size = (even(shown.0), even(shown.1));
-    let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix };
+    let layer = |src: String, first, matrix| VideoLayer { src, first, x: 0, y: 0, w: size.0, h: size.1, matrix, raw: None };
     let whole = ClipJob { w: size.0, h: size.1, frames, focus: (0.5, 0.5), scale: Vec::new(), grade, ..job.clone() };
     if let Some(paced) = job.paced.as_ref().filter(|_| frames > 0) {
         let first = frame_at(paced.played, fps);
@@ -709,6 +743,13 @@ fn reel(dir: &Path, path: &Path, media: &Media, job: &ClipJob, frames: usize, fp
     }
     if frames == 0 || !media.alpha && is_ready(media, &whole, fps) {
         let layer = layer(job.src.clone(), (job.from * fps).round() as usize, media.matrix);
+        return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
+    }
+    // A cutout is made from the frames of a copy.
+    if grade == Grade::Direct && !media.alpha && job.cutout.is_none() {
+        let whole = ClipJob { from: (job.from * fps).round() / fps, ..whole };
+        let raw = Some(Box::new(raw(dir, path, media, &whole, fps)?));
+        let layer = VideoLayer { raw, ..layer(job.src.clone(), 0, Matrix::Bt709) };
         return Ok(Made { layer, frames, channels: media.channels, trouble: None, is_bare: false });
     }
     // On a frame that counts from the start of the file, as those do in which `vision` looks for things.
@@ -1151,7 +1192,7 @@ fn scale_at(tweens: &[Tween], t: f64) -> f32 {
 }
 
 /// Whoever wants to make this file locks this first, and then looks whether another one has made it meanwhile.
-fn maker(file: &Path) -> Arc<Mutex<()>> {
+pub(super) fn maker(file: &Path) -> Arc<Mutex<()>> {
     static MAKING: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
     MAKING.lock().unwrap().entry(file.to_path_buf()).or_default().clone()
 }
@@ -1196,6 +1237,17 @@ pub(crate) fn content_hash(clips: &Path, path: &Path) -> Result<String> {
     // Without it the file is read again next time.
     let _ = save(&memo, &format!("{stamp}{hash}"));
     Ok(hash)
+}
+
+/// What makes the frames of a job from the file itself, the same as `convert` writes.
+fn raw(dir: &Path, path: &Path, media: &Media, job: &ClipJob, fps: f64) -> Result<Raw> {
+    let hash = content_hash(&dir.join(CLIPS), path).with_context(|| format!("\"{}\" cannot be read", job.src))?;
+    let mut filters = filters(media, (job.w, job.h), 1, job.focus, fps)?;
+    if let Some(look) = &job.look {
+        filters += &format!(",{}", coloured(look));
+    }
+    // The frames count from where the clip begins, on a frame of the film.
+    Ok(Raw { hash, from: job.from, input: reading(media).iter().map(ToString::to_string).collect(), filters })
 }
 
 /// The path of the prepared file, made now unless it is there, and what ffmpeg complained about.

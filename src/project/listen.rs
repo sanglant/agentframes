@@ -63,8 +63,7 @@ impl Heard {
 pub fn heard(dir: &Path, path: &Path) -> Result<Heard> {
     let hash = content_hash(&dir.join(CLIPS), path).with_context(|| path.display().to_string())?;
     let file = dir.join(FOLDER).join(format!("{hash}-{RECIPE}.json"));
-    if let Some(known) = std::fs::read(&file).ok().and_then(|text| serde_json::from_slice(&text).ok()) {
-        system::touch(&file);
+    if let Some(known) = known(dir, &hash) {
         return Ok(known);
     }
     let heard = hear_file(path)?;
@@ -73,6 +72,24 @@ pub fn heard(dir: &Path, path: &Path) -> Result<Heard> {
     let text = serde_json::to_string(&heard)?;
     std::fs::write(&part, text).and_then(|()| system::settle(&part, &file)).with_context(|| file.display().to_string())?;
     Ok(heard)
+}
+
+/// What was heard in the file with this content, if somebody has listened to it already.
+fn known(dir: &Path, hash: &str) -> Option<Heard> {
+    let file = dir.join(FOLDER).join(format!("{hash}-{RECIPE}.json"));
+    let known = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
+    system::touch(&file);
+    Some(known)
+}
+
+/// When someone speaks between two seconds of a file, for which it need not be listened to as a whole.
+pub(super) fn speech_in(dir: &Path, path: &Path, (from, to): (f64, f64)) -> Result<Vec<(f64, f64)>> {
+    if let Some(known) = known(dir, &content_hash(&dir.join(CLIPS), path)?) {
+        return Ok(known.speech);
+    }
+    let mut sound = Vec::new();
+    super::sound::decode_part(path, from, to - from, &mut |part| sound.extend_from_slice(part))?;
+    Ok(hear(&sound).speech.into_iter().map(|(start, end)| (start + from, end + from)).collect())
 }
 
 /// Listens to a file without holding all of it, which for three hours would take gigabytes.

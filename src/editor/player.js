@@ -15,9 +15,20 @@ async function mixOf(out = S.out) {
   const key = `${out}|${S.film.revision}`;
   if (!mixes.has(key)) {
     if (mixes.size > 8) mixes.clear();
-    mixes.set(key, api(`/api/sound?output=${encodeURIComponent(out)}`).then(told => told.src).catch(e => { mixes.delete(key); throw e; }));
+    mixes.set(key, apiLater(`/api/sound?output=${encodeURIComponent(out)}`).then(told => told.src).catch(e => { mixes.delete(key); throw e; }));
   }
   return mixes.get(key);
+}
+
+/** Seconds of the film at which a sound begins, for those that do not begin with it. */
+const zeros = new Map();
+const soundZero = () => zeros.get(sound.getAttribute("src")) ?? 0, soundTime = () => sound.currentTime + soundZero(), moveSound = t => { sound.currentTime = Math.max(0, t - soundZero()); };
+/** The sound of the film to play from a second on: the finished mix, or, before that is there, one that the server makes on the way. The first mix of a long film takes minutes. */
+async function hearFrom(t, out) {
+  const finished = mixOf(out), ready = await Promise.race([finished.then(src => ({ src })), pause(250)]);
+  if (ready) return ready.src;
+  const rough = api(`/api/sound?output=${encodeURIComponent(out)}&now=${t.toFixed(2)}`).then(told => { if (told.src) zeros.set(told.src, told.from); return told.src; });
+  return Promise.any([finished, rough]).catch(() => finished);
 }
 
 /** What is playing: `from` and `to` in seconds, the frames that wait for their moment, and the ones on their way. */
@@ -26,7 +37,7 @@ function newRun(t, { from = 0, to = total(), isLoop = false } = {}) {
 }
 const aheadOf = run => clamp(Math.floor(ROOM_AHEAD / (run.wide ** 2 * 4 * (output()?.h ?? 9) / (output()?.w ?? 16))), 20, AHEAD);
 const frameOf = t => Math.floor(t * fps() + 0.01);
-const clockOf = run => run.isStill ? run.t : run.isMute ? run.base + (performance.now() - run.since) / 1000 : sound.currentTime;
+const clockOf = run => run.isStill ? run.t : run.isMute ? run.base + (performance.now() - run.since) / 1000 : soundTime();
 
 async function playDrawn(t, how) {
   const run = newRun(t, how);
@@ -36,7 +47,7 @@ async function playDrawn(t, how) {
   try {
     pump(run);
     makeCopies();
-    run.src = await mixOf(run.out);
+    run.src = await hearFrom(run.isLoop ? run.from : t, run.out);
     if (S.run !== run) return;
     run.isMute = !run.src;
     if (run.src) await cueSound(run, t);
@@ -61,7 +72,7 @@ async function playDrawn(t, how) {
 async function cueSound(run, t) {
   if (sound.getAttribute("src") !== run.src) sound.src = run.src;
   if (sound.readyState < 1) await new Promise((done, failed) => { sound.onloadedmetadata = done; sound.onerror = () => failed(new Error("The sound could not be read.")); });
-  sound.currentTime = t;
+  moveSound(t);
   await new Promise(done => { if (!sound.seeking && sound.readyState > 2) return done(); sound.oncanplay = done; setTimeout(done, 1500); });
 }
 
@@ -104,12 +115,12 @@ function tickRun(run) {
   if (S.run !== run || !S.playing) return;
   if (run.error) { S.playError = run.error; return stop(); }
   let t = clockOf(run);
-  const end = run.isMute ? run.to : Math.min(run.to, sound.duration || Infinity);
+  const end = run.isMute ? run.to : Math.min(run.to, sound.duration + soundZero() || Infinity);
   if (t >= end - 0.5 / fps() || !run.isMute && sound.ended) {
     if (!run.isLoop) { S.t = total(); return stop(); }
     t = run.from;
     Object.assign(run, { base: t, since: performance.now(), shown: -1 });
-    if (!run.isMute) { sound.currentTime = t; sound.play().catch(() => {}); }
+    if (!run.isMute) { moveSound(t); sound.play().catch(() => {}); }
   }
   const n = frameOf(t), first = frameOf(run.from), before = sceneAt(S.t);
   // The newest frame that is due, also a late one: better than a picture that stands.
@@ -178,7 +189,7 @@ async function refreshRun() {
   // The frames in hand are shown until the new ones are there, so that nothing stops.
   run.files.clear();
   pump(run);
-  const src = await mixOf(run.out).catch(() => run.src);
+  const src = await hearFrom(run.isLoop ? run.from : clockOf(run), run.out).catch(() => run.src);
   if (S.run !== run || src === run.src) return;
   const t = clockOf(run);
   run.src = src;
@@ -187,7 +198,7 @@ async function refreshRun() {
   Object.assign(run, { isMute: true, base: t, since: performance.now() });
   await cueSound(run, t).catch(() => { run.src = null; });
   if (S.run !== run || !run.src) return;
-  sound.currentTime = clockOf(run);
+  moveSound(clockOf(run));
   await sound.play().catch(() => {});
   run.isMute = false;
 }
@@ -226,16 +237,18 @@ async function almostReady() {
   S.isAwaiting = false;
   render();
 }
-/** Gets the sound ready while nobody does anything, so that Play starts at once. */
+/** Gets the sound and the small copies ready where the film would begin to play, while nobody does anything: then Play starts at once. */
 let restTimer = 0, restKey = null;
-function prepare() {
-  renderAtRest();
+function prepareToPlay() {
   if (!S.film || !total() || S.isSlow) return;
   const key = `${S.film.revision}|${S.out}`;
   if (key === restKey) return;
   restKey = key;
   clearTimeout(restTimer);
-  restTimer = setTimeout(() => { if (!S.playing && !S.busy && !errorsIn(S.out).length) mixOf().then(src => { if (src && !S.playing && !S.wantPlay && sound.getAttribute("src") !== src) sound.src = src; }, () => {}); makeCopies(); }, 500);
+  restTimer = setTimeout(() => {
+    if (!S.playing && !S.busy && !errorsIn(S.out).length) hearFrom(S.t, S.out).then(src => { if (src && !S.playing && !S.wantPlay && sound.getAttribute("src") !== src) sound.src = src; }, () => {});
+    makeCopies();
+  }, 500);
 }
 /** Has the small copies of the videos made from which the film plays, for one film after the other. */
 let copiedKey = null;
@@ -243,7 +256,7 @@ async function makeCopies() {
   const key = filmKey();
   if (S.isCopying || key === copiedKey || errorsIn(S.out).length) return;
   S.isCopying = true;
-  await api(`/api/copies?output=${encodeURIComponent(S.out)}`).then(() => { copiedKey = key; }, () => {});
+  await apiLater(`/api/copies?output=${encodeURIComponent(S.out)}`).then(() => { copiedKey = key; }, () => {});
   S.isCopying = false;
   if (filmKey() !== key) makeCopies();
 }

@@ -62,6 +62,19 @@ pub struct Scene {
     pub over: Vec<Node>,
 }
 
+/// How the frames of a file are made while it is read, if it does not have the size, the rate or the colours of the film: the same ones
+/// as in a converted copy of it. It is written into keys, but never taken from a film in a file: it says what ffmpeg does.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Raw {
+    /// Names the content of the file.
+    pub hash: String,
+    /// The second of the file at which frame 0 is.
+    pub from: f64,
+    /// Options of ffmpeg for the file, and its filters to limited-range BT.709 4:2:0.
+    pub input: Vec<String>,
+    pub filters: String,
+}
+
 /// Opaque, unscaled and at an even position, so its YUV pixels are copied without a colour conversion.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct VideoLayer {
@@ -73,6 +86,8 @@ pub struct VideoLayer {
     pub h: usize,
     #[serde(default)]
     pub matrix: Matrix,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Box<Raw>>,
 }
 
 #[derive(Deserialize, Serialize, Clone, Debug)]
@@ -249,6 +264,8 @@ pub struct Reel {
     /// place of `crop`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<View>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub raw: Option<Box<Raw>>,
 }
 
 /// A part of a picture that can be turned. What lies outside of the picture is mirrored at its edge.
@@ -1008,7 +1025,17 @@ pub fn sources(film: &Film) -> Vec<&str> {
 /// What tells the contents of the files apart. `known` is the folder that remembers the hashes, so that a large file is read only when it
 /// has changed. Without one nothing is kept from one render to the next, and the names are enough.
 pub fn asset_digests(film: &Film, base: &Path, known: Option<&Path>) -> Result<Digests> {
+    let mut told: BTreeMap<&str, &str> = BTreeMap::new();
+    for scene in &film.scenes {
+        told.extend(scene.video.iter().filter_map(|v| Some((v.src.as_str(), v.raw.as_ref()?.hash.as_str()))));
+        for node in scene.under.iter().chain(&scene.over) {
+            node.reels(&mut |reel| told.extend(reel.raw.as_ref().map(|raw| (reel.src.as_str(), raw.hash.as_str()))));
+        }
+    }
     let digest = |s: &&str| {
+        if let Some(hash) = told.get(s) {
+            return Ok((s.to_string(), hash.to_string()));
+        }
         let path = base.join(s);
         let digest = match known {
             Some(known) => content_hash(known, &path),

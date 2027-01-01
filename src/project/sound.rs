@@ -4,22 +4,23 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
 
 use super::check::{Finding, Severity};
 use super::compile::{Compiled, Paced};
 use super::format::{Master, Role, Script, SoundRole, Track, TrackAt};
-use super::listen::heard;
+use super::listen::{self, heard};
 use super::media::{content_hash, each, part_of, CLIPS};
-pub use super::mixer::Blocks;
-use super::mixer::{self, taped, Line, Tape};
+use super::mixer::{self, taped, Around, Care, Line, Tape};
+pub use super::mixer::{Blocks, Rough, LONG};
 use super::pace::{self, Pitch, Speed};
 use super::{stretch, Project};
 use crate::system;
 use crate::video::{self, literal};
 
-pub(super) const SOUND: &str = ".agentframes/cache/sound";
+pub const SOUND: &str = ".agentframes/cache/sound";
 const RATE: f64 = 48000.0;
 /// Loudness of speech and of music on its own before the master level is set, in LUFS.
 const SPEECH: f64 = -15.0;
@@ -39,7 +40,15 @@ const PAUSE_BETWEEN: f64 = 4.0;
 const EDGE: f64 = 0.01;
 /// Gives one channel at `listen::RATE`, to be measured and not to be heard, part by part.
 pub(super) fn decode_mono(path: &Path, hear: &mut dyn FnMut(&[f32])) -> Result<()> {
+    decode_part(path, 0.0, f64::INFINITY, hear)
+}
+
+/// The same from a second on, for so many.
+pub(super) fn decode_part(path: &Path, from: f64, seconds: f64, hear: &mut dyn FnMut(&[f32])) -> Result<()> {
     let mut c = video::ffmpeg();
+    if seconds.is_finite() {
+        c.args(["-ss", &format!("{from:.3}"), "-t", &format!("{seconds:.3}")]);
+    }
     c.arg("-i").arg(literal(path)).args(["-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "f32le", "-"]);
     mixer::run(c, path, hear)
 }
@@ -102,7 +111,7 @@ pub type Made = Option<(String, Blocks)>;
 
 /// The mix in blocks, with the name that its WAV file would have.
 pub fn mixed(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Made, Vec<Finding>)> {
-    let (pieces, found) = pieces(p, script, compiled);
+    let (pieces, found) = pieces(p, script, compiled, Care::Exact);
     if pieces.is_empty() {
         return Ok((None, found));
     }
@@ -111,7 +120,9 @@ pub fn mixed(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Made,
     let talk = talk(p, &pieces, &compiled.talk);
     let start = |piece: &Piece| (piece.at * RATE).round() as usize;
     let heard: Vec<&Piece> = pieces.iter().filter(|piece| start(piece) < total && piece.seconds > 0.0).collect();
-    let lines = each(&heard, |piece| line(&p.dir, piece, start(piece), total, script.master)).into_iter().collect::<Result<Vec<_>>>()?;
+    let lines = each(&heard, |piece| line(&p.dir, piece, start(piece), total, script.master, Care::Exact))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
     let blocks = mixer::mixed(&p.dir, &lines, &talk, total, script.master, SPEECH)?;
     let text = serde_json::to_string(&blocks)?;
     let name = format!("{SOUND}/{}.wav", &blake3::hash(text.as_bytes()).to_hex()[..32]);
@@ -125,30 +136,74 @@ pub fn mixed(p: &Project, script: &Script, compiled: &Compiled) -> Result<(Made,
     Ok((Some((name, blocks)), found))
 }
 
+/// The sound for somebody who wants to hear the film now from a second on, or none if it is
+/// silent. The mix of a long film takes minutes the first time.
+pub fn rough(p: &Project, script: &Script, compiled: &Compiled, second: f64) -> Result<Option<Arc<Rough>>> {
+    let (pieces, _) = pieces(p, script, compiled, Care::Rough);
+    if pieces.is_empty() {
+        return Ok(None);
+    }
+    let frames = compiled.film.scenes.iter().map(|scene| scene.frames).sum::<usize>();
+    let total = (frames as f64 / script.fps * RATE).round() as usize;
+    let (dir, voices, master) = (p.dir.clone(), compiled.talk.clone(), script.master);
+    let around = move |from: f64, to: f64| -> Result<Around> {
+        let start = |piece: &Piece| (piece.at * RATE).round() as usize;
+        let is_near = |piece: &Piece, more: f64| {
+            let is_loop = matches!(piece.role, Part::Music { is_loop: true, .. });
+            piece.at < to + more && (is_loop || piece.at + piece.seconds > from - more)
+        };
+        let heard: Vec<&Piece> = pieces.iter().filter(|piece| is_near(piece, 0.0) && start(piece) < total && piece.seconds > 0.0).collect();
+        let lines = each(&heard, |piece| line(&dir, piece, start(piece), total, master, Care::Rough));
+        let speaks = |(n, piece): (usize, &Piece)| {
+            if piece.role != Part::Clip(SoundRole::Speech) || !is_near(piece, PAUSE + DOWN + UP) {
+                return Vec::new();
+            }
+            // Of a clip that lasts for hours only what is near.
+            let file_at = |second: f64| {
+                let played = (second - piece.at).clamp(0.0, piece.seconds);
+                piece.paced.as_ref().map_or(piece.from + played, |paced| paced.file_at(played))
+            };
+            let part = (file_at(from - PAUSE - DOWN - UP), file_at(to + PAUSE + DOWN + UP));
+            said(piece, n, listen::speech_in(&dir, &piece.src, part).unwrap_or_default())
+        };
+        let mut talk = voices.clone();
+        talk.extend(pieces.iter().enumerate().flat_map(speaks));
+        talk.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok((lines.into_iter().collect::<Result<_>>()?, talk))
+    };
+    let rough = Rough::new(&p.dir, Box::new(around), total, master, SPEECH, second)?;
+    Ok(Some(Arc::new(rough)))
+}
+
 /// When someone speaks: the voices, and what is said in clips.
 fn talk(p: &Project, pieces: &[Piece], voices: &[(f64, f64, String)]) -> Vec<(f64, f64, String)> {
     let mut all = voices.to_vec();
     for (n, piece) in pieces.iter().enumerate().filter(|(_, piece)| piece.role == Part::Clip(SoundRole::Speech)) {
-        let end = piece.paced.as_ref().map_or(piece.from + piece.seconds, |paced| paced.file_at(piece.seconds));
         // A file that cannot be heard now is told where it is decoded.
-        let speech = heard(&p.dir, &piece.src).map(|heard| heard.speech).unwrap_or_default();
-        let inside = speech.into_iter().filter(|(from, to)| *from < end && *to > piece.from);
-        let moved = |second: f64| {
-            let second = second.clamp(piece.from.min(end), end);
-            piece.at + piece.paced.as_ref().map_or(second - piece.from, |paced| paced.pace.played_at(second) - paced.played)
-        };
-        all.extend(inside.map(|(from, to)| (moved(from), moved(to), format!("clip {n}"))));
+        all.extend(said(piece, n, heard(&p.dir, &piece.src).map(|heard| heard.speech).unwrap_or_default()));
     }
     all.sort_by(|a, b| a.0.total_cmp(&b.0));
     all
 }
 
-/// What is wrong with the tracks, without mixing them.
-pub fn inspect(p: &Project, script: &Script, compiled: &Compiled) -> Vec<Finding> {
-    pieces(p, script, compiled).1
+/// When somebody speaks in the film, for the speech in the file of a clip.
+fn said(piece: &Piece, n: usize, speech: Vec<(f64, f64)>) -> Vec<(f64, f64, String)> {
+    let end = piece.paced.as_ref().map_or(piece.from + piece.seconds, |paced| paced.file_at(piece.seconds));
+    let inside = speech.into_iter().filter(|(from, to)| *from < end && *to > piece.from);
+    let moved = |second: f64| {
+        let second = second.clamp(piece.from.min(end), end);
+        piece.at + piece.paced.as_ref().map_or(second - piece.from, |paced| paced.pace.played_at(second) - paced.played)
+    };
+    inside.map(|(from, to)| (moved(from), moved(to), format!("clip {n}"))).collect()
 }
 
-fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec<Finding>) {
+/// What is wrong with the tracks, without mixing them.
+pub fn inspect(p: &Project, script: &Script, compiled: &Compiled) -> Vec<Finding> {
+    pieces(p, script, compiled, Care::Exact).1
+}
+
+/// Roughly, no file is listened to for what could be better about it.
+fn pieces(p: &Project, script: &Script, compiled: &Compiled, care: Care) -> (Vec<Piece>, Vec<Finding>) {
     let (mut pieces, mut found) = (Vec::new(), Vec::new());
     let plain = |src: PathBuf, from, seconds, at, volume, role| Piece {
         src,
@@ -240,7 +295,7 @@ fn pieces(p: &Project, script: &Script, compiled: &Compiled) -> (Vec<Piece>, Vec
                 }
             }
             // In what was written here, nothing is there by mistake.
-            if track.r#in == 0.0 && track.synth.is_none() {
+            if track.r#in == 0.0 && track.synth.is_none() && care == Care::Exact {
                 if let Ok(heard) = heard(&p.dir, &piece.src) {
                     let start = heard.start();
                     if let Some(main) = heard.build_up().filter(|_| track.role == Role::Music) {
@@ -308,21 +363,21 @@ pub(super) fn amplitude(db: f64) -> f32 {
 }
 
 /// A piece as the mixer takes it, in the room that is left for it.
-fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Master>) -> Result<Line> {
+fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Master>, care: Care) -> Result<Line> {
     let hash = content_hash(&dir.join(CLIPS), &piece.src).with_context(|| piece.src.display().to_string())?;
     let room = total - start;
     let tape = match &piece.paced {
-        None => Tape::open(dir, &piece.src, &hash, (piece.from, piece.seconds))?,
+        None => Tape::open(dir, &piece.src, &hash, (piece.from, piece.seconds), care)?,
         Some(Paced { speed, played, .. }) => {
             let what = format!("{hash} {} {} {} {played}", piece.from, piece.seconds, serde_json::to_string(speed)?);
             taped(dir, &what, || decode(piece))?
         }
     };
-    let tape = if let Part::Music { is_loop: true, .. } = piece.role { tape.looped(dir, room)? } else { tape.cut(room) };
+    let tape = if let Part::Music { is_loop: true, .. } = piece.role { tape.looped(dir, room, care)? } else { tape.cut(room) };
     // Without a master level nobody asked for other levels than those of the files.
     let level = match piece.role {
         _ if master.is_none() => 0.0,
-        Part::Music { .. } => tape.scan(dir)?.lufs.map_or(0.0, |lufs| MUSIC - lufs),
+        Part::Music { .. } => tape.loudness(dir, care)?.map_or(0.0, |lufs| MUSIC - lufs),
         Part::Clip(role) => {
             // Raising a very quiet recording further would mostly raise its noise.
             let (wanted, most) = match role {
@@ -330,7 +385,7 @@ fn line(dir: &Path, piece: &Piece, start: usize, total: usize, master: Option<Ma
                 SoundRole::Ambience => (AMBIENCE, 12.0),
                 SoundRole::Background => (BACKGROUND, 12.0),
             };
-            tape.scan(dir)?.lufs.map_or(0.0, |lufs| (wanted - lufs).min(most))
+            tape.loudness(dir, care)?.map_or(0.0, |lufs| (wanted - lufs).min(most))
         }
         _ => 0.0,
     };

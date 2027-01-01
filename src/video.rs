@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -13,7 +13,7 @@ use serde_json::Value;
 use skia_safe::{images, AlphaType, ColorType, Data, IRect, Image, ImageInfo};
 
 use crate::live;
-use crate::model::{Film, Reel, VideoLayer};
+use crate::model::{Film, Raw, Reel, VideoLayer};
 use crate::project::media::part_of;
 use crate::system::{self, widen};
 use crate::tiles::Tiles;
@@ -255,6 +255,39 @@ pub fn from_rgb() -> String {
     format!("scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int{place},format=yuv420p,{TAGGED}")
 }
 
+/// Reads a file from one of its frames on as a converted copy of it would be, with more filters behind those.
+fn start_raw(src: &Path, raw: &Raw, first: usize, frames: Option<usize>, fps: f64, more: &str) -> Result<(Child, ChildStdout)> {
+    let mut c = ffmpeg();
+    c.args(&raw.input).args(["-threads", "1", "-noaccurate_seek", "-ss", &format!("{:.6}", raw.from + first as f64 / fps), "-i"]);
+    c.arg(literal(src)).args(["-map", "0:V:0", "-filter_threads", "1", "-vf", &format!("{}{more}", raw.filters)]);
+    c.args(frames.into_iter().flat_map(|frames| ["-frames:v".into(), frames.to_string()])).args(["-f", "rawvideo", "-"]);
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("ffmpeg")?;
+    let (pipe, says) = (child.stdout.take().context("no pipe from ffmpeg")?, child.stderr.take().context("no pipe from ffmpeg")?);
+    widen(&pipe);
+    let src = src.to_path_buf();
+    std::thread::spawn(move || {
+        // All of it is read, or ffmpeg would wait, but a few lines tell enough.
+        for line in BufReader::new(says).split(b'\n').map_while(Result::ok) {
+            let mut all = SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let said = all.entry(src.clone()).or_default();
+            if said.len() < 10_000 {
+                *said += String::from_utf8_lossy(&line).trim_end();
+                said.push('\n');
+            }
+        }
+    });
+    Ok((child, pipe))
+}
+
+/// Why there is no frame where one should be.
+const ENDED: &str = "the video ended before the scene does: the file holds less than it says, so end the clip a little earlier";
+static SAID: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+/// What ffmpeg has complained about since somebody asked last, while it read this file for a render.
+pub fn said(src: &Path) -> Option<String> {
+    SAID.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(src)
+}
+
 pub struct Decoder {
     /// None if the only frame that is wanted is there already.
     source: Option<(Child, ChildStdout)>,
@@ -269,7 +302,10 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn open(src: &Path, first: usize, frames: usize, fps: f64, layer: &VideoLayer) -> Result<Self> {
-        let source = Some(Self::start(src, first, Some(frames), fps)?);
+        let source = Some(match &layer.raw {
+            Some(raw) => start_raw(src, raw, first, Some(frames), fps, "")?,
+            None => Self::start(src, first, Some(frames), fps)?,
+        });
         let blank = vec![0; layer.w * layer.h * 3 / 2];
         Ok(Decoder { source, raw: blank.clone(), before: blank.clone(), frame: blank, w: layer.w, fresh: true, matrix: layer.matrix })
     }
@@ -311,7 +347,7 @@ impl Decoder {
     pub fn next(&mut self, changed: &mut Tiles) -> Result<()> {
         if let Some((_, pipe)) = &mut self.source {
             std::mem::swap(&mut self.raw, &mut self.before);
-            pipe.read_exact(&mut self.raw).context("the recording ended before the scene")?;
+            pipe.read_exact(&mut self.raw).context(ENDED)?;
         }
         if std::mem::take(&mut self.fresh) {
             changed.mark(IRect::from_wh(i32::MAX, i32::MAX));
@@ -345,7 +381,10 @@ pub struct Player {
 
 impl Player {
     pub fn open(src: &Path, reel: &Reel, first: usize, fps: f64) -> Result<Self> {
-        let (child, pipe) = Self::start(src, reel.matrix, first, fps, false)?;
+        let (child, pipe) = match &reel.raw {
+            Some(raw) => start_raw(src, raw, first, None, fps, &format!(",{}", to_rgb(Matrix::Bt709, "yuv420p", "bgra")))?,
+            None => Self::start(src, reel.matrix, first, fps, false)?,
+        };
         Ok(Player { child, pipe, size: reel.size, pixels: vec![0; reel.size.0 * reel.size.1 * 4] })
     }
 
@@ -373,7 +412,7 @@ impl Player {
     }
 
     pub fn frame(&mut self) -> Result<Image> {
-        self.pipe.read_exact(&mut self.pixels).context("a video ended before the scene")?;
+        self.pipe.read_exact(&mut self.pixels).context(ENDED)?;
         picture(&self.pixels, self.size)
     }
 }

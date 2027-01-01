@@ -116,6 +116,7 @@ pub fn quick(
             matrix: v.matrix,
             plays: None,
             views: Vec::new(),
+            raw: v.raw.clone(),
         }
     });
     let still = |reel: &Reel, n: usize| Player::still(&base.join(&reel.src), reel, n, film.fps).with_context(|| reel.src.clone());

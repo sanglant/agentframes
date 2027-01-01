@@ -30,6 +30,7 @@ async function wantPicture() {
   const isMain = !S.playing && S.mode === "montage" && main.key !== S.picture.key;
   // Small pictures of the scenes wait while the film plays: each takes programs that read videos, and the film would stand still.
   if (!isMain && (S.isLive || S.isDragging || S.playing || S.run)) return;
+  if (!isMain) prepareToPlay();
   const small = isMain ? null : nextThumb();
   const area = !isMain && !S.playing && S.mode === "montage" ? sharpArea() : null, sharp = area && `${S.film.revision}|${S.out}|${Math.round(S.t * fps())}|${areaText(area)}|${area.px}`;
   if (sharp && S.sharpKey !== sharp) {
@@ -45,7 +46,7 @@ async function wantPicture() {
     render();
     return wantPicture();
   }
-  if (!isMain && !small) return prepare();
+  if (!isMain && !small) return renderAtRest();
   isDrawing = true;
   const slow = isMain && setTimeout(() => { S.picture.slow = true; render(); }, 400);
   const revision = S.film.revision;

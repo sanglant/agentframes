@@ -1,8 +1,9 @@
 //! The editor's local server: one page, and the actions of the project as JSON over HTTP. Only this computer can reach it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,6 +53,8 @@ struct Editor {
     /// The agent that opened this editor, if it was not a person.
     opener: Option<String>,
     runs: Runs,
+    /// Work that takes long, by what was asked for: none until it is done.
+    slow: Mutex<HashMap<String, Option<Result<Value>>>>,
 }
 
 struct Request {
@@ -107,7 +110,7 @@ pub fn serve(dir: &Path, port: Option<u16>) -> Result<()> {
     if std::env::var_os("AGENTFRAMES_NO_BROWSER").is_none() {
         let _ = system::show(url.as_ref());
     }
-    let editor = Arc::new(Editor { dir, port, job: Mutex::default(), opener, runs: Runs::default() });
+    let editor = Arc::new(Editor { dir, port, job: Mutex::default(), opener, runs: Runs::default(), slow: Mutex::default() });
     for stream in listener.incoming().flatten() {
         let editor = editor.clone();
         std::thread::spawn(move || {
@@ -210,15 +213,20 @@ impl Editor {
                 return Ok(Answer { status: "200 OK", kind, body });
             }
             ("GET", "/api/sound") => {
-                let mut told = app::sound(dir, word("output"))?;
+                let mut told = match number("now") {
+                    Some(second) => app::sound_now(dir, word("output"), second)?,
+                    None => match self.later(request, app::sound)? {
+                        Some(told) => told,
+                        None => return Ok(json_answer("200 OK", &json!({ "working": true }))),
+                    },
+                };
                 let name = told["src"].as_str().and_then(|src| src.rsplit('/').next()).map(|name| format!("/films/sound/{name}"));
                 told["src"] = json!(name);
                 told
             }
             ("GET", "/api/copies") => {
-                // Nobody waits for them, and the picture has to be drawn meanwhile. The thread ends with this answer.
-                system::step_back();
-                app::copies(dir, word("output"))?
+                let told = self.later(request, app::copies)?;
+                told.unwrap_or_else(|| json!({ "working": true }))
             }
             ("GET", "/api/folders") => app::folders(dir, word("path"))?,
             ("POST", "/api/reveal") => self.reveal()?,
@@ -403,6 +411,41 @@ impl Editor {
         Ok(json!({ "folder": folder }))
     }
 
+    /// Does what takes long on a thread of its own, and steps back for the picture, which has to be drawn meanwhile. Nothing is told
+    /// until it is done: the page asks again, because a browser has only six connections, and frames need them.
+    fn later(self: &Arc<Self>, request: &Request, work: fn(&Path, Option<&str>) -> Result<Value>) -> Result<Option<Value>> {
+        let output = request.query.get("output").cloned();
+        if !request.query.contains_key("later") {
+            system::step_back();
+            return work(&self.dir, output.as_deref()).map(Some);
+        }
+        let key = format!("{} {output:?} {}", request.path, history::read(&self.dir)?.1);
+        let mut slow = self.slow.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match slow.get(&key) {
+            Some(None) => return Ok(None),
+            Some(Some(_)) => return slow.remove(&key).flatten().transpose(),
+            None => {}
+        }
+        // What nobody came back for.
+        slow.retain(|_, told| told.is_none());
+        slow.insert(key.clone(), None);
+        drop(slow);
+        let editor = self.clone();
+        let (done, soon) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            system::step_back();
+            let told = catch_unwind(AssertUnwindSafe(|| work(&editor.dir, output.as_deref())));
+            let told = told.unwrap_or_else(|_| Err(anyhow!("the program failed at this; its window tells more")));
+            editor.slow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(key.clone(), Some(told));
+            let _ = done.send(key);
+        });
+        // Mostly everything is there already.
+        match soon.recv_timeout(Duration::from_millis(300)) {
+            Ok(key) => self.slow.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&key).flatten().transpose(),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Starts a render: a preview into the cache, or an export into the film's `out` folder.
     fn render(self: &Arc<Self>, asked: &Value) -> Result<Value> {
         let is_export = asked["export"] == true;
@@ -459,8 +502,15 @@ impl Editor {
             File(std::fs::File, u64),
             /// The sound of a film lies in blocks, which are one file only for the player.
             Sound(sound::Blocks),
+            /// Made while it is read.
+            Rough(Arc<sound::Rough>, usize),
         }
-        let blocks = |_| sound::blocks(&self.dir, file).filter(|_| folder == SOUNDS).map(Found::Sound);
+        let blocks = |_| {
+            let made = || sound::blocks(&self.dir, file).map(Found::Sound);
+            (folder == SOUNDS)
+                .then(|| app::rough_sound(&self.dir, file).map(|(rough, first)| Found::Rough(rough, first)).or_else(made))
+                .flatten()
+        };
         let open = || {
             std::fs::File::open(self.dir.join(folder).join(file))
                 .and_then(|file| Ok(Found::File(file.try_clone()?, file.metadata()?.len())))
@@ -470,6 +520,7 @@ impl Editor {
         let length = match &found {
             Found::File(_, length) => *length,
             Found::Sound(blocks) => blocks.size(),
+            Found::Rough(rough, first) => rough.size(*first),
         };
         let asked = range.and_then(|range| range.strip_prefix("bytes=")?.split_once('-'));
         let number = |text: &str| text.trim().parse::<u64>().ok();
@@ -499,6 +550,7 @@ impl Editor {
                 Ok(())
             }
             Found::Sound(blocks) => blocks.send(&self.dir.join(SOUNDS), first, size, stream),
+            Found::Rough(rough, block) => rough.send(block, first, size, stream),
         }
     }
 }
