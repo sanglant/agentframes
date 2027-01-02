@@ -337,13 +337,14 @@ function openWriting() {
   area.focus();
   area.select();
 }
-function endWriting(isKept) {
+/** Keeps what was written; an undo takes it back. Esc on an empty text leaves it as it was. */
+function endWriting(isEsc) {
   const { item, text } = S.writing ?? {}, area = $("writing");
   if (!item) return;
   const next = area?.value ?? text;
   S.writing = null;
   S.boxes.key = null;
-  if (!isKept || next === text) { endLive(false); render(); wantBoxes(); return; }
+  if (next === text || isEsc && !next.trim()) { endLive(false); render(); wantBoxes(); return; }
   render();
   act(() => { const words = wordsOf(item); return words && [{ op: "set", path: words.path, value: words.make(next) }]; }, "Change the text");
 }
@@ -412,9 +413,9 @@ function viewMarks() {
     const letters = lettersOf(S.writing.item, k), style = S.film.template.tokens?.text?.[read(S.writing.item, "style")], size = Math.max(12, (pick(style?.size) ?? 40) * k), flat = boundsOf(points), own = shapeOf(box), side = { middle: "center", bottom: "end" }[read(S.writing.item, "valign")] ?? "start";
     kids.push(h("div", { key: "writing", class: `writing${letters ? " exact" : ""}`, style: letters ? `width:${own.w * k}px;height:${own.h * k}px;align-content:${side};transform:${cssOf(own, k)}` : `left:${flat.l * k}px;top:${flat.t * k}px;width:${Math.max(200, (flat.r - flat.l) * k)}px` },
       h("textarea", { id: "writing", raw: true, rows: "1", lang: output()?.language, "aria-label": `Text of ${S.writing.item.id}`, value: S.writing.now ?? S.writing.text, style: letters ?? `font-size:${size.toFixed(1)}px;line-height:${pick(style?.line_height) ?? 1.2};text-align:${read(S.writing.item, "align") ?? "left"}`,
-        onpointerdown: e => e.stopPropagation(), onblur: () => endWriting(true),
+        onpointerdown: e => e.stopPropagation(), onblur: () => endWriting(),
         oninput: e => { S.writing.now = e.target.value; writeLive(); },
-        onkeydown: e => { e.stopPropagation(); if (e.key === "Escape") { e.preventDefault(); endWriting(false); } else if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); endWriting(true); } } }),
+        onkeydown: e => { e.stopPropagation(); if (e.key === "Escape" || e.key === "Enter" && !e.shiftKey) { e.preventDefault(); endWriting(e.key === "Escape"); } } }),
       wordsOf(S.writing.item)?.isTemplate && h("p", null, "In the template: changes every scene that uses it")));
   }
   return kids;

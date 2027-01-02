@@ -154,7 +154,7 @@ const back = scene => sceneOf(scene) && h("button", { key: "back", class: "link 
 
 const SHORT = { Width: "W", Height: "H", Rotation: "Turn", "Corner radius": "Radius", "Starts in the file at": "File from", "Ends in the file at": "File to", "Moved across": "Across", "Moved down": "Down", "Turned by": "Turn" };
 /** A number that takes effect while it is typed. Its name can be dragged sideways, sums are worked out, and the arrow keys change it by a step. */
-function numberField(label, { path, value, ops, look, unit, step = 1, hint, isOptional, least, most, words = [], factor = 1, title }) {
+function numberField(label, { path, value, ops, look, done, unit, step = 1, hint, isOptional, least, most, words = [], factor = 1, title }) {
   const draft = S.drafts.get(path), id = `n-${path}`, shown = value == null ? "" : typeof value === "number" ? String(+(value * factor).toFixed(3)) : isObject(value) ? "" : String(value), now = typeof value === "number" ? value * factor : Number(hint), start = Number.isFinite(now) ? now : 0;
   const wrong = () => new Error(least != null && most != null ? `Write a number from ${least} to ${most}.` : least != null ? `Write a number of at least ${least}.` : `Write a number${words.length ? ` or ${words.join(", ")}` : ""}.`);
   const parse = raw => {
@@ -166,7 +166,7 @@ function numberField(label, { path, value, ops, look, unit, step = 1, hint, isOp
     if (least != null && n < least || most != null && n > most) throw wrong();
     return ms(n / factor);
   };
-  const how = { label, parse, ops, look }, make = n => () => ops ? ops(ms(n / factor)) : [{ op: "set", path, value: ms(n / factor) }], digits = step < 1 ? 2 : 0, key = `n/${path}`, isDragged = S.scrub?.key === key;
+  const how = { label, parse, ops, look, done }, make = n => () => ops ? ops(ms(n / factor)) : [{ op: "set", path, value: ms(n / factor) }], digits = step < 1 ? 2 : 0, key = `n/${path}`, isDragged = S.scrub?.key === key;
   // A sum that is not finished yet is not wrong.
   const isOpen = draft?.problem && /[-+*/(.,]\s*$/.test(String(draft.raw)) && document.activeElement?.id === id;
   return h("div", { key: path, class: `f inline${(SHORT[label] ?? label).length > 12 ? " wide" : ""}`, title }, h("label", { for: id, class: "drag", title: title ?? `${label}. Drag sideways to change it.`, onpointerdown: e => { if (e.button) return; document.activeElement?.blur?.(); dragNumber(e, { value: start, step, digits: Math.max(digits, String(shown).split(".")[1]?.length ?? 0), least, most, live: n => { S.scrub = { key, value: n }; tryLive(make(n)); render(); }, commit: n => { type(path, String(n), how); return save(path); }, click: () => $(id)?.select() }); } }, SHORT[label] ?? label), h("span", { class: "unit" },
@@ -282,9 +282,9 @@ const setAt = (path, value, label) => act(() => write(path, value), label);
 
 function viewClip(item) {
   const path = `script/scenes/${item.scene}/clips/${item.id}`, clip = pick(at(path)), bar = clipBar(item), queue = list(sceneOf(item.scene).clips).filter(other => other.slot === clip.slot), n = queue.findIndex(other => other.id === item.id);
-  const asset = assetOf(resolve(`${path}/src`).value);
+  const asset = assetOf(resolve(`${path}/src`).value), done = seq => offerFit(item, seq);
   return h("div", { key: barKey(item), class: "body tight" }, viewTitle("video", item.id, `Clip in “${clip.slot}” of scene ${item.scene}`, path),
-    part("time", "Time", [h("div", { key: "numbers", class: "pair" }, plainNumber(`${path}/in`, "Starts in the file at", { unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { unit: "s", hint: bar ? String(+fileAfter(speedAt(item), bar.in, bar.to - bar.from).toFixed(2)) : "", least: 0, isOptional: true, step: 0.1, title: "Empty: until the scene ends. Only the last clip can be left empty." })),
+    part("time", "Time", [h("div", { key: "numbers", class: "pair" }, plainNumber(`${path}/in`, "Starts in the file at", { done, unit: "s", hint: "0", least: 0, isOptional: true, step: 0.1 }), plainNumber(`${path}/out`, "Ends in the file at", { done, unit: "s", hint: bar ? String(+fileAfter(speedAt(item), bar.in, bar.to - bar.from).toFixed(2)) : "", least: 0, isOptional: true, step: 0.1, title: "Empty: until the scene ends. Only the last clip can be left empty." })),
       asset?.has_sound && h("div", { key: "pauses", class: "acts" }, h("button", { title: "Finds where nobody speaks and takes it out", onclick: e => askPauses(item, e.currentTarget.getBoundingClientRect()) }, icon("split"), "Cut pauses…"))]),
     viewSpeed(item),
     part("sound", "Sound", viewSound(`${path}/sound`, () => resolve(`${path}/sound`).value, value => write(`${path}/sound`, value), clip.src)),
@@ -411,7 +411,7 @@ function viewProblems() {
       h("span", { class: "soft cut grow", translate: "no" }, [finding.element, isShort(finding) && finding.outputs.join(", ")].filter(Boolean).join(", ")),
       finding.scene && sceneOf(finding.scene) && h("button", { class: "link", "aria-label": `Go to scene ${finding.scene}`, onclick: () => go(finding) }, finding.scene)),
     h("p", { title: finding.message }, bare(finding.message)),
-    finding.fix && h("p", { class: "soft" }, `Fix: ${finding.fix}`), viewDecision(finding)))), voices && h("div", { class: "body" }, voices));
+    viewFit(finding) || finding.fix && h("p", { class: "soft" }, `Fix: ${finding.fix}`), viewDecision(finding)))), voices && h("div", { class: "body" }, voices));
 }
 
 const WHO = { editor: "Editor", agent: "Agent", outside: "Outside" };

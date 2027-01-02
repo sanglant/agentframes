@@ -127,9 +127,9 @@ async function poll() {
 const INVALID = Symbol("invalid");
 
 /** `parse` turns what was typed into the value, `undefined` to take it away, or throws what is wrong with it. A value that
- *  is written in more than one place, or read from another one, brings `ops` and `look`. */
-function type(path, raw, { label, parse = raw => raw, delay = 500, ops, look }) {
-  const draft = S.drafts.get(path) || { path, was: look ? look() : at(path), state: "typing", ops, look };
+ *  is written in more than one place, or read from another one, brings `ops` and `look`; `done` gets the step once it is saved. */
+function type(path, raw, { label, parse = raw => raw, delay = 500, ops, look, done }) {
+  const draft = S.drafts.get(path) || { path, was: look ? look() : at(path), state: "typing", ops, look, done };
   Object.assign(draft, { raw, label, problem: null });
   try { draft.value = parse(raw); } catch (e) { Object.assign(draft, { value: INVALID, problem: e.message }); }
   S.drafts.set(path, draft);
@@ -163,6 +163,7 @@ async function saving(path, isRetry) {
     Object.assign(draft, { was: sent, state: "typing" });
     await load();
     tellSlipped(told?.slipped);
+    if (told) draft.done?.(told.seq);
     if (S.drafts.has(path) && draft.state === "typing" && !draft.problem) draft.timer = setTimeout(save, 500, path);
   } catch (e) {
     if (e.isOffline) { S.offline = true; draft.state = "typing"; }

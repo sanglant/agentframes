@@ -174,6 +174,14 @@ function viewSpeech(item) {
         h("p", { class: "soft" }, `It comes from ${chosen.source.replace(/^https?:\/\//, "")}, ${chosen.download}, licence ${chosen.license}.${chosen.word_times ? "" : " It tells no word times, so captions stay near the words."}`),
         h("div", { class: "acts" }, h("button", { onclick: () => navigator.clipboard.writeText(chosen.folder).then(() => toast("Copied the folder", null, "info"), () => toast("The browser did not allow copying")) }, icon("copy"), "Copy the folder"), h("button", { onclick: () => { S.speech = null; render(); readSpeech(); } }, "Look again"))));
 }
+/** What the page itself can do about a scene that is longer than its clips or shorter than its voice. */
+function viewFit({ code, scene, outputs }) {
+  if (!lineScene(scene) || outputs.length && !outputs.includes(S.out)) return null;
+  const button = (name, work) => h("div", { class: "acts" }, h("button", { disabled: !!S.busy, onclick: work }, name));
+  if (code === "length-below-voice") return button("Make it as long as its voice", () => followVoice(scene));
+  const fit = code === "clip-too-short" ? fitNow(scene) : null;
+  return fit && fit.ops.length > 0 && button(`Shorten ${scene} to ${fit.seconds.toFixed(2)} s`, () => shorten(scene));
+}
 /** For a finding that something should be decided: the buttons that decide it. */
 function viewDecision(finding) {
   if (finding.code !== "sound-over-cut") return viewLostEffect(finding);

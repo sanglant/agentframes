@@ -22,6 +22,17 @@ function setZoom(next, clientX) {
   paint();
 }
 
+let lanesKept = null;
+/** Lanes that were made anew, such as for another output, begin at 0: they go back to where somebody looked. What is drawn follows where they really are. */
+function keepLanes() {
+  const lanes = $("lanes");
+  if (lanes && lanes !== lanesKept) { lanes.scrollLeft = S.view.x; lanes.scrollTop = S.view.y; }
+  lanesKept = lanes;
+  if (!lanes || Math.abs(lanes.scrollLeft - S.view.x) < 1) return;
+  S.view.x = lanes.scrollLeft;
+  paint();
+}
+
 /** Whether a stretch of the film is where somebody looks, or less than half a width of the timeline beside it. Only such bars are made: a long film has thousands. */
 const inSight = (from, to = from, pps = zoom()) => { const more = room() / 2; return to * pps > S.view.x - more && from * pps < S.view.x + room() + more; };
 /** A bar that somebody holds, has selected or has the focus on stays, wherever it lies. */
@@ -48,6 +59,44 @@ function layClips(scene, clips) {
     ends[clip.slot] = end;
     return { ...clip, in: from, from: scene.from + start, to: Math.min(scene.from + end, scene.to) };
   });
+}
+
+/** The frames that a scene needs for its recorded voice. The timeline tells its end in milliseconds, so it may lie a little later. */
+const spokenFrames = ({ from, voice }) => voice && !voice.planned ? Math.ceil((voice.to - from + 5e-4) * fps() - 1e-3) : 0;
+/** What becomes of a scene whose clips of a slot are these: nothing would show after them, so it can end with them. `ops` writes that, `isShort` tells that there is such a gap.
+ *  `until` is the second of the scene to which a pointer moved the end of the last clip. Only then may the scene also get longer. */
+function fitAfter(scene, clips, slot, until) {
+  const home = lineScene(scene), count = seconds => Math.ceil(seconds * fps() - 0.031), now = Math.round((home.to - home.from) * fps()), base = `script/scenes/${scene}`, voice = at(`${base}/voice`);
+  const lasts = until ?? clips.filter(clip => clip.slot === slot).reduce((sum, clip) => { const from = pick(clip.in) ?? 0, out = pick(clip.out), speed = pick(clip.speed); return sum + Math.max(0, out != null ? lastsFor(speed, from, out) : leftIn(pick(clip.src), from, speed)); }, 0);
+  const next = Math.min(Number.isFinite(lasts) ? count(lasts) : now, until != null ? Infinity : now), seconds = ms(next / fps()), joined = home.transition ? count(home.transition.length ?? joinSpec(home.transition.kind)?.length ?? 0.5) : 0;
+  // What differs between outputs would need another length in each of them.
+  const isShared = S.only && S.film.outputs.length > 1 || [at(`${base}/length`), at(`${base}/clips`), voice, ...Object.values(voice ?? {}), ...clips.flatMap(clip => [clip.in, clip.out, clip.speed, clip.src])].some(isChoice);
+  const canFit = !home.by_voice && !isShared && clips.every(clip => clip.slot === slot) && next >= Math.max(1, spokenFrames(home), joined);
+  return { seconds, canFit, isShort: next < now, missing: (now - next) / fps(), ops: canFit && next !== now ? write(`${base}/length`, seconds) : [], gone: home.elements.filter(bar => bar.source === "scene" && bar.from - home.from >= seconds - 1e-3).map(bar => bar.id) };
+}
+function tellFit(scene, { seconds, gone }, seq) {
+  toast(`${scene} is ${seconds.toFixed(2)} s long now and ends with its clips.${gone.length ? ` ${gone.join(", ")} no longer show${gone.length === 1 ? "s" : ""}.` : ""}`, undoStep(seq), "length");
+}
+/** How the scene is now, with the clips that the film has. */
+function fitNow(scene, slot) { const clips = list(at(`script/scenes/${scene}/clips`)); return lineScene(scene) && clips.length ? fitAfter(scene, clips, slot ?? clips[0].slot) : null; }
+const shorten = (scene, slot) => { let fit; return act(() => (fit = fitNow(scene, slot))?.ops, "Change the length").then(seq => seq && tellFit(scene, fit, seq)); };
+/** After a change of a clip that left a gap: says so, and offers to end the scene there. Speeds are tried back and forth, so the scene does not follow them by itself. */
+function offerFit({ scene, id }, seq) {
+  const slot = clipBar({ kind: "clip", scene, id })?.slot, fit = slot && fitNow(scene, slot);
+  if (!fit?.isShort) { S.toasts = S.toasts.filter(toast => toast.about !== "length"); return render(); }
+  toast(`The last ${fit.missing.toFixed(2)} s of ${scene} have no picture.${fit.canFit ? "" : `${lineScene(scene).by_voice ? " It is as long as its voice." : ""} Add a clip there, or only the background shows.`}`, [...(fit.canFit ? [[`Shorten it to ${fit.seconds.toFixed(2)} s`, () => shorten(scene, slot)]] : []), undoStep(seq)], "length");
+}
+
+/** The last clip of a scene that gets longer runs on with it, if it ended there and its file has enough. */
+function runOn(scene, seconds) {
+  const clips = list(at(`script/scenes/${scene}/clips`)), last = clips.at(-1), home = lineScene(scene), bar = home.clips.find(clip => clip.id === last?.id);
+  if (last?.out == null || isChoice(last.out) || !bar || !fitAfter(scene, clips, last.slot).canFit || Math.abs(bar.to - home.to) > 0.5 / fps()) return [];
+  return bar.from - home.from + leftIn(pick(last.src), pick(last.in) ?? 0, pick(last.speed)) > seconds - 1e-3 ? [{ op: "remove", path: `script/scenes/${scene}/clips/${last.id}/out` }] : [];
+}
+/** Trims a clip. `fit` is there if the scene ends where a pointer or a key put the end of its last clip. */
+async function trimClip(item, ops, fit, base) {
+  const isWith = fit?.ops.length > 0, seq = await tryTo(() => ops.length ? [...ops, ...(isWith ? fit.ops : [])] : [], "Trim the clip", null, base);
+  if (seq) isWith ? tellFit(item.scene, fit, seq) : offerFit(item, seq);
 }
 
 /** What the timeline shows: the server's answer with the change that a pointer is making right now. */
@@ -346,7 +395,8 @@ function dragClip(e, scene, id, edge) {
   const item = { kind: "clip", id, scene }, home = lineScene(scene), path = `script/scenes/${scene}/clips`, all = structuredClone(list(at(path))), own = all.find(clip => clip.id === id);
   const queue = all.filter(clip => clip.slot === own.slot), i = queue.indexOf(own), before = queue[i - 1], bar = home.clips.find(clip => clip.id === id), pps = zoom(), base = S.film.revision, frame = 1 / fps();
   const sticky = edges(barKey(item)), inAt = own.in ?? 0, speed = pick(own.speed), before_ = pick(before?.speed), left = leftIn(own.src, inAt, speed), early = lastsFor(speed, 0, inAt);
-  let ops = [], next = null;
+  const isLast = i === queue.length - 1, canGrow = isLast && fitAfter(scene, all, own.slot, home.to - home.from).canFit;
+  let ops = [], next = null, fit = null;
   follow(e, {
     scroller: $("lanes"),
     click: () => choose(item),
@@ -369,17 +419,18 @@ function dragClip(e, scene, id, edge) {
         ops = [{ op: "set", path: `${path}/${id}/in`, value: clip.in }];
         if (before?.out != null) { const last = clips.find(other => other.id === before.id); last.out = ms(fileAfter(before_, before.out, d)); ops.push({ op: "set", path: `${path}/${before.id}/out`, value: last.out }); }
       } else {
-        const t = clamp(bar.to + d, bar.from + frame, Math.min(home.to, bar.from + left));
-        clip.out = i === queue.length - 1 && t > home.to - 1e-3 ? undefined : ms(fileAfter(speed, inAt, t - bar.from));
+        const t = clamp(bar.to + d, bar.from + frame, canGrow ? bar.from + left : Math.min(home.to, bar.from + left));
+        clip.out = isLast && Math.abs(t - home.to) < 1e-3 ? undefined : ms(fileAfter(speed, inAt, t - bar.from));
         ops = clip.out == null ? own.out == null ? [] : [{ op: "remove", path: `${path}/${id}/out` }] : [{ op: "set", path: `${path}/${id}/out`, value: clip.out }];
+        if (isLast) fit = fitAfter(scene, clips, own.slot, t - home.from);
       }
       tryLive(() => ops);
-      S.live = { clips: { scene, all: clips }, guide: before || edge === "to" ? stuck.guide : null, tip: edge === "from" ? `starts at ${clip.in.toFixed(2)} s of the file` : `ends at ${(clip.out ?? fileAfter(speed, inAt, home.to - bar.from)).toFixed(2)} s of the file` };
+      S.live = { clips: { scene, all: clips }, ...(fit?.ops.length && { scene: { id: scene, seconds: fit.seconds } }), guide: before || edge === "to" ? stuck.guide : null, tip: edge === "from" ? `starts at ${clip.in.toFixed(2)} s of the file` : `ends at ${(clip.out ?? fileAfter(speed, inAt, home.to - bar.from)).toFixed(2)} s of the file${fit?.ops.length ? ", and the scene with it" : ""}` };
       paint();
     },
     end: () => {
       choose(item);
-      if (edge) return tryTo(() => ops, "Trim the clip", null, base);
+      if (edge) return trimClip(item, ops, fit, base);
       if (!next || next.to === i) { S.live = null; return; }
       moveClip(scene, id, next.to, base);
     },
@@ -387,7 +438,9 @@ function dragClip(e, scene, id, edge) {
 }
 
 function dragLength(e, id) {
-  const home = lineScene(id), pps = zoom(), sticky = edges(`scene/${id}`).filter(t => t > home.from), base = S.film.revision, seconds = home.to - home.from, least = 1 / fps();
+  const home = lineScene(id), pps = zoom(), sticky = edges(`scene/${id}`).filter(t => t > home.from), base = S.film.revision, seconds = home.to - home.from, frame = 1 / fps();
+  // It cannot end before what is said in it, unless it did already.
+  const spoken = spokenFrames(home) * frame, least = Math.max(frame, Math.min(seconds, spoken));
   let next = seconds;
   follow(e, {
     scroller: $("lanes"),
@@ -396,14 +449,14 @@ function dragLength(e, id) {
     move: ({ dx, e }) => {
       const stuck = stick([home.to + dx / pps], sticky, e);
       next = Math.max(least, onFrame(seconds + dx / pps + stuck.by));
-      const voice = home.voice && next < home.voice.to - home.from - 1e-3 ? ", shorter than its voice" : "";
+      const voice = !home.voice ? "" : next < home.voice.to - home.from - 1e-3 ? ", shorter than its voice" : spoken && next === least ? ", where its voice ends" : "";
       S.live = { scene: { id, seconds: next }, guide: stuck.guide, tip: `${id}: ${next.toFixed(2)} s${voice}` };
       paint();
     },
     end: () => {
       select(id);
       if (Math.abs(next - seconds) < 1e-3) { S.live = null; return; }
-      act(() => write(`script/scenes/${id}/length`, ms(next)), "Change the length", null, base).then(seq => seq && home.by_voice && toast(`${id} no longer follows its voice. Turn that on again in its properties.`));
+      act(() => [...write(`script/scenes/${id}/length`, ms(next)), ...(next > seconds ? runOn(id, next) : [])], "Change the length", null, base).then(seq => seq && home.by_voice && toast(`${id} no longer follows its voice. Turn that on again in its properties.`));
     },
   });
 }
@@ -442,7 +495,8 @@ function trimToPlayhead(edge) {
   if (item.kind === "clip") {
     const bar = clipBar(item), path = `script/scenes/${item.scene}/clips/${item.id}`;
     if (!isInside(t, bar.from, bar.to)) return toast(TOO_NEAR);
-    return tryTo(() => [{ op: "set", path: `${path}/${edge === "from" ? "in" : "out"}`, value: ms(fileAfter(speedAt(item), bar.in, t - bar.from)) }], "Trim the clip");
+    const name = edge === "from" ? "in" : "out", value = ms(fileAfter(speedAt(item), bar.in, t - bar.from)), home = lineScene(item.scene), clips = list(at(`script/scenes/${item.scene}/clips`)), isLast = home.clips.filter(clip => clip.slot === bar.slot).at(-1).id === item.id;
+    return trimClip(item, [{ op: "set", path: `${path}/${name}`, value }], edge === "to" && isLast ? fitAfter(item.scene, clips, bar.slot, t - home.from) : null);
   }
   toast(item.kind === "voice" ? "A voice is as long as its recording." : "Select a layer, a clip or a sound first.");
 }
@@ -600,7 +654,7 @@ function viewTime() {
   const spot = S.spot;
   return [h("div", {
     key: "lanes", id: "lanes", tabindex: "0", "aria-label": `Timeline, ${clock(S.t)}`, onpointerdown: e => { if (e.target.closest(".label")) return; scrub(e); },
-    onscroll: e => { S.view.x = e.currentTarget.scrollLeft; paint(); },
+    onscroll: e => { S.view.x = e.currentTarget.scrollLeft; S.view.y = e.currentTarget.scrollTop; paint(); },
   }, h("div", { class: "all", style: `width:${(LABEL + wide).toFixed(0)}px` }, rows,
     h("i", { key: "now", class: "now", style: `left:${(LABEL + S.t * pps).toFixed(1)}px` }),
     (live?.guide ?? spot?.guide) != null && h("i", { key: "guide", class: "guide", style: `left:${(LABEL + (live?.guide ?? spot.guide) * pps).toFixed(1)}px` }),

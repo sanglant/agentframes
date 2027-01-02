@@ -46,6 +46,7 @@ function draw() {
     patch($("tools"), viewToolbar());
     patch($("panel"), viewPanel());
     patch($("time"), viewTimeArea());
+    keepLanes();
   }
   patch($("toolbar"), isScript ? [] : viewToolbar_());
   patch($("grips"), isScript ? [] : viewGrips());
@@ -281,8 +282,14 @@ function openHelp() {
   $("help").showModal();
 }
 
+/** The button or check that was clicked last. It keeps the focus, also while the pointer works on the picture, but Space then plays; one that Tab went to is pressed by it. */
+let clicked = null;
+document.addEventListener("pointerdown", e => { clicked = (e.target.closest("label")?.control ?? e.target).closest("button, [role=tab], [role=button], [type=checkbox], [type=radio]") ?? clicked; }, true);
+document.addEventListener("keydown", e => { if (e.key === "Tab") clicked = null; }, true);
+
 document.onkeydown = e => {
-  const isTyping = e.target.closest("input:not([type=color], [type=radio], [type=checkbox], [type=range]), textarea"), isControl = !e.target.closest("#lanes") && e.target.closest("button, select, input, [role=tab], [role=button]");
+  const isTyping = e.target.closest("input:not([type=color], [type=radio], [type=checkbox], [type=range]), textarea"), control = !e.target.closest("#lanes") && e.target.closest("button, select, input, [role=tab], [role=button]");
+  const isControl = control && control !== clicked;
   const mod = e.ctrlKey || e.metaKey, key = e.key.toLowerCase(), done = work => { e.preventDefault(); work(); };
   if (e.defaultPrevented || $("export").open || $("help").open || $("find").open || !S.film) return;
   if (mod && key === "k") return done(openFind);

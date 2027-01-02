@@ -214,6 +214,7 @@ $("view").onpointerdown = e => {
   S.over = "view";
   if (e.target.closest("button, textarea, .blank")) return;
   if (e.button === 1 || S.space && !e.button) return dragView(e);
+  if (S.writing) { e.preventDefault(); return endWriting(); }
   if (S.tool !== "select" && !S.playing) return useTool(e);
   pressPicture(e);
 };

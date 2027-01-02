@@ -23,7 +23,7 @@ const hearButton = (src, props) => iconButton(S.hearing === src ? "pause" : "pla
 
 const openLibrary = () => api("/api/library", {}).catch(e => toast(`The folder cannot be opened: ${reason(e)}`));
 function viewShelves(all) {
-  const count = own => all.filter(asset => asset.kind !== "font" && isOwn(asset.src) === own).length, shelf = (own, name, title) => h("button", { key: name, title, "aria-pressed": String(S.isOwnShelf === own), onclick: () => { S.isOwnShelf = own; S.files = []; render(); } }, name, h("span", { class: "soft num" }, count(own)));
+  const count = own => all.filter(asset => asset.kind !== "font" && isOwn(asset.src) === own).length, shelf = (own, name, title) => h("button", { key: name, title, "aria-pressed": String(S.isOwnShelf === own), onclick: () => { S.isOwnShelf = own; S.files = S.filesFor = []; render(); } }, name, h("span", { class: "soft num" }, count(own)));
   return h("div", { key: "shelf", class: "shelf" }, h("div", { class: "switch", role: "group", "aria-label": "Whose files" }, shelf(false, "This film", "Files in the film's folder"), shelf(true, "My library", "Your own files for all films. They stay out of every film's folder, so nobody passes them on by mistake")),
     S.isOwnShelf && iconButton("folder", `Open the folder${S.libraryAt ? `: ${S.libraryAt}` : ""}`, { onclick: openLibrary }));
 }

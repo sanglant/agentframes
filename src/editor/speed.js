@@ -91,7 +91,12 @@ function trySpeed(how, next) {
   tryLive(() => how.speed.ops(value));
   render();
 }
-const setSpeed = (how, next, label = "Change the speed", base) => { const value = speedFrom(next); return sendSteer({ ...how.speed, ops: () => how.speed.ops(value) }, () => value, label, base); };
+async function setSpeed(how, next, label = "Change the speed", base) {
+  const value = speedFrom(next), seq = await sendSteer({ ...how.speed, ops: () => how.speed.ops(value) }, () => value, label, base);
+  if (seq) speedDone(how)?.(seq);
+  return seq;
+}
+const speedDone = ({ item }) => item.kind === "clip" ? seq => offerFit(item, seq) : undefined;
 
 // ---------- Ready ramps
 
@@ -199,8 +204,8 @@ function viewRatePoint(how, now) {
   if (!point) return h("p", { key: "point", class: "soft" }, "Click the line to add a point, and drag points: up is faster.");
   const put = change => speedFrom({ ...speedOf(how.speed.get()), points: speedOf(how.speed.get()).points.map((own, n) => n === i ? { ...own, ...change } : own) });
   return h("div", { key: "point", class: "pair" },
-    numberField("At", { path: `${how.key}#${i}/at`, value: point.at, look: () => known()?.at, ops: at => how.speed.ops(put({ at })), unit: "s", step: 0.05, least: points[i - 1]?.at ?? 0, most: points[i + 1]?.at ?? assetOf(how.src)?.seconds ?? 1e6, title: "Second of the file" }),
-    numberField("Speed", { path: `${how.key}#${i}/rate`, value: point.rate, look: () => known()?.rate, ops: rate => how.speed.ops(put({ rate })), unit: "×", step: 0.05, least: LEAST_RATE, most: MOST_RATE }),
+    numberField("At", { path: `${how.key}#${i}/at`, value: point.at, look: () => known()?.at, ops: at => how.speed.ops(put({ at })), done: speedDone(how), unit: "s", step: 0.05, least: points[i - 1]?.at ?? 0, most: points[i + 1]?.at ?? assetOf(how.src)?.seconds ?? 1e6, title: "Second of the file" }),
+    numberField("Speed", { path: `${how.key}#${i}/rate`, value: point.rate, look: () => known()?.rate, ops: rate => how.speed.ops(put({ rate })), done: speedDone(how), unit: "×", step: 0.05, least: LEAST_RATE, most: MOST_RATE }),
     i > 0 && h("div", { key: "ease", class: "wide" }, easeField("The way to it", point.ease, ease => setSpeed(how, { ...now, points: points.map((own, n) => n === i ? { ...own, ease } : own) }))),
     h("button", { key: "remove", class: "link", title: "Del, or a double click on it", onclick: () => removeRate(how, now, i) }, "Remove this point"));
 }
@@ -233,7 +238,7 @@ function viewSpeed(item) {
   const setKind = kind => { S.ratePoint = null; setSpeed(how, kind === "ramp" ? { ...now, isRamp: true, points: [0.25, 0.75].map(share => ({ at: ms(how.from + share * (how.end - how.from)), rate: even, ease: RAMP_EASE })) } : { ...now, isRamp: false, points: [{ ...points[0], rate: +clamp((how.end - how.from) / how.lasts, LEAST_RATE, MOST_RATE).toFixed(2) }] }); };
   return part("speed", "Speed", [
     switchField("It plays", isRamp ? "ramp" : "even", [["even", "Evenly", "At one speed"], ["ramp", "As a ramp", "The speed changes while it plays"]], setKind),
-    !isRamp && h("div", { key: "even", class: "rateline" }, numberField("Speed", { path: `${how.key}#rate`, value: even, look: () => speedOf(how.speed.get()).points[0].rate, ops: rate => how.speed.ops(speedFrom({ ...speedOf(how.speed.get()), points: [{ ...points[0], rate }], isRamp: false })), unit: "×", step: 0.05, least: LEAST_RATE, most: MOST_RATE, title: "1 is as recorded, 0.5 half as fast" }),
+    !isRamp && h("div", { key: "even", class: "rateline" }, numberField("Speed", { path: `${how.key}#rate`, value: even, look: () => speedOf(how.speed.get()).points[0].rate, ops: rate => how.speed.ops(speedFrom({ ...speedOf(how.speed.get()), points: [{ ...points[0], rate }], isRamp: false })), done: speedDone(how), unit: "×", step: 0.05, least: LEAST_RATE, most: MOST_RATE, title: "1 is as recorded, 0.5 half as fast" }),
       h("div", { class: "switch", role: "group", "aria-label": "Usual speeds" }, [0.25, 0.5, 1, 2, 4].map(rate => h("button", { key: rate, "aria-pressed": String(even === rate), onclick: () => even === rate || setSpeed(how, { ...now, points: [{ ...points[0], rate }] }) }, rateText(rate))))),
     isRamp && viewRateCurve(how, now), isRamp && viewRatePoint(how, now),
     h("div", { key: "ready", class: "ramps", role: "group", "aria-label": "Ready ramps" }, RAMPS.map(([name, shape]) => h("button", { key: name, class: "icon", "aria-label": name, title: `${name}. It takes as long as now.`, onclick: () => { S.ratePoint = null; setSpeed(how, { ...now, isRamp: true, points: rampFrom(how, shape) }, name); } },

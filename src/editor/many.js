@@ -186,7 +186,7 @@ function addAsScenes(isFull) {
       else { const name = freeId(stem, elements); elements.add(name); value.elements = [{ element: { id: name, kind: asset.kind, src: asset.src, ...fitBox(asset, isFull) } }]; }
       return { op: "insert", path: "script/scenes", value, ...(next && { before: next }) };
     })];
-  }, "Add as scenes", () => { S.sel = first; S.pick = null; S.files = []; S.jump = true; }).then(seq => { land(); if (seq) toast(`Added ${plural(files.length, "scene")}, in the order you selected them`, undoStep(seq), "info"); });
+  }, "Add as scenes", () => { S.sel = first; S.pick = null; S.files = S.filesFor = []; S.jump = true; }).then(seq => { land(); if (seq) toast(`Added ${plural(files.length, "scene")}, in the order you selected them`, undoStep(seq), "info"); });
 }
 /** A box in the shape of a file: all of it in sight, or so large that it fills the picture. */
 function fitBox(asset, isFull) {

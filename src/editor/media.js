@@ -43,23 +43,32 @@ function viewMedia() {
   return [
     h("div", { key: "do", class: "mediabar" }, h("button", { class: "main", onclick: () => $("files").click() }, icon("plus"), "Import files"), h("span", { class: "soft" }, "or drop them anywhere")),
     all && viewShelves(all),
-    S.files.some(src => ["image", "svg", "video"].includes(assetOf(src)?.kind)) && viewFileActs(),
     S.imports.length > 0 && h("ul", { key: "coming", class: "coming", role: "status" }, S.imports.map(entry => h("li", { key: entry.id }, h("span", { class: "cut grow" }, entry.name), h("span", { class: "soft num" }, bytes(entry.size)), h("progress", { "aria-label": `Importing ${entry.name}` })))),
     !all ? h("p", { key: "reading", class: "none soft", role: "status" }, "Reading the files…") : !usable.length && !S.imports.length && !(S.isOwnShelf && (S.lacking.length || S.unusable.length)) ? h("div", { key: "none", class: "none" }, h("p", null, "No pictures, videos or sounds yet."), h("p", { class: "soft" }, S.isOwnShelf ? "Put files here that all your films may use, such as sounds you bought. A film only names them: they are not copied into its folder, so they are not passed on with it." : "Files you import are copied into the film's assets folder."))
       : h("div", { key: "list", class: "scroll media" }, KINDS.map(([kind, title]) => {
         const files = usable.filter(asset => groupOf(asset) === kind);
         return files.length > 0 && h("section", { key: kind }, h("h3", null, title), h("ul", { role: "list", class: kind === "sound" ? "sounds" : "grid" }, files.map(asset => viewAsset(asset, text.includes(JSON.stringify(asset.src).slice(1, -1))))));
       }), viewShelfTroubles(), usable.length > 0 && h("p", { key: "how", class: "soft how" }, "Drag a file onto the picture or the timeline, or double click it to add it at the playhead. Ctrl click selects several, to make scenes of them.")),
+    S.filesFor.some(src => ["image", "svg", "video"].includes(assetOf(src)?.kind)) && viewFileActs(),
   ];
+}
+
+let filesTimer = 0;
+/** The buttons for the selected files come and go once a double click is over, or its second half would meet something else. */
+function chooseFiles(files) {
+  S.files = files;
+  clearTimeout(filesTimer);
+  filesTimer = setTimeout(() => { S.filesFor = S.files; render(); }, 500);
+  render();
 }
 
 /** Scenes from the files that are selected, in the order they were selected. */
 function viewFileActs() {
-  const n = S.files.filter(src => assetOf(src) && assetOf(src).kind !== "sound").length, hasStills = S.files.some(src => ["image", "svg"].includes(assetOf(src)?.kind));
-  return h("div", { key: "acts", class: "fileacts" }, h("b", null, n === 1 ? "1 file selected" : `${n} files selected`),
+  const n = S.files.filter(src => assetOf(src) && assetOf(src).kind !== "sound").length, hasStills = S.filesFor.some(src => ["image", "svg"].includes(assetOf(src)?.kind));
+  return h("div", { key: "acts", class: "fileacts" }, h("b", null, n ? `${plural(n, "file")} selected` : "No picture or video selected"),
     hasStills && h("div", { class: "pair" }, h("label", null, h("span", { class: "soft" }, "Seconds each"), h("input", { class: "num", inputmode: "decimal", value: String(S.each), onchange: e => { const value = Number(e.target.value.replace(",", ".")); if (value > 0 && value < 600) S.each = value; e.target.value = String(S.each); } })),
       h("label", null, h("span", { class: "soft" }, "Pictures"), h("select", { value: S.isFull === false ? "fit" : "fill", onchange: e => { S.isFull = e.target.value === "fill"; render(); } }, h("option", { value: "fill" }, "Fill"), h("option", { value: "fit" }, "Whole")))),
-    h("button", { class: "main", onclick: () => addAsScenes(S.isFull !== false) }, icon("scenes"), n === 1 ? "Add as a scene" : `Add as ${n} scenes`));
+    h("button", { class: "main", disabled: !n, onclick: () => addAsScenes(S.isFull !== false) }, icon("scenes"), n < 2 ? "Add as a scene" : `Add as ${n} scenes`));
 }
 
 function viewAsset(asset, isUsed) {
@@ -68,8 +77,8 @@ function viewAsset(asset, isUsed) {
   return h("li", { key: asset.src }, h("div", {
     class: "asset", tabindex: "0", draggable: "true", role: "button", "aria-label": `${name}, ${about}. Press Enter to add it at the playhead.`, title: [asset.src, about, isUsed && "Used in the film", aboutText(asset.about)].filter(Boolean).join("\n"), "data-fresh": S.freshAsset === asset.src,
     ondragstart: e => { S.carry = asset; e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData("text/x-agentframes", asset.src); },
-    onclick: e => { const isIn = S.files.includes(asset.src); S.files = e.ctrlKey || e.metaKey || e.shiftKey ? isIn ? S.files.filter(src => src !== asset.src) : [...S.files, asset.src] : isIn && S.files.length === 1 ? [] : [asset.src]; render(); }, "aria-pressed": String(S.files.includes(asset.src)), "data-n": S.files.length > 1 && S.files.includes(asset.src) ? S.files.indexOf(asset.src) + 1 : null,
-    ondragend: endCarry, ondblclick: () => addAsset(asset), onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); addAsset(asset); } },
+    onclick: e => { const isIn = S.files.includes(asset.src); chooseFiles(e.ctrlKey || e.metaKey || e.shiftKey ? isIn ? S.files.filter(src => src !== asset.src) : [...S.files, asset.src] : isIn && S.files.length === 1 ? [] : [asset.src]); }, "aria-pressed": String(S.files.includes(asset.src)), "data-n": S.files.length > 1 && S.files.includes(asset.src) ? S.files.indexOf(asset.src) + 1 : null,
+    ondragend: endCarry, ondblclick: () => { chooseFiles([]); addAsset(asset); }, onkeydown: e => { if (e.key === "Enter") { e.preventDefault(); addAsset(asset); } },
   },
     isSound ? h("span", { class: "pic" }, viewWave(asset.src, 0, asset.seconds)) : h("span", { class: "pic", style: url ? `background-image:url(${url})` : null }, !url && icon(asset.kind === "video" ? "video" : "image"), asset.seconds != null && h("span", { class: "long num" }, lasting(asset.seconds))),
     h("span", { class: "fileline" }, h("span", { class: "cut grow", translate: "no" }, name), isUsed && h("span", { class: "used", title: "Used in the film" }, icon("ok")), isSound && h("span", { class: "soft num" }, lasting(asset.seconds)))),

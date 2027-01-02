@@ -36,7 +36,9 @@ function patch(parent, all) {
     for (const name of new Set([...Object.keys(node.props), ...Object.keys(kid.props)])) {
       const value = kid.props[name];
       if (name === "key" || name === "raw") continue;
-      if (name.startsWith("on")) node[name] = value || null;
+      // No browser has a property for this one, so it needs a listener.
+      if (name === "onfocusin") { if (value && !node.hearsFocus) { node.hearsFocus = true; node.addEventListener("focusin", e => node.props.onfocusin?.(e)); } }
+      else if (name.startsWith("on")) node[name] = value || null;
       // What somebody is typing stays, unless the page has a new value for the field.
       else if (name === "value" && node === document.activeElement && value === node.props.value && node.kind !== "select") continue;
       // A choice that is being saved stays as the user made it.
@@ -77,13 +79,13 @@ const S = {
   locked: new Set(), openLayers: new Set(), renaming: null, layerDrop: null,
   /** The camera on the picture, `null` while all of it fits, and where the pointer is. */
   cam: null, over: null, space: null, isAlt: false,
-  zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, w: 1000 },
+  zoom: null, height: clampHeight(), isSnapping: true, view: { x: 0, y: 0, w: 1000 },
   assets: null, lacking: [], unusable: [], unlisted: 0, libraryAt: null, isOwnShelf: false, hearing: null, platforms: undefined, zonesOn: false, zonesOver: null, isOverZone: false, skills: undefined, skillOpen: null, skillSeen: null, styles: undefined, styleSaves: 0, newStyle: null, templates: undefined, newTemplate: null, styleTried: null, trialSound: null, soundOfFilm: "speech", suggestions: [], imports: [], carry: null, isDropping: false,
   drafts: new Map(), clash: null, busy: 0, own: new Set(), fresh: new Map(), blocked: new Set(),
   playing: false, wantPlay: false, loop: null, hold: false, previews: {}, playError: null,
   job: null, exportOf: "", scale: 1, exported: null, exportError: null, copied: false,
-  /** What is selected besides `pick`, files chosen in the media panel, taps for markers, and whether changes stay in this output. */
-  more: [], ghosts: null, band: null, files: [], each: 3, taps: [], only: false,
+  /** What is selected besides `pick`, files chosen in the media panel and those its buttons are shown for, taps for markers, and whether changes stay in this output. */
+  more: [], ghosts: null, band: null, files: [], filesFor: [], each: 3, taps: [], only: false,
   /** Notes to the agent, what is known about it, and the version of both; the note that is looked at, written, or changed. */
   notes: null, agent: null, notesKey: undefined, notesFault: null, note: null, noting: null, noteDrag: null, noteField: null,
   /** Texts for the agent that were not added or sent yet, answers that somebody has seen, and what is shown in full. */
